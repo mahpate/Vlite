@@ -30,7 +30,12 @@ Pass the signed-in administrator's principal (user:<32 lowercase hex> or admin_t
 not the token itself) and the lowercase v4 UUID to use in Planned request UUID.
 Supply a trusted local server executable and a digest already verified to be for the
 Linux writer image. ImagePlatform is an operator assertion, not image verification.
-Supply the intended AzureFile (SMB, ReadWrite) storage child and its account/share.
+Supply the intended storage child and its account/share: AzureFile (SMB, ReadWrite,
+the default) or, with -WriterStorageType NfsAzureFile, an NFS Azure Files child whose
+expected readback is server <account>.file.core.windows.net and share /<account>/<share>.
+Supply the nonsecret reader control projection target (archive_target.rs grammar:
+account, container, optional coordination container, prefix); in the archive's
+account it may share no container with the archive.
 The profile declares the expected ARM subset; it does not read or verify Azure.
 
 Use the returned Dashboard fields as text in the dashboard create form, under the
@@ -61,6 +66,11 @@ function New-VLiteHaTenantInstallerProfile {
         [Parameter(Mandatory)][ValidatePattern('(?-i)\A(?!.*--)[a-z0-9][a-z0-9-]{1,61}[a-z0-9]\z')][string]$ArchiveContainer,
         [ValidatePattern('(?-i)\A(?!.*--)[a-z0-9][a-z0-9-]{1,61}[a-z0-9]\z')][string]$CoordinationContainer,
         [Parameter(Mandatory)][string]$ArchivePrefix,
+        [Parameter(Mandatory)][ValidatePattern('(?-i)\A[a-z0-9]{3,24}\z')][string]$ControlAccount,
+        [Parameter(Mandatory)][ValidatePattern('(?-i)\A(?!.*--)[a-z0-9][a-z0-9-]{1,61}[a-z0-9]\z')][string]$ControlContainer,
+        [ValidatePattern('(?-i)\A(?!.*--)[a-z0-9][a-z0-9-]{1,61}[a-z0-9]\z')][string]$ControlCoordinationContainer,
+        [Parameter(Mandatory)][string]$ControlPrefix,
+        [ValidatePattern('(?-i)\A(?:AzureFile|NfsAzureFile)\z')][string]$WriterStorageType = 'AzureFile',
         [Parameter(Mandatory)][string]$WriterIdentityId,
         [Parameter(Mandatory)][ValidatePattern('(?-i)\A[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\z')][string]$WriterClientId
     )
@@ -77,6 +87,17 @@ function New-VLiteHaTenantInstallerProfile {
     Assert-VLiteHaBlobPrefix $ArchivePrefix 'Archive'
     if ($CoordinationContainer -ceq $ArchiveContainer) {
         throw 'CoordinationContainer must differ from ArchiveContainer.'
+    }
+    Assert-VLiteHaBlobPrefix $ControlPrefix 'Control'
+    if ($ControlCoordinationContainer -ceq $ControlContainer) {
+        throw 'ControlCoordinationContainer must differ from ControlContainer.'
+    }
+    # archive_target.rs projection_valid: in the archive's account, the control
+    # projection shares no container with the archive.
+    $archiveContainers = @($ArchiveContainer, $CoordinationContainer).Where({ $_ })
+    if ($ControlAccount -ceq $ArchiveAccount -and
+        @($ControlContainer, $ControlCoordinationContainer).Where({ $_ -and $_ -cin $archiveContainers }).Count) {
+        throw 'The control projection must be isolated from the archive: in the same account it may share no container.'
     }
 
     $guid = '[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}'
@@ -105,20 +126,32 @@ function New-VLiteHaTenantInstallerProfile {
     $appName = 'writer-' + (Get-VLiteHaTenantTextDigest "vlite.app-name/1`0$operation`0writer").Substring(0, 16)
     $keyName = 's' + (Get-VLiteHaTenantTextDigest "vlite.seed-key/1`0$operation").Substring(0, 16) + '-g1'
     $keyReference = "$keyName@$operation"
-    if ($names -isnot [Collections.IDictionary] -or $names.Count -ne 4 -or
-        (@($names.Keys | Sort-Object -CaseSensitive) -join ',') -cne 'apps,operation_id,principal,seed_key_reference' -or
-        $names.principal -isnot [string] -or $names.principal -cne $Principal -or
-        $names.operation_id -isnot [string] -or $names.operation_id -cne $operation -or
-        $names.seed_key_reference -isnot [string] -or $names.seed_key_reference -cne $keyReference -or
-        $names.apps -isnot [Collections.IDictionary] -or $names.apps.Count -ne 1 -or
-        (@($names.apps.Keys) -join ',') -cne 'writer' -or
-        $names.apps.writer -isnot [string] -or $names.apps.writer -cne $appName) {
+    # Ordinal only: PowerShell's -ceq is culture-aware and ignores invisible characters.
+    $same = { param($Value, [string]$Expected) $Value -is [string] -and [string]::Equals($Value, $Expected, [StringComparison]::Ordinal) }
+    $exactKeys = {
+        param($Map, [string[]]$Expected)
+        $Map -is [Collections.IDictionary] -and $Map.Count -eq $Expected.Count -and
+            @($Map.Keys).Where({ $actual = $_; -not @($Expected).Where({ & $same $actual $_ }).Count }).Count -eq 0
+    }
+    if (-not (& $exactKeys $names @('apps', 'operation_id', 'principal', 'seed_key_reference')) -or
+        -not (& $same $names['principal'] $Principal) -or
+        -not (& $same $names['operation_id'] $operation) -or
+        -not (& $same $names['seed_key_reference'] $keyReference) -or
+        -not (& $exactKeys $names['apps'] @('writer')) -or
+        -not (& $same $names['apps']['writer'] $appName)) {
         throw 'vlite-server app-names returned a mismatched principal, operation, writer name or seed key reference.'
     }
     $bundleName = 'b' + (Get-VLiteHaTenantTextDigest "vlite.seed-bundle/1`0$operation").Substring(0, 16) + '-g1'
     $tokenName = 't' + (Get-VLiteHaTenantTextDigest "vlite.seed-token/1`0$operation").Substring(0, 16) + '-g1'
     $writerId = "$appScope/containerApps/$($names.apps.writer)"
-    $data = New-VLiteHaWriterDataVolume @{ WriterStorageName = $storageName }
+    $data = New-VLiteHaWriterDataVolume @{ WriterStorageName = $storageName; WriterStorageType = $WriterStorageType }
+    $dataVolume = [ordered]@{ name = $data.name; storageType = $data.storageType; storageName = $data.storageName }
+    if ($WriterStorageType -ceq 'AzureFile') { $dataVolume.mountOptions = $data.mountOptions }
+    $storageReadback = if ($WriterStorageType -ceq 'NfsAzureFile') {
+        [ordered]@{ nfsAzureFile = [ordered]@{ server = "$FileAccount.file.core.windows.net"; shareName = "/$FileAccount/$FileShare"; accessMode = 'ReadWrite' } }
+    } else {
+        [ordered]@{ azureFile = [ordered]@{ accountName = $FileAccount; shareName = $FileShare; accessMode = 'ReadWrite' } }
+    }
     $dataMount = [ordered]@{ volumeName = $data.name; mountPath = '/data' }
     $tokenMount = $script:VLiteHaBackendTokenMount
     $tokenVolume = $script:VLiteHaBackendTokenVolume
@@ -152,7 +185,7 @@ function New-VLiteHaTenantInstallerProfile {
                     volumeMounts = @($dataMount, [ordered]@{ volumeName = 'seed-install'; mountPath = '/run/vlite-seed' })
                 })
                 volumes = @(
-                    [ordered]@{ name = $data.name; storageType = $data.storageType; storageName = $data.storageName; mountOptions = $data.mountOptions }
+                    $dataVolume
                     [ordered]@{ name = 'seed-install'; storageType = 'Secret'; secrets = @([ordered]@{ secretRef = $bundleName; path = 'bundle.json' }) }
                     [ordered]@{ name = $tokenVolume; storageType = 'Secret'; secrets = @([ordered]@{ secretRef = $tokenName; path = $tokenFile }) }
                 )
@@ -162,9 +195,7 @@ function New-VLiteHaTenantInstallerProfile {
     $profile = [ordered]@{
         resources = @(
             [ordered]@{ id = $writerId; ownership = 'owned'; body = $writer }
-            [ordered]@{ id = $StorageId; ownership = 'verified'; body = [ordered]@{
-                properties = [ordered]@{ azureFile = [ordered]@{ accountName = $FileAccount; shareName = $FileShare; accessMode = 'ReadWrite' } }
-            } }
+            [ordered]@{ id = $StorageId; ownership = 'verified'; body = [ordered]@{ properties = $storageReadback } }
         )
         seed_configuration = [ordered]@{
             dimensions = [int]$Dimensions
@@ -177,6 +208,10 @@ function New-VLiteHaTenantInstallerProfile {
         writer_identities = @([ordered]@{ resource_id = $WriterIdentityId; client_id = $WriterClientId })
     }
     if ($CoordinationContainer) { $archive.coordination_container = $CoordinationContainer }
+    $projection = [ordered]@{ account = $ControlAccount; container = $ControlContainer }
+    if ($ControlCoordinationContainer) { $projection.coordination_container = $ControlCoordinationContainer }
+    $projection.prefix = $ControlPrefix
+    $archive.control_projection = $projection
     $profileText = ConvertTo-Json -InputObject $profile -Depth 20 -Compress
     $initialization = '{"mode":"empty"}'
     $request = [ordered]@{

@@ -37,6 +37,8 @@ $params = @{
     FileAccount = 'tenantsmb'; FileShare = 'tenant-a-share'
     DeploymentId = 'tenant-a'; ArchiveGeneration = '1'; ArchiveAccount = 'tenantarchive'
     ArchiveContainer = 'archive'; CoordinationContainer = 'coordination'; ArchivePrefix = 'tenants/tenant-a/'
+    ControlAccount = 'tenantarchive'; ControlContainer = 'control-projection'
+    ControlCoordinationContainer = 'control-coordination'; ControlPrefix = 'tenants/tenant-a/control/'
     WriterIdentityId = "$scope/Microsoft.ManagedIdentity/userAssignedIdentities/tenant-a"
     WriterClientId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
 }
@@ -104,7 +106,41 @@ Assert ((Json ($form.archiveTarget | ConvertFrom-Json -AsHashtable)) -ceq (Json 
     $request.archive_target.writer_identities[0].resource_id -ceq $params.WriterIdentityId -and
     $request.archive_target.writer_identities[0].client_id -ceq $params.WriterClientId -and
     $request.archive_target.coordination_container -ceq 'coordination') 'Dashboard and REST must use the same archive binding.'
+$projection = '{"account":"tenantarchive","container":"control-projection","coordination_container":"control-coordination","prefix":"tenants/tenant-a/control/"}'
+Assert ((Json $request.archive_target.control_projection) -ceq $projection -and
+    $form.archiveTarget.Contains("`"control_projection`":$projection", [StringComparison]::Ordinal) -and
+    $form.archiveTarget -cnotmatch 'secret|key|token|sig=') 'Dashboard and REST must carry the same non-secret control projection.'
+Assert ((Get-Command New-VLiteHaTenantInstallerProfile).Parameters['ControlAccount'].Attributes.Where({ $_ -is [Parameter] }).Mandatory -and
+    (Get-Command New-VLiteHaTenantInstallerProfile).Parameters['ControlContainer'].Attributes.Where({ $_ -is [Parameter] }).Mandatory -and
+    (Get-Command New-VLiteHaTenantInstallerProfile).Parameters['ControlPrefix'].Attributes.Where({ $_ -is [Parameter] }).Mandatory -and
+    -not (Get-Command New-VLiteHaTenantInstallerProfile).Parameters['ControlCoordinationContainer'].Attributes.Where({ $_ -is [Parameter] }).Mandatory) 'The control projection target is required; its coordination container is optional.'
 Assert ((Json (New-VLiteHaTenantInstallerProfile @params)) -ceq (Json $plan)) 'The same inputs must give identical retained text and digests.'
+$explicitSmb = $params.Clone(); $explicitSmb.WriterStorageType = 'AzureFile'
+Assert ((Json (New-VLiteHaTenantInstallerProfile @explicitSmb)) -ceq (Json $plan)) 'AzureFile (SMB) must remain the default shape.'
+
+$noCoordination = $params.Clone(); $null = $noCoordination.Remove('ControlCoordinationContainer')
+$elsewhere = $params.Clone(); $elsewhere.ControlAccount = 'tenantcontrol'; $elsewhere.ControlContainer = 'archive'; $elsewhere.ControlCoordinationContainer = 'coordination'
+Assert ((Json (New-VLiteHaTenantInstallerProfile @noCoordination).Submission.request.archive_target.control_projection) -ceq
+        '{"account":"tenantarchive","container":"control-projection","prefix":"tenants/tenant-a/control/"}' -and
+    (Json (New-VLiteHaTenantInstallerProfile @elsewhere).Submission.request.archive_target.control_projection) -ceq
+        '{"account":"tenantcontrol","container":"archive","coordination_container":"coordination","prefix":"tenants/tenant-a/control/"}') 'An absent coordination container is omitted; the same names in another account are isolated.'
+
+$nfsParams = $params.Clone(); $nfsParams.WriterStorageType = 'NfsAzureFile'
+$nfs = New-VLiteHaTenantInstallerProfile @nfsParams
+$nfsProfile = $nfs.Dashboard.writer | ConvertFrom-Json -AsHashtable
+$nfsTemplate = $nfsProfile.resources[0].body.properties.template
+Assert ((Json $nfsTemplate.volumes[0]) -ceq '{"name":"vlite-data","storageType":"NfsAzureFile","storageName":"tenant-a-data"}' -and
+    (Json $nfsTemplate.volumes[1..2]) -ceq (Json $template.volumes[1..2]) -and
+    (Json $nfsTemplate.containers[0].volumeMounts) -ceq (Json $main.volumeMounts) -and
+    (Json $nfsTemplate.initContainers[0].volumeMounts) -ceq (Json $init.volumeMounts)) 'NFS mode must mount exactly the verified storage child at /data, with no SMB options.'
+Assert ($nfsProfile.resources[1].id -ceq $storageId -and $nfsProfile.resources[1].ownership -ceq 'verified' -and
+    (Json $nfsProfile.resources[1].body) -ceq '{"properties":{"nfsAzureFile":{"server":"tenantsmb.file.core.windows.net","shareName":"/tenantsmb/tenant-a-share","accessMode":"ReadWrite"}}}' -and
+    $nfs.Dashboard.writer -cnotmatch 'mountOptions|azureFile"|"AzureFile"|uid=|file_mode') 'NFS mode must verify the NFS storage child in place of the SMB azureFile subset.'
+Assert ($nfs.Submission.request.writer_profile -cne $request.writer_profile -and
+    ($nfs.Submission.request.resources -join "`n") -ceq "$writerId`n$storageId" -and
+    (Json $nfs.Submission.request.secret_versions) -ceq (Json $request.secret_versions) -and
+    (Json $nfs.Submission.request.archive_target) -ceq (Json $request.archive_target) -and
+    -not $nfsProfile.resources[0].body.properties.configuration.Contains('secrets')) 'NFS mode changes only the storage binding and its digest.'
 
 foreach ($change in @(
     @{ Principal = 'admin_token'; Operation = '759f0e134a992c669853206386126dec'; Bundle = 'b3d66a9c24f361d05-g1'; Token = 'tae9f0e44fb1d7318-g1' },
@@ -141,7 +177,19 @@ foreach ($case in @(
     @('MaxVectors', '9007199254740992', 'MaxVectors'),
     @('ArchivePrefix', 'tenant/../escape/', 'prefix'),
     @('CoordinationContainer', 'archive', 'CoordinationContainer'),
-    @('WriterStorageType', 'NfsAzureFile', 'WriterStorageType'),
+    @('WriterStorageType', 'nfsazurefile', 'WriterStorageType'),
+    @('WriterStorageType', 'NfsAzureFile ', 'WriterStorageType'),
+    @('WriterStorageType', "NfsAzureFile$([char]0x200b)", 'WriterStorageType'),
+    @('WriterStorageType', 'Nfs', 'WriterStorageType'),
+    @('ControlAccount', 'TenantArchive', 'ControlAccount'),
+    @('ControlContainer', 'x', 'ControlContainer'),
+    @('ControlCoordinationContainer', 'control-projection', 'ControlCoordinationContainer must differ from ControlContainer'),
+    @('ControlPrefix', '../escape/', 'Control prefix'),
+    @('ControlPrefix', '/tenants/', 'Control prefix'),
+    @('ControlContainer', 'archive', 'isolated from the archive'),
+    @('ControlContainer', 'coordination', 'isolated from the archive'),
+    @('ControlCoordinationContainer', 'archive', 'isolated from the archive'),
+    @('ControlCoordinationContainer', 'coordination', 'isolated from the archive'),
     @('SecretVersions', @('other-secret'), 'SecretVersions'),
     @('TrustFile', 'trust.json', 'TrustFile')
 )) {
@@ -157,7 +205,21 @@ foreach ($edit in @(
     { param($r) $r.apps.writer = 'writer-16166f708eb605e2' },
     { param($r) $r.seed_key_reference = $r.seed_key_reference.Replace('-g1', '-g2') },
     { param($r) $r.apps['reader'] = 'reader-0a122a57700e56c7' },
-    { param($r) $r['token'] = 'unexpected' }
+    { param($r) $r['token'] = 'unexpected' },
+    { param($r) $r.principal = "$user$([char]0x200b)" },
+    { param($r) $r.principal = @($user) },
+    { param($r) $r.operation_id = "$([char]0xfeff)$operation" },
+    { param($r) $r.operation_id = $operation.ToUpperInvariant() },
+    { param($r) $r.operation_id = @($operation) },
+    { param($r) $r.apps.writer = "$appName$([char]0x200d)" },
+    { param($r) $r.apps.writer = @($appName) },
+    { param($r) $r.apps = @($r.apps) },
+    { param($r) $r.seed_key_reference = $reference.Replace('-g1@', "-g1$([char]0xad)@") },
+    { param($r) $r.seed_key_reference = @($reference) },
+    { param($r) $v = $r.apps.writer; $r.apps.Remove('writer'); $r.apps['Writer'] = $v },
+    { param($r) $v = $r.apps.writer; $r.apps.Remove('writer'); $r.apps["writer$([char]0x200b)"] = $v },
+    { param($r) $v = $r.principal; $r.Remove('principal'); $r['Principal'] = $v },
+    { param($r) $v = $r.principal; $r.Remove('principal'); $r["principal$([char]0x200b)"] = $v }
 )) {
     $script:replyEdit = $edit
     Refuses { New-VLiteHaTenantInstallerProfile @params } 'app-names returned a mismatched'
