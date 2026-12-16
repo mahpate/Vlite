@@ -926,25 +926,24 @@ future qualified path must keep.
 
 ## Managed tenant deployments (local intent only, not ACA-qualified)
 
-The `tenant-deployment` admin surface records durable, idempotent lifecycle
-**intents** in the control-state store. It does not provision, start, stop,
-deploy or route any Azure resource. The ARM adapter is built only behind
-every worker gate, and there is no qualified ACA behavior. The [control worker](#control-worker-and-aca-job-offline-only)
-(`work`) refuses at its gates before any claim or cloud call, so it runs no
-accepted operation in production. For managed tenants today, use the manual
-procedures in this guide.
+Submitting a lifecycle **intent** does not deploy or route a tenant. The
+[control worker](#control-worker-and-aca-job-offline-only) and the separate
+writer key delivery command can contact Azure. Neither is an automatic
+production rollout. For managed tenants today, use the manual procedures
+in this guide.
 
 | Request | What runs locally today | Qualified on ACA |
 |---------|-------------------------|------------------|
 | `create` | Records the intent, creates **unrouted** tenant metadata from the persisted ID and reserves the tenant (phase `reserved`). Cloud execution refuses (OD-002). | No |
 | `status` | Read-only view of the records (below). | No |
-| `work` | Runs the gates for one accepted `create`. Production refuses before any claim or cloud call, at the latest with `qualification_missing` ([control worker](#control-worker-and-aca-job-offline-only)). Only offline fixtures claim and run an attempt. | No |
+| `work` | Checks one accepted create against its reservation, profile, archive binding and preflight evidence. Without a qualifying record the create stays unclaimed. A provisioned tenant is still unrouted. | No |
+| `seed-writer`, `deliver-writer-key` | Separate encrypted-create path. The former claims and publishes the seed; the latter can dispatch a bound writer create inside a proven isolation boundary. Neither proves installation or activates a route. | No |
 | `resume` | Records the action as an idempotent no-op; it never runs a cloud step. A `present` reader change answers 409 `pin_scope_unproven`. | No |
 | `cancel` | Seals and releases a reserved operation that has not activated (`retirement_required` once activated). Withdraws an unreserved reader change or retirement so it can never reserve; an unreserved `create` or `migrate` answers `transition_unavailable`. | No |
 | `readers`, `retire` | Recorded as intent only (`accepted`, `observed.reserved: false`). The actuators exist only in offline fixtures. | No |
 | `migrate`, `rollback`, `release` | Excluded (see below). | No |
 | `transfer-report`, `transfer` | Command line only, for a managed (`disposable-v1`) target: moves its writer authority to the next epoch (T), and nothing after T ([transfer](#transfer-a-managed-targets-writer-dd-009-command-line-only)). `work` and `cancel` of a transfer also need the target's store. No HTTPS route accepts a transfer. | No |
-| `issue-credentials`, `acknowledge-delivery`, `replace-credentials` | REST only for minting (the CLI refuses `issue-credentials` and `replace-credentials`). Deliver a reserved, seeded create's candidate credential once in the admin response, acknowledge it or replace a lost one ([API](API.md)). Production has no seed recorder yet, so issue answers `seed_unrecorded`; delivery never routes the tenant. | No |
+| `issue-credentials`, `acknowledge-delivery`, `replace-credentials` | REST only for minting (the CLI refuses `issue-credentials` and `replace-credentials`). Deliver a reserved, seeded create's candidate credential once in the admin response, acknowledge it or replace a lost one ([API](API.md)). Without a recorded seed, issue answers `seed_unrecorded`; delivery never routes the tenant. | No |
 
 **Before you start.** REST is off by default. Without the flag, authenticated,
 well-formed requests answer 409 `tenant_deployments_not_configured`;
@@ -1116,8 +1115,8 @@ creates a different operation and can allocate another unrouted tenant.
 Within the same principal's namespace, the same key with different content
 answers `operation_request_conflict`. The
 tenant stays unrouted, and status keeps `next_step` at "cloud execution is
-blocked (OD-002)". Profiles, quota and budget have no approved schema
-(OD-006), and no credential view is delivered (OD-004).
+blocked (OD-002)". Submission does not grant quota, approve a budget or
+deliver credentials.
 
 **Status.** `GET /v1/admin/tenant-deployment-operations/{operation}` (or
 `status`) shows `phase` (`accepted`, `reserved`, `cancelling`, `activated`,
@@ -1228,11 +1227,10 @@ and auto-failover stays off by default.
 ### Control worker and ACA Job (offline only)
 
 `vlite-server tenant-deployment work` is the control worker
-(design-tenant-provisioning ITEM-022). **In production it always refuses
-before it claims an operation or calls Azure.** The ARM adapter is wired,
-but it is built only after every gate passes, and no qualification, quota
-or budget proof exists (OD-002, OD-006).
-This section explains what it does and what each result means.
+(design-tenant-provisioning ITEM-022). **This is not a dry run.** For a
+create, the worker can read live usage and authorization data before a
+claim and can dispatch a create after it. The ACA Job template is not a
+qualified deployment path.
 
 ```sh
 vlite-server tenant-deployment work [--operation <id>] [--aca-job <job resource id>] \
@@ -1273,7 +1271,7 @@ the following, once:
    `--operation`, the worker lists the operations prefix once per invocation
    and stops at the first unreadable store or record (it fails closed rather
    than skipping it). Neither claims anything.
-2. **Gates, in this order, before any claim or Azure call:**
+2. **Create gates before a new claim:**
    `operation_not_provisionable` (the reservation is gone or cancelled, or the
    operation is sealed); `actuator_fence_unproven` if another attempt already
    holds the claim (see step 3); then the writer profile, which refuses 409
@@ -1281,14 +1279,26 @@ the following, once:
    with `--operation`), 503 `operation_input_unavailable` if the retained
    profile content is missing or corrupt, and 422 `operation_request_invalid`
    if the profile is legacy or does not match the strict writer-profile
-   schema; then `qualification_missing`,
-   `quota_unproven`, `quota_exceeded` and `budget_unapproved`. Only past
-   every gate does the worker build the ARM adapter (ITEM-020's `ArmClient`,
-   authenticating as the platform managed identity whose client ID the
-   target file names; building it sends nothing). No production proof
-   exists yet (OD-006), so production stops at the first gate that applies,
-   at the latest at `qualification_missing`, and never builds the adapter
-   or calls Azure. The same operation is selected again next time.
+   schema. The accepted inventory and stored archive target must match.
+   The worker reads `tenant-provisioning/preflight.json` under the locked
+   admin directory (`vlite.tenant-preflight/1`). An absent or inapplicable
+   qualification gives `qualification_missing`; a malformed record refuses
+   `preflight_record_invalid`. The environment, pinned images and expiry
+   must match. An owned app mounting Azure Files (including NFS) refuses
+   `storage_unqualified` when evaluated for qualification. The worker then
+   checks live Consumption core headroom and the operator's app allowance
+   (`quota_unproven`, `quota_exceeded`) and the approved subscription and
+   peak caps (`budget_unapproved`).
+
+   A new ARM create requires operation-bound names and a live proof of the
+   declared resource group, actuator identity, host apps and environments.
+   Without a bound adapter a new create refuses `create_primitive_unproven`;
+   a declared but unproven boundary refuses `isolation_unproven`. The
+   optional built-in Container Apps Contributor role must be explicitly
+   declared for the isolated group. It neither attests inherited admins nor
+   grants managed-identity attachment. Do not grant it on a shared group.
+   These checks do not authorize an in-place update, stop or delete.
+   An unclaimed, uncancelled create remains eligible for selection.
    To run a different one, pass `--operation`, or cancel the refused one.
 3. **Claim.** A compare-and-swap on the operation journal records this
    attempt under a fresh `worker-<hex>` ID. If another attempt claimed the
@@ -1315,7 +1325,7 @@ Once an operation is selected, the error also ends with
 | Outcome | Exit | Meaning | What to do |
 |---------|------|---------|------------|
 | `idle` | 0 | Nothing to claim. | Nothing. |
-| `provisioned` | 0 | Every profile resource was created or verified, and every step is settled. The tenant stays unrouted. | Offline fixtures only today. |
+| `provisioned` | 0 | Every profile resource was created or verified, and every step is settled. The tenant stays unrouted. | Do not infer readiness or activation. |
 | `blocked` | 1 | A gate or the claim refused. Nothing was dispatched. | Resolve the named code, or wait for its owner decision. Rerunning does not clear `actuator_fence_unproven`. |
 | `failed` | 1 | The attempt ended without provisioning (for example, Azure refused an action), and every journaled step is settled. It is not retryable: the operation stays claimed by this attempt until an `ActuatorStopped` proof exists (OD-002). | Read `status`, then escalate. A new attempt cannot take over this claim. |
 | `unknown` | 1 | A step's outcome, or the claim's own write, is unknown. It is never reported as success, and `status` shows `uncertain_steps > 0`. | Do not rerun, and do not edit records. Escalate (see uncertain outcomes above). |
@@ -1774,8 +1784,9 @@ test recovery or reuse old credentials on the new lineage.
 **When:** reclaiming space in a legacy-profile HA writer's database while
 keeping its lineage, credentials, accounts and memory bindings. Downtime is
 expected; ordinary failover (which restores an archived base) is never used
-for this. Not qualified on ACA; run it only on synthetic data in the TEST
-subscription. No production window or schedule is configured.
+for this. The [standalone ACA fixture](#standalone-writerreader-fixture)
+has exercised both modes, not qualified production use. Run it only on
+synthetic data in the TEST subscription. No production schedule is configured.
 **Prerequisites:** a legacy writer on an NFS Azure Files share
 (`WriterStorageType = 'NfsAzureFile'` in the HA config; SMB is refused because
 the install step needs `rename_no_replace`), a `MaintenanceJobName`, an
@@ -1789,7 +1800,8 @@ the Job), so grant those identities AcrPull. Without it, no registry is emitted.
 Every phase runs as a one-shot ACA Job execution using the writer identity,
 because the authority store is managed-identity only. The Job mounts only
 the archive target as a secret (`/run/vlite/archive-target.json`) and, for
-`run`, `abort` and `finalize`, the writer's NFS share at `/data`. Run the
+`run`, `abort`, `finalize` and `scheduled`, the writer's NFS share at `/data`.
+Encrypted data phases also need the key projection described below. Run the
 phases with the driver; it is a dry run that prints the plan unless
 `-Execute` is given, and it refuses the production resource group, storage
 account and app names:
@@ -1901,8 +1913,9 @@ first. Each execution:
   any later execution resumes an unfinished operation, even outside the
   window.
 
-ACA must restart the fenced writer container for it to consume `Ready`; that
-restart behaviour is not yet qualified. Use `abort` (after `unschedule`) to
+ACA must restart the fenced writer container for it to consume `Ready`. This
+was observed on the standalone TEST writer, not established as a platform
+guarantee. Use `abort` (after `unschedule`) to
 back out a frozen scheduled operation.
 
 **Acceptance evidence:** `-Step observe -Execute` is read-only. It prints one
@@ -1963,9 +1976,9 @@ with full fixture cleanup (execution names prefixed `ha-maint-nfs-46b476-`):
 | abort after the original was linked | `3wdthl9` | 28 |
 | abort after the candidate was linked | `vdrhqtw` | 28 |
 
-These interrupt processes inside one Job; they do not qualify a standalone
-ACA writer restart, cross-host interruption, storage power loss or the final
-integrated build, which all remain unqualified.
+These interrupt processes inside one Job. The separate app runs below
+did not repeat this interruption matrix. Cross-host interruption and
+storage power loss remain unqualified.
 
 Dashboard sign-in sessions do not survive the writer restart; sign in again.
 Revoking the configured read-only token persists in
@@ -2018,6 +2031,22 @@ of the `7eec2a8d` image; that is local evidence only. It also records an
 actual-container topology pass of the merged `2f1cdf61` image (run `4caae1f4`).
 That is local validation only, not final-image, ACA or production
 qualification.
+
+On 2026-12-14 the integrated `aa558f78` image
+(`sha256:f796e23d5bc40bcdfebce5b71b56ed17304bc36c9b7de5d3eb88af17fe802b66`)
+passed a manual handoff and a real ACA cron handoff in each of two isolated
+fixtures: plaintext `ha-sa-aa5-maint-sched-29954610` and encrypted
+`ha-sa-ae5-maint-sched-29954850`. Both reached epoch 3, preserving sequence
+18 in the manual cycle and 32 in the scheduled cycle. The encrypted writer
+restarted and the same reader rolled over without restarting. The gateway
+autoscaled; its replica set was not constant. The schedules were removed.
+
+Those runs used fixture-specific gateway assertions and the encrypted run
+used a private post-render key projection, not the later native renderer.
+They do not cover an automatically provisioned writer, isolated workload
+permissions, fault tolerance during storage interruption or production
+activation. See the [HA change log](projects/feature-aca-ha/feature-aca-ha.prd.md#15-change-log)
+for the evidence and limitations.
 
 ## Writer and reader refusal codes
 
@@ -2087,16 +2116,14 @@ slice records. A log event or field alone is not an HTTP error code.
 - ACA gateway load and staleness measurements, or a completed ACA run of the
   Blob fencing measurement.
 - Query routing of writes to readers, position tokens or read-your-writes overrides.
-- An ACA-qualified run, manual or scheduled, of the
-  [offline compaction handoff](#offline-compaction-with-an-authority-handoff-test-only-unqualified):
-  the NFS link/unlink install fallback is tested only on local Linux (see
-  the NFS install note there). Automated ARM mutation stays
-  refused because ACA ignored `If-None-Match: *` and overwrote an existing
-  resource, so neither a GET before the PUT, tags nor elapsed time can fence a
-  stale actuator.
-- Managed tenant provisioning, reader fleets, retirement or migration on ACA:
-  the `tenant-deployment` surface records intent only, and its control worker
-  refuses before any cloud call (see
+- Production qualification of the
+  [offline compaction handoff](#offline-compaction-with-an-authority-handoff-test-only-unqualified).
+  Standalone maintenance does not fence ARM mutations. ACA ignored
+  `If-None-Match: *` and overwrote an existing resource, so neither a GET
+  before the PUT, tags nor elapsed time can fence a stale actuator.
+- Automatic managed tenant provisioning, reader fleets, retirement or
+  migration on ACA: neither a recorded intent nor an isolated create
+  proves safe activation (see
   [managed tenant deployments](#managed-tenant-deployments-local-intent-only-not-aca-qualified)).
 - Qualified secret projection. When the HA template sets the four
   non-secret `VLITE_HA_PROJECTION_*` env vars, writer and reader `/ready`
