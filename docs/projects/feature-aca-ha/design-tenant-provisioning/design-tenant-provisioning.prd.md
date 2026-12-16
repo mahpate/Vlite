@@ -5403,7 +5403,7 @@ remain:
 
 OD-002 and the production evidence providers are unchanged.
 
-### Relaxed built-in actuator role (offline, 2026-12-15; owner-approved relaxation, agent implementation decisions)
+### Relaxed built-in actuator role (2026-12-15, live-checked 2026-12-16; owner-approved relaxation, agent implementation decisions)
 
 **Why.** With option B in place, the live preflight still cannot start in the
 shared test subscription. Creating the narrow custom actuator role (exact
@@ -5466,10 +5466,31 @@ Vault, storage or network resources, and it holds nothing outside the group.
 This is a deliberate widening against the strict design, approved by the owner,
 and it applies only when the operator declares it in the record.
 
-**Live verification pending.** Whether ARM's `Microsoft.App/containerApps/*/write`
-permits the top-level create PUT for a new container app is verified only by the
-live rerun in the test subscription. Until that rerun records a successful
-create, relaxed mode is offline-proven only.
+**Live verification (2026-12-16, test subscription).** A disposable group held
+a user-assigned identity whose only grant was Container Apps Contributor at the
+group, an ACA environment and a manual job that ran as that identity
+(api-version `2026-07-01`, code `8c1a41ae`). Results:
+- Allowed: the top-level create PUT of a new container app with no identity
+  (provisioning `Succeeded`), the environment readback, and the app delete.
+  ARM's Activity Log records the identity's `containerApps/write` and
+  `containerApps/delete` calls.
+- Denied, as designed: creating an app that attaches a user-assigned identity
+  (`LinkedAuthorizationFailed`, because the role lacks
+  `userAssignedIdentities/assign/action`), environment storage writes,
+  environment create and role assignment writes (`AuthorizationFailed`).
+- Reads of role assignments (1120 returned), role eligibilities (18) and the
+  role definition also succeeded under this identity.
+
+So Container Apps Contributor is sufficient for the create right, and no custom
+role definition is needed. One consequence: a relaxed actuator cannot create an
+app that carries a user-assigned identity. Tenant apps must be created without
+one, or a separate privileged path must attach it. This matches `PRIVILEGED`,
+which already bars `userAssignedIdentities/assign/action` for the actuator. The
+full `prove` path was not run end to end, because it needs a host app and an
+`inherited_attestation` covering the subscription's inherited principals. After
+the run the disposable group was deleted, and the protected group's resources
+and role assignments and the subscription's role assignment count were
+unchanged.
 
 Regressions:
 - `server::tenant_provisioning::aca::isolation::tests::a_relaxed_built_in_role_at_the_group_is_the_actuators_create_right`
