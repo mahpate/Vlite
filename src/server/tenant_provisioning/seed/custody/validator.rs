@@ -3,8 +3,8 @@
 //! directory and committed by its public key in a create-only record
 //! beside the operation records. A lost, replaced or tampered key refuses;
 //! it is never regenerated under the recorded identity. Its public key
-//! still has to reach the writer's own bundle (at most two keys), which
-//! provisioning cannot author: the writer admits it only then.
+//! is projected beside the operator's gateway key for generated installers.
+//! The writer must actually load that two-key bundle to admit it.
 use super::*;
 use crate::server::principal_envelope;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;

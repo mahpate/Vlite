@@ -587,13 +587,13 @@ pub(super) mod create {
         let template = &mut document["resources"][0]["body"]["properties"]["template"];
         template["containers"][0]["volumeMounts"] = json!([
             {"volumeName": "data", "mountPath": "/data"},
-            aca::seed_token_mount()
+            aca::seed_token_mount(), aca::seed_runtime_mount()
         ]);
         template["containers"][0]["args"] = aca::seed_launch_args(true);
         template["volumes"] = json!([
             {"name": "data", "storageType": "AzureFile", "storageName": "tenant-a-data"},
             aca::seed_install_volume(op).unwrap(),
-            aca::seed_token_volume(op).unwrap()
+            aca::seed_token_volume(op).unwrap(), aca::seed_runtime_volume(op)
         ]);
         template["initContainers"] =
             json!([aca::seed_install_init(op, &template["containers"][0]).unwrap()]);
@@ -613,6 +613,122 @@ pub(super) mod create {
         };
         ops.accept(ADMIN, IDEMPOTENCY, &payload, &[bytes, EMPTY.to_vec()], 0)
             .map(|_| ())
+    }
+
+    #[test]
+    fn nfs_installer_requires_one_unambiguous_verified_storage_profile() {
+        const STORAGE: &str = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-1/providers/Microsoft.App/managedEnvironments/vlite-env/storages/tenant-a-data";
+        let mut valid: Value = serde_json::from_slice(&profile(Some(referenced(SECRET)))).unwrap();
+        with_installer(&mut valid);
+        valid["resources"][0]["body"]["properties"]["template"]["volumes"][0]["storageType"] =
+            json!("NfsAzureFile");
+        valid["resources"].as_array_mut().unwrap().push(json!({
+            "id": STORAGE, "ownership": "verified",
+            "body": {"properties": {"nfsAzureFile": {
+                "server": "account.file.core.windows.net",
+                "shareName": "/account/tenant-data",
+                "accessMode": "ReadWrite"
+            }}}
+        }));
+        let validate = |doc: &Value| {
+            let bytes = serde_json::to_vec(doc).unwrap();
+            let payload = Payload::Create {
+                name: "contoso".into(),
+                max_vectors: None,
+                writer_profile: sha256_hex(&bytes),
+                initialization: sha256_hex(EMPTY),
+                resources: doc["resources"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|r| r["id"].as_str().unwrap().to_owned())
+                    .collect(),
+                secret_versions: vec![SECRET.into()],
+                archive_target: None,
+            };
+            aca::Profile::validate_submission(
+                &payload,
+                &Operations::operation_id(ADMIN, IDEMPOTENCY),
+                &bytes,
+                EMPTY,
+            )
+        };
+        validate(&valid).unwrap();
+        let t = "/resources/0/body/properties/template";
+        let n = "/resources/1/body/properties/nfsAzureFile";
+        let mutations: Vec<(String, Value)> = vec![
+            (format!("{t}/volumes/0/storageType"), json!("nfsazurefile")),
+            (format!("{t}/volumes/0/storageType"), json!("EmptyDir")),
+            (format!("{t}/volumes/0/storageName"), json!("")),
+            (format!("{t}/volumes/0/name"), json!("other")),
+            (
+                format!("{t}/volumes/0"),
+                json!({"name":"data","storageType":"NfsAzureFile","storageName":"tenant-a-data","mountOptions":"vers=3"}),
+            ),
+            (
+                format!("{t}/containers/0/volumeMounts/0/mountPath"),
+                json!("/other"),
+            ),
+            (format!("{n}/accessMode"), json!("ReadOnly")),
+            (format!("{n}/server"), json!("")),
+            (format!("{n}/server"), json!("server/path")),
+            (format!("{n}/shareName"), json!("../other")),
+            (format!("{n}/shareName"), json!("/account/bad--share")),
+            (format!("{n}/shareName"), json!("/other/tenant-data")),
+            (format!("{n}/shareName"), json!("tenant-data")),
+            (format!("{n}/server"), json!("account.example.org")),
+            (format!("{n}/accessMode"), json!("readwrite")),
+            ("/resources/1/ownership".into(), json!("owned")),
+        ];
+        for (path, replacement) in mutations {
+            let mut bad = valid.clone();
+            *bad.pointer_mut(&path).unwrap() = replacement;
+            assert!(validate(&bad).is_err(), "accepted {path}");
+        }
+        for (path, key, value) in [
+            (n.to_owned(), "Server", json!("other")),
+            (n.to_owned(), "accountKey", json!("secret")),
+            (
+                "/resources/1/body/properties".into(),
+                "azureFile",
+                json!({"shareName":"other"}),
+            ),
+            (
+                "/resources/1/body/properties".into(),
+                "NfsAzureFile",
+                json!({}),
+            ),
+            (t.to_owned(), "Volumes", json!([])),
+            (
+                "/resources/0/body/properties".into(),
+                "nfsAzureFile",
+                json!({}),
+            ),
+        ] {
+            let mut bad = valid.clone();
+            bad.pointer_mut(&path).unwrap()[key] = value;
+            assert!(validate(&bad).is_err(), "accepted {path}/{key}");
+        }
+        let mut bad = valid.clone();
+        bad["resources"].as_array_mut().unwrap().pop();
+        assert!(validate(&bad).is_err(), "accepted unverified storage");
+        let mut bad = valid.clone();
+        let mut extra = bad["resources"][1].clone();
+        extra["id"] = json!(STORAGE.replace("tenant-a-data", "tenant-b-data"));
+        bad["resources"].as_array_mut().unwrap().push(extra);
+        assert!(validate(&bad).is_err(), "accepted a second storage");
+        let mut bad = valid.clone();
+        bad["resources"][0]["body"]["properties"]["template"]["volumes"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name":"other","storageType":"NfsAzureFile","storageName":"other"}));
+        assert!(validate(&bad).is_err(), "accepted a second volume");
+        let mut bad = valid.clone();
+        bad["resources"][0]["body"]["properties"]["template"]
+            .as_object_mut()
+            .unwrap()
+            .remove("initContainers");
+        assert!(validate(&bad).is_err(), "accepted a key-only NFS launch");
     }
 
     #[test]
@@ -790,6 +906,19 @@ pub(super) mod create {
         let other = "fedcba9876543210fedcba9876543210";
         let t = "/resources/0/body/properties/template";
         let mut cases: Vec<(String, Value)> = vec![
+            (
+                format!("{t}/volumes/3/secrets/0/path"),
+                json!("overridden.json"),
+            ),
+            (
+                format!("{t}/volumes/3/secrets/1/secretRef"),
+                json!("foreign"),
+            ),
+            (format!("{t}/volumes/3"), aca::seed_runtime_volume(other)),
+            (
+                format!("{t}/containers/0/volumeMounts/2/mountPath"),
+                json!("/other"),
+            ),
             (
                 format!("{t}/containers/0/args"),
                 aca::seed_launch_args(false),

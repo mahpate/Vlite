@@ -22,6 +22,15 @@ fn request_with(key: &str, edit: impl FnOnce(&mut Value)) -> Submission {
         }}
     }));
     edit(&mut profile);
+    if profile["resources"][0]["body"]["properties"]["template"]
+        .get("initContainers")
+        .is_some()
+    {
+        profile["resources"][0]["body"]["identity"] = json!({
+            "type":"UserAssigned",
+            "userAssignedIdentities": { (&linked(1).writer_identities[0].resource_id): {} }
+        });
+    }
     let resources: Vec<Value> = profile["resources"]
         .as_array()
         .unwrap()
@@ -98,6 +107,12 @@ mod linux {
 
     fn open(memory: &Arc<Memory>, path: &Path) -> Deployments {
         model_overlay(path);
+        let public = path.join("tenant-gateway-public.json");
+        if !public.exists() {
+            use crate::server::principal_envelope::tests::{public_bundle, signer};
+            fs::write(&public, public_bundle(&[&signer("gateway", 8)], 1)).unwrap();
+            fs::set_permissions(public, fs::Permissions::from_mode(0o600)).unwrap();
+        }
         let lock = fs::OpenOptions::new()
             .create(true)
             .write(true)
@@ -1837,7 +1852,19 @@ mod linux {
             // Third, the writer's own startup token: generated for this one
             // create, inert 64 lowercase hex, never the key, never stored.
             let token_name = aca::seed_token_name(&id).unwrap();
-            assert_eq!(secrets.len(), 3);
+            assert_eq!(secrets.len(), 8);
+            for (secret, (path, name)) in
+                secrets[3..].iter().zip(seed::custody::runtime::layout(&id))
+            {
+                assert_eq!(secret["name"], name);
+                let file: Value = serde_json::from_str(secret["value"].as_str().unwrap()).unwrap();
+                assert!(file.is_object(), "{path}");
+                assert!(
+                    !body["properties"]["template"]["initContainers"]
+                        .to_string()
+                        .contains(&name)
+                );
+            }
             assert_eq!(secrets[2].as_object().unwrap().len(), 2);
             assert_eq!(secrets[2]["name"], json!(token_name));
             let token = secrets[2]["value"].as_str().unwrap().to_owned();
@@ -1897,8 +1924,15 @@ mod linux {
 
             // The writer's bound readback settles the step to this bundle
             // (delivery evidence); the expected completion is unchanged.
+            fs::remove_file(dir.path().join("tenant-gateway-public.json")).unwrap();
             let readback = self::arm([found(&live(&body))]);
-            assert_eq!(run(&d, &readback).unwrap(), Delivery::NamesPresent);
+            assert_eq!(
+                deliver(&d, "contoso", &fence(&d), &readback, None, |_| panic!(
+                    "a stored dispatch must not reconnect to the archive"
+                ))
+                .unwrap(),
+                Delivery::NamesPresent
+            );
             assert_eq!(methods(&readback), ["GET"]);
             assert!(seed::install::settled(
                 &d.ops.journal(&id).unwrap(),
@@ -1921,16 +1955,22 @@ mod linux {
                 .is_none()
             );
             assert!(p.observed(&live(&body)));
+            let mut missing_config = live(&body);
+            missing_config["properties"]["configuration"]["secrets"]
+                .as_array_mut()
+                .unwrap()
+                .pop();
+            assert!(!p.observed(&missing_config));
             let mut tokenless = live(&body);
             tokenless["properties"]["configuration"]["secrets"]
                 .as_array_mut()
                 .unwrap()
-                .pop();
+                .remove(2);
             let mut key_only = tokenless.clone();
             key_only["properties"]["configuration"]["secrets"]
                 .as_array_mut()
                 .unwrap()
-                .pop();
+                .truncate(1);
             let mut swapped = live(&body);
             swapped["properties"]["configuration"]["secrets"]
                 .as_array_mut()
@@ -2082,6 +2122,113 @@ mod linux {
                 reserved_with(d, "contoso", |p| seed_tests::create::installer_for(p, &op));
             seed_writer(d, None, CLI_ACTOR, "contoso", None).unwrap();
             accepted.intent
+        }
+
+        #[test]
+        fn installer_requires_operator_trust_before_recording_or_sending() {
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let intent = stage_installer(&d);
+            let path = dir.path().join("tenant-gateway-public.json");
+            fs::remove_file(&path).unwrap();
+            for mode in [None, Some(0o644), Some(0o600)] {
+                if let Some(mode) = mode {
+                    fs::write(&path, b"{}").unwrap();
+                    fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+                }
+                let arm = Arm::default();
+                assert_eq!(
+                    run(&d, &arm).unwrap_err().code,
+                    "seed_runtime_config_unproven"
+                );
+                assert!(methods(&arm).is_empty());
+                assert_eq!(unresolved(&d, &intent.operation_id), 0);
+                assert!(
+                    memory
+                        .raw(&d.ops.name(&intent.operation_id, DELIVERY))
+                        .is_none()
+                );
+            }
+        }
+
+        #[test]
+        #[ignore = "requires Linux pwsh and VLITE_INSTALLER_SERVER pointing at the built vlite-server"]
+        fn generated_dashboard_profiles_reach_installer_delivery() {
+            let executable = std::env::var("VLITE_INSTALLER_SERVER").unwrap();
+            let output = std::process::Command::new("pwsh")
+                .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/azure-container-apps/ha"))
+                .args(["-NoProfile", "-NonInteractive", "-Command", r#"
+                    . ./tenant-installer-profile.test.ps1 *> $null
+                    . ./tenant-installer-profile.ps1
+                    $params.ServerPath = $env:VLITE_INSTALLER_SERVER
+                    $params.DeploymentId = 'contoso'
+                    foreach ($principal in $user, 'admin_token') {
+                        $params.Principal = $principal
+                        foreach ($storage in 'AzureFile', 'NfsAzureFile') {
+                            $params.WriterStorageType = $storage
+                            New-VLiteHaTenantInstallerProfile @params | ConvertTo-Json -Depth 32 -Compress
+                        }
+                    }
+                "#])
+                .env("VLITE_INSTALLER_SERVER", executable)
+                .output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let plans = String::from_utf8(output.stdout).unwrap();
+            assert_eq!(plans.lines().count(), 4);
+            for line in plans.lines() {
+                let plan: Value = serde_json::from_str(line).unwrap();
+                let dir = seed_tests::private_dir();
+                let memory = Arc::new(Memory::default());
+                let d = open(&memory, dir.path());
+                let empty = tempfile::tempdir().unwrap();
+                let credentials = credentials::Store::load(empty.path()).unwrap();
+                let store = tenants::Store::load(empty.path()).unwrap();
+                d.objects
+                    .create(Snapshot::import(&credentials, Some(&store)).unwrap(), NOW)
+                    .unwrap();
+                let actor = plan["Principal"].as_str().unwrap();
+                let submission = serde_json::from_value(plan["Submission"].clone()).unwrap();
+                let accepted = accept(&d, actor, Kind::Create, None, submission, NOW).unwrap();
+                let intent = &accepted.intent;
+                assert_eq!(intent.operation_id, plan["OperationId"]);
+                let tenant = tenants::Tenant::for_test(&intent.tenant_id, None);
+                reserve_for(&d, intent, Some(&tenant), NOW).unwrap();
+                seed_writer(&d, None, actor, "contoso", Some(&intent.operation_id)).unwrap();
+                let arm = arm([status(404), status(201)]);
+                let result = deliver(&d, "contoso", &fence(&d), &arm, None, |target| {
+                    Ok(cloud_backup::Sets::new(
+                        memory.clone(),
+                        memory.clone(),
+                        true,
+                        target.prefix.clone(),
+                    ))
+                })
+                .unwrap();
+                assert_eq!(result, Delivery::Dispatched);
+                assert_eq!(methods(&arm), ["GET", "PUT"]);
+                let body: Value =
+                    serde_json::from_slice(arm.sent.borrow()[1].3.as_ref().unwrap()).unwrap();
+                let secrets = body["properties"]["configuration"]["secrets"]
+                    .as_array()
+                    .unwrap();
+                assert_eq!(secrets.len(), 8);
+                let trust: Value =
+                    serde_json::from_str(secrets[3]["value"].as_str().unwrap()).unwrap();
+                assert_eq!(trust["control_projection"]["tenant"], intent.tenant_id);
+                assert!(
+                    d.objects
+                        .read()
+                        .unwrap()
+                        .0
+                        .record_for(&intent.tenant_id)
+                        .is_none()
+                );
+            }
         }
 
         #[test]

@@ -1149,16 +1149,20 @@ fn installer_storage_binding(app: &Value, storage: &Value, storage_id: &str) -> 
         }
         let selected = selected?;
         let (_, storage_name) = resource_id::parse(storage_id)?;
-        if field(selected, "storageType")?.as_str()? != "AzureFile"
-            || !field(selected, "storageName")?
-                .as_str()?
-                .eq_ignore_ascii_case(storage_name)
+        if !field(selected, "storageName")?
+            .as_str()?
+            .eq_ignore_ascii_case(storage_name)
         {
             return None;
         }
         let properties = field(storage, "properties")?;
-        field(properties, "azureFile")?.as_object()?;
-        if has_field(properties, "nfsAzureFile") {
+        let (expected, other) = match field(selected, "storageType")?.as_str()? {
+            "AzureFile" => ("azureFile", "nfsAzureFile"),
+            "NfsAzureFile" => ("nfsAzureFile", "azureFile"),
+            _ => return None,
+        };
+        field(properties, expected)?.as_object()?;
+        if has_field(properties, other) {
             return None;
         }
         Some(())
@@ -1180,7 +1184,7 @@ mod installer_destination_tests {
         let main = json!({
             "name": "vlite", "image": "example.azurecr.io/vlite@sha256:0000000000000000000000000000000000000000000000000000000000000000",
             "resources": {"cpu": 0.5, "memory": "1Gi"},
-            "volumeMounts": [{"volumeName": "data", "mountPath": "/data"}, aca::seed_token_mount()]
+            "volumeMounts": [{"volumeName": "data", "mountPath": "/data"}, aca::seed_token_mount(), aca::seed_runtime_mount()]
         });
         json!({
             "seed_configuration": {"dimensions": 3, "encryption": {
@@ -1194,7 +1198,7 @@ mod installer_destination_tests {
                         "volumes": [
                             {"name": "data", "storageType": "AzureFile", "storageName": "tenant-data"},
                             aca::seed_install_volume(OP).unwrap(),
-                            aca::seed_token_volume(OP).unwrap()
+                            aca::seed_token_volume(OP).unwrap(), aca::seed_runtime_volume(OP)
                         ],
                         "initContainers": [aca::seed_install_init(OP, &main).unwrap()]
                     }
@@ -1242,9 +1246,26 @@ mod installer_destination_tests {
         template["containers"][0]["volumeMounts"]
             .as_array_mut()
             .unwrap()
-            .pop();
+            .truncate(1);
         template["volumes"] = json!([{"name":"data","storageType":"EmptyDir"}]);
         assert!(check(&no_installer).is_ok());
+    }
+
+    #[test]
+    fn installer_binds_nfs_to_the_same_environment_storage_child() {
+        let mut doc = document();
+        doc["resources"][0]["body"]["properties"]["template"]["volumes"][0]["storageType"] =
+            json!("NfsAzureFile");
+        doc["resources"][1]["body"]["properties"] = json!({"nfsAzureFile": {
+            "server":"account.file.core.windows.net","shareName":"/account/tenant-data","accessMode":"ReadWrite"
+        }});
+        assert!(check(&doc).is_ok());
+        doc["resources"][0]["body"]["properties"]["template"]["volumes"][0]["storageName"] =
+            json!("other");
+        assert_eq!(
+            check(&doc).unwrap_err().code,
+            "seed_destination_unconfigured"
+        );
     }
 
     #[test]
@@ -1268,10 +1289,6 @@ mod installer_destination_tests {
             ("ephemeral", |d| {
                 d["resources"][0]["body"]["properties"]["template"]["volumes"][0]["storageType"] =
                     json!("EmptyDir")
-            }),
-            ("nfs", |d| {
-                d["resources"][0]["body"]["properties"]["template"]["volumes"][0]["storageType"] =
-                    json!("NfsAzureFile")
             }),
             ("missing type", |d| {
                 d["resources"][0]["body"]["properties"]["template"]["volumes"][0]
@@ -1369,9 +1386,6 @@ mod installer_destination_tests {
             }),
             ("invalid azureFile", |d| {
                 d["resources"][1]["body"]["properties"]["azureFile"] = json!(null)
-            }),
-            ("conflicting kind", |d| {
-                d["resources"][1]["body"]["properties"]["nfsAzureFile"] = json!({})
             }),
             ("aliased azureFile", |d| {
                 d["resources"][1]["body"]["properties"]["AzureFile"] = json!({})

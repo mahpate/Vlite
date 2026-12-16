@@ -573,7 +573,151 @@ impl Profile {
                 return Err(seed_launch_invalid());
             }
         }
+        profile.validate_nfs_installer()?;
         Ok(profile)
+    }
+
+    /// NFS is an installer-only declaration, not a platform isolation proof.
+    /// Destination-to-storage ARM identity is checked separately by the seed
+    /// publication path.
+    fn validate_nfs_installer(&self) -> Result<(), ApiError> {
+        fn mentions_nfs(value: &Value) -> bool {
+            match value {
+                Value::Object(map) => map.iter().any(|(key, value)| {
+                    key.eq_ignore_ascii_case("nfsAzureFile")
+                        || (key.eq_ignore_ascii_case("storageType")
+                            && value
+                                .as_str()
+                                .is_some_and(|s| s.trim().to_ascii_lowercase().starts_with("nfs")))
+                        || mentions_nfs(value)
+                }),
+                Value::Array(values) => values.iter().any(mentions_nfs),
+                _ => false,
+            }
+        }
+        if !self.bodies.values().any(mentions_nfs) {
+            return Ok(());
+        }
+        let invalid_nfs =
+            || invalid("NFS storage requires the exact encrypted seed installer profile");
+        let mut owned = self
+            .resources
+            .iter()
+            .filter(|r| r.ownership == Ownership::Owned);
+        let writer = match (owned.next(), owned.next()) {
+            (Some(writer), None) if writer.app && self.seed_key_version().is_some() => writer,
+            _ => return Err(invalid_nfs()),
+        };
+        let body = &self.bodies[&writer.resource];
+        seed_install_operation(body).ok_or_else(invalid_nfs)?;
+        let template = at(body, &["properties", "template"])?.ok_or_else(invalid_nfs)?;
+        let screened = without_seed_install_volume(body);
+        let volumes = at(&screened, &["properties", "template", "volumes"])?
+            .and_then(Value::as_array)
+            .ok_or_else(invalid_nfs)?;
+        let [data] = volumes.as_slice() else {
+            return Err(invalid_nfs());
+        };
+        let component = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 64
+                && s.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+                && s.bytes().last().is_some_and(|b| b.is_ascii_alphanumeric())
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        };
+        let volume_name = at(data, &["name"])?
+            .and_then(Value::as_str)
+            .filter(|s| component(s))
+            .ok_or_else(invalid_nfs)?;
+        let storage_name = at(data, &["storageName"])?
+            .and_then(Value::as_str)
+            .filter(|s| component(s))
+            .ok_or_else(invalid_nfs)?;
+        if data
+            != &serde_json::json!({"name": volume_name, "storageType": "NfsAzureFile", "storageName": storage_name})
+        {
+            return Err(invalid_nfs());
+        }
+        let main = at(template, &["containers"])?
+            .and_then(Value::as_array)
+            .and_then(|v| v.first())
+            .ok_or_else(invalid_nfs)?;
+        let expected_mounts = serde_json::json!([
+            {"volumeName": volume_name, "mountPath": "/data"},
+            seed_token_mount(), seed_runtime_mount()
+        ]);
+        if at(main, &["volumeMounts"])? != Some(&expected_mounts) {
+            return Err(invalid_nfs());
+        }
+        let mut screened = screened;
+        screened["properties"]["template"]["volumes"] = Value::Null;
+        if mentions_nfs(&screened) {
+            return Err(invalid_nfs());
+        }
+        let declarations = declarations(body);
+        if declarations.len() != 3
+            || !declarations.contains_key("/properties/template/volumes")
+            || !declarations.contains_key("/properties/template/containers/0/volumeMounts")
+            || !declarations.contains_key("/properties/template/initContainers/0/volumeMounts")
+        {
+            return Err(invalid_nfs());
+        }
+        let storages: Vec<_> = self
+            .resources
+            .iter()
+            .filter(|r| {
+                matches!(
+                    resource_id::parse(&r.resource),
+                    Some((resource_id::Type::Storage, _))
+                )
+            })
+            .collect();
+        let [storage] = storages.as_slice() else {
+            return Err(invalid_nfs());
+        };
+        if storage.ownership != Ownership::Verified {
+            return Err(invalid_nfs());
+        }
+        let storage_body = &self.bodies[&storage.resource];
+        let nfs = at(storage_body, &["properties", "nfsAzureFile"])?.ok_or_else(invalid_nfs)?;
+        let server = at(nfs, &["server"])?
+            .and_then(Value::as_str)
+            .ok_or_else(invalid_nfs)?;
+        let share = at(nfs, &["shareName"])?
+            .and_then(Value::as_str)
+            .ok_or_else(invalid_nfs)?;
+        let account = server
+            .strip_suffix(".file.core.windows.net")
+            .filter(|s| {
+                (3..=24).contains(&s.len())
+                    && s.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            })
+            .ok_or_else(invalid_nfs)?;
+        let path = share;
+        let share = path
+            .strip_prefix(&format!("/{account}/"))
+            .ok_or_else(invalid_nfs)?;
+        let valid_share = (3..=63).contains(&share.len())
+            && share
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            && !share.starts_with('-')
+            && !share.ends_with('-')
+            && !share.contains("--");
+        if !valid_share
+            || *storage_body
+                != serde_json::json!({"properties":{"nfsAzureFile":{
+                    "server":server, "shareName":path, "accessMode":"ReadWrite"
+                }}})
+            || self.bodies.iter().any(|(id, body)| {
+                id != &writer.resource && id != &storage.resource && mentions_nfs(body)
+            })
+        {
+            return Err(invalid_nfs());
+        }
+        Ok(())
     }
 
     /// Each resource's desired body by ID; the ARM adapter is built from it.
@@ -1084,6 +1228,18 @@ pub(super) fn seed_token_mount() -> Value {
     serde_json::json!({"volumeName": TOKEN_VOLUME, "mountPath": READER_TOKEN_MOUNT})
 }
 
+const RUNTIME_VOLUME: &str = "vlite-runtime";
+
+pub(super) fn seed_runtime_volume(operation: &str) -> Value {
+    let secrets = super::seed::custody::runtime::layout(operation)
+        .map(|(path, name)| serde_json::json!({"secretRef": name, "path": path}));
+    serde_json::json!({"name": RUNTIME_VOLUME, "storageType": "Secret", "secrets": secrets})
+}
+
+pub(super) fn seed_runtime_mount() -> Value {
+    serde_json::json!({"volumeName": RUNTIME_VOLUME, "mountPath": super::seed::custody::runtime::MOUNT})
+}
+
 /// The pinned seeded writer argv; with `token`, the generated installer's
 /// writer additionally reads its one startup token through `--token-file`
 /// (W-AUTH, as `New-VLiteHaAppTemplate` orders it).
@@ -1144,10 +1300,9 @@ pub(super) fn seed_install_init(operation_id: &str, main: &Value) -> Option<Valu
 
 /// The operation whose exact generated installer `body` declares: its one
 /// init container equals [`seed_install_init`] of the body's one container,
-/// its volumes hold [`seed_install_volume`] and [`seed_token_volume`]
-/// exactly once each, the main mounts the token volume exactly as
-/// [`seed_token_mount`] and never the bundle, and nothing else there is
-/// named for either or is a Secret volume. Any other declaration (a second
+/// its volumes hold exactly the generated bundle, token and runtime
+/// projections. Only main mounts the token and runtime; only init mounts
+/// the bundle. Any other declaration (a second
 /// or foreign init, any changed field, a spelling in another letter case, a
 /// launch without its token projection) is `None`.
 pub(super) fn seed_install_operation(body: &Value) -> Option<String> {
@@ -1171,11 +1326,12 @@ pub(super) fn seed_install_operation(body: &Value) -> Option<String> {
     }
     let generated = seed_install_volume(operation)?;
     let token = seed_token_volume(operation)?;
+    let runtime = seed_runtime_volume(operation);
     let volumes = template.get("volumes")?.as_array()?;
     let once = |want: &Value| volumes.iter().filter(|v| *v == want).count() == 1;
     let rest: Vec<Value> = volumes
         .iter()
-        .filter(|v| **v != generated && **v != token)
+        .filter(|v| **v != generated && **v != token && **v != runtime)
         .cloned()
         .collect();
     let named = |v: &Value| {
@@ -1183,29 +1339,32 @@ pub(super) fn seed_install_operation(body: &Value) -> Option<String> {
             v.iter().any(|(k, n)| {
                 k.eq_ignore_ascii_case("name")
                     && n.as_str().is_some_and(|n| {
-                        n.eq_ignore_ascii_case(SEED_INSTALL) || n.eq_ignore_ascii_case(TOKEN_VOLUME)
+                        n.eq_ignore_ascii_case(SEED_INSTALL)
+                            || n.eq_ignore_ascii_case(TOKEN_VOLUME)
+                            || n.eq_ignore_ascii_case(RUNTIME_VOLUME)
                     })
             })
         })
     };
     let mounts = main.get("volumeMounts").and_then(Value::as_array);
     let main_mounts_bundle = mounts.is_some_and(|m| m.iter().any(named_mount));
-    let mount = seed_token_mount();
-    let main_mounts_token = mounts.is_some_and(|m| {
-        let mut token = m.iter().filter(|m| {
-            names_volume(m, TOKEN_VOLUME)
-                || m.get("mountPath").and_then(Value::as_str) == Some(READER_TOKEN_MOUNT)
-        });
-        matches!((token.next(), token.next()), (Some(only), None) if *only == mount)
-    });
+    let projected = |name: &str, mount: Value| {
+        let Some(mounts) = mounts else { return false };
+        let mut matching = mounts
+            .iter()
+            .filter(|m| names_volume(m, name) || m.get("mountPath") == Some(&mount["mountPath"]));
+        matches!((matching.next(), matching.next()), (Some(only), None) if *only == mount)
+    };
     (once(&generated)
         && once(&token)
-        && volumes.len() == rest.len() + 2
+        && once(&runtime)
+        && volumes.len() == rest.len() + 3
         && !rest.iter().any(named)
         && !secret_volume(&serde_json::json!({ "volumes": rest }))
         && !main_mounts_bundle
-        && main_mounts_token)
-        .then(|| operation.to_owned())
+        && projected(TOKEN_VOLUME, seed_token_mount())
+        && projected(RUNTIME_VOLUME, seed_runtime_mount()))
+    .then(|| operation.to_owned())
 }
 
 fn named_mount(mount: &Value) -> bool {
@@ -1222,8 +1381,8 @@ fn names_volume(mount: &Value, volume: &str) -> bool {
     })
 }
 
-/// `value` with the exact generated installer volumes (bundle and startup
-/// token) of a body declaring [`seed_install_operation`] removed, for the
+/// `value` with the exact generated installer volumes (bundle, startup
+/// token and runtime) of a body declaring [`seed_install_operation`] removed, for the
 /// secret screens only; any other body unchanged.
 pub(super) fn without_seed_install_volume(body: &Value) -> Value {
     let mut screened = body.clone();
@@ -1234,7 +1393,8 @@ pub(super) fn without_seed_install_volume(body: &Value) -> Value {
             .pointer_mut("/properties/template/volumes")
             .and_then(Value::as_array_mut)
     {
-        volumes.retain(|v| *v != generated && *v != token);
+        let runtime = seed_runtime_volume(&operation);
+        volumes.retain(|v| *v != generated && *v != token && *v != runtime);
     }
     screened
 }

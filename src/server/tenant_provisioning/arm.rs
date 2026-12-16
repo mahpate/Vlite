@@ -1607,8 +1607,11 @@ impl KeyDelivery<'_> {
         writer: &str,
         request: &reqwest::blocking::Request,
     ) -> Result<Vec<u8>, ApiError> {
-        let shape =
-            || delivery_refused("the body is not the profile with one referenced 64-hex secret");
+        let shape = || {
+            delivery_refused(
+                "the body does not match the retained writer profile and generated secret inventory",
+            )
+        };
         let bytes = request
             .body()
             .and_then(|body| body.as_bytes())
@@ -1634,12 +1637,14 @@ impl KeyDelivery<'_> {
             });
         // Candidate C: a profile declaring the exact generated installer
         // also receives its one bundle secret, second, and its writer's one
-        // inert startup token (W-AUTH), third, each by its bound name.
-        let install = aca::seed_install_operation(profile)
-            .and_then(|op| Some((aca::seed_bundle_name(&op)?, aca::seed_token_name(&op)?)));
-        let bundle = install.as_ref().map(|(bundle, _)| bundle.as_str());
-        let token = install.as_ref().map(|(_, token)| token.as_str());
-        let count = if install.is_some() { 3 } else { 1 };
+        // inert startup token third, followed by the main-only runtime files.
+        let operation = aca::seed_install_operation(profile);
+        let bundle = operation.as_deref().and_then(aca::seed_bundle_name);
+        let token = operation.as_deref().and_then(aca::seed_token_name);
+        let files = operation
+            .as_deref()
+            .map(super::seed::custody::runtime::layout);
+        let count = files.as_ref().map_or(1, |files| 3 + files.len());
         let hex64 = |value: &str| {
             value.len() == 64
                 && value
@@ -1654,11 +1659,11 @@ impl KeyDelivery<'_> {
                 let name = secret.get("name")?.as_str()?;
                 let value = secret.get("value")?.as_str()?;
                 let key = !name.is_empty()
-                    && Some(name) != bundle
-                    && Some(name) != token
+                    && Some(name) != bundle.as_deref()
+                    && Some(name) != token.as_deref()
                     && hex64(value)
                     && references(profile, name);
-                let installer = bundle.is_none_or(|bundle| {
+                let installer = bundle.as_deref().is_none_or(|bundle| {
                     s[1].as_object().filter(|o| o.len() == 2).is_some_and(|o| {
                         o.get("name").and_then(Value::as_str) == Some(bundle)
                             && o.get("value").and_then(Value::as_str).is_some_and(|v| {
@@ -1667,7 +1672,7 @@ impl KeyDelivery<'_> {
                             && references(profile, bundle)
                     })
                 });
-                let startup = token.is_none_or(|token| {
+                let startup = token.as_deref().is_none_or(|token| {
                     s[2].as_object().filter(|o| o.len() == 2).is_some_and(|o| {
                         o.get("name").and_then(Value::as_str) == Some(token)
                             && o.get("value")
@@ -1676,7 +1681,25 @@ impl KeyDelivery<'_> {
                             && references(profile, token)
                     })
                 });
-                (key && installer && startup).then_some(())
+                let runtime = files.as_ref().is_none_or(|files| {
+                    s[3..].iter().zip(files).all(|(secret, (_, expected))| {
+                        expected != name
+                            && secret.as_object().is_some_and(|o| o.len() == 2)
+                            && secret.get("name").and_then(Value::as_str) == Some(expected.as_str())
+                            && references(profile, expected)
+                            && secret
+                                .get("value")
+                                .and_then(Value::as_str)
+                                .is_some_and(|text| {
+                                    text.len() as u64
+                                        <= crate::server::gateway_trust::MAX_CONFIG_BYTES
+                                        && serde_json::from_str::<UniqueJson>(text).is_ok_and(|v| {
+                                            v.0.as_object().is_some_and(|m| !m.is_empty())
+                                        })
+                                })
+                    })
+                });
+                (key && installer && startup && runtime).then_some(())
             });
         let matched = one.is_some() && expected.as_ref() == Some(&sent);
         wipe_value(&mut sent);
@@ -7096,12 +7119,12 @@ mod tests {
         main["env"] = json!([{"name": "VLITE_ENCRYPTION_KEY_HEX", "secretRef": key}]);
         main["volumeMounts"] = json!([
             {"volumeName": "data", "mountPath": "/data"},
-            aca::seed_token_mount()
+            aca::seed_token_mount(), aca::seed_runtime_mount()
         ]);
         template["volumes"] = json!([
             {"name": "data", "storageType": "AzureFile", "storageName": "tenant-data"},
             aca::seed_install_volume(BOUND_OP).unwrap(),
-            aca::seed_token_volume(BOUND_OP).unwrap()
+            aca::seed_token_volume(BOUND_OP).unwrap(), aca::seed_runtime_volume(BOUND_OP)
         ]);
         template["initContainers"] =
             json!([aca::seed_install_init(BOUND_OP, &template["containers"][0]).unwrap()]);
@@ -7114,7 +7137,7 @@ mod tests {
 
     /// An installer profile's one create carries exactly the bound key
     /// first, the bound bundle second and its writer's distinct inert
-    /// startup token third, nothing else and nothing larger.
+    /// startup token third, then exactly the bound configuration files.
     #[test]
     fn key_delivery_of_an_installer_sends_exactly_the_key_and_its_bundle() {
         let id = bound_app();
@@ -7148,8 +7171,12 @@ mod tests {
                 .0,
             404
         );
-        let put = |secrets: Value| {
+        let put = |mut secrets: Value| {
             let mut sent: Value = serde_json::from_slice(&tagged(&body, OWNER).unwrap()).unwrap();
+            secrets.as_array_mut().unwrap().extend(
+                super::super::seed::custody::runtime::layout(BOUND_OP)
+                    .map(|(_, name)| json!({"name":name,"value":"{\"field\":1}"})),
+            );
             sent["properties"]["configuration"]["secrets"] = secrets;
             sent
         };
@@ -7224,6 +7251,20 @@ mod tests {
             );
         }
         let good = put(json!([k, b, t]));
+        for (field, invalid) in [
+            ("name", json!("wrong-name")),
+            ("value", json!("[]")),
+            ("value", json!("{\"a\":1,\"a\":2}")),
+            ("value", json!("")),
+            ("keyVaultUrl", json!("https://example.invalid")),
+        ] {
+            let mut bad = good.clone();
+            bad["properties"]["configuration"]["secrets"][3][field] = invalid;
+            assert_eq!(
+                sent(&delivery, key_request(Method::PUT, &id, Some(&bad))),
+                Err("writer_key_delivery_refused".into())
+            );
+        }
         assert_eq!(
             sent(&delivery, key_request(Method::PUT, &id, Some(&good)))
                 .unwrap()
