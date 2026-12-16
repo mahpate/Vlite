@@ -34,6 +34,9 @@
 # secretRef, copy its value into Job secret encryption-key-g<SecretGeneration>
 # and project it as the same variable. The key is never in argv or output;
 # other steps get no key. Custody mismatches are refused before any apply.
+# Config.PlannedMaintenanceCut = $true (a [bool], only with WriterEncrypted =
+# $true) appends `--planned-cut encrypted-v1` to freeze and the scheduled Job;
+# freeze then confirms the writer's secretRef key custody without reading it.
 [CmdletBinding()]
 param(
     [string]$ConfigPath,
@@ -53,6 +56,7 @@ $script:VLiteHaProtected = @('asendme-rg', 'asendmeops96997023')
 
 function Assert-VLiteHaMaintenanceTarget([hashtable]$Config) {
     Test-VLiteHaParameters -Config $Config | Out-Null
+    Test-VLiteHaPlannedMaintenanceCut $Config | Out-Null
     if ($Config.TimeoutSeconds -isnot [int] -or $Config.TimeoutSeconds -lt 60) {
         throw 'Config.TimeoutSeconds (>= 60) bounds every wait and is required.'
     }
@@ -298,6 +302,7 @@ function Invoke-VLiteHaMaintenanceStep {
     $keyed = $Step -cin @('run', 'abort', 'schedule')
     $encrypted = $Config.ContainsKey('WriterEncrypted') -and $Config.WriterEncrypted -is [bool] -and $Config.WriterEncrypted
     $keySecretName = "encryption-key-g$([int]$Config.SecretGeneration)"
+    $cutFreeze = $Step -ceq 'freeze' -and (Test-VLiteHaPlannedMaintenanceCut $Config)
     $render = {
         param([hashtable]$Secrets, [hashtable]$KeyArgs)
         if ($scheduled) {
@@ -324,6 +329,7 @@ function Invoke-VLiteHaMaintenanceStep {
         $keyLine = if (-not $keyed) { $null } elseif ($encrypted) {
             "read $($Config.WriterName)'s key secretRef (VLITE_ENCRYPTION_KEY_HEX or VLITE_ENCRYPTION_KEY); copy its value into Job secret $keySecretName, projected as the same variable (value withheld, never in argv)"
         } else { "confirm $($Config.WriterName) reads no encryption key (Config.WriterEncrypted is not set)" }
+        if ($cutFreeze) { $keyLine = "confirm $($Config.WriterName) reads its key from a secretRef (encrypted-v1 planned cut; the key value is not read and freeze gets no key)" }
         if ($scheduled) {
             $plan.Add("az containerapp job create|update --name $jobName --yaml <manifest> (cron $($Config.MaintenanceSchedule) UTC); no manual start")
             $plan.Add($keyLine)
@@ -348,6 +354,9 @@ function Invoke-VLiteHaMaintenanceStep {
     }
     $job = if ($scheduled) { $scheduledJob } else { $manualJob }
     $verb = if ($null -ne $job) { 'update' } else { 'create' }
+    if ($cutFreeze -and $null -eq (Get-VLiteHaWriterKeyReference $Config $scope)) {
+        throw "Config.PlannedMaintenanceCut is set but $($Config.WriterName) reads no key; the Job was not applied."
+    }
     if ($keyed) {
         # Mirror the writer's own key custody, in both directions, before anything is applied.
         $reference = Get-VLiteHaWriterKeyReference $Config $scope

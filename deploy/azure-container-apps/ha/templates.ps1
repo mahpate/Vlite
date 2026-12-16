@@ -1080,7 +1080,25 @@ function New-VLiteHaWorkerJobTemplate {
 # plain env value, and never as --encryption-key-file (a projected 64-hex file
 # would be read as a passphrase, not the raw key). freeze, discard, finalize
 # and status never receive the key.
+# Opt-in encrypted planned maintenance (Config.PlannedMaintenanceCut = $true,
+# a real [bool], only with WriterEncrypted = $true on a legacy writer): freeze
+# and scheduled append exactly `--planned-cut encrypted-v1`. Absent or $false
+# renders every phase unchanged; no phase gains a key from this option.
 function Get-VLiteHaScheduledMaintenanceJobName([string]$Name) { "$Name-sched" }
+
+function Test-VLiteHaPlannedMaintenanceCut {
+    param([hashtable]$Config)
+    if (-not $Config.ContainsKey('PlannedMaintenanceCut')) { return $false }
+    if ($Config.PlannedMaintenanceCut -isnot [bool]) { throw 'Config.PlannedMaintenanceCut must be $true or $false.' }
+    if (-not $Config.PlannedMaintenanceCut) { return $false }
+    if ((Get-VLiteHaWriterProfile $Config) -cne 'legacy') {
+        throw 'Config.PlannedMaintenanceCut is unsupported for disposable-v1; planned maintenance needs the legacy writer.'
+    }
+    if (-not $Config.ContainsKey('WriterEncrypted') -or $Config.WriterEncrypted -isnot [bool] -or -not $Config.WriterEncrypted) {
+        throw 'Config.PlannedMaintenanceCut requires Config.WriterEncrypted = $true (the encrypted-v1 cut).'
+    }
+    $true
+}
 
 function New-VLiteHaMaintenanceJobTemplate {
     [CmdletBinding()]
@@ -1096,6 +1114,7 @@ function New-VLiteHaMaintenanceJobTemplate {
         [string]$EncryptionKeyVariable
     )
     Test-VLiteHaParameters -Config $Config | Out-Null
+    $plannedCut = Test-VLiteHaPlannedMaintenanceCut $Config
     if ((Get-VLiteHaWriterProfile $Config) -cne 'legacy') {
         throw 'Offline maintenance needs the legacy writer''s shared database volume; disposable-v1 has none.'
     }
@@ -1211,6 +1230,7 @@ function New-VLiteHaMaintenanceJobTemplate {
         'scheduled' { @('--database', '/data/vectors.vlite') + $window }
         default { @() }
     }
+    if ($plannedCut -and $Phase -cin @('freeze', 'scheduled')) { $phaseArgs = @($phaseArgs) + @('--planned-cut', 'encrypted-v1') }
     $mountsData = $Phase -cin @('run', 'abort', 'finalize', 'scheduled')
     $volumes = @(@{
         name = 'vlite-config'; storageType = 'Secret'

@@ -452,6 +452,64 @@ Invoke-VLiteHaMaintenanceStep -Config $pf -Step run -OperationId $op -Execute | 
 Assert ([string]::Equals($plainJson, ($script:manifests[0] | ConvertTo-Json -Depth 30), [StringComparison]::Ordinal) -and
     @($script:manifests[0].properties.template.containers[0].env).Count -eq 0) 'WriterEncrypted = $false changed the plaintext manifest.'
 
+# Opt-in encrypted planned maintenance: freeze and schedule append exactly --planned-cut encrypted-v1; freeze confirms
+# the writer's secretRef custody without reading the key and receives none; absent or $false is unchanged.
+$cut = $ec.Clone(); $cut.PlannedMaintenanceCut = $true
+$scut = $sec.Clone(); $scut.PlannedMaintenanceCut = $true
+$freezeArgs = @{ OperationId = $op; ExpectedEpoch = 4; ExpectedRevision = ('b' * 32) }
+New-World
+$plan = Invoke-VLiteHaMaintenanceStep -Config $cut -Step freeze @freezeArgs
+Assert ($script:calls.Count -eq 0 -and $plan[0] -ceq "vlite-server maintenance freeze --target-file /run/vlite/archive-target.json --operation-id $op --expected-epoch 4 --expected-revision $('b' * 32) --planned-cut encrypted-v1" -and
+    ($plan -join ' ') -cmatch 'secretRef.*not read') "Planned-cut freeze dry run differs: $($plan -join ' | ')"
+$plan = Invoke-VLiteHaMaintenanceStep -Config $scut -Step schedule
+Assert ($plan[0] -ceq 'vlite-server maintenance scheduled --target-file /run/vlite/archive-target.json --database /data/vectors.vlite --window 01:00-03:00 --planned-cut encrypted-v1') "Planned-cut schedule dry run differs: $($plan -join ' | ')"
+New-World; Set-EncryptedWriter
+$out = Invoke-VLiteHaMaintenanceStep -Config $cut -Step freeze @freezeArgs -Execute
+$m = $script:manifests[0]
+Assert ($script:manifests.Count -eq 1 -and ($m.properties.template.containers[0].args -join ' ').EndsWith('--expected-revision ' + ('b' * 32) + ' --planned-cut encrypted-v1') -and
+    @($m.properties.template.containers[0].env).Count -eq 0 -and @($m.properties.configuration.secrets).Count -eq 1) 'Planned-cut freeze manifest differs or carries a key.'
+Assert (-not ($script:calls -match 'secret show') -and ($script:calls -cmatch '^containerapp show --name test-writer ') -and
+    -not (($out -join ' ') + ($script:calls -join ' ') + ($m | ConvertTo-Json -Depth 30)).Contains($hexKey)) 'Planned-cut freeze read or exposed the key.'
+New-World; Set-EncryptedWriter
+Invoke-VLiteHaMaintenanceStep -Config $scut -Step schedule -Execute | Out-Null
+$m = $script:manifests[0]
+Assert (($m.properties.template.containers[0].args -join ' ').EndsWith('--window 01:00-03:00 --planned-cut encrypted-v1') -and
+    @($m.properties.configuration.secrets).Count -eq 2 -and -not ($m.properties.template.containers[0].args -join ' ').Contains($hexKey)) 'Planned-cut schedule manifest differs.'
+foreach ($step in @('run', 'abort', 'finalize', 'status')) {
+    New-World; Set-EncryptedWriter
+    Invoke-VLiteHaMaintenanceStep -Config $cut -Step $step -OperationId $op -Execute | Out-Null
+    Assert (-not (($script:manifests[0].properties.template.containers[0].args -join ' ').Contains('--planned-cut'))) "$step gained --planned-cut."
+}
+# Legacy: absent or $false renders the freeze and schedule manifests byte-identically, without the flag.
+foreach ($pair in @(@{ Step = 'freeze'; Config = $ec; Args = $freezeArgs }, @{ Step = 'schedule'; Config = $sec; Args = @{} })) {
+    $stepArgs = $pair.Args
+    New-World; Set-EncryptedWriter
+    Invoke-VLiteHaMaintenanceStep -Config $pair.Config -Step $pair.Step @stepArgs -Execute | Out-Null
+    $legacyJson = $script:manifests[0] | ConvertTo-Json -Depth 30
+    Assert (-not $legacyJson.Contains('--planned-cut')) "Legacy $($pair.Step) carries --planned-cut."
+    $off = $pair.Config.Clone(); $off.PlannedMaintenanceCut = $false
+    New-World; Set-EncryptedWriter
+    Invoke-VLiteHaMaintenanceStep -Config $off -Step $pair.Step @stepArgs -Execute | Out-Null
+    Assert ([string]::Equals($legacyJson, ($script:manifests[0] | ConvertTo-Json -Depth 30), [StringComparison]::Ordinal)) "PlannedMaintenanceCut = `$false changed $($pair.Step)."
+}
+# Refusals happen before any Job apply.
+New-World
+Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $cut -Step freeze @freezeArgs -Execute } 'PlannedMaintenanceCut is set but'
+Assert ($script:manifests.Count -eq 0) 'A planned-cut freeze was applied for a plaintext writer.'
+foreach ($flag in @('true', 1, $null, 'encrypted-v1')) {
+    $bad = $cut.Clone(); $bad.PlannedMaintenanceCut = $flag
+    New-World
+    Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $bad -Step stop-writer -Execute } 'PlannedMaintenanceCut must be'
+    Assert ($script:calls.Count -eq 0) 'A malformed PlannedMaintenanceCut reached Azure.'
+}
+foreach ($writerFlag in @('absent', $false, 'true')) {
+    $bad = $sc.Clone(); $bad.PlannedMaintenanceCut = $true
+    if ($writerFlag -cne 'absent') { $bad.WriterEncrypted = $writerFlag }
+    New-World; Set-EncryptedWriter
+    Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $bad -Step schedule -Execute } 'requires Config.WriterEncrypted = \$true'
+    Assert ($script:calls.Count -eq 0) 'A planned cut without WriterEncrypted reached Azure.'
+}
+
 # deploy.ps1 never runs maintenance; only this driver does.
 $deploySource = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'deploy.ps1')
 Assert ($deploySource -notmatch 'Maintenance') 'deploy.ps1 must not reference maintenance.'
