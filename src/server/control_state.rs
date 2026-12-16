@@ -2417,10 +2417,19 @@ impl Poller {
             .map_or(0, |cached| cached.snapshot.generation))
     }
 
-    /// The snapshot to authorize with at monotonic time `now`, or 503 when
-    /// none was read or it was last confirmed more than S_ctl ago.
+    /// The snapshot to authorize with at monotonic time `now` (ms).
+    #[cfg(test)]
     pub(super) fn current(&self, now: u64) -> Result<Arc<Snapshot>, ApiError> {
+        self.current_with(|| now)
+    }
+
+    /// The snapshot to authorize with, or 503 when none was read or it was
+    /// last confirmed more than S_ctl before the monotonic time `now` (ms).
+    /// `now` is sampled under the cache lock, so a wait for the lock counts
+    /// against S_ctl rather than letting an expired snapshot through.
+    fn current_with(&self, now: impl FnOnce() -> u64) -> Result<Arc<Snapshot>, ApiError> {
         let cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = now();
         let cached = cache.as_ref().ok_or_else(|| {
             unavailable(
                 "control_state_unavailable",
@@ -2601,7 +2610,7 @@ impl Feed {
 
     /// The snapshot to authorize with now, or the fail-closed 503.
     pub(super) fn current(&self) -> Result<Arc<Snapshot>, ApiError> {
-        self.poller.current(self.now())
+        self.poller.current_with(|| self.now())
     }
 
     /// One blocking read; a failure is logged and returned.
@@ -3073,6 +3082,37 @@ mod tests {
         // Neither replaced nor refreshed by the regressed read.
         assert_eq!(poller.current(1_000).unwrap().generation(), 2);
         assert!(poller.current(1_001).is_err());
+    }
+
+    /// TEST-014: the age is sampled under the cache lock, so time spent
+    /// waiting for that lock counts against S_ctl. The injected clock is
+    /// that of a caller reaching the cache at `arrive` whose lock wait ends
+    /// at `acquire`: a sample taken while the lock is still free (`try_lock`
+    /// succeeds) predates the wait, one taken under the lock follows it.
+    #[test]
+    fn poller_counts_the_cache_lock_wait_against_s_ctl() {
+        let w = world();
+        w.objects().create(w.import(), 1).unwrap();
+        let poller = Poller::new(w.objects(), 5_000).unwrap();
+        assert_eq!(poller.poll(0).unwrap(), 1);
+        let cache = &poller.cache;
+        let clock = |arrive: u64, acquire: u64| {
+            move || match cache.try_lock() {
+                Ok(_) => arrive,
+                Err(std::sync::TryLockError::WouldBlock) => acquire,
+                Err(std::sync::TryLockError::Poisoned(_)) => unreachable!(),
+            }
+        };
+        // A wait that ends on the inclusive S_ctl boundary still serves...
+        assert!(poller.current_with(clock(4_000, 5_000)).is_ok());
+        // ...one that ends past it refuses, though the caller arrived in time.
+        assert_eq!(
+            poller
+                .current_with(clock(5_000, 5_001))
+                .err()
+                .map(|e| e.code),
+            Some("control_state_stale")
+        );
     }
 
     #[test]
