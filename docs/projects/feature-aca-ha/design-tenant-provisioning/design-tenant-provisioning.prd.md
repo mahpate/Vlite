@@ -5492,12 +5492,46 @@ the run the disposable group was deleted, and the protected group's resources
 and role assignments and the subscription's role assignment count were
 unchanged.
 
+**Operator live check (OD-002; not yet run).** The full `prove` path is now an
+ignored Linux test that an operator runs; CI never runs it. Run it on Linux
+where the managed identity that `VLITE_LIVE_CLIENT_ID` selects is served
+(`IDENTITY_ENDPOINT`/`IDENTITY_HEADER`, else IMDS). That identity needs read
+access to the role assignments, eligibilities, definitions and declared host
+apps. The operator's own record goes at
+`$VLITE_LIVE_ADMIN_DIR/tenant-provisioning/preflight.json`:
+
+```sh
+VLITE_LIVE_ADMIN_DIR=<admin dir> VLITE_LIVE_CLIENT_ID=<client id> \
+  cargo test --locked --features server --lib -- --ignored --nocapture live_managed_identity_isolation
+```
+
+Limits:
+- It calls only `Source::production(..).isolation()` and that source's ARM
+  reads. It has no test transport, built-in IDs, generated attestation or
+  approval. The record must declare `isolation` itself, with any
+  `inherited_attestation` or `relaxed_actuator_roles`.
+- It passes only on `Some(Isolated)` and prints only
+  `isolation_proven digest=<sha256>`.
+- Any refusal fails the test, printing only `code=<code> reason=<label>` and
+  never the error's message. The labels are:
+  - `admin_dir_and_client_id_required` (`live_input_missing`);
+  - `record_or_isolation_absent` (`isolation_record_missing`);
+  - `record_schema_mismatch` (`preflight_record_invalid`);
+  - `untrusted_principal` (`isolation_unproven` carrying the exact
+    untrusted-principal text);
+  - `boundary_not_proven` (any other `isolation_unproven`, including an
+    unreadable host or listing);
+  - `refused` (any other code).
+- It proves only the create-fence boundary. It runs no preflight, quota,
+  budget or create, and it closes neither OD-002 nor the blockers below.
+
 Regressions:
 - `server::tenant_provisioning::aca::isolation::tests::a_relaxed_built_in_role_at_the_group_is_the_actuators_create_right`
 - `server::tenant_provisioning::aca::isolation::tests::a_relaxed_role_refuses_outside_the_group_for_anyone_else_or_when_widened`
 - `server::tenant_provisioning::aca::isolation::tests::a_malformed_relaxed_set_refuses`
 - `server::tenant_provisioning::aca::isolation::tests::the_relaxed_set_is_bound_into_a_distinct_digest`
 - `server::tenant_provisioning::aca::preflight_evidence::tests::relaxed_actuator_roles_are_parsed_strictly_and_still_proven_live`
+- `server::tenant_provisioning::aca::preflight_evidence::tests::the_live_isolation_check_prints_only_a_digest_or_a_fixed_refusal`
 
 **Unchanged.** Relaxed mode removes only the `RoleDefinitionLimitExceeded`
 blocker for the actuator's role. These remain:

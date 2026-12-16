@@ -1183,4 +1183,146 @@ mod tests {
             );
         }
     }
+
+    /// A live check's refusal: its code and a fixed label, never the error's
+    /// message, which may name scopes or principals.
+    type Refusal = (&'static str, &'static str);
+
+    /// [`super::super::isolation::evaluate`]'s refusal when a principal
+    /// outside the boundary holds a privileged grant.
+    const UNTRUSTED: &str =
+        "an untrusted principal can create apps, act as the actuator or change grants";
+
+    /// The live check's inputs: the admin directory holding the operator's
+    /// record and the managed identity's client ID, both nonempty.
+    fn live_inputs(var: impl Fn(&str) -> Option<String>) -> Result<(PathBuf, String), Refusal> {
+        let input = |name: &str| var(name).filter(|value| !value.trim().is_empty());
+        match (input("VLITE_LIVE_ADMIN_DIR"), input("VLITE_LIVE_CLIENT_ID")) {
+            (Some(dir), Some(client)) => Ok((PathBuf::from(dir), client)),
+            _ => Err(("live_input_missing", "admin_dir_and_client_id_required")),
+        }
+    }
+
+    /// The live check's only output: the proven digest line, or a refusal.
+    fn live_verdict(
+        proved: Result<Option<super::super::isolation::Isolated>, ApiError>,
+    ) -> Result<String, Refusal> {
+        match proved {
+            Ok(Some(isolated)) => Ok(format!("isolation_proven digest={}", isolated.digest)),
+            Ok(None) => Err(("isolation_record_missing", "record_or_isolation_absent")),
+            Err(error) => Err((
+                error.code,
+                match (error.code, error.message.as_str()) {
+                    ("preflight_record_invalid", _) => "record_schema_mismatch",
+                    ("isolation_unproven", UNTRUSTED) => "untrusted_principal",
+                    ("isolation_unproven", _) => "boundary_not_proven",
+                    _ => "refused",
+                },
+            )),
+        }
+    }
+
+    #[test]
+    fn the_live_isolation_check_prints_only_a_digest_or_a_fixed_refusal() {
+        let inputs = |dir: Option<&str>, client: Option<&str>| {
+            live_inputs(|name| match name {
+                "VLITE_LIVE_ADMIN_DIR" => dir.map(String::from),
+                "VLITE_LIVE_CLIENT_ID" => client.map(String::from),
+                _ => None,
+            })
+            .map_err(|(code, _)| code)
+        };
+        for (dir, client) in [
+            (None, Some("c")),
+            (Some("d"), None),
+            (Some(""), Some("c")),
+            (Some("d"), Some(" ")),
+        ] {
+            assert_eq!(inputs(dir, client), Err("live_input_missing"));
+        }
+        assert_eq!(
+            inputs(Some("d"), Some("c")),
+            Ok((PathBuf::from("d"), "c".to_owned()))
+        );
+        let verdict = |declared: Option<Value>, live: bool, relaxed: bool| {
+            let w = world(
+                declared.as_ref().map(bytes).as_deref(),
+                Ok(cores(0.0, 10.0)),
+            );
+            let (_, rg, identity, host) = attested_record(None);
+            let environment = format!(
+                "/subscriptions/{SUB}/resourceGroups/ctl/providers/Microsoft.App/managedEnvironments/ctl-env"
+            );
+            let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+            let counter = reads.clone();
+            let source = w
+                .source
+                .with_rbac(move || -> Box<dyn super::super::isolation::Rbac> {
+                    counter.set(counter.get() + 1);
+                    if live {
+                        Box::new(Inherited {
+                            group: rg.clone(),
+                            identity: identity.clone(),
+                            host: host.clone(),
+                            environment: environment.clone(),
+                            relaxed,
+                        })
+                    } else {
+                        Box::new(Denied(counter.clone()))
+                    }
+                });
+            (live_verdict(source.isolation()), reads.get())
+        };
+        // No record, or one without an isolation section, refuses unread.
+        let missing = Err(("isolation_record_missing", "record_or_isolation_absent"));
+        assert_eq!(verdict(None, true, true), (missing.clone(), 0));
+        assert_eq!(verdict(Some(record()), true, true), (missing, 0));
+        // A malformed record refuses unread.
+        let (strict, ..) = attested_record(None);
+        let mut declared = strict.clone();
+        declared["isolation"]["relaxed_actuator_roles"] = json!([]);
+        assert_eq!(
+            verdict(Some(declared.clone()), true, true),
+            (
+                Err(("preflight_record_invalid", "record_schema_mismatch")),
+                0
+            )
+        );
+        // An unreadable host is a generic refusal.
+        declared["isolation"]["relaxed_actuator_roles"] = json!([CONTAINER_APPS_CONTRIBUTOR]);
+        let (refused, reads) = verdict(Some(declared.clone()), false, true);
+        assert_eq!(refused, Err(("isolation_unproven", "boundary_not_proven")));
+        assert!(reads >= 1);
+        // The unattested subscription Owner is the untrusted-principal
+        // refusal, labelled apart from every other unproven boundary.
+        assert_eq!(
+            verdict(Some(strict.clone()), true, false).0,
+            Err(("isolation_unproven", "untrusted_principal"))
+        );
+        // An undeclared relaxed grant is another refusal, not that one.
+        assert_eq!(
+            verdict(Some(strict), true, true).0,
+            Err(("isolation_unproven", "boundary_not_proven"))
+        );
+        // A proven boundary prints its digest and nothing else.
+        let line = verdict(Some(declared), true, true).0.unwrap();
+        let digest = line.strip_prefix("isolation_proven digest=").unwrap();
+        assert!(is_hex(digest, 64), "{line}");
+    }
+
+    /// OD-002, run by an operator on Linux as the actuator's managed
+    /// identity, never in CI: the production source proves the record's
+    /// declared boundary from live ARM reads.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "live Azure: needs VLITE_LIVE_ADMIN_DIR and VLITE_LIVE_CLIENT_ID"]
+    fn live_managed_identity_isolation() {
+        let verdict = live_inputs(|name| std::env::var(name).ok()).and_then(|(dir, client)| {
+            live_verdict(Source::production(&dir, Some(client)).isolation())
+        });
+        match verdict {
+            Ok(line) => println!("{line}"),
+            Err((code, reason)) => panic!("code={code} reason={reason}"),
+        }
+    }
 }
