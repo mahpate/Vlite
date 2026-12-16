@@ -5788,3 +5788,29 @@ respectively). Only the 0.25 pair was observed in the isolated NFS run.
 The integrated custody, installer and ARM suites cover main-only and
 init-only additions, wrong types, explicit sizes, altered init fields
 and unchanged key-only readback. No general ARM projection rule changed.
+
+### 2026-12-16: Tenant panel guidance and connected tour (ITEM-024/010)
+
+The panel now distinguishes readiness refusals before publishing a pending
+admission from those after publication. Neither means the tenant is routed.
+The first-key help identifies the server-side `seed-writer` step, and
+the cancellation help distinguishes an encrypted writer delivery requiring
+reconciliation from a retryable reservation release. The panel does not
+dispatch either custody verb. `a6615600` integrates the connected tour
+captured from clean `fa0dc5f5` and the updated landing-page fingerprints.
+Fresh-checkout route, interaction and tour checks passed. They exercise
+the controls and explanations, not automatic cloud placement.
+
+### 2026-12-16: Strict scheduled cutover counterexample (ITEM-010, local)
+
+The opt-in `--check-cutover-reads` probe now bounds consecutive request
+starts and the final unsampled interval to one second, rejects early
+successor reads below the candidate, and checks sampler liveness. The
+requests are single attempts without redirects. With the default writer
+recheck, release `8b87089d` and fixture `7de88c4c`, manual maintenance
+passed all 20 probes. Scheduled maintenance finalized but failed 9 of 78:
+seven HTTP 502s and two writer responses. The writer exited 5.298 seconds
+into sampling; the successor launched at 11.501 seconds after two interim
+launches. Reader convergence at 12.156 seconds exceeded the unchanged
+10-second freshness budget. The five-second lock polling interval can
+delay progress by nearly another full interval after the writer stops.

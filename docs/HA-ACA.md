@@ -1166,7 +1166,11 @@ matching journal step. The operation has no action that can prove and
 finish deletion of that writer. Keep the reservation and escalate; neither
 retrying `cancel` nor the release sweep can clear it. Seeding alone is not
 delivery. A cancellation that seals before the create is recorded prevents
-dispatch.
+dispatch. That ordering requires **every** delivery process to record its
+create step before sending it. Before enabling cancellation on an upgraded
+deployment, stop older delivery processes and reconcile their outstanding
+creates. A journal cannot fence an older process that already passed its
+last check.
 
 Cancelling an accepted, unreserved reader change or retirement **withdraws**
 it atomically with its reservation and seals it `cancelled`. It can never
