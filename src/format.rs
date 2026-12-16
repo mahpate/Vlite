@@ -102,6 +102,8 @@ const MAX_BLOCK_RECORDS: usize = 4096;
 const MAX_RECORD_BLOCK: usize = RECORD_BLOCK_TARGET + BLOCK_ENTRY_HEADER + MAX_EXTENDED_BODY;
 pub(crate) const PREFIX_SIZE: usize = 36;
 pub(crate) const FOOTER_SIZE: usize = 16;
+/// Read-ahead buffer of a full log replay.
+const LOAD_BUFFER: usize = 8 << 20;
 pub(crate) const MAGIC: &[u8; 8] = b"VLITEDB\0";
 /// Version written by `Database::create` and by compaction of v1–v3 sources.
 pub(crate) const CURRENT_VERSION: u32 = 3;
@@ -1928,6 +1930,13 @@ fn load_inner<R: Read + Seek>(
     #[cfg(test)]
     let mut compact_base = None;
     let mut disk = Vec::new();
+    // Frames are read through one large buffer: an unbuffered read per
+    // prefix and body costs a network round trip each on an SMB share
+    // whose page cache is off (about 13 minutes for a 129 MB log on Azure
+    // Files). The file position is restored to the consumed bytes below.
+    let capacity = usize::try_from(length.saturating_sub(start))
+        .map_or(LOAD_BUFFER, |bytes| bytes.min(LOAD_BUFFER));
+    let mut file = std::io::BufReader::with_capacity(capacity, &mut *file);
     loop {
         let anchor_len = anchor.map_or(0, |(_, len)| len);
         let offset = loaded.end + anchor_len;
@@ -2393,6 +2402,9 @@ fn load_inner<R: Read + Seek>(
             loaded.commit_times.push((sequence, timestamp));
         }
     }
+    // Leave the file where unbuffered reads would have, not at the read-ahead.
+    let position = file.stream_position()?;
+    file.into_inner().seek(SeekFrom::Start(position))?;
     // A compact image must be complete wherever the log ends, before any
     // pending snapshot frame is applied.
     if let Some(check) = check {
@@ -2945,11 +2957,61 @@ mod tests {
     use super::*;
 
     fn history_log(flags: u16, frames: &[Vec<u8>]) -> Result<Loaded> {
+        load(&mut std::io::Cursor::new(history_bytes(flags, frames)))
+    }
+
+    fn history_bytes(flags: u16, frames: &[Vec<u8>]) -> Vec<u8> {
         let mut bytes = header_v5_flags(2, 9, 0, flags, None);
         for frame in frames {
             bytes.extend_from_slice(frame);
         }
-        load(&mut std::io::Cursor::new(bytes))
+        bytes
+    }
+
+    /// A file that counts the reads reaching it.
+    struct Counting {
+        inner: std::io::Cursor<Vec<u8>>,
+        reads: usize,
+    }
+
+    impl Read for Counting {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.reads += 1;
+            self.inner.read(buf)
+        }
+    }
+
+    impl Seek for Counting {
+        fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(position)
+        }
+    }
+
+    #[test]
+    fn a_replay_reads_in_large_chunks_and_leaves_the_file_after_the_consumed_bytes() {
+        let frames: Vec<Vec<u8>> = (1..=500)
+            .map(|sequence| history_record(sequence, sequence))
+            .collect();
+        let mut bytes = history_bytes(0, &frames);
+        let torn = history_record(501, 501);
+        bytes.extend_from_slice(&torn[..PREFIX_SIZE + 4]);
+        let mut file = Counting {
+            inner: std::io::Cursor::new(bytes.clone()),
+            reads: 0,
+        };
+        let loaded = load(&mut file).unwrap();
+        assert_eq!(loaded.sequence, 500);
+        assert_eq!(loaded.end + loaded.incomplete_bytes, bytes.len() as u64);
+        assert_eq!(loaded.incomplete_bytes, (PREFIX_SIZE + 4) as u64);
+        // Two reads per frame unbuffered (prefix, then body); a handful here.
+        assert!(
+            file.reads < 10,
+            "{} reads for {} frames",
+            file.reads,
+            frames.len()
+        );
+        // Unbuffered reading stopped after the torn frame's prefix.
+        assert_eq!(file.inner.position(), loaded.end + PREFIX_SIZE as u64);
     }
 
     fn history_record(sequence: u64, id: u64) -> Vec<u8> {

@@ -941,19 +941,33 @@ fn open(config: &Config) -> vlite::Result<(Database, PathBuf)> {
         )?;
         return Ok((db, config.path.clone()));
     }
+    let started = std::time::Instant::now();
     let selected = config
         .admin_directory
         .as_deref()
         .map(selected_database)
         .transpose()?
         .flatten();
+    let select_ms = started.elapsed().as_millis();
     let path = selected.as_deref().unwrap_or(&config.path);
+    let opening = std::time::Instant::now();
+    let opened = |mode: &str| {
+        vlite::server::log_stderr(
+            "info",
+            "server",
+            json!({"event":"startup_open","mode":mode,"path":path.display().to_string(),
+                "selected":selected.is_some(),"select_ms":select_ms,
+                "open_ms":opening.elapsed().as_millis()})
+            .to_string(),
+        );
+    };
     if config.serve_mode == ServeMode::Reader {
         // Validated: no admin directory, so `path` is the configured file.
         let db = config.encryption_key.as_ref().map_or_else(
             || Database::open_read_only(path),
             |key| Database::open_read_only_encrypted(path, key),
         )?;
+        opened("reader");
         return Ok((db, path.to_path_buf()));
     }
     let db = match config.encryption_key.as_ref().map_or_else(
@@ -986,6 +1000,7 @@ fn open(config: &Config) -> vlite::Result<(Database, PathBuf)> {
         }
         Err(error) => return Err(error),
     };
+    opened("writer");
     if let Some(expected) = config.dimensions
         && db.dimensions() != expected
     {
