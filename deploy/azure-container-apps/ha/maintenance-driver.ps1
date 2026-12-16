@@ -8,7 +8,8 @@
 #   freeze      job: fence the serving writer at E+1 (needs ExpectedEpoch/Revision)
 #   stop-writer deactivate every writer revision and confirm zero replicas
 #   run         re-confirm zero writer replicas, then job: compact + install + Ready
-#   start-writer reactivate the latest writer revision; its startup consumes Ready
+#   start-writer re-confirm zero active writer revisions and replicas, then
+#               reactivate the latest writer revision; its startup consumes Ready
 #               and publishes a fresh base (readers roll over), then wait ready
 #   finalize    job: remove the preserved original once the handoff was consumed
 #   abort       job (writer stopped): reinstall the original source instead
@@ -66,7 +67,7 @@ function Assert-VLiteHaMaintenanceTarget([hashtable]$Config) {
     }
 }
 
-function Assert-VLiteHaWriterStopped([hashtable]$Config) {
+function Assert-VLiteHaWriterStopped([hashtable]$Config, [switch]$PassThru) {
     $revisions = Get-VLiteHaRevisions $Config $Config.WriterName
     foreach ($revision in $revisions) {
         if ($revision.properties.active) { throw 'A writer revision is active; run stop-writer first. The job was not started.' }
@@ -75,6 +76,28 @@ function Assert-VLiteHaWriterStopped([hashtable]$Config) {
             '--revision', $revision.name)
         if ($replicas.Count -ne 0) { throw 'A writer replica is still running; the job was not started.' }
     }
+    if ($PassThru) { return ,$revisions }
+}
+
+# Point-in-time exclusion recheck before start-writer activates the named latest
+# revision: it must be a scalar writer revision name present exactly once in the
+# validated --all inventory, with no revision active and no replica anywhere.
+# This does not guard against later platform operations.
+function Assert-VLiteHaWriterStartable([hashtable]$Config, $App) {
+    $latest = $App.properties.latestRevisionName
+    if ($latest -isnot [string] -or $latest -cnotmatch '^[a-z0-9][a-z0-9-]{0,62}\z') {
+        throw 'The writer has no single well-formed latest revision to activate.'
+    }
+    $prefix = "$($Config.WriterName)--"
+    if ($latest.Length -le $prefix.Length -or -not $latest.StartsWith($prefix, [StringComparison]::Ordinal)) {
+        throw "The latest revision $latest does not belong to writer $($Config.WriterName); nothing was activated."
+    }
+    $revisions = Assert-VLiteHaWriterStopped $Config -PassThru
+    $named = @($revisions | Where-Object { [string]::Equals($_.name, $latest, [StringComparison]::Ordinal) })
+    if ($named.Count -ne 1) {
+        throw "The latest revision $latest is not listed exactly once in the writer's revision inventory; nothing was activated."
+    }
+    $latest
 }
 
 function Wait-VLiteHaJobExecution([hashtable]$Config, [string]$Execution) {
@@ -248,8 +271,7 @@ function Invoke-VLiteHaMaintenanceStep {
         if (-not $Execute) { return @("activate the latest revision of $($Config.WriterName) and wait until ready") }
         $app = Invoke-VLiteAz (@('containerapp', 'show', '--name', $Config.WriterName) + $scope)
         Assert-VLiteHaOwned $app $Config 'writer'
-        $revision = [string]$app.properties.latestRevisionName
-        if ($revision -cnotmatch '^[a-z0-9][a-z0-9-]{0,62}\z') { throw 'The writer has no latest revision to activate.' }
+        $revision = Assert-VLiteHaWriterStartable $Config $app
         Invoke-VLiteAz (@('containerapp', 'revision', 'activate', '--name', $Config.WriterName, '--revision', $revision) + $scope) | Out-Null
         Wait-VLiteHaReady $Config $Config.WriterName $revision 1
         return @("writer revision $revision ready")
