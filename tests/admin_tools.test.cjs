@@ -1677,12 +1677,19 @@ async function tenantDeploymentWriteTests() {
   // not_a_transfer (DD-009 E7, the transfer-stage review) comes only from the command line's transfer-stage verb and staged work run.
   // admin_dir_invalid and invalid_arguments (DD-009 E7 P5: d9-accept maps the admin-directory lock's refusals into its refused line)
   // come only from the command line's flags and its --admin-dir lock: no route takes an admin directory or command-line flags.
+  // deployment_operation_mismatch and seed_handoff_unconfigured (ITEM-024/010 writer custody) come only from the seed-writer and
+  // deliver-writer-key verbs (the command line, or the server's own admin routes for those verbs), which this panel never calls.
+  // The ready route reads the seed handoff as optional, so a missing handoff never raises seed_handoff_unconfigured there.
+  // validator_signer_unproven is raised only by route activation (the worker and the command line). The ready route reports an
+  // activation refusal as text in its success answer, never as an error, and without a qualified clock it names
+  // serving_freshness_unproven there.
   const NOT_FROM_PANEL_ROUTES = new Set(["activation_route_invalid", "actuator_fence_stale", "actuator_fence_unproven", "actuator_not_owner", "admin_dir_invalid", 
-    "control_state_exists", "credential_delivery_unacknowledged", "directory_invalid", "invalid_arguments", "lifecycle_cancellation_requested", "lifecycle_guard_held",
+    "control_state_exists", "credential_delivery_unacknowledged", "deployment_operation_mismatch", "directory_invalid", "invalid_arguments",
+    "lifecycle_cancellation_requested", "lifecycle_guard_held",
     "lifecycle_managed_tenant", "lifecycle_target_mismatch", "migration_source_released", "not_a_transfer", "operation_suffix_only",
-    "qualification_missing", "rollback_requires_reconciliation", "suffix_headless",
+    "qualification_missing", "rollback_requires_reconciliation", "seed_handoff_unconfigured", "suffix_headless",
     "tenant_migration_ack_required", "transfer_acknowledgement_mismatch", "transfer_dispatched", "transfer_indeterminate", "transfer_not_landed", "transfer_refused",
-    "transfer_target_not_managed"]);
+    "transfer_target_not_managed", "validator_signer_unproven"]);
   assert.ok(raised.size > 40, "the error code scan found too few codes; check the pattern");
   // The readiness check (ITEM-010) explains its own codes in READY_HINTS, a superset of DEPLOY_HINTS.
   assert.deepEqual([...raised].filter((code) => !Object.hasOwn(READY_HINTS, code) && !NOT_FROM_PANEL_ROUTES.has(code)).sort(), [],
@@ -1706,9 +1713,29 @@ async function tenantDeploymentWriteTests() {
   assert.match(DEPLOY_HINTS.transfer_cli_only, /only from the command line[\s\S]*coordination store[\s\S]*Nothing was recorded[\s\S]*tenant-deployment work or cancel[\s\S]*--operation[\s\S]*--authority-target-file/);
   assert.match(DEPLOY_HINTS.tenants_commit_indeterminate, /refresh the Tenants list[\s\S]*same request key/);
   for (const code of ["readers_in_progress", "retirement_in_progress", "withdrawal_capacity"]) assert.match(DEPLOY_HINTS[code], /cancel may stay recorded/, code);
+  // tenant_provisioning.rs seal: an unresolved step, or (for a cancel) a recorded writer key delivery of an encrypted create.
+  assert.match(DEPLOY_HINTS.cleanup_pending, /step's outcome is still unresolved[\s\S]*ends it only once that is settled/);
+  assert.match(DEPLOY_HINTS.cleanup_pending, /cancel never ends an encrypted create once a writer key delivery was started[\s\S]*live writer this operation has no authority to delete[\s\S]*cancel stays recorded, the tenant stays reserved and the operation stays open[\s\S]*sending Cancel again refuses the same way[\s\S]*server operator/);
+  // Not settled: an unresolved step can still be settled, so the cancel keeps its key; the hint says when a resend cannot help.
+  assert.equal(DEPLOY_SETTLED.has("cleanup_pending"), false);
+  assert.match(deploymentExplain(Object.assign(fail(409, "cleanup_pending"), { deployRetry: true })), /^HTTP 409: cleanup_pending: x\nThe operation cannot end yet\.[\s\S]*refuses the same way[\s\S]*\nThe server may already have recorded this/);
 
   // Check writer readiness (ITEM-010): the request carries only the writer app and the validator, never a file path.
   for (const [code, hint] of Object.entries(READY_HINTS)) assert.ok(typeof hint === "string" && hint.length > 20 && !/[<>]/.test(hint), code);
+  // ready_create: these refuse before the pending admission is published, so nothing was; the later two refuse after it.
+  for (const code of ["seed_install_unauthorized", "validator_unbound", "validator_signer_unscoped"]) assert.match(READY_HINTS[code], /Nothing was published/, code);
+  for (const code of ["seed_install_unobserved", "validator_unauthenticated"]) {
+    assert.doesNotMatch(READY_HINTS[code], /Nothing was published/, code);
+    assert.match(READY_HINTS[code], /pending admission may already be published, but the tenant is not routed[\s\S]*server operator/, code);
+  }
+  assert.match(READY_HINTS.validator_unbound, /current candidate credential[\s\S]*Select Check status[\s\S]*credential ID/);
+  assert.match(READY_HINTS.seed_install_unobserved, /validator signer[\s\S]*wait and select Check writer readiness again/);
+  assert.match(READY_HINTS.validator_signer_unscoped, /validator signer[\s\S]*server operator/);
+  assert.match(READY_HINTS.seed_install_unauthorized, /Do not edit records by hand/);
+  assert.match(deploymentExplain(fail(409, "validator_unbound"), READY_HINTS), /^HTTP 409: validator_unbound: x\nThat validator credential ID is not/);
+  // The custody verbs behind deployment_operation_mismatch and seed_handoff_unconfigured are never called from the dashboard.
+  for (const file of fs.readdirSync("src/dashboard").filter((name) => name.endsWith(".js")))
+    assert.doesNotMatch(fs.readFileSync(`src/dashboard/${file}`, "utf8"), /\/(?:seed-writer|deliver-writer-key)\b/, file);
   const readyOp = "0123456789abcdef0123456789abcdef";
   const readyApp = "/subscriptions/s/resourceGroups/rg/providers/Microsoft.App/containerApps/w-1";
   assert.deepEqual(JSON.parse(JSON.stringify(utils.deploymentReadyRequest(readyOp, ` ${readyApp} `, " abcdefgh2345 "))),
@@ -2695,7 +2722,15 @@ async function deliveryTests() {
   }
   for (const [code, hint] of Object.entries(DELIVERY_HINTS)) assert.ok(typeof hint === "string" && hint.length > 20 && !/[<>]/.test(hint), code);
   assert.match(DELIVERY_HINTS.insecure_transport, /needs HTTPS[\s\S]*cannot bypass/);
-  assert.match(DELIVERY_HINTS.seed_unrecorded, /OD-002/);
+  // Only the server's seed-writer verb records a seed (admin.rs seed_writer, for an admin-held encrypted key), never this panel.
+  assert.match(DELIVERY_HINTS.seed_unrecorded, /^No first database \(seed\) is recorded[\s\S]*Nothing was issued or published\.[\s\S]*seed-writer step[\s\S]*encrypted create whose writer key the server's admin directory holds[\s\S]*never from this panel/);
+  assert.doesNotMatch(DELIVERY_HINTS.seed_unrecorded, /switched off|needs cloud execution/);
+  // The page's own delivery help says the same: the seed comes from the seed-writer step, not from cloud execution or this panel.
+  const deliveryMarkup = fs.readFileSync("src/dashboard/index.html", "utf8").match(/<legend>Deliver the tenant's first API key[^<]*<\/legend>\s*<p class="field-help">([\s\S]*?)<\/p>/);
+  assert.ok(deliveryMarkup, "static delivery help");
+  const deliveryStatic = deliveryMarkup[1].replace(/<[^>]+>/g, "");
+  assert.match(deliveryStatic, /refuses Issue \(seed_unrecorded\) until the tenant's first database \(seed\) is recorded\.[\s\S]*seed-writer step[\s\S]*encrypted create whose writer key[\s\S]*not this panel\.$/);
+  assert.doesNotMatch(deliveryStatic, /OD-002|cloud execution|switched off/);
   assert.notEqual(DELIVERY_HINTS.candidate_superseded, DEPLOY_HINTS.candidate_superseded);
   assert.match(DELIVERY_HINTS.candidate_superseded, /replaced or cancelled[\s\S]*no token is shown[\s\S]*Check status/);
   for (const code of ["invalid_input", "operation_generation_stale", "operation_indeterminate", "internal_error"]) assert.notEqual(DELIVERY_HINTS[code], DEPLOY_HINTS[code], code);
@@ -2735,13 +2770,14 @@ async function deliveryTests() {
   assert.equal(el("issue").disabled, true);
   assert.equal(el("delivery-help").textContent, "Credential delivery is only for create operations.");
 
-  // A reserved create with no candidate: Issue is offered, and the help says the server refuses it today.
+  // A reserved create with no candidate: Issue is offered, and the help says the server refuses it until a seed is recorded.
   el("operation").value = A; el("operation").input();
   ctx.responses.push({ operation: op(A) });
   await el("check").click();
   assert.equal(el("issue").disabled, false);
   assert.equal(el("ack-confirm").disabled, true);
-  assert.match(el("delivery-help").textContent, /^No credential issued yet[\s\S]*needs HTTPS[\s\S]*seed_unrecorded[\s\S]*OD-002/);
+  assert.match(el("delivery-help").textContent, /^No credential issued yet[\s\S]*needs HTTPS[\s\S]*seed_unrecorded[\s\S]*seed-writer step[\s\S]*encrypted create[\s\S]*not this panel\.$/);
+  assert.doesNotMatch(el("delivery-help").textContent, /switched off|needs cloud execution/);
 
   // An invalid grant is refused before any request, even the status read.
   choose("", ["read"]);
@@ -2764,7 +2800,7 @@ async function deliveryTests() {
   // Real refusals are shown as the server sent them, with an explanation; each click is a new request (new key).
   const keys = [];
   for (const [error, hint, unknown] of [
-    [fail(409, "seed_unrecorded"), /No first database \(seed\) is recorded[\s\S]*OD-002/, false],
+    [fail(409, "seed_unrecorded"), /No first database \(seed\) is recorded[\s\S]*seed-writer step[\s\S]*never from this panel/, false],
     [fail(403, "insecure_transport"), /needs HTTPS[\s\S]*cannot bypass this/, false],
     [fail(422, "invalid_input"), /refused the grant/, false],
     [fail(503, "operation_store_unavailable"), /./, true],

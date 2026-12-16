@@ -103,14 +103,14 @@
     create_name_spent: "This operation already created a resource with that name, and a name is never created twice (a changed profile or a create after a delete cannot reuse it). Nothing was sent to Azure; check the operation status and the server log.",
     serving_freshness_unproven: "The writer is ready, but the tenant is not routed: a routed writer serves only under a qualified clock proof, which the server does not have yet. Nothing was routed; this is expected today.",
     prior_action_unknown: "An earlier step's outcome is not known yet. Nothing new runs until it is settled; check the server log.",
-    cleanup_pending: "An earlier step still needs cleaning up before the operation can end. Do not edit records by hand; check the server log.",
+    cleanup_pending: "The operation cannot end yet. Either a recorded step's outcome is still unresolved, or a cleanup it needs is not done (an app it created is not deleted, an update or stop it sent is not proven finished, or its lifecycle guard is not released); selecting the same button again ends it only once that is settled. A cancel never ends an encrypted create once a writer key delivery was started for it: that delivery may have created a live writer this operation has no authority to delete. Its cancel stays recorded, the tenant stays reserved and the operation stays open; sending Cancel again refuses the same way. Do not edit records by hand; check the server log and report the operation ID to the server operator.",
     readers_in_progress: "A reader change for this tenant already started and must be finished first. The cancel may stay recorded on the server, but it changed nothing.",
     retirement_in_progress: "The retirement of this tenant already started and must be finished first. The cancel may stay recorded on the server, but it changed nothing.",
     withdrawal_capacity: "The server already keeps the maximum number of withdrawn requests (1,024), so it cannot withdraw this one. The cancel may stay recorded on the server, but it changed nothing.",
     transition_unavailable: "That change is not possible for this operation now. For example, a create that has not reserved its tenant yet cannot be cancelled. Nothing was recorded.",
     irreversible_ack_required: "This action is irreversible and needs an explicit acknowledgement, which was not given. Nothing was recorded.",
     insecure_transport: "Issuing or replacing a credential needs HTTPS: the server must confirm the connection (native TLS, or VLITE_TRUSTED_PROXY=1 behind a proxy that sets X-Forwarded-Proto: https) and have user accounts set up. Nothing was issued. Open the dashboard over HTTPS; the dashboard cannot bypass this.",
-    seed_unrecorded: "No first database (seed) is recorded for this tenant yet, so no credential can be issued. Recording a seed needs cloud execution, which is switched off (OD-002), so this is expected today. Nothing was issued.",
+    seed_unrecorded: "No first database (seed) is recorded for this tenant yet, so the server refuses this step: no credential can be issued and writer readiness cannot be checked. Nothing was issued or published. Only the server's seed-writer step records a seed, and only for an encrypted create whose writer key the server's admin directory holds. It runs from the server's command line (vlite-server tenant-deployment seed-writer) or the server's own admin route, never from this panel. A create without such a key cannot get a seed today, so this refusal is expected for it.",
     delivery_candidate_exists: "A credential was already issued for this operation, so no new one was issued (an earlier or repeated request may have issued it). Select Check status: if you have its token, acknowledge it; if you do not, replace it.",
     delivery_stale: "The credential named here is no longer the operation's current unacknowledged candidate, so nothing changed. Select Check status to read the current one.",
     credential_view_unpublished: "This candidate is recorded but was never published as a live credential, so its token cannot work and it cannot be acknowledged. Replace it instead.",
@@ -172,6 +172,13 @@
     seed_mismatch: "A different first database (seed) is already recorded for this operation. Nothing was routed; check the server log.",
     authority_identity_mismatch: "The authority store belongs to another installation, scope, lineage or writer profile. Nothing was routed; check the server log.",
     step_conflict: "The operation's step record changed at the same moment. Check its status, then try again.",
+    // Refused before the pending admission is published.
+    seed_install_unauthorized: "The server has no recorded, authorized install of this create's first database (seed) into its writer, so readiness cannot be proven. Nothing was published. Do not edit records by hand; report the operation ID to the server operator.",
+    validator_unbound: "That validator credential ID is not this create's current candidate credential (issued for this tenant and operation, published and still live). Nothing was published. Select Check status and enter the credential ID of the candidate it lists; if none is listed, issue one first.",
+    validator_signer_unscoped: "The server's configured validator signer does not hold this tenant's validator key. Nothing was published; report it to the server operator.",
+    // Refused after the pending admission is published: the tenant is still not routed.
+    seed_install_unobserved: "The writer has not reported that it finished installing this create's first database (seed), so readiness is not proven. The pending admission may already be published, but the tenant is not routed. If the first line says the validator signer is needed, the server has no validator signer for this tenant: report it to the server operator. Otherwise wait and select Check writer readiness again; if it persists, report the operation ID to the server operator.",
+    validator_unauthenticated: "The writer refused a request signed with this tenant's validator key (for example, it does not trust that signer). The pending admission may already be published, but the tenant is not routed. Report the operation ID to the server operator; checking again does not help until the writer trusts the validator signer.",
   };
   const READY_APP = /^\/subscriptions\/[^/]+\/resourceGroups\/[^/]+\/providers\/Microsoft\.App\/containerApps\/[^/]+$/i;
   const READY_VALIDATOR = /^[a-z2-7]{12}$/;
@@ -873,7 +880,7 @@
       $(TD("delivery-help")).textContent = !allowed ? tenantGate().reason
         : !shown ? "Enter a create operation's ID above and select Check status. Delivery applies only to a create that holds its tenant's reservation."
         : !state.open ? state.reason
-        : candidate === null ? "No credential issued yet. Choose the grant, then Issue. Issue needs HTTPS. The server refuses it (seed_unrecorded) until the tenant's first database is recorded, which needs cloud execution (OD-002)."
+        : candidate === null ? "No credential issued yet. Choose the grant, then Issue. Issue needs HTTPS. The server refuses it (seed_unrecorded) until the tenant's first database (seed) is recorded. Only the server's seed-writer step records one, for an encrypted create whose writer key its admin directory holds, from its command line or its own admin route, not this panel."
         : pending ? `Candidate ${named} is not acknowledged yet. If you hold its token, tick the first box and select Acknowledge. If its token was lost, tick the second box and select Replace.`
         : `Candidate generation ${candidate.generation}, credential ID ${candidate.credentialId} is acknowledged. Delivery for this operation is done.`;
     }
