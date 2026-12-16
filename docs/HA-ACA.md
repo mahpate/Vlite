@@ -1259,6 +1259,14 @@ one writer at a time, not archived HA maintenance. It does not establish
 mount exclusion, recovery after node loss or production provisioning
 authority. Keep the `storage_unqualified` refusal.
 
+When the generated installer and main container both omit
+`resources.ephemeralStorage`, their readback must either omit it on
+both or show the same documented default on both. For example, ACA
+reported `1Gi` on both containers at 0.25 vCPU in the NFS test. A
+one-sided value, `null`, or the wrong size does not prove delivery.
+Explicit sizes still have to match the request. A matching readback
+alone does not prove the running writer opened the installed database.
+
 **Local fault suites.** These run without Azure:
 
 | Command | Shows | Does not show |

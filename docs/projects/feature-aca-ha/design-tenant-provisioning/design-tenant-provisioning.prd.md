@@ -5769,3 +5769,13 @@ writer lock probe. The scheduled regression first sees a held lock and
 preserves the candidate, then resumes after release. Missing both names
 still refuses. File validation remains in the same install path used
 by manual recovery.
+
+### 2026-12-16: Generated installer resource readback (ITEM-010)
+
+`c40fcef4` and `1ee5fcdf` bind an omitted `ephemeralStorage` only when
+absent on both containers or reported as a pair with the documented
+size (0.25, 0.5, 1 and over 1 vCPU: `1Gi`, `2Gi`, `4Gi` and `8Gi`,
+respectively). Only the 0.25 pair was observed in the isolated NFS run.
+The integrated custody, installer and ARM suites cover main-only and
+init-only additions, wrong types, explicit sizes, altered init fields
+and unchanged key-only readback. No general ARM projection rule changed.
