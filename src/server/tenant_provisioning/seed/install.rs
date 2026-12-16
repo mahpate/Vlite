@@ -170,6 +170,138 @@ pub(in crate::server::tenant_provisioning) fn claim_path(target: &Path) -> Optio
     let name = target.file_name()?.to_str()?;
     Some(target.with_file_name(format!("{name}.install-claim.json")))
 }
+
+/// Why the install interlock was not taken.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug)]
+pub(in crate::server) enum Interlock {
+    /// Still held by the other side when the bounded wait ended: nothing
+    /// is shown either way.
+    Busy,
+    /// The marker is not a private single-link regular file (or was
+    /// replaced while being locked): never followed, locked or changed.
+    Unsafe,
+    /// The marker could not be opened, inspected or locked.
+    Failed(std::io::Error),
+}
+
+/// A held install interlock, released on drop.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(in crate::server) struct InterlockGuard {
+    file: std::fs::File,
+}
+
+impl Drop for InterlockGuard {
+    fn drop(&mut self) {
+        // Explicit, so a lock inherited by a concurrent fork is released too.
+        let _ = self.file.unlock();
+    }
+}
+
+/// How long a completed install's replay waits out a maintenance run's
+/// file operations, and a maintenance run a replay's verification. A
+/// timeout shows nothing and is retriable on either side.
+#[cfg(target_os = "linux")]
+const REPLAY_WAIT: std::time::Duration =
+    std::time::Duration::from_millis(if cfg!(test) { 1_000 } else { 10_000 });
+#[cfg(target_os = "linux")]
+const MAINTENANCE_WAIT: std::time::Duration =
+    std::time::Duration::from_millis(if cfg!(test) { 1_000 } else { 30_000 });
+
+/// Locks the existing install claim at `marker` (an advisory `flock`,
+/// shared or exclusive), waiting at most `wait`. Nothing is created,
+/// written or followed: `None` when there is no marker, and `Unsafe` unless
+/// the opened file is a private single-link regular file that `marker`
+/// still names once locked.
+#[cfg(target_os = "linux")]
+fn lock_marker(
+    marker: &Path,
+    exclusive: bool,
+    wait: std::time::Duration,
+) -> Result<Option<InterlockGuard>, Interlock> {
+    use std::os::unix::fs::MetadataExt;
+    let file = match open_unfollowed(marker, exclusive) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if matches!(error.raw_os_error(), Some(libc::ELOOP | libc::EISDIR)) => {
+            return Err(Interlock::Unsafe);
+        }
+        Err(error) => return Err(Interlock::Failed(error)),
+    };
+    let safe = |file: &std::fs::File| -> Result<(u64, u64), Interlock> {
+        let meta = file.metadata().map_err(Interlock::Failed)?;
+        let facts = facts(file).map_err(Interlock::Failed)?;
+        if !meta.file_type().is_file() || facts.links != 1 || facts.private != Some(true) {
+            return Err(Interlock::Unsafe);
+        }
+        Ok(facts.id)
+    };
+    let id = safe(&file)?;
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        let locked = if exclusive {
+            file.try_lock()
+        } else {
+            file.try_lock_shared()
+        };
+        match locked {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => return Err(Interlock::Busy),
+            Err(std::fs::TryLockError::Error(error)) => return Err(Interlock::Failed(error)),
+        }
+    }
+    let guard = InterlockGuard { file };
+    // The lock binds the opened file: the marker must still name it.
+    match std::fs::symlink_metadata(marker) {
+        Ok(meta) if meta.file_type().is_file() && (meta.dev(), meta.ino()) == id => {}
+        Ok(_) => return Err(Interlock::Unsafe),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(Interlock::Unsafe);
+        }
+        Err(error) => return Err(Interlock::Failed(error)),
+    }
+    safe(&guard.file)?;
+    Ok(Some(guard))
+}
+
+/// The maintenance side of the install interlock for `database`: exclusive
+/// on its existing install claim, so no completed install's replay verifies
+/// the database while maintenance inspects, compacts or replaces it, and
+/// waiting (bounded) for one that is. `None` without a claim (a database
+/// no seed install placed; off Linux, where the installer never runs):
+/// nothing is taken and maintenance is unchanged.
+pub(in crate::server) fn maintenance_interlock(
+    database: &Path,
+) -> Result<Option<InterlockGuard>, Interlock> {
+    #[cfg(target_os = "linux")]
+    if let Some(marker) = claim_path(database) {
+        return lock_marker(&marker, true, MAINTENANCE_WAIT);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = database;
+    Ok(None)
+}
+
+/// The replay side: shared on this install's claim at `claim_path`, which
+/// must still hold exactly `claim`. Busy (a maintenance run is moving the
+/// database) or failed is retriable `seed_install_failed`; an unsafe or
+/// different claim is kept and refused.
+#[cfg(target_os = "linux")]
+fn replay_interlock(claim_path: &Path, claim: &[u8]) -> Result<InterlockGuard, ApiError> {
+    let guard = match lock_marker(claim_path, false, REPLAY_WAIT) {
+        Ok(Some(guard)) => guard,
+        Err(Interlock::Unsafe) => return Err(install_conflict()),
+        Ok(None) | Err(Interlock::Busy | Interlock::Failed(_)) => return Err(install_failed()),
+    };
+    match read_capped(&guard.file, claim.len() as u64) {
+        Ok(Some(bytes)) if bytes == claim => Ok(guard),
+        Ok(_) => Err(install_conflict()),
+        Err(_) => Err(install_failed()),
+    }
+}
 /// The largest bundle (JSON text) a seed install secret may carry.
 pub(in crate::server::tenant_provisioning) const MAX_BUNDLE: usize = 64 * 1024;
 /// The fixed paths of the generated installer: the bundle's Secret volume
@@ -378,6 +510,11 @@ pub(in crate::server::tenant_provisioning) fn install(
         return Err(install_conflict());
     }
     place_installed(dir, &claim_path, &claim)?;
+    // Held to the end: a maintenance run (exclusive on the claim) never
+    // inspects, compacts or moves the database while this replay verifies
+    // it, and this replay never sees its move gap as a missing database.
+    #[cfg(target_os = "linux")]
+    let _interlock = replay_interlock(&claim_path, &claim)?;
     let completion_path = completion_path(target).ok_or_else(install_failed)?;
     let completion = completion(operation_id, authorized, &raw_bundle, &bundle.receipt);
     // A completed install's replay (every later start of the writer's
@@ -1244,6 +1381,45 @@ mod tests {
                 "database_lineage": lineage,
             }))
         );
+    }
+
+    /// A replay racing a maintenance run's moves waits on the install
+    /// interlock the run holds across them: in the gap (the original saved
+    /// aside, nothing installed yet) the replay is retriable, never a
+    /// conflict, and creates nothing; once the run installs its file and
+    /// releases, the waiting replay restarts on it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_replay_waits_out_a_maintenance_move_and_never_conflicts_or_creates() {
+        use crate::server::cloud_recovery::move_file_no_clobber;
+        let (_s, data, path, target) = installed(&fixture().to_string());
+        let replay = || install(&path, data.path(), &target, OP, &key_hex(7));
+        let names = |dir: &Path| {
+            let mut names: Vec<_> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        let original = data
+            .path()
+            .join(format!("vectors.vlite.pre-maintenance-{OP}"));
+        let held = maintenance_interlock(&target).unwrap().unwrap();
+        move_file_no_clobber(&target, &original).unwrap();
+        let gap = names(data.path());
+        assert_eq!(replay().unwrap_err().code, "seed_install_failed");
+        assert_eq!(names(data.path()), gap, "nothing is created in the gap");
+
+        let (from, to) = (original.clone(), target.clone());
+        let finish = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            move_file_no_clobber(&from, &to).unwrap();
+            drop(held);
+        });
+        assert_eq!(replay().unwrap().outcome, Outcome::Restarted);
+        finish.join().unwrap();
+        assert!(!original.exists());
     }
 
     /// The live report binds to the file the server actually opened: only

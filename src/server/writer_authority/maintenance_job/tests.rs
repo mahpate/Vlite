@@ -673,6 +673,165 @@ fn scheduled_recovers_an_execution_that_crashed_before_the_freeze() {
         .exists()
     );
 }
+
+/// The private install claim a provisioning seed install leaves beside the
+/// database: the install interlock's marker.
+#[cfg(target_os = "linux")]
+fn install_claim(database: &Path) -> PathBuf {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    let claim = suffixed(database, ".install-claim.json");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&claim)
+        .unwrap()
+        .write_all(br#"{"schema":"vlite.tenant-seed-install-claim/1"}"#)
+        .unwrap();
+    claim
+}
+
+/// A seed install replay's interlock: the shared lock on the claim.
+#[cfg(target_os = "linux")]
+fn replay_interlock(claim: &Path) -> std::fs::File {
+    let marker = std::fs::File::open(claim).unwrap();
+    marker.try_lock_shared().unwrap();
+    marker
+}
+
+/// Whether a seed install replay could take its interlock now.
+#[cfg(target_os = "linux")]
+fn replay_admitted(claim: &Path) -> bool {
+    std::fs::File::open(claim)
+        .unwrap()
+        .try_lock_shared()
+        .is_ok()
+}
+
+/// The observed overlap: a seed install replay verifying the installed
+/// database (its interlock and a read of the file) when a manual run starts.
+/// The run waits for it, boundedly, and then refuses busy with nothing
+/// changed; one released while it waits lets it proceed, and it then holds
+/// the interlock across its inspection, compaction and moves. Abort takes it
+/// the same way.
+#[cfg(target_os = "linux")]
+#[test]
+fn maintenance_waits_out_a_seed_install_replay_and_excludes_it_while_moving() {
+    let (env, store, owner) = setup_ha();
+    let database = serving_writer(&env, &store, &owner);
+    let claim = install_claim(&database);
+    let claimed = std::fs::read(&claim).unwrap();
+    let source = sha(&database).unwrap().unwrap();
+    freeze(&env).unwrap();
+    let marker = replay_interlock(&claim);
+    let reading = crate::Database::open_read_only(&database).unwrap();
+    let error = run(&env, &database, None).unwrap_err();
+    assert_eq!(code(&error), "maintenance_database_busy", "{error}");
+    assert_eq!(
+        cmd(&env, "status", &[]).unwrap()["journal"]["step"],
+        "frozen"
+    );
+    assert_eq!(sha(&database).unwrap().unwrap(), source);
+    assert!(!original(&database).exists());
+
+    let probes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (meta, at, seen) = (env.meta.clone(), claim.clone(), probes.clone());
+    env.meta
+        .hook(Op::Put, &format!("maintenance/{OP}"), move || {
+            seen.lock().unwrap().push(replay_admitted(&at));
+            // Next: the handoff, after the candidate is installed.
+            meta.hook(Op::Put, "authority.json", move || {
+                seen.lock().unwrap().push(replay_admitted(&at));
+            });
+        });
+    drop(reading);
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        drop(marker);
+    });
+    let report = run(&env, &database, None).unwrap();
+    release.join().unwrap();
+    assert_eq!(report["journal"]["step"], "ready");
+    assert_eq!(*probes.lock().unwrap(), [false, false]);
+    assert!(replay_admitted(&claim), "released on return");
+    assert_eq!(sha(&original(&database)).unwrap().unwrap(), source);
+    let built = sha(&database).unwrap().unwrap();
+
+    let marker = replay_interlock(&claim);
+    let error = cmd(&env, "abort", &["--database", db_arg(&database)]).unwrap_err();
+    assert_eq!(code(&error), "maintenance_database_busy", "{error}");
+    assert_eq!(sha(&database).unwrap().unwrap(), built);
+    drop(marker);
+    let report = cmd(&env, "abort", &["--database", db_arg(&database)]).unwrap();
+    assert_eq!(report["journal"]["step"], "aborted");
+    assert_eq!(sha(&database).unwrap().unwrap(), source);
+    assert_eq!(std::fs::read(&claim).unwrap(), claimed);
+}
+
+/// A marker that is not a private single-link regular file is never
+/// followed, locked or changed: the run refuses with nothing changed.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unsafe_install_marker_refuses_maintenance_unfollowed_and_unchanged() {
+    use std::os::unix::fs::PermissionsExt;
+    for kind in ["symlink", "hard link", "shared mode", "directory"] {
+        let (env, store, owner) = setup_ha();
+        let database = serving_writer(&env, &store, &owner);
+        let elsewhere = env.dir.path().join("elsewhere.json");
+        std::fs::write(&elsewhere, b"{}").unwrap();
+        std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let claim = suffixed(&database, ".install-claim.json");
+        match kind {
+            "symlink" => std::os::unix::fs::symlink(&elsewhere, &claim).unwrap(),
+            "hard link" => std::fs::hard_link(&elsewhere, &claim).unwrap(),
+            "shared mode" => {
+                std::fs::write(&claim, b"{}").unwrap();
+                std::fs::set_permissions(&claim, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            _ => std::fs::create_dir(&claim).unwrap(),
+        }
+        let source = sha(&database).unwrap().unwrap();
+        freeze(&env).unwrap();
+        let error = run(&env, &database, None).unwrap_err();
+        assert_eq!(
+            code(&error),
+            "maintenance_state_conflict",
+            "{kind}: {error}"
+        );
+        assert_eq!(
+            cmd(&env, "status", &[]).unwrap()["journal"]["step"],
+            "frozen",
+            "{kind}"
+        );
+        assert_eq!(sha(&database).unwrap().unwrap(), source, "{kind}");
+        assert_eq!(std::fs::read(&elsewhere).unwrap(), b"{}", "{kind}");
+    }
+}
+
+/// A scheduled execution behind a replay refuses busy (it never waits on
+/// the writer while holding the interlock) and the next one resumes; an
+/// error after the moves releases the interlock too.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_scheduled_run_behind_a_seed_install_replay_refuses_then_resumes() {
+    let (env, store, owner) = setup_ha();
+    let database = serving_writer(&env, &store, &owner);
+    let claim = install_claim(&database);
+    let options = schedule_options(&database, None);
+    let marker = replay_interlock(&claim);
+    let error = tick(&env, &options, NOON).unwrap_err();
+    assert_eq!(code(&error), "maintenance_database_busy", "{error}");
+    assert_eq!(pointer(&env).unwrap().operation_id.len(), 32);
+    drop(marker);
+    env.meta
+        .fault(Op::Put, "authority.json", Fault::Refuse, 0, 1);
+    tick(&env, &options, NOON + 6 * 3_600_000).unwrap_err();
+    assert!(replay_admitted(&claim), "released on the error");
+    let ready = tick(&env, &options, NOON + 6 * 3_600_000).unwrap();
+    assert_eq!(ready["scheduled"], "resumed");
+    assert_eq!(ready["journal"]["step"], "ready", "{ready}");
+}
+
 #[test]
 fn a_work_directory_overlapping_the_database_refuses_and_keeps_it() {
     let (env, store, owner) = setup_ha();

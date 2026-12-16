@@ -3692,6 +3692,7 @@ pub(in crate::server) use transfer::TransferLanded;
 #[cfg(test)]
 pub(in crate::server) mod landed_fixture;
 
+pub(in crate::server) use seed::install::{Interlock, InterlockGuard, maintenance_interlock};
 pub(in crate::server) use seed::no_readers_authorization::AbsentSeedApproval;
 
 /// What the writer reports on its authenticated collection listing of a
