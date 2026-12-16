@@ -1,0 +1,172 @@
+#Requires -Version 7.2
+# Offline tests of standalone-fixture\prepare.ps1 (TEST-ONLY fixture renderer):
+# renders into a temporary directory and makes no Azure call. The default render
+# stays plaintext; -Encrypted gives the writer, the reader and the boot-init Job
+# one fresh database key, only as ACA secret encryption-key-g<N> read through a
+# secretRef VLITE_ENCRYPTION_KEY_HEX, and discloses it nowhere else.
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'maintenance-driver.ps1')
+# The real az is forbidden: the only call answered is the writer read of the key reference check.
+function Invoke-VLiteAz([string[]]$Arguments) {
+    if ($Arguments.Count -ge 2 -and $Arguments[0] -ceq 'containerapp' -and $Arguments[1] -ceq 'show') { return $script:writerApp }
+    throw "Unexpected az call: $($Arguments -join ' ')"
+}
+function Assert($Condition, [string]$Message) { if (-not $Condition) { throw $Message } }
+function Assert-Throws([scriptblock]$Action, [string]$Pattern) {
+    $failure = $null
+    try { & $Action | Out-Null } catch { $failure = $_.Exception.Message }
+    Assert ($failure -and $failure -match $Pattern) "Expected refusal /$Pattern/; received: $failure"
+}
+
+$prepare = Join-Path $PSScriptRoot 'standalone-fixture\prepare.ps1'
+$shipped = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'standalone-fixture\config.psd1'))
+$root = Join-Path ([IO.Path]::GetTempPath()) "vlite-fixture-prepare-$([Guid]::NewGuid().ToString('N'))"
+New-Item -ItemType Directory -Path $root | Out-Null
+try {
+    $signing = Join-Path $root 'sk'; $bundle = Join-Path $root 'pk.json'
+    [IO.File]::WriteAllText($signing, 'synthetic-signing-seed')
+    [IO.File]::WriteAllText($bundle, '{"keys":[]}')
+    # A copy of the shipped config with another SecretGeneration and extra lines.
+    function New-FixtureConfig([string]$Name, [int]$Generation, [string]$Extra = '') {
+        $text = $shipped.Replace('SecretGeneration = 1;', "SecretGeneration = $Generation;")
+        Assert ($Generation -eq 1 -or $text -cne $shipped) 'The shipped config no longer sets SecretGeneration = 1;.'
+        if ($Extra) { $text = $text.Replace('    # Fixture-only keys', "    $Extra`n    # Fixture-only keys") }
+        $path = Join-Path $root "$Name.psd1"
+        [IO.File]::WriteAllText($path, $text)
+        $path
+    }
+    $common = @{
+        Image = 'vlitehaq121346b476.azurecr.io/vlite-s8@sha256:' + ('ab' * 32); Location = 'westus2'
+        SubnetId = '/subscriptions/82506e98-9fdb-41f5-ab67-031005041a26/resourceGroups/vlite-ha-delivery-1212-46b476/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/test-subnet'
+        EnvironmentDomain = 'example.westus2.azurecontainerapps.io'
+        SigningKeyFile = $signing; PublicKeyBundleFile = $bundle
+        NfsShareName = 'ha-sa-test-share'; NfsStorageName = 'ha-sa-test-nfs'
+    }
+    function Invoke-Prepare([string]$Name, [hashtable]$Extra = @{}) {
+        $dir = Join-Path $root $Name
+        $output = @(& $prepare @common -OutDir $dir @Extra *>&1 | ForEach-Object { "$_" })
+        @{ Dir = $dir; Output = ($output -join "`n") }
+    }
+    function Read-Manifest([string]$Dir, [string]$Name) {
+        [IO.File]::ReadAllText((Join-Path $Dir "$Name.json")) | ConvertFrom-Json -AsHashtable
+    }
+    function Get-Container($Manifest) { @($Manifest.properties.template.containers)[0] }
+    $files = @('boot-init.json', 'boot-route.json', 'driver.psd1', 'fixture.json', 'gateway.json', 'reader.json', 'writer.json')
+    $roles = @('writer', 'reader', 'gateway', 'boot-init', 'boot-route')
+    $carriers = @('writer', 'reader', 'boot-init')
+    $op = '0123456789abcdef0123456789abcdef'
+
+    # Default render: plaintext and unchanged; the writer reads no key and the driver mirrors none.
+    $plain = Invoke-Prepare 'plain'
+    $names = @(Get-ChildItem -LiteralPath $plain.Dir -File | Sort-Object Name | ForEach-Object Name)
+    Assert (($names -join ',') -ceq ($files -join ',')) "The plaintext render wrote other files: $($names -join ',')"
+    foreach ($name in $files) {
+        $text = [IO.File]::ReadAllText((Join-Path $plain.Dir $name))
+        Assert ($text -notmatch 'encryption') "The plaintext $name mentions encryption."
+    }
+    $plainDriver = Import-PowerShellDataFile -LiteralPath (Join-Path $plain.Dir 'driver.psd1')
+    Assert (-not $plainDriver.ContainsKey('WriterEncrypted')) 'The plaintext driver config sets WriterEncrypted.'
+    $plainManifests = @{}
+    foreach ($role in $roles) { $plainManifests[$role] = Read-Manifest $plain.Dir $role }
+    $script:writerApp = $plainManifests['writer']
+    Assert ($null -eq (Get-VLiteHaWriterKeyReference $plainDriver @())) 'The plaintext writer reads a key.'
+    $plan = Invoke-VLiteHaMaintenanceStep -Config $plainDriver -Step run -OperationId $op
+    Assert (($plan -join ' ') -cmatch 'reads no encryption key') "The plaintext dry run differs: $($plan -join ' | ')"
+    # The render directory is private (owner only).
+    if ($IsWindows) {
+        $acl = Get-Acl -LiteralPath $plain.Dir
+        $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+        $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+        Assert ($acl.AreAccessRulesProtected -and $rules.Count -eq 1 -and $rules[0].IdentityReference -eq $sid) 'The render directory is not owner-only.'
+    } else {
+        Assert ([IO.File]::GetUnixFileMode($plain.Dir) -eq ([IO.UnixFileMode]::UserRead -bor [IO.UnixFileMode]::UserWrite -bor
+                [IO.UnixFileMode]::UserExecute)) 'The render directory is not owner-only.'
+    }
+
+    # Encrypted render with a non-default generation: one key, three carriers, secretRef only.
+    $encConfig = New-FixtureConfig 'enc' 3
+    $enc = Invoke-Prepare 'enc' @{ Encrypted = $true; ConfigPath = $encConfig }
+    $names = @(Get-ChildItem -LiteralPath $enc.Dir -File | Sort-Object Name | ForEach-Object Name)
+    Assert (($names -join ',') -ceq ($files -join ',')) "The encrypted render wrote other files: $($names -join ',')"
+    $keys = @{}
+    $manifests = @{}
+    foreach ($role in $roles) { $manifests[$role] = Read-Manifest $enc.Dir $role }
+    foreach ($role in $carriers) {
+        $m = $manifests[$role]
+        $keySecrets = @($m.properties.configuration.secrets | Where-Object { ([string]$_.name).Contains('encryption') })
+        Assert ($keySecrets.Count -eq 1 -and $keySecrets[0].name -ceq 'encryption-key-g3') "$role has no single encryption-key-g3 secret."
+        Assert ($keySecrets[0].value -cmatch '\A[0-9a-f]{64}\z') "$role's key is not 64 lowercase hex characters."
+        $keys[$role] = $keySecrets[0].value
+        $keyEnv = @((Get-Container $m).env | Where-Object { ([string]$_.name).IndexOf('ENCRYPTION', [StringComparison]::OrdinalIgnoreCase) -ge 0 })
+        Assert ($keyEnv.Count -eq 1 -and $keyEnv[0].Count -eq 2 -and $keyEnv[0].name -ceq 'VLITE_ENCRYPTION_KEY_HEX' -and
+            $keyEnv[0].secretRef -ceq 'encryption-key-g3') "$role does not read the key as a secretRef VLITE_ENCRYPTION_KEY_HEX."
+        # Same shape as the plaintext render plus exactly the key secret and variable: no argv, file or volume.
+        $p = $plainManifests[$role]
+        $ps = @($p.properties.configuration.secrets | ForEach-Object name) + 'encryption-key-g1'
+        $es = @($m.properties.configuration.secrets | ForEach-Object name)
+        Assert ((($ps | Sort-Object) -join ',') -ceq ((($es | Sort-Object) -join ',').Replace('-g3', '-g1'))) "$role's secrets differ from plaintext beyond the key."
+        $pe = @((Get-Container $p).env | ForEach-Object name) + 'VLITE_ENCRYPTION_KEY_HEX'
+        Assert (($pe -join ',') -ceq ((@((Get-Container $m).env | ForEach-Object name)) -join ',')) "$role's env differs from plaintext beyond the key."
+        foreach ($part in @('args', 'command', 'volumeMounts')) {
+            Assert ((ConvertTo-Json @((Get-Container $p)[$part]) -Depth 10 -Compress) -ceq
+                (ConvertTo-Json @((Get-Container $m)[$part]) -Depth 10 -Compress).Replace('-g3', '-g1')) "$role's $part differ from plaintext."
+        }
+        Assert ((ConvertTo-Json $p.properties.template.volumes -Depth 10 -Compress) -ceq
+            (ConvertTo-Json $m.properties.template.volumes -Depth 10 -Compress).Replace('-g3', '-g1')) "$role's volumes differ from plaintext."
+    }
+    $key = $keys['writer']
+    Assert ($keys['reader'] -ceq $key -and $keys['boot-init'] -ceq $key) 'The writer, reader and boot-init Job do not share one key.'
+    foreach ($role in $carriers) {
+        $c = Get-Container $manifests[$role]
+        Assert (-not ((ConvertTo-Json @($c.args, $c.command, $c.env, $manifests[$role].properties.template.volumes) -Depth 10).Contains($key))) "$role exposes the key outside its secret."
+    }
+    foreach ($name in @('gateway.json', 'boot-route.json', 'fixture.json', 'driver.psd1')) {
+        $text = [IO.File]::ReadAllText((Join-Path $enc.Dir $name))
+        Assert (-not $text.Contains($key)) "$name discloses the key."
+    }
+    foreach ($role in @('gateway', 'boot-route')) {
+        Assert (-not ((ConvertTo-Json $manifests[$role] -Depth 30) -match 'encryption')) "$role carries encryption key material."
+    }
+    Assert (-not $enc.Output.Contains($key)) 'The render output discloses the key.'
+    $summary = [IO.File]::ReadAllText((Join-Path $enc.Dir 'fixture.json')) | ConvertFrom-Json -AsHashtable
+    Assert ($summary.encryption.secret -ceq 'encryption-key-g3' -and $summary.encryption.variable -ceq 'VLITE_ENCRYPTION_KEY_HEX' -and
+        (@($summary.encryption.roles) -join ',') -ceq 'writer,reader,boot-init') 'The summary does not record the value-free key custody.'
+    $encDriver = Import-PowerShellDataFile -LiteralPath (Join-Path $enc.Dir 'driver.psd1')
+    Assert ($encDriver.WriterEncrypted -is [bool] -and $encDriver.WriterEncrypted) 'The encrypted driver config lacks WriterEncrypted = $true.'
+    Assert ($encDriver.SecretGeneration -eq 3) 'The encrypted driver config lost its generation.'
+    # The maintenance driver accepts the rendered custody as-is: no post-render edit.
+    $script:writerApp = $manifests['writer']
+    $reference = Get-VLiteHaWriterKeyReference $encDriver @()
+    Assert ($reference.Variable -ceq 'VLITE_ENCRYPTION_KEY_HEX' -and $reference.SecretRef -ceq 'encryption-key-g3') 'The driver does not read the rendered key reference.'
+    $plan = Invoke-VLiteHaMaintenanceStep -Config $encDriver -Step run -OperationId $op
+    Assert (($plan -join ' ') -cmatch 'Job secret encryption-key-g3' -and -not ($plan -join ' ').Contains($key)) "The encrypted dry run differs: $($plan -join ' | ')"
+
+    # Every encrypted render draws a fresh key.
+    $again = Invoke-Prepare 'enc-again' @{ Encrypted = $true; ConfigPath = $encConfig }
+    $secondKey = @((Read-Manifest $again.Dir 'writer').properties.configuration.secrets | Where-Object name -ceq 'encryption-key-g3')[0].value
+    Assert ($secondKey -cmatch '\A[0-9a-f]{64}\z' -and $secondKey -cne $key) 'A second encrypted render reused the key.'
+
+    # Config custody that disagrees with the mode is refused before anything is written.
+    foreach ($case in @(
+            @{ Name = 'false-enc'; Extra = 'WriterEncrypted = $false'; Args = @{ Encrypted = $true } },
+            @{ Name = 'true-plain'; Extra = 'WriterEncrypted = $true'; Args = @{} },
+            @{ Name = 'string-enc'; Extra = "WriterEncrypted = 'true'"; Args = @{ Encrypted = $true } },
+            @{ Name = 'string-plain'; Extra = "WriterEncrypted = 'false'"; Args = @{} })) {
+        $path = New-FixtureConfig $case.Name 1 $case.Extra
+        $caseArgs = $case.Args + @{ ConfigPath = $path }
+        Assert-Throws { Invoke-Prepare $case.Name $caseArgs } 'WriterEncrypted'
+        Assert (-not (Test-Path -LiteralPath (Join-Path $root $case.Name))) "$($case.Name) left a render behind."
+    }
+
+    # A render never reuses a directory, so modes and generations cannot mix.
+    $before = @(Get-ChildItem -LiteralPath $again.Dir -Force | ForEach-Object { $_.Name + ':' + $_.Length })
+    Assert-Throws { Invoke-Prepare 'enc-again' @{ ConfigPath = $encConfig } } 'use a new private directory'
+    $after = @(Get-ChildItem -LiteralPath $again.Dir -Force | ForEach-Object { $_.Name + ':' + $_.Length })
+    Assert (($before -join '|') -ceq ($after -join '|')) 'A refused render changed an existing render.'
+    $null = New-Item -ItemType Directory -Path (Join-Path $root 'existing-empty')
+    Assert-Throws { Invoke-Prepare 'existing-empty' @{ Encrypted = $true; ConfigPath = $encConfig } } 'use a new private directory'
+    Assert (-not @(Get-ChildItem -LiteralPath (Join-Path $root 'existing-empty') -Force).Count) 'A refused render wrote into an existing directory.'
+} finally {
+    Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+}
+Write-Output 'standalone-fixture prepare tests passed'

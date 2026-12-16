@@ -11,6 +11,11 @@
 # bound to the reader client, not a store-bound control projection (no store
 # archive binding exists for a standalone fixture). All roles share the one
 # owned test UAMI.
+# -Encrypted (opt-in; default plaintext): one fresh random 32-byte database key
+# per render, given only to the writer, the reader and boot-init as their ACA
+# secret encryption-key-g<SecretGeneration>, read through a secretRef
+# VLITE_ENCRYPTION_KEY_HEX (never argv, a literal value or a file), and
+# Config.WriterEncrypted = $true in driver.psd1. No other file or output holds it.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Image,
@@ -24,6 +29,7 @@ param(
     # storage mapping, provisioned for this fixture alone and deleted after it.
     [Parameter(Mandatory)][string]$NfsShareName,
     [Parameter(Mandatory)][string]$NfsStorageName,
+    [switch]$Encrypted,
     [string]$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..\..')).Path,
     [string]$ConfigPath = (Join-Path $PSScriptRoot 'config.psd1')
 )
@@ -37,6 +43,7 @@ $Image = $fixtureArgs.Image; $Location = $fixtureArgs.Location; $SubnetId = $fix
 $EnvironmentDomain = $fixtureArgs.EnvironmentDomain; $SigningKeyFile = $fixtureArgs.SigningKeyFile
 $PublicKeyBundleFile = $fixtureArgs.PublicKeyBundleFile; $OutDir = $fixtureArgs.OutDir; $ConfigPath = $fixtureArgs.ConfigPath
 $NfsShareName = $fixtureArgs.NfsShareName; $NfsStorageName = $fixtureArgs.NfsStorageName
+$Encrypted = $fixtureArgs.ContainsKey('Encrypted') -and $fixtureArgs.Encrypted.IsPresent
 $ErrorActionPreference = 'Stop'
 
 if ($EnvironmentDomain -cnotmatch '^[a-z0-9-]+(?:\.[a-z0-9-]+)+\z') { throw 'EnvironmentDomain must be the environment defaultDomain.' }
@@ -54,6 +61,12 @@ $fixture = Import-PowerShellDataFile -LiteralPath $ConfigPath
 if ($fixture.ReaderAudience -cne $fixture.WriterAudience) {
     throw 'ReaderAudience must equal WriterAudience: the gateway signs reader reads for the route audience, and a reader serves only records naming its own audience.'
 }
+# The driver mirrors the writer's key only when Config.WriterEncrypted says so;
+# the config may only restate the mode -Encrypted selects.
+if ($fixture.ContainsKey('WriterEncrypted') -and
+    ($fixture.WriterEncrypted -isnot [bool] -or $fixture.WriterEncrypted -ne $Encrypted)) {
+    throw 'Config.WriterEncrypted must be omitted or equal the render mode ($true only with -Encrypted).'
+}
 $fixtureKeys = @('BootstrapJobName', 'IdentityName', 'IdentityClientId', 'BlobAccount', 'ArchiveContainer',
     'ArchiveCoordinationContainer', 'ArchivePrefix', 'ControlContainer', 'ControlCoordinationContainer', 'ControlPrefix')
 $config = $fixture.Clone()
@@ -63,6 +76,7 @@ $config.Location = $Location
 $config.SubnetId = $SubnetId
 $config.ShareName = $NfsShareName
 $config.WriterStorageName = $NfsStorageName
+if ($Encrypted) { $config.WriterEncrypted = $true }
 foreach ($protected in @('asendme-rg', 'asendmeops96997023', 'vlite-app')) {
     if (@($config.Values + $fixture.Values | Where-Object { $_ -is [string] -and $_ -ceq $protected }).Count) {
         throw "The fixture config names the protected production resource $protected."
@@ -109,7 +123,30 @@ $secrets["writer-archive-policy-$g"] = & $json (New-VLiteHaWriterArchivePolicy -
 $secrets["reader-config-$g"] = & $json (New-VLiteHaReaderApplyConfig -Config $config)
 
 $revision = "$g-$([Guid]::NewGuid().ToString('N').Substring(0, 12))"
-New-Item -ItemType Directory -Path $OutDir | Out-Null
+$keySecret = "encryption-key-$g"
+$encryptionKey = $null
+if ($Encrypted) {
+    $keyBytes = [Security.Cryptography.RandomNumberGenerator]::GetBytes(32)
+    try { $encryptionKey = [Convert]::ToHexString($keyBytes).ToLowerInvariant() } finally { [Array]::Clear($keyBytes) }
+}
+# Adds the key to one rendered app or Job: an ACA secret plus a secretRef variable
+# on its single vlite container, refusing any manifest that already carries key custody.
+function Add-FixtureEncryptionKey([hashtable]$Manifest) {
+    $containers = @($Manifest.properties.template.containers)
+    if ($containers.Count -ne 1 -or -not [string]::Equals([string]$containers[0].name, 'vlite', [StringComparison]::Ordinal)) {
+        throw "$($Manifest.name) has no single vlite container; its database key was not added."
+    }
+    $container = $containers[0]
+    $configuration = $Manifest.properties.configuration
+    if (@($configuration.secrets | Where-Object { [string]::Equals([string]$_.name, $keySecret, [StringComparison]::OrdinalIgnoreCase) }).Count -or
+        @($container.env | Where-Object { ([string]$_.name).IndexOf('ENCRYPTION', [StringComparison]::OrdinalIgnoreCase) -ge 0 }).Count -or
+        @(@($container.args) + @($container.command) | Where-Object { ([string]$_).IndexOf('--encryption-key-file', [StringComparison]::OrdinalIgnoreCase) -ge 0 }).Count) {
+        throw "$($Manifest.name) already carries database key custody; its key was not added."
+    }
+    $configuration.secrets = @($configuration.secrets) + @(@{ name = $keySecret; value = $encryptionKey })
+    $container.env = @($container.env) + @(@{ name = 'VLITE_ENCRYPTION_KEY_HEX'; secretRef = $keySecret })
+}
+Set-VLitePrivateDirectory $OutDir
 $manifests = @{}
 foreach ($role in @('writer', 'reader', 'gateway')) {
     $roleConfig = $config.Clone()
@@ -144,6 +181,7 @@ foreach ($role in @('writer', 'reader', 'gateway')) {
     $template.tags.vliteHaRole = $role
     $template.tags.vliteHaQualification = 'nonproduction-unqualified-writer-storage'
     $template.tags.vliteHaFixture = 'standalone-aca'
+    if ($Encrypted -and $role -ne 'gateway') { Add-FixtureEncryptionKey $template }
     $manifests[$role] = $template
     Write-VLiteHaPrivateJson (Join-Path $OutDir "$role.json") $template
 }
@@ -199,8 +237,12 @@ foreach ($mode in @('init', 'route')) {
             }
         }
     }
+    # Only init starts a server (it creates the database); route reads no data.
+    if ($Encrypted -and $mode -eq 'init') { Add-FixtureEncryptionKey $job }
     Write-VLiteHaPrivateJson (Join-Path $OutDir "boot-$mode.json") $job
 }
+# Drop every key reference before the driver config and summary are written.
+$encryptionKey = $null; $manifests = $null; $job = $null; $template = $null
 
 # Driver config: the same validated config as a data file.
 function ConvertTo-Psd1($Value, [int]$Indent = 0) {
@@ -219,6 +261,9 @@ function ConvertTo-Psd1($Value, [int]$Indent = 0) {
 Set-Content -LiteralPath (Join-Path $OutDir 'driver.psd1') -Value (ConvertTo-Psd1 $config) -Encoding utf8NoBOM
 $reloaded = Import-PowerShellDataFile -LiteralPath (Join-Path $OutDir 'driver.psd1')
 Test-VLiteHaParameters -Config $reloaded | Out-Null
+if (($reloaded.ContainsKey('WriterEncrypted') -and $reloaded.WriterEncrypted -is [bool] -and $reloaded.WriterEncrypted) -ne $Encrypted) {
+    throw 'driver.psd1 WriterEncrypted does not match the rendered writer key custody.'
+}
 
 $summary = [ordered]@{
     image = $config.Image; revision = $revision; deploymentId = $config.DeploymentId
@@ -233,5 +278,10 @@ $summary = [ordered]@{
     archive = $config.ArchiveTarget; control = $config.ControlTarget; controlObject = $config.ControlObject
     nfs = [ordered]@{ storage = $config.WriterStorageName; account = $config.StorageAccount; share = $config.ShareName }
 }
+# Value-free key custody only; the key itself stays in the three manifests.
+if ($Encrypted) {
+    $summary.encryption = [ordered]@{ secret = $keySecret; variable = 'VLITE_ENCRYPTION_KEY_HEX'; roles = @('writer', 'reader', 'boot-init') }
+}
 Set-Content -LiteralPath (Join-Path $OutDir 'fixture.json') -Value ($summary | ConvertTo-Json -Depth 10) -Encoding utf8NoBOM
 Write-Host "Rendered fixture revision $revision into $OutDir (private; contains ACA secret values)."
+if ($Encrypted) { Write-Host "Encrypted: writer, reader and boot-init read their secret $keySecret as VLITE_ENCRYPTION_KEY_HEX; driver.psd1 sets WriterEncrypted." }

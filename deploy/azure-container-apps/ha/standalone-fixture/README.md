@@ -169,15 +169,38 @@ of any other share.
 ```
 pwsh -File prepare.ps1 -Image <registry/vlite-s8@sha256:...> -Location <loc> -SubnetId <subnetId> `
   -EnvironmentDomain <defaultDomain> -SigningKeyFile <keys>\sk -PublicKeyBundleFile <keys>\pk.json `
-  -NfsShareName <owned share> -NfsStorageName <owned mapping> -OutDir <new private dir> [-RepoRoot <pinned checkout>]
+  -NfsShareName <owned share> -NfsStorageName <owned mapping> -OutDir <new private dir> [-RepoRoot <pinned checkout>] [-Encrypted]
 ```
+
+`-Encrypted` (opt-in; the default render is plaintext and unchanged) renders
+the encrypted maintenance custody natively, so no post-render edits are needed:
+
+- each render draws one fresh, cryptographically random 32-byte key (64
+  lowercase hex characters);
+- only `writer.json`, `reader.json` and `boot-init.json` carry it, each as its
+  own ACA secret `encryption-key-g<SecretGeneration>` read through a secretRef
+  variable `VLITE_ENCRYPTION_KEY_HEX`. It never appears as an argument, a
+  literal variable value or a file;
+- `boot-init` creates the database encrypted, the reader opens the encrypted
+  archive with the same key, and `boot-route` and `gateway.json` hold no key;
+- `driver.psd1` sets `WriterEncrypted = $true`, so the maintenance Job mirrors
+  the writer's key reference (`maintenance-driver.ps1` checks it live);
+- `fixture.json` records only the value-free custody under `encryption`
+  (secret name, variable, roles), and the console output never prints the key.
+
+Rendering twice yields two different keys. The key exists only in the three
+private manifests, so deleting OutDir after the run deletes the key too.
 
 Outputs:
 
 - `driver.psd1`;
 - `writer.json`, `reader.json`, `gateway.json`;
 - `boot-init.json`, `boot-route.json`;
-- `fixture.json` (inventory, URLs, prefixes, revision).
+- `fixture.json` (inventory, URLs, prefixes, revision; with `-Encrypted`, also
+  the value-free `encryption` custody).
+
+OutDir is created owner-only: on Windows, a protected ACL granting only the
+current user; on Linux and macOS, mode 0700.
 
 Offline refusals verified:
 
@@ -185,7 +208,13 @@ Offline refusals verified:
 - invalid share or mapping names;
 - an existing OutDir;
 - unequal audiences;
-- protected production names.
+- protected production names;
+- a config `WriterEncrypted` that is not a boolean or disagrees with the render
+  mode (`$true` only with `-Encrypted`);
+- a rendered manifest that already carries database key custody or has no
+  single `vlite` container.
+
+`standalone-fixture-prepare.test.ps1` (one level up) checks both modes offline.
 
 ### Sequence
 
