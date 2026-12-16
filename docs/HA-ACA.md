@@ -1113,7 +1113,8 @@ once fails the same way, so the explanation says to fix the cause first and
 then select the same button without changing the form. For `tenant capacity
 reached`, the server already holds 1,024 tenant records, deleted tenants
 included: report it to the server operator. Editing the form starts a new
-request. The panel
+request. For a bound create, plan a new UUID and matching writer first;
+the dashboard refuses edits under the pending UUID. The panel
 stays locked with open development access (no admin token), for reader and
 tenant-scoped sign-ins, and through the HA gateway, which refuses admin
 routes. `resume` is available only through the CLI or REST; migration and
@@ -1132,6 +1133,31 @@ tenant stays unrouted. The reserved create's `next_step` text "cloud
 execution is blocked (OD-002)" is not evidence that a worker has not
 dispatched a create. Submission does not grant quota, approve a budget or
 deliver credentials.
+
+**Bind an encrypted writer at creation.** In **Request a dedicated tenant**,
+use the same lowercase v4 UUID and administrator that planned the writer:
+
+```sh
+vlite-server tenant-deployment app-names --key <uuid> --labels writer --principal <actor>
+```
+
+Use `user:<user ID>` or `admin_token` as the actor, not the CLI default or
+an actual token. Enter that UUID in **Planned request UUID**. Use the
+returned `seed_key_reference` as the writer profile's
+`seed_configuration.encryption.secretRef` (mode `secret_reference`) and
+list it exactly once in **Secret versions**. Supply the profile's matching
+Azure resource inventory and initialization settings.
+
+Paste only the nonsecret `request.archive_target` object into **Archive
+target binding**: `deployment_id`, `generation`, `account`, `container`,
+optional `coordination_container`, `prefix` ending in `/`, and
+`writer_identities` (each with `resource_id` and `client_id`). For dedicated
+readers include `control_projection` with its own account, container,
+optional coordination container and prefix. In the same account it must
+not share either archive container. Never include a credential or URL.
+Leaving both archive fields blank preserves the unbound request; no later
+step attaches the deployment link. A binding records intent only. It does
+not seed, install or start a writer, approve readers or activate routing.
 
 **Status.** `GET /v1/admin/tenant-deployment-operations/{operation}` (or
 `status`) shows `phase` (`accepted`, `reserved`, `cancelling`, `activated`,

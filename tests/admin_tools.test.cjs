@@ -38,7 +38,7 @@ const ids = ["tenant-list", "tenant-name", "tenant-max-vectors", "tenant-create"
   "auto-failover-status", "auto-failover-facts", "auto-failover-refresh", "auto-failover-toggle", "auto-failover-help", "auto-failover-result",
   "tenant-deployment-status", "tenant-deployment-list", "tenant-deployment-refresh", "tenant-deployment-next", "tenant-deployment-help", "tenant-deployment-result",
   ...["operation", "operation-status", "operation-facts", "operation-help", "operation-message", "check", "cancel",
-    "name", "max-vectors", "resources", "secrets", "create", "create-message",
+    "name", "max-vectors", "resources", "secrets", "archive-target", "archive-request-id", "create", "create-message",
     "readers-tenant", "readers-mode", "readers-present", "readers-min", "readers-max", "readers-routing", "readers", "readers-message",
     "retire-tenant", "retire-receipt", "retire-reason", "retire", "retire-message",
     "grant-name", "grant-days", "grant-graphs", "issue", "ack-confirm", "ack-text", "acknowledge", "replace-confirm", "replace-text", "replace",
@@ -1583,6 +1583,63 @@ async function tenantDeploymentWriteTests() {
     [{ name: "a", writer: "{}", initialization: "{}", secrets: Array(65).fill("s@1").join("\n") }, /Secret versions has 65 lines; at most 64/],
   ]) assert.throws(() => deploymentCreateSubmission(form), pattern);
 
+  const plannedId = "11111111-2222-4333-8444-555555555555", adminId = "a1".repeat(16);
+  const plan = (id) => {
+    const operation = nodeSha(`vlite.tenant-operation/1\0user:${adminId}\0${id}`).slice(0, 32);
+    const reference = `s${nodeSha(`vlite.seed-key/1\0${operation}`).slice(0, 16)}-g1@${operation}`;
+    const writer = JSON.stringify({ resources: [], seed_configuration: { dimensions: 3,
+      encryption: { mode: "secret_reference", secretRef: reference } } });
+    return { operation, writer, reference };
+  };
+  const { operation: boundOperation, writer, reference } = plan(plannedId);
+  const initialization = '{"mode":"empty"}';
+  const identity = { resource_id: "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/RG-1/providers/Microsoft.ManagedIdentity/userAssignedIdentities/acme-writer",
+    client_id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee" };
+  const target = { generation: 1, account: "acmearchive", container: "archive-data", coordination_container: "archive-coord",
+    prefix: "tenants/acme/", writer_identities: [identity], deployment_id: "acme-ha",
+    control_projection: { account: "acmearchive", container: "reader-control", prefix: "tenants/acme/" } };
+  const boundForm = { name: "acme", writer, initialization, secrets: reference, archiveTarget: JSON.stringify(target), archiveRequestId: plannedId, principal: `user:${adminId}` };
+  const bound = deploymentCreateSubmission(boundForm);
+  assert.deepEqual(plain(bound.request), { kind: "create", name: "acme", writer_profile: nodeSha(writer),
+    initialization: nodeSha(initialization), resources: [], secret_versions: [reference], archive_target: target });
+  for (const secrets of ["", "other@1", `${reference}\n${reference}`]) {
+    assert.throws(() => deploymentCreateSubmission({ ...boundForm, secrets }), /secret versions.*exactly once/i);
+  }
+  assert.deepEqual(plain(bound.contents), [writer, initialization]);
+  assert.match(bound.confirm, /acme-ha.*generation 1/);
+  assert.match(bound.confirm, /reader-control/);
+  assert.equal(Object.hasOwn(deploymentCreateSubmission({ ...boundForm, archiveTarget: " \n ", archiveRequestId: "" }).request, "archive_target"), false);
+  assert.throws(() => deploymentCreateSubmission({ ...boundForm, archiveTarget: "" }), /without an archive target/i);
+  assert.throws(() => deploymentCreateSubmission({ ...boundForm, archiveRequestId: "" }), /request UUID/i);
+  assert.throws(() => deploymentCreateSubmission({ ...boundForm, principal: "admin_token" }), /request UUID and signed-in administrator/i);
+  const { control_projection, coordination_container, ...writerOnly } = target;
+  assert.deepEqual(plain(deploymentCreateSubmission({ ...boundForm, archiveTarget: JSON.stringify(writerOnly) }).request.archive_target), writerOnly);
+  const invalidTargets = [
+    { ...target, deployment_id: undefined },
+    { ...target, deployment_id: "acme." },
+    { ...target, generation: "1" },
+    { ...target, generation: 1000001 },
+    { ...target, account: "https://acmearchive.blob.core.windows.net/?sig=not-for-display" },
+    { ...target, prefix: "tenants/../" },
+    { ...target, coordination_container: target.container },
+    { ...target, writer_identities: [] },
+    { ...target, writer_identities: [{ ...identity, resource_id: `${identity.resource_id}?sig=not-for-display` }] },
+    { ...target, writer_identities: [{ ...identity, client_id: identity.client_id.toUpperCase() }] },
+    { ...target, writer_identities: [identity, { ...identity, resource_id: identity.resource_id.toUpperCase(),
+      client_id: "bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee" }] },
+    { ...target, control_projection: { account: target.account, container: "reader-control" } },
+    { ...target, control_projection: { ...control_projection, coordination_container } },
+    { ...target, control_projection: { ...control_projection, endpoint: "https://example.test/?sig=not-for-display" } },
+    { ...target, writer_identities: [{ ...identity, client_secret: "not-for-display" }] },
+    { ...target, sas_token: "not-for-display" },
+  ];
+  for (const archiveTarget of ["not-for-display", "null", ...invalidTargets.map((value) => JSON.stringify(value))]) {
+    assert.throws(() => deploymentCreateSubmission({ ...boundForm, archiveTarget }),
+      (error) => /no request sent/i.test(error.message) && !error.message.includes("not-for-display"));
+  }
+  assert.throws(() => deploymentCreateSubmission({ ...boundForm, writer: '{"seed_configuration":{"encryption":{"mode":"none"}}}' }),
+    /encrypted writer profile.*no request sent/i);
+
   // Readers: a present fleet references both profiles; absent sends no contents.
   const R = "reader: {}\n", S = "scale: cpu above 70\n";
   const readers = deploymentReadersSubmission({ tenant: ` ${T.toUpperCase()} `, mode: "present", min: "1", max: " 3 ", routing: "writer_only", reader: R, scaling: S });
@@ -1920,7 +1977,7 @@ async function tenantDeploymentWriteTests() {
   const tools = init(ctx);
   tools.capabilities(caps);
   const el = (id) => elements[`tenant-deployment-${id}`];
-  const FIELDS = ["operation", "name", "max-vectors", "resources", "secrets", "readers-tenant", "readers-mode", "readers-min", "readers-max", "readers-routing",
+  const FIELDS = ["operation", "name", "max-vectors", "resources", "secrets", "archive-target", "archive-request-id", "readers-tenant", "readers-mode", "readers-min", "readers-max", "readers-routing",
     "retire-tenant", "retire-receipt", "retire-reason", ...["writer", "init", "reader", "scaling"].flatMap((p) => [`${p}-file`, `${p}-text`])];
   const BUTTONS = ["check", "cancel", "create", "readers", "retire"];
   const disabled = () => [...FIELDS, ...BUTTONS].filter((id) => el(id).disabled);
@@ -2028,6 +2085,52 @@ async function tenantDeploymentWriteTests() {
   // Pasting replaces a chosen file (and says so).
   el("writer-text").value = "{}"; el("writer-text").input();
   assert.deepEqual([el("writer-file").files.length, el("writer-note").textContent], [0, "Using the pasted text instead of the file."]);
+
+  // The binding is verified before confirmation and is part of the idempotent request, not a content document.
+  el("writer-text").value = writer; el("init-text").value = initialization;
+  el("secrets").value = reference;
+  el("archive-target").value = JSON.stringify({ ...target, password: "not-for-display" });
+  const beforeConfirm = ctx.confirms.length;
+  await el("create").click();
+  assert.equal(ctx.calls.length, before);
+  assert.equal(ctx.confirms.length, beforeConfirm);
+  assert.match(el("create-message").textContent, /archive target.*unsupported field/i);
+  assert.doesNotMatch(el("create-message").textContent, /not-for-display/);
+  el("archive-target").value = boundForm.archiveTarget;
+  el("archive-target").input();
+  el("archive-request-id").value = plannedId;
+  el("archive-request-id").input();
+  ctx.responses.push(fail(503, "operation_store_unavailable"), { duplicate: false, operation: recorded });
+  await el("create").click();
+  const boundPost = ctx.calls.at(-1);
+  assert.equal(boundPost.body.idempotency_key, plannedId);
+  assert.equal(bound.plan.operation, boundOperation);
+  assert.deepEqual(plain(boundPost.body.request.archive_target), target);
+  assert.deepEqual(plain(boundPost.body.contents), [writer, initialization]);
+  await el("create").click();
+  assert.deepEqual(plain(ctx.calls.at(-1).body), plain(boundPost.body));
+  assert.match(el("create-message").textContent, /did not confirm this request[\s\S]*same button again/);
+  assert.equal(el("archive-target").value, boundForm.archiveTarget);
+  el("archive-target").value = JSON.stringify({ ...target, generation: 2 });
+  el("archive-target").input();
+  const boundCallCount = ctx.calls.length;
+  await el("create").click();
+  assert.equal(ctx.calls.length, boundCallCount);
+  assert.match(el("create-message").textContent, /outcome is unknown.*new request UUID/i);
+  const newId = "22222222-3333-4444-8555-666666666666", nextPlan = plan(newId);
+  el("archive-request-id").value = newId;
+  el("archive-request-id").input();
+  el("writer-text").value = nextPlan.writer;
+  el("writer-text").input();
+  el("secrets").value = nextPlan.reference;
+  el("secrets").input();
+  ctx.responses.push({ duplicate: false, operation: op(nextPlan.operation) }, listed());
+  await el("create").click();
+  assert.notEqual(ctx.calls.at(-2).body.idempotency_key, boundPost.body.idempotency_key);
+  assert.equal(ctx.calls.at(-2).body.request.archive_target.generation, 2);
+  assert.equal(el("archive-target").value, "");
+  assert.equal(el("archive-request-id").value, "");
+  assert.match(el("create-message").textContent, /^Recorded\. Nothing was deployed/);
 
   // Readers: profiles hidden and ignored when the tenant should have no readers.
   el("readers-tenant").value = T; el("readers-min").value = "1"; el("readers-max").value = "2";

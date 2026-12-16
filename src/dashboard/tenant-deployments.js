@@ -205,9 +205,9 @@
         : "Route activation is eligible, but this check never activates the route.",
     ].join("\n");
   }
-  const DEPLOY_RETRY = "The server may already have recorded this, or part of it. Select the same button again without changing anything: it repeats the same request key, so the server records it at most once and finishes what it started. If you change anything first, it counts as a new request.";
+  const DEPLOY_RETRY = "The server may already have recorded this, or part of it. Select the same button again without changing anything: it repeats the same request key, so the server records it at most once and finishes what it started. Changes require a new request. For an archive binding, plan a new UUID and matching writer first.";
   // invalid_input may also follow a recorded request, so the key is kept; but resending at once fails the same way.
-  const DEPLOY_RETRY_AFTER_FIX = "Resending does not help until the cause is fixed. \"tenant capacity reached\" means the server already holds 1,024 tenant records; deleted tenants still count, so deleting one does not free a slot: report it to the server operator. This page keeps the request key: once the cause is fixed, select the same button again without changing the form. That repeats the same request key, so the request is recorded at most once and the server finishes what it started. Changing the form first sends a new request; the earlier one then stays listed under Load operations, reserving nothing.";
+  const DEPLOY_RETRY_AFTER_FIX = "Resending does not help until the cause is fixed. \"tenant capacity reached\" means the server already holds 1,024 tenant records; deleted tenants still count, so deleting one does not free a slot: report it to the server operator. This page keeps the request key: once the cause is fixed, select the same button again without changing the form. That repeats the same request key, so the request is recorded at most once and the server finishes what it started. Changes require a new request (a new planned UUID and matching writer for an archive binding); the earlier one then stays listed under Load operations, reserving nothing.";
   const OPERATION_ID = /^[0-9a-f]{32}$/;
   function deploymentListPath(after = null, limit = DEPLOY_PAGE) {
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new Error("The page size must be 1 to 100.");
@@ -373,6 +373,97 @@
   const deploymentContents = (items) => [...new Map(items.map((item) => [item.digest, item.text])).values()];
   const contentLine = (label, item) => `${label}: ${item.bytes} bytes, SHA-256 ${item.digest}`;
   const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+  const ARCHIVE_LOCATION = ["account", "container", "coordination_container", "prefix"];
+  const ARCHIVE_GUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
+  const ARCHIVE_CLIENT_ID = new RegExp(`^${ARCHIVE_GUID}$`);
+  const ARCHIVE_IDENTITY = new RegExp(`^/subscriptions/${ARCHIVE_GUID}/resourceGroups/([a-z0-9_.()-]{1,90})/providers/Microsoft\\.ManagedIdentity/userAssignedIdentities/[a-z0-9][a-z0-9_-]{2,127}$`, "i");
+  const archiveError = (reason) => new Error(`Archive target ${reason}; no request sent`);
+  function archiveObject(value, fields, label) {
+    if (!object(value)) throw archiveError(`${label} must be a JSON object`);
+    if (Object.keys(value).some((key) => !fields.includes(key))) throw archiveError(`${label} has an unsupported field; use only ${fields.join(", ")}`);
+  }
+  function archiveLocation(value, label) {
+    const { account, container, coordination_container, prefix } = value;
+    const containerName = (name) => typeof name === "string" && /^[a-z0-9](?:[a-z0-9-]{1,61})[a-z0-9]$/.test(name) && !name.includes("--");
+    if (typeof account !== "string" || !/^[a-z0-9]{3,24}$/.test(account)) throw archiveError(`${label} account must have 3 to 24 lowercase letters or digits`);
+    if (!containerName(container)) throw archiveError(`${label} container must be a valid Azure container name (3 to 63 lowercase letters, digits or single hyphens)`);
+    if (coordination_container !== undefined && (!containerName(coordination_container) || coordination_container === container)) {
+      throw archiveError(`${label} coordination_container must be a valid, different Azure container name, or omitted`);
+    }
+    if (typeof prefix !== "string" || !/^[a-z0-9._/-]{1,200}$/.test(prefix) || !prefix.endsWith("/") ||
+        prefix.slice(0, -1).split("/").some((part) => part === "" || part === "." || part === "..")) {
+      throw archiveError(`${label} prefix must end in /, contain only lowercase letters, digits, '.', '_', '-' and '/', and have no empty, '.' or '..' segments (at most 200 characters)`);
+    }
+    return { account, container, ...(coordination_container === undefined ? {} : { coordination_container }), prefix };
+  }
+  // Only rebuild the non-secret ArchiveTarget wire fields. Never forward the pasted document.
+  function deploymentArchiveTarget(input) {
+    if (input === undefined || (typeof input === "string" && input.trim() === "")) return undefined;
+    if (typeof input !== "string" || input.length > 16384) throw archiveError("binding must be JSON text of at most 16384 characters");
+    let value;
+    try { value = JSON.parse(input); }
+    catch { throw archiveError("binding must be valid JSON"); }
+    archiveObject(value, ["generation", ...ARCHIVE_LOCATION, "writer_identities", "deployment_id", "control_projection"], "binding");
+    const { generation, deployment_id } = value;
+    if (!Number.isInteger(generation) || generation < 1 || generation > 1000000) throw archiveError("generation must be an integer from 1 to 1000000");
+    if (typeof deployment_id !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/.test(deployment_id) || deployment_id.endsWith(".")) {
+      throw archiveError("deployment_id must be the DeploymentId (1 to 64 letters, digits, '_', '.' or '-', starting with a letter or digit and not ending in '.')");
+    }
+    const location = archiveLocation(value, "writer archive");
+    if (!Array.isArray(value.writer_identities) || value.writer_identities.length < 1 || value.writer_identities.length > 16) {
+      throw archiveError("writer_identities must list 1 to 16 user-assigned managed identities");
+    }
+    const resourceIds = new Set(), clientIds = new Set();
+    const writer_identities = value.writer_identities.map((identity) => {
+      archiveObject(identity, ["resource_id", "client_id"], "writer identity");
+      const { resource_id, client_id } = identity;
+      const match = typeof resource_id === "string" && ARCHIVE_IDENTITY.exec(resource_id);
+      if (!match || match[1].endsWith(".") || typeof client_id !== "string" || !ARCHIVE_CLIENT_ID.test(client_id)) {
+        throw archiveError("writer identities need a user-assigned managed identity ARM resource_id and a lowercase client_id GUID");
+      }
+      const id = resource_id.toLowerCase();
+      if (resourceIds.has(id) || clientIds.has(client_id)) throw archiveError("writer identities must have distinct resource IDs and client IDs");
+      resourceIds.add(id);
+      clientIds.add(client_id);
+      return { resource_id, client_id };
+    });
+    let projection;
+    if (value.control_projection !== undefined) {
+      archiveObject(value.control_projection, ARCHIVE_LOCATION, "control_projection");
+      projection = archiveLocation(value.control_projection, "control_projection");
+      const archiveContainers = [location.container, location.coordination_container];
+      if (projection.account === location.account && [projection.container, projection.coordination_container].some((name) => name && archiveContainers.includes(name))) {
+        throw archiveError("control_projection must not share either writer archive container in the same account");
+      }
+    }
+    return { generation, ...location, writer_identities, deployment_id, ...(projection ? { control_projection: projection } : {}) };
+  }
+  function deploymentArchivePlan(key, principal, writer, archive, secrets) {
+    const requestId = typeof key === "string" ? key.trim() : "";
+    if (!archive) {
+      if (requestId) throw archiveError("request UUID cannot be used without an archive target binding");
+      return undefined;
+    }
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(requestId)) {
+      throw archiveError("binding requires the lowercase v4 request UUID used to plan this writer");
+    }
+    if (!TD_PRINCIPAL.test(principal)) throw archiveError("binding requires a verified administrator identity");
+    let profile;
+    try { profile = JSON.parse(writer); }
+    catch { throw archiveError("binding requires an encrypted writer profile in JSON"); }
+    const encryption = profile?.seed_configuration?.encryption;
+    if (encryption?.mode !== "secret_reference") {
+      throw archiveError("binding requires an encrypted writer profile with seed encryption mode secret_reference");
+    }
+    // Rust Operations::operation_id and aca::seed_key_reference bind the offline profile to this submission.
+    const operation = sha256Hex(`vlite.tenant-operation/1\0${principal}\0${requestId}`).slice(0, 32);
+    const reference = `s${sha256Hex(`vlite.seed-key/1\0${operation}`).slice(0, 16)}-g1@${operation}`;
+    if (encryption.secretRef !== reference) throw archiveError("writer profile does not match the request UUID and signed-in administrator");
+    if (secrets.filter((item) => item === reference).length !== 1) {
+      throw archiveError("binding requires Secret versions to list the writer's seed key reference exactly once");
+    }
+    return { requestId, operation };
+  }
   function deploymentCreateSubmission(form) {
     const name = tenantName(form?.name);
     const limit = maxVectors(form?.maxVectors ?? "");
@@ -381,16 +472,27 @@
     const initialization = deploymentContent(form?.initialization, "Initialization settings");
     const resources = deploymentLines(form?.resources, "Azure resources");
     const secrets = deploymentLines(form?.secrets, "Secret versions");
+    const archive = deploymentArchiveTarget(form?.archiveTarget);
+    const plan = deploymentArchivePlan(form?.archiveRequestId, form?.principal, writer.text, archive, secrets);
     const request = {
       kind: "create", name, ...(limit === null ? {} : { max_vectors: limit }),
       writer_profile: writer.digest, initialization: initialization.digest, resources, secret_versions: secrets,
+      ...(archive ? { archive_target: archive } : {}),
     };
     return {
       path: DEPLOY_SUBMIT, request, contents: deploymentContents([writer, initialization]),
+      ...(plan ? { plan } : {}),
       confirm: [
         `Record a request to create tenant "${name}" (vector limit ${limit === null ? "none" : limit})?`,
         "The server adds the tenant now under a new random ID, with no route, and reserves it for this request. Each new Create request adds another tenant record now, which counts toward the tenant limit and stays even if the request is later cancelled.",
         NO_EFFECT,
+        ...(archive ? [
+          `Bind deployment ${archive.deployment_id} to archive generation ${archive.generation}: ${archive.account}/${archive.container}/${archive.prefix}`,
+          archive.control_projection
+            ? `Reader control projection: ${archive.control_projection.account}/${archive.control_projection.container}/${archive.control_projection.prefix}`
+            : "No reader control projection will be bound.",
+          "This records the named locations and writer identities; it does not verify access or approve readers.",
+        ] : []),
         contentLine("Writer profile", writer),
         contentLine("Initialization settings", initialization),
         `${plural(resources.length, "Azure resource", "Azure resources")} and ${plural(secrets.length, "secret version", "secret versions")} listed.`,
@@ -688,7 +790,7 @@
   // Form fields of the tenant deployment forms (cleared on sign-out) and where each form reports.
   const TD = (name) => `tenant-deployment-${name}`;
   const TD_PROFILES = ["writer", "init", "reader", "scaling"];
-  const TD_FIELDS = ["operation", "name", "max-vectors", "resources", "secrets", "readers-tenant", "readers-mode", "readers-min", "readers-max",
+  const TD_FIELDS = ["operation", "name", "max-vectors", "resources", "secrets", "archive-target", "archive-request-id", "readers-tenant", "readers-mode", "readers-min", "readers-max",
     "readers-routing", "retire-tenant", "retire-receipt", "retire-reason", "ready-app", "ready-validator",
     ...TD_PROFILES.flatMap((p) => [`${p}-file`, `${p}-text`])].map(TD);
   const TD_BUTTONS = ["check", "cancel", "create", "readers", "retire", "ready"].map(TD);
@@ -698,9 +800,9 @@
     "ack-text", "replace-text", "token", "delivery-help"].map(TD);
   const TD_NOTES = TD_PROFILES.map((p) => TD(`${p}-note`));
   const TD_MESSAGES = { tdOperation: TD("operation-message"), tdCreate: TD("create-message"), tdReaders: TD("readers-message"), tdRetire: TD("retire-message"), tdDelivery: TD("delivery-message"), tdReady: TD("ready-message") };
-  // Which form each field belongs to: editing a form discards its pending request key.
+  // Which form each field belongs to: edits invalidate automatic retries.
   const TD_FORM_FIELDS = {
-    tdCreate: ["name", "max-vectors", "resources", "secrets", "writer-file", "writer-text", "init-file", "init-text"].map(TD),
+    tdCreate: ["name", "max-vectors", "resources", "secrets", "archive-target", "archive-request-id", "writer-file", "writer-text", "init-file", "init-text"].map(TD),
     tdReaders: ["readers-tenant", "readers-mode", "readers-min", "readers-max", "readers-routing", "reader-file", "reader-text", "scaling-file", "scaling-text"].map(TD),
     tdRetire: ["retire-tenant", "retire-receipt", "retire-reason"].map(TD),
   };
@@ -724,7 +826,7 @@
     // Tenant deployments: the list is paged by operation ID and nothing loads until Load operations.
     // The forms below it only record requests (create, readers, retire) or a cancel; each asks for confirmation first.
     let tdAfter = null, tdPage = 0;
-    // Request keys kept after an unknown outcome, so the same button repeats the same request: form -> { text, key }.
+    // Request keys kept after an unknown outcome: form -> { text, key, plan }.
     let tdPending = {};
     // The cancel kept after an unknown outcome: { operation, principal, scope, path, body } (the body includes its key).
     let tdCancelPending = null;
@@ -951,16 +1053,20 @@
       need("tenantDeployments");
       const submission = await build();
       if (!current(mark)) return;
-      const text = JSON.stringify([submission.path, submission.request, submission.contents]);
-      const retrying = tdPending[form]?.text === text;
-      const key = retrying ? tdPending[form].key : idempotencyKey();
+      const { request, contents, plan } = submission;
+      const text = JSON.stringify([submission.path, request, contents]);
+      const pending = tdPending[form];
+      const retrying = pending?.text === text && pending.plan === plan?.operation;
+      if (plan && pending?.key === plan.requestId && !retrying) {
+        throw new Error("The earlier request's outcome is unknown. Retry the original request unchanged or plan the changed writer with a new request UUID; no request sent");
+      }
+      const key = plan?.requestId ?? (retrying ? pending.key : idempotencyKey());
       const note = retrying ? "\nThis repeats your earlier request whose outcome is unknown, with the same request key, so it is recorded at most once." : "";
       if (!await ctx.confirm(`${submission.confirm}${note}`)) { if (current(mark)) show(TD_MESSAGES[form], "Nothing was sent."); return; }
       if (!current(mark)) return;
-      const entry = { text, key };
+      const entry = { text, key, plan: plan?.operation };
       tdPending[form] = entry;
       show(TD_MESSAGES[form], "Sending…");
-      const { request, contents } = submission;
       const inspectorSummary = {
         documents: contents.length, resources: request.resources?.length ?? 0, secret_versions: request.secret_versions?.length ?? 0,
         profile_digests: [request.writer_profile, request.initialization, request.fleet?.reader_profile, request.fleet?.scaling_rule].filter(Boolean),
@@ -976,7 +1082,7 @@
       }
       if (!current(mark)) return;
       // An answer that does not name this request is an unknown outcome: the key stays for an exact resend.
-      const ack = deploymentAck(value, { kind: submission.request.kind, tenant: submission.request.tenant_id });
+      const ack = deploymentAck(value, { kind: request.kind, tenant: request.tenant_id, operation: plan?.operation });
       if (!ack) {
         const error = new Error("The server's answer did not confirm this request (it did not name a matching operation).");
         if (tdPending[form] === entry) error.deployRetry = true;
@@ -996,7 +1102,8 @@
     on(TD("create"), "tdCreate", (mark) => tdSubmit(mark, "tdCreate", async () => deploymentCreateSubmission({
       name: $(TD("name")).value, maxVectors: $(TD("max-vectors")).value,
       writer: await tdProfile("writer", "Writer profile"), initialization: await tdProfile("init", "Initialization settings"),
-      resources: $(TD("resources")).value, secrets: $(TD("secrets")).value,
+      resources: $(TD("resources")).value, secrets: $(TD("secrets")).value, archiveTarget: $(TD("archive-target")).value,
+      archiveRequestId: $(TD("archive-request-id")).value, principal: tdPrincipal,
     })), deploymentExplain);
     on(TD("readers"), "tdReaders", (mark) => tdSubmit(mark, "tdReaders", async () => {
       const present = $(TD("readers-mode")).value === "present";
@@ -1205,7 +1312,7 @@
       tdShowToken(null);
       show(TD_MESSAGES.tdDelivery, "Token removed from this page. It cannot be shown again.");
     }, deliveryExplain);
-    // Choosing a file replaces the pasted text (and the other way round); any edit makes the next submission a new request.
+    // Choosing a file replaces the pasted text (and the other way round).
     for (const p of TD_PROFILES) {
       $(TD(`${p}-file`)).addEventListener("change", () => {
         const file = $(TD(`${p}-file`)).files?.[0];
@@ -1217,7 +1324,12 @@
       });
     }
     for (const [form, ids] of Object.entries(TD_FORM_FIELDS)) {
-      for (const id of ids) for (const type of ["input", "change"]) $(id).addEventListener(type, () => { delete tdPending[form]; });
+      for (const id of ids) for (const type of ["input", "change"]) $(id).addEventListener(type, () => {
+        const pending = tdPending[form];
+        // Keep a planned UUID tied to its original body, but don't clear edited fields on a late answer.
+        if (pending?.plan) tdPending[form] = { ...pending };
+        else delete tdPending[form];
+      });
     }
     $(TD("readers-mode")).addEventListener("change", () => { $(TD("readers-present")).hidden = $(TD("readers-mode")).value !== "present"; });
     $(TD("operation")).addEventListener("input", () => {
