@@ -1977,6 +1977,28 @@ impl Preflighted {
             .iter()
             .any(|desired| desired.ownership == Ownership::Owned)
     }
+
+    /// [`Driver::provision`]'s seed refusals for `operation_id`'s create,
+    /// reading nothing: the seeded launch, the key's intent binding, then
+    /// any encrypted (`secret_reference`) create, which no driver attempt
+    /// provisions. The worker runs it before its adapter and claim.
+    pub(super) fn seed_gate(&self, operation_id: &str) -> Result<(), ApiError> {
+        self.profile.seed_launch()?;
+        self.profile.seed_key_binding(operation_id)?;
+        if matches!(
+            self.profile.seed_configuration,
+            Some(SeedConfiguration {
+                encryption: SeedEncryption::SecretReference { .. },
+                ..
+            })
+        ) {
+            return Err(conflict(
+                "seed_key_provenance_unproven",
+                "the writer key's materialization and authenticated provenance are not proven",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// ITEM-011 preflight. Every missing proof is a `blocked` refusal (409),
@@ -2470,22 +2492,7 @@ impl<'a> Driver<'a> {
         if self.intent.kind() != Kind::Create {
             return Err(invalid("only a create operation provisions resources"));
         }
-        preflighted.profile.seed_launch()?;
-        preflighted
-            .profile
-            .seed_key_binding(&self.intent.operation_id)?;
-        if matches!(
-            preflighted.profile.seed_configuration,
-            Some(SeedConfiguration {
-                encryption: SeedEncryption::SecretReference { .. },
-                ..
-            })
-        ) {
-            return Err(conflict(
-                "seed_key_provenance_unproven",
-                "the writer key's materialization and authenticated provenance are not proven",
-            ));
-        }
+        preflighted.seed_gate(&self.intent.operation_id)?;
         for desired in &preflighted.profile.resources {
             let (snapshot, _) = objects.read()?;
             match holds(&snapshot, self.intent) {

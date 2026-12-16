@@ -15,7 +15,10 @@
 //!   `archive_target_identity_mismatch`).
 //!   [`aca::preflight`] needs qualification, quota
 //!   and budget proofs that no production code can produce yet
-//!   (`qualification_missing` first). Only then is the production adapter
+//!   (`qualification_missing` first). An encrypted (`secret_reference`)
+//!   create then refuses `seed_key_provenance_unproven`
+//!   ([`aca::Preflighted::seed_gate`], as the driver would), so only its
+//!   `seed-writer` ever claims it. Only then is the production adapter
 //!   ([`production_arm`], ITEM-020's `ArmClient`) built, and an operation
 //!   with no journaled step that would need a new create the adapter
 //!   cannot make ([`aca::Arm::dispatches_new_creates`]; `ArmClient` never
@@ -582,6 +585,12 @@ fn run(
         .is_ok()
         .then_some(intent.operation_id.as_str());
     let preflighted = proofs.preflight(profile).map_err(blocked)?;
+    // The driver refuses an encrypted create whatever the attempt, so a
+    // claim here would only fence out that create's own `seed-writer`:
+    // refuse it the same way first, before the adapter and the claim.
+    preflighted
+        .seed_gate(&intent.operation_id)
+        .map_err(blocked)?;
     let arm = adapter(bound, &bodies).map_err(blocked)?;
     // A journal with no step has no persisted handle to resume, so the
     // attempt could only dispatch new creates: refuse those the adapter

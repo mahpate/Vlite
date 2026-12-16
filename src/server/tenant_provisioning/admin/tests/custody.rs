@@ -643,6 +643,121 @@ mod linux {
         assert!(!other.path().join("tenant-seeds").exists());
     }
 
+    /// A dispatch-capable ARM port that only counts what reaches it.
+    #[derive(Clone, Default)]
+    struct Port(std::rc::Rc<std::cell::Cell<usize>>);
+
+    impl Port {
+        fn hit(&self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    impl aca::Arm for Port {
+        fn dispatches_new_creates(&self) -> bool {
+            true
+        }
+        fn dispatches_new_updates(&self) -> bool {
+            true
+        }
+        fn dispatches_new_deletes(&self) -> bool {
+            true
+        }
+        fn dispatches_new_stops(&self) -> bool {
+            true
+        }
+        fn begin(&self, _: &aca::Call) -> Result<String, aca::ArmError> {
+            self.hit();
+            Err(aca::ArmError::Unknown)
+        }
+        fn poll(&self, _: &str) -> Result<aca::Poll, aca::ArmError> {
+            self.hit();
+            Err(aca::ArmError::Unknown)
+        }
+        fn read(&self, _: &str) -> Result<Option<aca::Observed>, aca::ArmError> {
+            self.hit();
+            Ok(None)
+        }
+    }
+
+    /// EPIC-009 ITEM-022: the control worker can never provision an
+    /// encrypted create (the driver refuses `seed_key_provenance_unproven`),
+    /// so even with every offline proof, its bound archive target and a
+    /// dispatch-capable adapter it refuses the same way before building
+    /// that adapter or claiming. Nothing changes, so the create's own
+    /// `seed-writer` claim stays free; earlier gates and a holder's fence
+    /// still come first.
+    #[test]
+    fn the_worker_refuses_an_encrypted_create_before_its_claim() {
+        let dir = seed_tests::private_dir();
+        let memory = Arc::new(Memory::default());
+        let d = open(&memory, dir.path());
+        let id = reserved(&d, "contoso").intent.operation_id;
+        let journal = d.ops.journal(&id).unwrap();
+        let names = memory.names();
+        let stored = || names.iter().map(|n| memory.raw(n)).collect::<Vec<_>>();
+        let before = stored();
+        let (port, built) = (Port::default(), std::cell::Cell::new(0));
+        let adapter = |_: Option<&str>, _: &BTreeMap<String, Value>| -> worker::Built {
+            built.set(built.get() + 1);
+            Ok(Box::new(port.clone()))
+        };
+        let full = worker::Proofs {
+            qualification: Some(aca::Qualification::for_test()),
+            quota: Some(aca::QuotaProof::for_test(aca::Demand {
+                apps: 10,
+                cores_milli: 10_000,
+                memory_mib: 100_000,
+            })),
+            budget: Some(aca::BudgetApproval::for_test()),
+            source: None,
+        };
+        let work = |proofs: &worker::Proofs, operation: Option<&str>, attempt: &str| {
+            let done = worker::work(
+                &d.objects, &d.ops, proofs, &adapter, operation, attempt, NOW,
+            )
+            .unwrap()
+            .expect("an operation is selected");
+            assert_eq!(done.intent.operation_id, id);
+            (done.outcome, done.error.unwrap())
+        };
+        let (outcome, error) = work(&worker::Proofs::default(), None, "worker-0");
+        assert_eq!(
+            (outcome, error.code),
+            (worker::Outcome::Blocked, "qualification_missing")
+        );
+        for attempt in ["worker-1", "worker-2"] {
+            let (outcome, error) = work(&full, None, attempt);
+            assert_eq!(d.ops.journal(&id).unwrap(), journal, "{}", error.message);
+            assert_eq!(
+                (outcome, error.code),
+                (worker::Outcome::Blocked, "seed_key_provenance_unproven")
+            );
+            assert!(!error.message.contains("claimed"), "{}", error.message);
+        }
+        assert_eq!((built.get(), port.0.get()), (0, 0));
+        assert_eq!(memory.names(), names);
+        assert_eq!(stored(), before);
+        // The create's own seed claim, then its fence, is still the first
+        // thing any other attempt meets.
+        seed_writer(&d, None, CLI_ACTOR, "contoso", None).unwrap();
+        let seeded = d.ops.journal(&id).unwrap();
+        assert_eq!(seeded.attempt.as_deref(), Some("admin-seed"));
+        assert!(
+            worker::work(&d.objects, &d.ops, &full, &adapter, None, "worker-3", NOW)
+                .unwrap()
+                .is_none()
+        );
+        let (outcome, error) = work(&worker::Proofs::default(), Some(&id), "worker-3");
+        assert_eq!(
+            (outcome, error.code),
+            (worker::Outcome::Blocked, "actuator_fence_unproven")
+        );
+        assert!(error.message.contains("admin-seed"), "{}", error.message);
+        assert_eq!((built.get(), port.0.get()), (0, 0));
+        assert_eq!(d.ops.journal(&id).unwrap(), seeded);
+    }
+
     /// The serving process runs `seed-writer` and `deliver-writer-key`
     /// in process under the admin directory it holds locked: no CLI (which
     /// stays `admin_dir_busy`), no second lock, no restart. The deployment
