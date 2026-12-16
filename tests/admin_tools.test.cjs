@@ -9,7 +9,7 @@ function element(id, tagName = "BUTTON") {
   const changes = [];
   return { id, tagName, value: "", textContent: "", disabled: false, checked: false, hidden: false, attributes: {}, children: [], focused: 0, listeners, inputs, changes,
     setAttribute(name, value) { this.attributes[name] = String(value); }, replaceChildren(...nodes) { this.children = nodes; },
-    append(...nodes) { this.children.push(...nodes); }, focus() { this.focused++; },
+    append(...nodes) { this.children.push(...nodes); }, prepend(...nodes) { this.children.unshift(...nodes); }, focus() { this.focused++; },
     addEventListener(type, fn) { if (type === "click") listeners.push(fn); else if (type === "input") inputs.push(fn); else if (type === "change") changes.push(fn); },
     click() { return Promise.all(listeners.map((fn) => fn())); },
     input() { inputs.forEach((fn) => fn()); },
@@ -59,6 +59,7 @@ const downloads = [];
 const timers = [];
 // This tab's sessionStorage (a saved cancel survives a reload).
 const session = new Map();
+const findChild = (node, id) => node.id === id ? node : node.children.map((child) => findChild(child, id)).find(Boolean);
 const sandbox = {
   sessionStorage: { getItem: (k) => session.get(k) ?? null, setItem: (k, v) => session.set(k, String(v)), removeItem: (k) => session.delete(k),
     key: (i) => [...session.keys()][i] ?? null, get length() { return session.size; } },
@@ -69,7 +70,7 @@ const sandbox = {
   URL: Object.assign(class extends URL {}, { createObjectURL: (blob) => { downloads.push(blob); return "blob:x"; }, revokeObjectURL() {} }),
   document: {
     baseURI: "http://dash.test/console/",
-    getElementById: (id) => elements[id] ?? null,
+    getElementById: (id) => elements[id] ?? findChild(elements["tenant-deployment-readers-present"], id) ?? null,
     createElement: (tag) => ({ ...element("", tag.toUpperCase()), click() { downloads.push(this.download); }, remove() {} }),
     body: { append() {} },
   },
@@ -1976,8 +1977,8 @@ async function tenantDeploymentWriteTests() {
   ctx.caps = caps;
   const tools = init(ctx);
   tools.capabilities(caps);
-  const el = (id) => elements[`tenant-deployment-${id}`];
-  const FIELDS = ["operation", "name", "max-vectors", "resources", "secrets", "archive-target", "archive-request-id", "readers-tenant", "readers-mode", "readers-min", "readers-max", "readers-routing",
+  const el = (id) => sandbox.document.getElementById(`tenant-deployment-${id}`);
+  const FIELDS = ["operation", "name", "max-vectors", "resources", "secrets", "archive-target", "archive-request-id", "readers-tenant", "readers-mode", "readers-min", "readers-max", "readers-routing", "readers-request-id",
     "retire-tenant", "retire-receipt", "retire-reason", ...["writer", "init", "reader", "scaling"].flatMap((p) => [`${p}-file`, `${p}-text`])];
   const BUTTONS = ["check", "cancel", "create", "readers", "retire"];
   const disabled = () => [...FIELDS, ...BUTTONS].filter((id) => el(id).disabled);
@@ -2150,12 +2151,95 @@ async function tenantDeploymentWriteTests() {
     ["", "", "present", "writer_only", 0]);
   el("readers-mode").value = "absent"; el("readers-mode").change();
   assert.equal(el("readers-present").hidden, true);
+  el("readers-request-id").value = "ignored even though it is not a UUID";
   el("readers-tenant").value = T;
   el("reader-file").files = [{ name: "never.json", size: 2, arrayBuffer: async () => { throw new Error("must not be read"); } }];
   ctx.responses.push({ duplicate: false, operation: op(B, { kind: "set_readers", phase: "accepted" }) }, listed());
   await el("readers").click();
   assert.deepEqual(plain([ctx.calls.at(-2).body.request, ctx.calls.at(-2).body.contents]), [{ kind: "set_readers", tenant_id: T, fleet: { state: "absent" } }, []]);
+  assert.match(ctx.calls.at(-2).body.idempotency_key, uuid);
   assert.equal(el("readers-present").hidden, false);
+
+  // A planned Present request previews the actor-bound name before a profile exists.
+  const readerKey = "abcdef12-3456-4789-abcd-ef1234567890";
+  const readerOperation = (actor, key = readerKey) => nodeSha(`vlite.tenant-operation/1\0${actor}\0${key}`).slice(0, 32);
+  const readerApp = (operation) => `reader-${nodeSha(`vlite.app-name/1\0${operation}\0reader`).slice(0, 16)}`;
+  const readerOp = readerOperation(`user:${ALICE}`), appName = readerApp(readerOp);
+  const appId = (name) => `/subscriptions/12345678-1234-1234-1234-123456789abc/resourceGroups/rg/providers/Microsoft.App/containerApps/${name}`;
+  const readerProfile = (name, ownership = "owned", resourceName = name) => JSON.stringify({
+    reader_app_id: appId(name),
+    resources: [{ id: appId(resourceName), ownership, body: {} }],
+  });
+  const setReaderKey = (value) => { el("readers-request-id").value = value; el("readers-request-id").input(); };
+  const refusedReaders = async (message, confirmations = 0) => {
+    const calls = ctx.calls.length, confirms = ctx.confirms.length;
+    await el("readers").click();
+    assert.equal(ctx.calls.length, calls);
+    assert.equal(ctx.confirms.length, confirms + confirmations);
+    assert.match(el("readers-message").textContent, message);
+  };
+  el("readers-tenant").value = T; el("readers-min").value = "1"; el("readers-max").value = "2";
+  el("scaling-text").value = S;
+  for (const malformed of [readerKey.toUpperCase(), readerKey.replace("-4", "-3"), ` ${readerKey}`, readerKey.replace("-a", "-7")]) {
+    setReaderKey(malformed);
+    await refusedReaders(/lowercase v4 UUID/);
+  }
+  setReaderKey(readerKey);
+  assert.ok(el("readers-plan-help").textContent.includes(appName));
+  assert.equal(el("reader-text").value, "");
+  ctx.caps = { ...caps, identity: undefined };
+  tools.capabilities(ctx.caps);
+  assert.match(el("readers-plan-help").textContent, /verified administrator identity/);
+  await refusedReaders(/verified administrator identity/);
+  ctx.caps = caps;
+  tools.capabilities(caps);
+  for (const profile of [readerProfile(readerApp(readerOperation(`user:${BOB}`))), readerProfile(appName, "verified"),
+    readerProfile(appName, "owned", "different-app")]) {
+    el("reader-text").value = profile;
+    await refusedReaders(/owned reader app for this UUID and signed-in administrator/);
+  }
+  el("reader-text").value = readerProfile(appName);
+  ctx.answer = () => { setReaderKey(newId); return true; };
+  await refusedReaders(/reader plan changed.*submit again/, 1);
+  ctx.answer = true;
+  await refusedReaders(/owned reader app for this UUID and signed-in administrator/);
+  setReaderKey(readerKey);
+  const readerAck = op(readerOp, { kind: "set_readers", phase: "accepted" });
+  ctx.responses.push(fail(503, "operation_store_unavailable"), { duplicate: false, operation: op(B, { kind: "set_readers" }) });
+  await el("readers").click();
+  const plannedReaderPost = ctx.calls.at(-1);
+  assert.equal(plannedReaderPost.path, `/v1/admin/tenant-deployments/${T}/readers`);
+  assert.deepEqual(plain(plannedReaderPost.body), {
+    idempotency_key: readerKey, contents: [readerProfile(appName), S],
+    request: { kind: "set_readers", tenant_id: T, fleet: {
+      state: "present", min_replicas: 1, max_replicas: 2, reader_profile: nodeSha(readerProfile(appName)), scaling_rule: nodeSha(S), read_routing: "writer_only",
+    } },
+  });
+  assert.ok(ctx.confirms.at(-1).includes(appName));
+  await el("readers").click();
+  assert.deepEqual(plain(ctx.calls.at(-1).body), plain(plannedReaderPost.body));
+  assert.match(el("readers-message").textContent, /did not confirm this request/);
+  el("scaling-text").value = "{}"; el("scaling-text").input();
+  await refusedReaders(/original request unchanged.*new request UUID/);
+  el("scaling-text").value = S; el("scaling-text").input();
+  ctx.responses.push({ duplicate: true, operation: readerAck }, listed());
+  await el("readers").click();
+  assert.deepEqual(plain(ctx.calls.at(-2).body), plain(plannedReaderPost.body));
+  assert.equal(el("readers-request-id").value, "");
+  assert.doesNotMatch(el("readers-plan-help").textContent, new RegExp(appName));
+  // Even after success and form clearing, a changed body cannot reuse the UUID.
+  el("readers-tenant").value = T; el("readers-min").value = "1"; el("readers-max").value = "3";
+  el("reader-text").value = readerProfile(appName); el("scaling-text").value = S;
+  setReaderKey(readerKey);
+  await refusedReaders(/UUID was already used.*new request UUID/);
+  const nextReaderKey = "abcdef12-3456-4789-abcd-ef1234567891";
+  setReaderKey(nextReaderKey);
+  const nextReaderOp = readerOperation(`user:${ALICE}`, nextReaderKey);
+  el("reader-text").value = readerProfile(readerApp(nextReaderOp));
+  ctx.responses.push({ duplicate: false, operation: op(nextReaderOp, { kind: "set_readers", phase: "accepted" }) }, listed());
+  await el("readers").click();
+  assert.equal(ctx.calls.at(-2).body.idempotency_key, nextReaderKey);
+  assert.equal(ctx.calls.at(-2).body.request.fleet.max_replicas, 3);
 
   // "Use this operation" fills the operation, tenant and receipt in; Retire then quotes that receipt.
   const finished = op(A, { phase: "succeeded", receipt_digest: RC, observed: { journal_steps: 5, uncertain_steps: 0, terminal: true } });

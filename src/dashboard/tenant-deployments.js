@@ -205,9 +205,9 @@
         : "Route activation is eligible, but this check never activates the route.",
     ].join("\n");
   }
-  const DEPLOY_RETRY = "The server may already have recorded this, or part of it. Select the same button again without changing anything: it repeats the same request key, so the server records it at most once and finishes what it started. Changes require a new request. For an archive binding, plan a new UUID and matching writer first.";
+  const DEPLOY_RETRY = "The server may already have recorded this, or part of it. Select the same button again without changing anything: it repeats the same request key, so the server records it at most once and finishes what it started. Changes require a new request. If you planned the request, use a new UUID and matching profile.";
   // invalid_input may also follow a recorded request, so the key is kept; but resending at once fails the same way.
-  const DEPLOY_RETRY_AFTER_FIX = "Resending does not help until the cause is fixed. \"tenant capacity reached\" means the server already holds 1,024 tenant records; deleted tenants still count, so deleting one does not free a slot: report it to the server operator. This page keeps the request key: once the cause is fixed, select the same button again without changing the form. That repeats the same request key, so the request is recorded at most once and the server finishes what it started. Changes require a new request (a new planned UUID and matching writer for an archive binding); the earlier one then stays listed under Load operations, reserving nothing.";
+  const DEPLOY_RETRY_AFTER_FIX = "Resending does not help until the cause is fixed. \"tenant capacity reached\" means the server already holds 1,024 tenant records; deleted tenants still count, so deleting one does not free a slot: report it to the server operator. This page keeps the request key: once the cause is fixed, select the same button again without changing the form. That repeats the same request key, so the request is recorded at most once and the server finishes what it started. Changes require a new request (a new UUID and matching profile for a planned request); the earlier one then stays listed under Load operations, reserving nothing.";
   const OPERATION_ID = /^[0-9a-f]{32}$/;
   function deploymentListPath(after = null, limit = DEPLOY_PAGE) {
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new Error("The page size must be 1 to 100.");
@@ -377,6 +377,9 @@
   const ARCHIVE_GUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
   const ARCHIVE_CLIENT_ID = new RegExp(`^${ARCHIVE_GUID}$`);
   const ARCHIVE_IDENTITY = new RegExp(`^/subscriptions/${ARCHIVE_GUID}/resourceGroups/([a-z0-9_.()-]{1,90})/providers/Microsoft\\.ManagedIdentity/userAssignedIdentities/[a-z0-9][a-z0-9_-]{2,127}$`, "i");
+  const TD_REQUEST_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+  // Matches Rust Operations::operation_id for the verified API actor.
+  const deploymentPlannedOperation = (principal, requestId) => sha256Hex(`vlite.tenant-operation/1\0${principal}\0${requestId}`).slice(0, 32);
   const archiveError = (reason) => new Error(`Archive target ${reason}; no request sent`);
   function archiveObject(value, fields, label) {
     if (!object(value)) throw archiveError(`${label} must be a JSON object`);
@@ -444,7 +447,7 @@
       if (requestId) throw archiveError("request UUID cannot be used without an archive target binding");
       return undefined;
     }
-    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(requestId)) {
+    if (!TD_REQUEST_UUID.test(requestId)) {
       throw archiveError("binding requires the lowercase v4 request UUID used to plan this writer");
     }
     if (!TD_PRINCIPAL.test(principal)) throw archiveError("binding requires a verified administrator identity");
@@ -455,8 +458,7 @@
     if (encryption?.mode !== "secret_reference") {
       throw archiveError("binding requires an encrypted writer profile with seed encryption mode secret_reference");
     }
-    // Rust Operations::operation_id and aca::seed_key_reference bind the offline profile to this submission.
-    const operation = sha256Hex(`vlite.tenant-operation/1\0${principal}\0${requestId}`).slice(0, 32);
+    const operation = deploymentPlannedOperation(principal, requestId);
     const reference = `s${sha256Hex(`vlite.seed-key/1\0${operation}`).slice(0, 16)}-g1@${operation}`;
     if (encryption.secretRef !== reference) throw archiveError("writer profile does not match the request UUID and signed-in administrator");
     if (secrets.filter((item) => item === reference).length !== 1) {
@@ -505,6 +507,29 @@
     if (!/^[0-9]+$/.test(text) || Number(text) < min || Number(text) > U32_MAX) throw new Error(`${label} must be a whole number from ${min} to ${U32_MAX}; no request sent`);
     return Number(text);
   }
+  const TD_READER_APP_ID = new RegExp(`^/subscriptions/${ARCHIVE_GUID}/resourceGroups/([a-z0-9_.()-]{1,90})/providers/Microsoft\\.App/containerApps/([^/]+)$`, "i");
+  function deploymentReadersPlan(requestId, principal) {
+    if (requestId === undefined || requestId === "") return undefined;
+    if (typeof requestId !== "string" || requestId.length !== 36 || !TD_REQUEST_UUID.test(requestId)) {
+      throw new Error("Planned reader request UUID must be a lowercase v4 UUID; no request sent");
+    }
+    if (!TD_PRINCIPAL.test(principal)) throw new Error("A planned reader request requires a verified administrator identity; no request sent");
+    const operation = deploymentPlannedOperation(principal, requestId);
+    // Rust aca::bound_app_name with the reader label.
+    const appName = `reader-${sha256Hex(`vlite.app-name/1\0${operation}\0reader`).slice(0, 16)}`;
+    return { requestId, operation, appName };
+  }
+  function deploymentCheckReaderPlan(reader, plan) {
+    let profile;
+    try { profile = JSON.parse(reader); }
+    catch { throw new Error("A planned reader request requires a reader profile in JSON; no request sent"); }
+    const id = profile?.reader_app_id;
+    const match = typeof id === "string" && TD_READER_APP_ID.exec(id);
+    const owned = Array.isArray(profile?.resources) ? profile.resources.filter((resource) => resource?.ownership === "owned") : [];
+    if (!match || match[1].endsWith(".") || match[2] !== plan.appName || owned.length !== 1 || owned[0].id !== id) {
+      throw new Error(`Reader profile must name ${plan.appName} as its owned reader app for this UUID and signed-in administrator; no request sent`);
+    }
+  }
   function deploymentReadersSubmission(form) {
     const tenant = tenantId(form?.tenant);
     const path = `/v1/admin/tenant-deployments/${tenant}/readers`;
@@ -516,6 +541,7 @@
       };
     }
     if (form?.mode !== "present") throw new Error("Choose whether the tenant should have reader replicas; no request sent");
+    const plan = deploymentReadersPlan(form?.readersRequestId, form?.principal);
     const min = replicas(form?.min, "Minimum readers", 0);
     const max = replicas(form?.max, "Maximum readers", 1);
     if (min > max) throw new Error("Minimum readers must not be more than maximum readers; no request sent");
@@ -523,6 +549,7 @@
     if (routing !== "writer_only" && routing !== "readers") throw new Error("Choose where reads go; no request sent");
     const reader = deploymentContent(form?.reader, "Reader profile");
     const scaling = deploymentContent(form?.scaling, "Scaling rule");
+    if (plan) deploymentCheckReaderPlan(reader.text, plan);
     return {
       path,
       request: {
@@ -530,9 +557,11 @@
         fleet: { state: "present", min_replicas: min, max_replicas: max, reader_profile: reader.digest, scaling_rule: scaling.digest, read_routing: routing },
       },
       contents: deploymentContents([reader, scaling]),
+      ...(plan ? { plan } : {}),
       confirm: [
         `Record a request for ${min} to ${max} reader replicas on tenant ${tenant}, with reads going to ${routing === "readers" ? "the readers" : "the writer only"}?`,
         NO_EFFECT, READERS_BLOCKED,
+        ...(plan ? [`Planned reader app: ${plan.appName} (operation ${plan.operation}). This does not approve readers or change routing.`] : []),
         contentLine("Reader profile", reader),
         contentLine("Scaling rule", scaling),
         withdraw,
@@ -791,7 +820,7 @@
   const TD = (name) => `tenant-deployment-${name}`;
   const TD_PROFILES = ["writer", "init", "reader", "scaling"];
   const TD_FIELDS = ["operation", "name", "max-vectors", "resources", "secrets", "archive-target", "archive-request-id", "readers-tenant", "readers-mode", "readers-min", "readers-max",
-    "readers-routing", "retire-tenant", "retire-receipt", "retire-reason", "ready-app", "ready-validator",
+    "readers-routing", "readers-request-id", "retire-tenant", "retire-receipt", "retire-reason", "ready-app", "ready-validator",
     ...TD_PROFILES.flatMap((p) => [`${p}-file`, `${p}-text`])].map(TD);
   const TD_BUTTONS = ["check", "cancel", "create", "readers", "retire", "ready"].map(TD);
   // Delivery (DD-002): grant fields, consent boxes, action buttons and the one-time token box.
@@ -803,7 +832,7 @@
   // Which form each field belongs to: edits invalidate automatic retries.
   const TD_FORM_FIELDS = {
     tdCreate: ["name", "max-vectors", "resources", "secrets", "archive-target", "archive-request-id", "writer-file", "writer-text", "init-file", "init-text"].map(TD),
-    tdReaders: ["readers-tenant", "readers-mode", "readers-min", "readers-max", "readers-routing", "reader-file", "reader-text", "scaling-file", "scaling-text"].map(TD),
+    tdReaders: ["readers-tenant", "readers-mode", "readers-min", "readers-max", "readers-routing", "readers-request-id", "reader-file", "reader-text", "scaling-file", "scaling-text"].map(TD),
     tdRetire: ["retire-tenant", "retire-receipt", "retire-reason"].map(TD),
   };
   // Profile text from the chosen file (exact bytes, UTF-8 only) or else from the paste box.
@@ -817,10 +846,24 @@
 
   function init(ctx, ui) {
     const { $, on, show, current, need, cList, factRow, idempotencyKey, focusAfterRun, tenantGate } = ui;
+    const readersPresent = $(TD("readers-present"));
+    if (!readersPresent) throw new Error(`admin markup is missing control #${TD("readers-present")}`);
+    const readerPlanLabel = document.createElement("label"), readerRequestId = document.createElement("input"), readerPlanHelp = document.createElement("p");
+    readerPlanLabel.textContent = "Planned reader request UUID (optional)";
+    readerRequestId.id = TD("readers-request-id");
+    readerRequestId.autocomplete = "off";
+    readerRequestId.spellcheck = false;
+    readerRequestId.setAttribute("data-admin", "");
+    readerRequestId.setAttribute("aria-describedby", TD("readers-plan-help"));
+    readerPlanHelp.id = TD("readers-plan-help");
+    readerPlanHelp.className = "field-help";
+    readerPlanHelp.setAttribute("aria-live", "polite");
+    readerPlanLabel.append(readerRequestId);
+    readersPresent.prepend(readerPlanLabel, readerPlanHelp);
     const controls = [
       "tenant-deployment-status", "tenant-deployment-list", "tenant-deployment-refresh", "tenant-deployment-next", "tenant-deployment-help", "tenant-deployment-result",
       ...TD_FIELDS, ...TD_BUTTONS, ...TD_NOTES, ...Object.values(TD_MESSAGES), ...TD_GRANT_FIELDS, ...TD_DELIVERY,
-      "tenant-deployment-readers-present", "tenant-deployment-operation-status", "tenant-deployment-operation-facts", "tenant-deployment-operation-help",
+      "tenant-deployment-operation-status", "tenant-deployment-operation-facts", "tenant-deployment-operation-help",
     ];
     for (const name of controls) if (!$(name)) throw new Error(`admin markup is missing control #${name}`);
     // Tenant deployments: the list is paged by operation ID and nothing loads until Load operations.
@@ -828,11 +871,23 @@
     let tdAfter = null, tdPage = 0;
     // Request keys kept after an unknown outcome: form -> { text, key, plan }.
     let tdPending = {};
+    // Remember sent plans by actor-derived operation ID, even after a different request replaces the pending retry.
+    // Keep only a fingerprint, not profile text, for the lifetime of the page.
+    const tdSentPlans = new Map();
+    let tdReadersRevision = 0;
     // The cancel kept after an unknown outcome: { operation, principal, scope, path, body } (the body includes its key).
     let tdCancelPending = null;
     // The account the server verified for this sign-in (deploymentPrincipal), and the last one, so that a session found
     // to have ended after the page already let go of it still deletes that account's saved cancels.
     let tdPrincipal = null, tdLastPrincipal = null;
+    function tdShowReadersPlan() {
+      try {
+        const plan = deploymentReadersPlan(readerRequestId.value, tdPrincipal);
+        readerPlanHelp.textContent = plan
+          ? `Planned reader app: ${plan.appName} (operation ${plan.operation}). Render the owned reader app with this name before submitting.`
+          : "Enter a preselected lowercase v4 UUID to show the owned reader app name before rendering its profile. Leave blank for an unplanned request.";
+      } catch (error) { readerPlanHelp.textContent = error.message; }
+    }
     // The operation whose pending release this server refused to finish with a new cancel (operation_terminal):
     // Cancel stays off for it, so the panel does not keep offering what was just refused. Cleared on sign-in and sign-out.
     let tdCancelRefused = null;
@@ -906,7 +961,7 @@
       }
       if (view.tenant) {
         for (const id of [TD("readers-tenant"), TD("retire-tenant")]) $(id).value = view.tenant;
-        delete tdPending.tdReaders; delete tdPending.tdRetire;
+        tdFormEdited("tdReaders"); delete tdPending.tdRetire;
       }
       // A receipt left from another operation would pair this tenant with the wrong receipt.
       if (view.receipt) $(TD("retire-receipt")).value = view.receipt;
@@ -1044,26 +1099,43 @@
         else if (id === TD("readers-routing")) $(id).value = "writer_only";
         else $(id).value = "";
       }
-      if (form === "tdReaders") $(TD("readers-present")).hidden = false;
+      if (form === "tdReaders") {
+        tdReadersRevision++;
+        readersPresent.hidden = false;
+        tdShowReadersPlan();
+      }
       for (const p of form === "tdCreate" ? ["writer", "init"] : form === "tdReaders" ? ["reader", "scaling"] : []) $(TD(`${p}-note`)).textContent = "";
       delete tdPending[form];
     }
     // Records one request. The key is reused only while the exact same request is retried after an unknown outcome.
     async function tdSubmit(mark, form, build) {
       need("tenantDeployments");
+      const revision = tdReadersRevision, principal = tdPrincipal;
       const submission = await build();
       if (!current(mark)) return;
       const { request, contents, plan } = submission;
       const text = JSON.stringify([submission.path, request, contents]);
       const pending = tdPending[form];
-      const retrying = pending?.text === text && pending.plan === plan?.operation;
-      if (plan && pending?.key === plan.requestId && !retrying) {
-        throw new Error("The earlier request's outcome is unknown. Retry the original request unchanged or plan the changed writer with a new request UUID; no request sent");
-      }
+      const retrying = pending?.text === text && pending.plan === plan?.operation && (!plan || pending.key === plan.requestId);
+      const fingerprint = plan && sha256Hex(text);
+      const checkPlan = () => {
+        if (!plan) return;
+        if (form === "tdReaders" && (revision !== tdReadersRevision || principal !== tdPrincipal || readerRequestId.value !== plan.requestId)) {
+          throw new Error("The reader plan changed while preparing this request. Review it and submit again; no request sent");
+        }
+        if (tdSentPlans.has(plan.operation) && tdSentPlans.get(plan.operation) !== fingerprint) {
+          const earlier = tdPending[form]?.plan === plan.operation
+            ? "The earlier request's outcome is unknown." : "This planned UUID was already used.";
+          throw new Error(`${earlier} Retry the original request unchanged or use a new request UUID and matching profile; no request sent`);
+        }
+      };
+      checkPlan();
       const key = plan?.requestId ?? (retrying ? pending.key : idempotencyKey());
       const note = retrying ? "\nThis repeats your earlier request whose outcome is unknown, with the same request key, so it is recorded at most once." : "";
       if (!await ctx.confirm(`${submission.confirm}${note}`)) { if (current(mark)) show(TD_MESSAGES[form], "Nothing was sent."); return; }
       if (!current(mark)) return;
+      checkPlan();
+      if (plan) tdSentPlans.set(plan.operation, fingerprint);
       const entry = { text, key, plan: plan?.operation };
       tdPending[form] = entry;
       show(TD_MESSAGES[form], "Sending…");
@@ -1110,6 +1182,7 @@
       return deploymentReadersSubmission({
         tenant: $(TD("readers-tenant")).value, mode: $(TD("readers-mode")).value,
         min: $(TD("readers-min")).value, max: $(TD("readers-max")).value, routing: $(TD("readers-routing")).value,
+        readersRequestId: readerRequestId.value, principal: tdPrincipal,
         reader: present ? await tdProfile("reader", "Reader profile") : "", scaling: present ? await tdProfile("scaling", "Scaling rule") : "",
       });
     }), deploymentExplain);
@@ -1323,15 +1396,20 @@
         if ($(TD(`${p}-file`)).files?.length) { $(TD(`${p}-file`)).value = ""; $(TD(`${p}-note`)).textContent = "Using the pasted text instead of the file."; }
       });
     }
-    for (const [form, ids] of Object.entries(TD_FORM_FIELDS)) {
-      for (const id of ids) for (const type of ["input", "change"]) $(id).addEventListener(type, () => {
-        const pending = tdPending[form];
-        // Keep a planned UUID tied to its original body, but don't clear edited fields on a late answer.
-        if (pending?.plan) tdPending[form] = { ...pending };
-        else delete tdPending[form];
-      });
+    function tdFormEdited(form) {
+      if (form === "tdReaders") tdReadersRevision++;
+      const pending = tdPending[form];
+      // Keep the exact planned retry, but don't clear edited fields on a late answer.
+      if (pending?.plan) tdPending[form] = { ...pending };
+      else delete tdPending[form];
     }
-    $(TD("readers-mode")).addEventListener("change", () => { $(TD("readers-present")).hidden = $(TD("readers-mode")).value !== "present"; });
+    for (const [form, ids] of Object.entries(TD_FORM_FIELDS)) {
+      for (const id of ids) for (const type of ["input", "change"]) $(id).addEventListener(type, () => tdFormEdited(form));
+    }
+    readerRequestId.addEventListener("input", tdShowReadersPlan);
+    readerRequestId.addEventListener("change", tdShowReadersPlan);
+    tdShowReadersPlan();
+    $(TD("readers-mode")).addEventListener("change", () => { readersPresent.hidden = $(TD("readers-mode")).value !== "present"; });
     $(TD("operation")).addEventListener("input", () => {
       if (tdCancelPending?.operation !== tdOperationField()) tdCancelPending = null;
       gateTenantDeployments();
@@ -1350,7 +1428,7 @@
     return {
       reset,
       gate,
-      capabilities(caps) { tdPrincipal = tdLastPrincipal = deploymentPrincipal(caps); tdCancelSweep(() => false); gate(); },
+      capabilities(caps) { tdPrincipal = tdLastPrincipal = deploymentPrincipal(caps); tdShowReadersPlan(); tdCancelSweep(() => false); gate(); },
       disconnect(options = {}) {
         if (options?.sessionEnded === true) {
           const who = tdPrincipal ?? tdLastPrincipal;
