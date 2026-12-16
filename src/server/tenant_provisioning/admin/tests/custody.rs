@@ -3099,5 +3099,70 @@ mod linux {
             assert_eq!(run(&d, &readback).unwrap(), Delivery::NamesPresent);
             assert_eq!(unresolved(&d, &op), 0);
         }
+
+        /// A generated installer whose main and init state no ephemeral
+        /// storage is bound only with neither reporting one or both
+        /// reporting exactly the documented default: a live main reporting
+        /// it alone (the default, another size or type, or null), or
+        /// otherwise beside the init's default, is not the bound launch.
+        /// The exact pair, and the readback as sent, still are.
+        #[test]
+        fn an_installer_main_reporting_ephemeral_storage_without_its_init_is_unproven() {
+            use crate::server::tenant_provisioning::seed::custody::delivery::provenance;
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let (op, body) = installed(&d, json!({"cpu": 0.5, "memory": "1Gi"}));
+            let app = live(&body);
+            let main = |size: Value, init: Option<&str>| {
+                let mut app = ephemeral(&app, None, init);
+                app["properties"]["template"]["containers"][0]["resources"]["ephemeralStorage"] =
+                    size;
+                app
+            };
+            for (case, app) in [
+                ("the main's default alone", main(json!("2Gi"), None)),
+                ("the main's numeric size alone", main(json!(2), None)),
+                ("the main's other size alone", main(json!("4Gi"), None)),
+                ("the main's null alone", main(Value::Null, None)),
+                ("the main's numeric size", main(json!(2), Some("2Gi"))),
+                ("the main's null", main(Value::Null, Some("2Gi"))),
+            ] {
+                unproven(&d, &op, &app, case);
+            }
+            let pair = ephemeral(&app, Some("2Gi"), Some("2Gi"));
+            let provenance = provenance(&d.ops, d.handoff().unwrap(), &op, WRITER)
+                .unwrap()
+                .unwrap();
+            assert!(provenance.observed(&app));
+            assert!(provenance.observed(&pair));
+            let readback = arm([found(&pair)]);
+            assert_eq!(run(&d, &readback).unwrap(), Delivery::NamesPresent);
+            assert_eq!(methods(&readback), ["GET"]);
+            assert_eq!(unresolved(&d, &op), 0);
+        }
+
+        /// A key-only launch has no generated init to pair with, so the
+        /// installer's pairing leaves its readback as it was: a main
+        /// reporting ACA's storage alone is still its bound writer.
+        #[test]
+        fn a_key_only_read_back_is_unaffected_by_the_installer_storage_pairing() {
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let id = Operations::operation_id(CLI_ACTOR, "contoso");
+            let sent = delivered(&d);
+            assert!(
+                sent.pointer("/properties/template/initContainers")
+                    .is_none()
+            );
+            let mut app = live(&sent);
+            app["properties"]["template"]["containers"][0]["resources"]["ephemeralStorage"] =
+                json!("2Gi");
+            let readback = arm([found(&app)]);
+            assert_eq!(run(&d, &readback).unwrap(), Delivery::NamesPresent);
+            assert_eq!(methods(&readback), ["GET"]);
+            assert_eq!(unresolved(&d, &id), 0);
+        }
     }
 }
