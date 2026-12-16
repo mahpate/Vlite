@@ -1,4 +1,4 @@
-"""Offline tests for local-topology.py's opt-in strict cutover-read mode.
+"""Offline tests for local-topology.py's strict and planned cutover modes.
 
 Run (WSL/Linux or Windows, stdlib only): python3 -B local-topology.test.py
 No vlite-server, Docker, Azurite or pwsh is started. The evaluator is fed
@@ -37,6 +37,7 @@ BAD_GATEWAY = json.dumps({"error": {"code": "backend_unavailable", "message": "w
 EXIT, LAUNCH = 2.0, 6.5
 # initial writer, old writer exit, one refused restart while frozen, successor launch
 MARKS = [("launch", -100.0), ("exit", EXIT), ("launch", 4.0), ("exit", 4.5), ("launch", LAUNCH)]
+WALL_ORIGIN = 1_700_000_000.0
 
 
 def headers(epoch, sequence, lineage=LINEAGE):
@@ -45,7 +46,7 @@ def headers(epoch, sequence, lineage=LINEAGE):
 
 def read(t, status=200, hdrs=None, body=BODY, dt=0.05, transport=None):
     sample = fixture.cutover_read(status, body, {} if hdrs is None else hdrs, LINEAGE)
-    sample.update(t0=t, t1=t + dt, transport=transport)
+    sample.update(t0=t, t1=t + dt, wall_start=WALL_ORIGIN + t, transport=transport)
     return sample
 
 
@@ -63,9 +64,9 @@ def timeline(override=None):
 
 
 def evaluate(samples=None, **change):
-    kwargs = dict(origin=0.0, cycle_start=0.1, observed_end=12.1, floor=(1, 18), predecessor=1, successor=2,
-                  candidate=30, writer_marks=MARKS, fallbacks=(3, 3), thread_error=None, thread_alive=True,
-                  thread_stopped=True)
+    kwargs = dict(origin=0.0, cycle_start=0.1, observed_end=12.1, wall_end=WALL_ORIGIN + 12.1,
+                  floor=(1, 18), predecessor=1, successor=2, candidate=30, writer_marks=MARKS,
+                  fallbacks=(3, 3), thread_error=None, thread_alive=True, thread_stopped=True)
     kwargs.update(change)
     return fixture.evaluate_cutover(timeline() if samples is None else samples, **kwargs)
 
@@ -85,6 +86,8 @@ class EvaluateCutover(unittest.TestCase):
         self.assertEqual(1, evidence["interim_writer_launches"])
         self.assertEqual(EXIT, evidence["old_writer_exit_s"])
         self.assertEqual(LAUNCH, evidence["successor_launch_s"])
+        self.assertEqual(0.2, evidence["max_wall_start_interval_s"])
+        self.assertEqual(0, evidence["wall_clock_backwards_intervals"])
         self.assertEqual({"1", "2"}, set(evidence["positions"]))
         self.assertEqual(0, evidence["writer_served_200"])
         self.assertEqual(2, len(evidence["segments"]))
@@ -174,9 +177,10 @@ class EvaluateCutover(unittest.TestCase):
         blocked.update({round(3.2 + i * 0.2, 3): None for i in range(19)})
         evidence = evaluate(timeline(blocked))
         self.assertFalse(evidence["passed"])
-        self.assertEqual(1, evidence["failure_count"], failures(evidence))
+        self.assertEqual(2, evidence["failure_count"], failures(evidence))
         self.assertIn("read start interval", failures(evidence))
         self.assertEqual(4.0, evidence["max_start_interval_s"])
+        self.assertEqual(4.0, evidence["max_wall_start_interval_s"])
 
     def test_final_interval_runs_to_observation_end(self):
         evidence = evaluate(observed_end=13.5)  # last start 12.0: a 1.5 s unobserved tail
@@ -187,6 +191,40 @@ class EvaluateCutover(unittest.TestCase):
         self.assertEqual(13.5, evidence["observed_end_s"])
         self.assertIn("observation end", failures(evaluate(observed_end=None)))
         self.assertTrue(evaluate(observed_end=12.9)["passed"])
+
+    def test_wall_gap_fails_with_regular_monotonic_starts(self):
+        samples = timeline()
+        for sample in samples[20:]:
+            sample["wall_start"] += 300
+        evidence = evaluate(samples, wall_end=WALL_ORIGIN + 312.1)
+        self.assertFalse(evidence["passed"])
+        self.assertEqual(1, evidence["failure_count"], failures(evidence))
+        self.assertIn("wall-clock read start interval", failures(evidence))
+        self.assertEqual(0.2, evidence["max_start_interval_s"])
+        self.assertEqual(300.2, evidence["max_wall_start_interval_s"])
+
+    def test_wall_gap_at_observation_end_fails(self):
+        evidence = evaluate(wall_end=WALL_ORIGIN + 312.1)
+        self.assertFalse(evidence["passed"])
+        self.assertIn("wall-clock read start interval", failures(evidence))
+        self.assertEqual(0.2, evidence["max_start_interval_s"])
+        self.assertEqual(300.1, evidence["max_wall_start_interval_s"])
+
+    def test_backwards_wall_clock_fails_between_starts_and_at_end(self):
+        samples = timeline()
+        samples[20]["wall_start"] -= 0.5
+        for evidence in (evaluate(samples), evaluate(wall_end=WALL_ORIGIN + 11.9)):
+            self.assertFalse(evidence["passed"])
+            self.assertEqual(1, evidence["failure_count"], failures(evidence))
+            self.assertIn("wall clock moved backwards", failures(evidence))
+            self.assertEqual(1, evidence["wall_clock_backwards_intervals"])
+
+    def test_missing_wall_clock_stamp_fails(self):
+        samples = timeline()
+        del samples[20]["wall_start"]
+        for evidence in (evaluate(samples), evaluate(wall_end=None)):
+            self.assertFalse(evidence["passed"])
+            self.assertIn("wall-clock coverage timestamps missing", failures(evidence))
 
     def test_sampler_must_be_alive_when_stop_is_requested(self):
         evidence = evaluate(thread_alive=False)
@@ -229,6 +267,35 @@ class EvaluateCutover(unittest.TestCase):
         self.assertLessEqual(len(evidence["segments"]), fixture.CUTOVER_SEGMENTS + 1)
         self.assertLessEqual(len(evidence["failures"]), 20)
         self.assertLess(len(json.dumps(evidence)), 20000)
+
+
+class PlannedEvidence(unittest.TestCase):
+    def proof(self, marks, samples=None):
+        if samples is None:
+            samples = [read(i / 5, hdrs=headers(1, 20) if i < 120 else headers(2, 30)) for i in range(131)]
+        return evaluate(samples, planned_cut=True, writer_marks=marks, observed_end=26.1, wall_end=WALL_ORIGIN + 26.1)
+
+    def test_qualifies_only_complete_reader_samples_past_unchanged_bound(self):
+        marks = [("exit", 2.0), ("launch", 22.0)]
+        proof = self.proof(marks)
+        self.assertTrue(proof["passed"], failures(proof))
+        self.assertEqual(20.0, proof["writer_hold_s"])
+        self.assertEqual(20.0, proof["successor_launch_gap_s"])
+        self.assertEqual(49, proof["past_bound_valid_samples"])
+        self.assertNotIn("writer_hold_s", evaluate())
+
+    def test_a_short_refused_restart_cannot_count_toward_hold(self):
+        proof = self.proof([("exit", 2.0), ("launch", 5.0), ("exit", 5.1), ("launch", 23.0)])
+        self.assertFalse(proof["passed"])
+        self.assertEqual(21.0, proof["successor_launch_gap_s"])
+        self.assertIn("hold must be at least 20s", failures(proof))
+        self.assertIn("past the 10000ms reader bound", failures(proof))
+
+    def test_straddling_bound_or_launch_is_not_coverage(self):
+        samples = [read(t, hdrs=headers(1, 20), dt=dt) for t, dt in ((11.9, 0.2), (12, 0.2), (21.9, 0.1))]
+        proof = self.proof([("exit", 2.0), ("launch", 22.0)], samples)
+        self.assertEqual(0, proof["past_bound_valid_samples"])
+        self.assertIn("past the 10000ms reader bound", failures(proof))
 
 
 class Sampler(unittest.TestCase):
@@ -349,7 +416,8 @@ class CutoverGet(unittest.TestCase):
         self.assertEqual([True], gateway.auth)  # exactly one request
         sample = fixture.cutover_read(status, body, hdrs, LINEAGE)
         self.assertEqual((302, False, False), (sample["status"], sample["reader"], sample["vector_ok"]))
-        evidence = evaluate(timeline({3.0: lambda t: dict(sample, t0=t, t1=t + 0.05, transport=None)}))
+        evidence = evaluate(timeline({3.0: lambda t: dict(sample, t0=t, t1=t + 0.05, wall_start=WALL_ORIGIN + t,
+                                                          transport=None)}))
         self.assertFalse(evidence["passed"])
         self.assertIn("302", failures(evidence))
 
@@ -375,8 +443,8 @@ class CutoverGet(unittest.TestCase):
         self.assertNotIn(TOKEN, transport)
 
 
-def topology(work, opt_in=None):
-    args = argparse.Namespace(bin="vlite-server", work=work, keep=False)
+def topology(work, opt_in=None, **kwargs):
+    args = argparse.Namespace(bin="vlite-server", work=work, keep=False, **kwargs)
     if opt_in is not None:
         args.check_cutover_reads = opt_in
     return fixture.Topology(args)
@@ -391,6 +459,10 @@ class TopologyCompatibility(unittest.TestCase):
         base = ["--bin", "b", "--work", "w", "--result", "r"]
         self.assertFalse(fixture.parse_args(base).check_cutover_reads)
         self.assertTrue(fixture.parse_args(base + ["--check-cutover-reads"]).check_cutover_reads)
+        self.assertFalse(fixture.parse_args(base).planned_cut)
+        args = fixture.parse_args(base + ["--planned-cut"])
+        self.assertTrue(args.planned_cut)
+        self.assertTrue(fixture.Topology(args).cutover_opt_in())
 
     def test_adapter_namespace_without_opt_in_runs_plain_cycle(self):
         for opt_in in (None, False):
@@ -467,6 +539,182 @@ class TopologyCompatibility(unittest.TestCase):
         self.assertTrue(topo.cutover_passed())
 
 
+class PlannedTopology(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.args = argparse.Namespace(bin="vlite-server", work=work.name, keep=False, planned_cut=True)
+        with mock.patch.dict(os.environ, {"VLITE_ENCRYPTION_KEY_HEX": "inherited-key", "VLITE_ENCRYPTION_KEY": "ignored"}):
+            self.topo = fixture.Topology(self.args)
+        for name in ("database", "trust", "token_file", "archive_target", "control_target", "key",
+                     "policy", "follower", "reader_apply", "gateway_cfg"):
+            setattr(self.topo, name, name)
+        self.topo.writer_port, self.topo.reader_port, self.topo.gateway_port = 1, 2, 3
+
+    def test_preflight_rejects_old_binary_without_target_key_or_setup(self):
+        supported = subprocess.CompletedProcess([], 1, "", '{"error":"invalid_arguments: --target-file is required"}')
+        unsupported = subprocess.CompletedProcess([], 1, "", '{"error":"invalid_arguments: argument 1 is not an option"}')
+        with mock.patch.object(fixture.subprocess, "run", side_effect=[supported, unsupported]) as run:
+            with self.assertRaisesRegex(SystemExit, "supports maintenance scheduled.*no topology was started"):
+                self.topo.preflight_planned_cut()
+        self.assertEqual([["vlite-server", "maintenance", verb, "--planned-cut", "encrypted-v1"]
+                          for verb in ("freeze", "scheduled")], [call.args[0] for call in run.call_args_list])
+        self.assertTrue(all(fixture.ENCRYPTION_KEY_ENV not in call.kwargs["env"] for call in run.call_args_list))
+        self.assertFalse(Path(self.topo.root).exists())
+        with mock.patch.object(fixture.subprocess, "run", return_value=supported) as run:
+            self.topo.preflight_planned_cut()
+        self.assertEqual(2, run.call_count)
+
+    def test_operator_only_adds_key_and_flags_to_their_respective_verbs(self):
+        key = self.topo.encryption_key
+        self.assertRegex(key, r"^[0-9a-f]{64}$")
+        self.assertNotEqual(key, fixture.Topology(self.args).encryption_key)
+        done = subprocess.CompletedProcess([], 0, json.dumps({"output": key}), "")
+        with mock.patch.object(fixture.subprocess, "run", return_value=done) as run:
+            for group, verb in (("authority", "show"), *(("maintenance", v) for v in
+                                  ("freeze", "run", "abort", "finalize", "scheduled", "status"))):
+                with self.subTest(verb=verb):
+                    self.assertEqual({"output": "[REDACTED]"}, self.topo.operator(group, verb))
+                    argv = run.call_args.args[0]
+                    env = run.call_args.kwargs["env"]
+                    self.assertNotIn(key, " ".join(argv))
+                    self.assertEqual(key if verb in ("run", "abort", "scheduled") else None,
+                                     env.get(fixture.ENCRYPTION_KEY_ENV))
+                    self.assertNotIn("VLITE_ENCRYPTION_KEY", env)
+                    self.assertEqual(verb in ("freeze", "scheduled"), "--planned-cut" in argv)
+                    if "--planned-cut" in argv:
+                        self.assertEqual("encrypted-v1", argv[argv.index("--planned-cut") + 1])
+        self.assertNotIn(key, json.dumps(self.topo.result))
+        failure = subprocess.CompletedProcess([], 1, "", f"bad input {key}")
+        with mock.patch.object(fixture.subprocess, "run", return_value=failure):
+            with self.assertRaises(SystemExit) as error:
+                self.topo.operator("maintenance", "run")
+        self.assertIn("[REDACTED]", str(error.exception))
+        self.assertNotIn(key, str(error.exception))
+
+    def test_bootstrap_init_only_and_reader_not_gateway_get_key(self):
+        topo = self.topo
+        Path(topo.logs).mkdir(parents=True)
+        key = topo.encryption_key
+        init = subprocess.CompletedProcess([], 0, 'VLITE_FIXTURE_TOKENS {"lineage":"a","tenant":"b"}', key)
+        route = subprocess.CompletedProcess([], 0, "VLITE_FIXTURE_ROUTED {}", "")
+        topo.writer_loop = mock.Mock()
+        with mock.patch.object(fixture.subprocess, "run", side_effect=[init, route]) as run, \
+                mock.patch.object(topo, "spawn", return_value=mock.Mock(pid=7)) as spawn, \
+                mock.patch.object(fixture, "http", return_value=(200, b"", {})), \
+                mock.patch.object(topo, "operator", return_value={"head": {"epoch": 1}, "epoch": 1}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            topo.start()
+            topo.writer_thread.join(timeout=5)
+        self.assertEqual([key, None], [c.kwargs["env"].get(fixture.ENCRYPTION_KEY_ENV) for c in run.call_args_list])
+        self.assertTrue(all(key not in " ".join(c.args[0]) for c in run.call_args_list))
+        self.assertEqual("[REDACTED]", (Path(topo.logs) / "bootstrap-init.log").read_text())
+        reader, gateway = spawn.call_args_list
+        self.assertEqual("reader", reader.args[0])
+        self.assertEqual(key, reader.args[2][fixture.ENCRYPTION_KEY_ENV])
+        self.assertNotIn(key, " ".join(reader.args[1]))
+        self.assertEqual("gateway", gateway.args[0])
+        self.assertEqual(2, len(gateway.args))
+
+    def test_writer_delays_actual_spawn_after_exit_with_key(self):
+        topo = self.topo
+        now = 0
+        launches = []
+
+        def delay(seconds):
+            nonlocal now
+            now += seconds
+
+        def spawn(name, argv, env):
+            self.assertEqual("writer", name)
+            self.assertNotIn(topo.encryption_key, " ".join(argv))
+            self.assertEqual(topo.encryption_key, env[fixture.ENCRYPTION_KEY_ENV])
+            launches.append(now)
+            proc = mock.Mock(pid=len(launches))
+            if len(launches) == 2:
+                proc.wait.side_effect = lambda: topo.stop_writer.set() or 0
+            else:
+                proc.wait.side_effect = lambda: delay(3) or 0
+            return proc
+
+        with mock.patch.object(topo, "spawn", side_effect=spawn), \
+                mock.patch.object(topo.stop_writer, "wait", side_effect=delay), \
+                mock.patch.object(fixture.time, "monotonic", side_effect=lambda: now):
+            topo.writer_loop()
+        self.assertEqual(2, len(launches))
+        self.assertGreater(launches[1] - topo.writer_marks[1][1], 20)
+
+    def test_manual_waits_for_successor_without_either_handoff(self):
+        topo = self.topo
+        pending = [
+            {"head": {"epoch": 1}, "maintenance": None},
+            {"head": {"epoch": 2}},
+            {"head": {"epoch": 2}, "maintenance": {"state": "ready"}},
+            {"head": {"epoch": 2}, "maintenance": None, "planned": {"state": "requested"}},
+            {"head": {"epoch": 2}, "maintenance": None, "planned": {"state": "sealed"}},
+            {"head": {"epoch": 2}, "maintenance": None},
+        ]
+
+        def operator(group, verb, *_args):
+            if verb == "show":
+                self.assertFalse(topo.writer_runs)
+                return {"epoch": 1, "revision": "original"}
+            if verb == "status":
+                self.assertEqual(("--operation-id", topo.writer_runs[0]["operation"]), _args)
+                return {"authority": pending.pop(0)}
+            if verb == "freeze":
+                operation = _args[_args.index("--operation-id") + 1]
+                topo.writer_runs.append({"exit": 0, "operation": operation})
+                return {"authority": {"epoch": 2,
+                                      "maintenance": {"state": "frozen", "operation_id": operation},
+                                      "planned": {"state": "sealed", "cut": {"operation_id": operation}}}}
+            if verb == "run":
+                return {"journal": {"step": "ready"}}
+            self.assertEqual("finalize", verb)
+            self.assertEqual([], pending)
+            return {"journal": {"step": "finalized"}}
+
+        def wait(_what, check, _seconds):
+            while True:
+                result = check()
+                if result:
+                    return result
+
+        with mock.patch.object(topo, "operator", side_effect=operator), \
+                mock.patch.object(topo, "journal_checks", return_value=2), \
+                mock.patch.object(fixture, "wait_for", side_effect=wait), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(2, topo.manual_cycle())
+
+    def test_manual_refuses_pending_request_instead_of_running_compaction(self):
+        topo = self.topo
+        before = {"epoch": 1, "revision": "original"}
+        result = {"authority": {"epoch": 1, "planned": {"state": "requested"}}}
+        with mock.patch.object(topo, "operator", side_effect=[before, result]) as operator, \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(SystemExit, "encrypted seal"):
+            topo.manual_cycle()
+        self.assertEqual(2, operator.call_count)
+
+    def test_finalized_report_requires_explicit_handoff_retirement(self):
+        after = {"epoch": 3, "head": {"epoch": 3}}
+        for authority in ({}, {"maintenance": {}}, {"maintenance": {"state": "ready"}}):
+            report = {"authority": authority, "journal": {"step": "finalized", "reclaimed_bytes": 100000}}
+            with self.subTest(authority=authority), mock.patch.object(self.topo, "operator", return_value=after), \
+                    contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(SystemExit, "no handoff left"):
+                self.topo.journal_checks("scheduled", report, 2)
+
+    def test_scheduled_rejects_finalized_report_with_planned_cut_still_present(self):
+        topo = self.topo
+        before = {"epoch": 2}
+        report = {"scheduled": "started", "stage": "finalized", "authority": {"maintenance": None},
+                  "journal": {"step": "finalized", "reclaimed_bytes": 100000}}
+        after = {"epoch": 3, "head": {"epoch": 3}, "planned": {"state": "sealed"}}
+        with mock.patch.object(topo, "operator", side_effect=[before, report, after]) as operator, \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(SystemExit, "scheduled: no planned cut left"):
+                topo.scheduled_cycle()
+        self.assertEqual(3, operator.call_count)
+
+
 class CutoverCycle(unittest.TestCase):
     def setUp(self):
         self.gateway = FakeGateway()
@@ -474,6 +722,12 @@ class CutoverCycle(unittest.TestCase):
         work = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, work, True)
         self.topo = topo = topology(work, True)
+        self.configure_topology(topo)
+        patcher = mock.patch.object(fixture, "CUTOVER_INTERVAL", 0.05)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def configure_topology(self, topo):
         os.makedirs(topo.logs)
         self.gateway_log = Path(topo.logs, "gateway.log")
         self.gateway_log.write_text('{"event":"gateway_reader_fallback"}\n')
@@ -481,9 +735,6 @@ class CutoverCycle(unittest.TestCase):
         Path(topo.tokens_file).write_text("VLITE_FIXTURE_TOKENS " + json.dumps(
             {"token": TOKEN, "lineage": LINEAGE, "tenant": "t"}))
         topo.lineage, topo.gateway_url, topo.reader_high_water = LINEAGE, self.gateway.url, (1, 18)
-        patcher = mock.patch.object(fixture, "CUTOVER_INTERVAL", 0.05)
-        patcher.start()
-        self.addCleanup(patcher.stop)
 
     def cycle(self, gap="pred", fallback=False, fail=False, tail=0.0):
         def run():
@@ -525,6 +776,7 @@ class CutoverCycle(unittest.TestCase):
         self.assertEqual(2, value)
         self.assertTrue(evidence["passed"], failures(evidence))
         self.assertGreaterEqual(evidence["gap_valid_samples"], 1)
+        self.assertGreater(evidence["max_wall_start_interval_s"], 0)
         self.assertTrue(self.topo.result["checks"][-1]["ok"])
 
     def test_502_during_gap_fails(self):
@@ -573,6 +825,19 @@ class CutoverCycle(unittest.TestCase):
         self.assertIn("read start interval", failures(evidence))
         self.assertIs(False, evidence["sampler"]["alive_at_stop"])
         self.assertFalse(self.topo.result["checks"][-1]["ok"])
+
+    def test_planned_mode_rejects_bad_first_probe_before_starting_maintenance(self):
+        topo = topology(self.topo.args.work, planned_cut=True)
+        self.configure_topology(topo)
+        self.gateway.mode = "down"
+        cycle = mock.Mock()
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(SystemExit, "reader probe valid before freeze"):
+                topo.cutover_cycle("manual", cycle)
+        cycle.assert_not_called()
+        self.assertFalse(topo.result["cutover_reads"]["manual"]["passed"])
+        self.assertIn("502", failures(topo.result["cutover_reads"]["manual"]))
+        self.assertFalse(topo.result["checks"][-1]["ok"])
 
 
 if __name__ == "__main__":

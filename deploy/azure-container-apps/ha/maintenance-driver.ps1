@@ -8,10 +8,12 @@
 #   freeze      job: fence the serving writer at E+1 (needs ExpectedEpoch/Revision)
 #   stop-writer deactivate every writer revision and confirm zero replicas
 #   run         re-confirm zero writer replicas, then job: compact + install + Ready
-#   start-writer reactivate the latest writer revision; its startup consumes Ready
+#   start-writer re-confirm zero active writer revisions and replicas, then
+#               reactivate the latest writer revision; its startup consumes Ready
 #               and publishes a fresh base (readers roll over), then wait ready
 #   finalize    job: remove the preserved original once the handoff was consumed
 #   abort       job (writer stopped): reinstall the original source instead
+#   recover-claim  job (writer stopped): recover a sealed claim at ExpectedEpoch/Revision
 #   discard     job: drop the handoff (needs AcknowledgeUnarchivedLoss)
 #   schedule    apply the Schedule-triggered Job (Config.MaintenanceSchedule cron
 #               + MaintenanceWindow); every execution runs `maintenance
@@ -29,15 +31,18 @@
 # runtime output is in the Job's console logs. MaintenanceWindow is re-enforced
 # by `run` and `maintenance scheduled` themselves.
 #
-# Encrypted writers (Config.WriterEncrypted = $true): run, abort and schedule
+# Encrypted writers (Config.WriterEncrypted = $true): run, abort, recover-claim and schedule
 # read the writer's single VLITE_ENCRYPTION_KEY_HEX or VLITE_ENCRYPTION_KEY
 # secretRef, copy its value into Job secret encryption-key-g<SecretGeneration>
 # and project it as the same variable. The key is never in argv or output;
 # other steps get no key. Custody mismatches are refused before any apply.
+# Config.PlannedMaintenanceCut = $true (a [bool], only with WriterEncrypted =
+# $true) appends `--planned-cut encrypted-v1` to freeze and the scheduled Job;
+# freeze then confirms the writer's secretRef key custody without reading it.
 [CmdletBinding()]
 param(
     [string]$ConfigPath,
-    [ValidateSet('status', 'freeze', 'stop-writer', 'run', 'start-writer', 'finalize', 'abort', 'discard', 'schedule', 'unschedule', 'observe')]
+    [ValidateSet('status', 'freeze', 'stop-writer', 'run', 'start-writer', 'finalize', 'abort', 'recover-claim', 'discard', 'schedule', 'unschedule', 'observe')]
     [string]$Step,
     [string]$OperationId,
     [string]$ExpectedEpoch,
@@ -53,6 +58,7 @@ $script:VLiteHaProtected = @('asendme-rg', 'asendmeops96997023')
 
 function Assert-VLiteHaMaintenanceTarget([hashtable]$Config) {
     Test-VLiteHaParameters -Config $Config | Out-Null
+    Test-VLiteHaPlannedMaintenanceCut $Config | Out-Null
     if ($Config.TimeoutSeconds -isnot [int] -or $Config.TimeoutSeconds -lt 60) {
         throw 'Config.TimeoutSeconds (>= 60) bounds every wait and is required.'
     }
@@ -66,7 +72,7 @@ function Assert-VLiteHaMaintenanceTarget([hashtable]$Config) {
     }
 }
 
-function Assert-VLiteHaWriterStopped([hashtable]$Config) {
+function Assert-VLiteHaWriterStopped([hashtable]$Config, [switch]$PassThru) {
     $revisions = Get-VLiteHaRevisions $Config $Config.WriterName
     foreach ($revision in $revisions) {
         if ($revision.properties.active) { throw 'A writer revision is active; run stop-writer first. The job was not started.' }
@@ -75,6 +81,28 @@ function Assert-VLiteHaWriterStopped([hashtable]$Config) {
             '--revision', $revision.name)
         if ($replicas.Count -ne 0) { throw 'A writer replica is still running; the job was not started.' }
     }
+    if ($PassThru) { return ,$revisions }
+}
+
+# Point-in-time exclusion recheck before start-writer activates the named latest
+# revision: it must be a scalar writer revision name present exactly once in the
+# validated --all inventory, with no revision active and no replica anywhere.
+# This does not guard against later platform operations.
+function Assert-VLiteHaWriterStartable([hashtable]$Config, $App) {
+    $latest = $App.properties.latestRevisionName
+    if ($latest -isnot [string] -or $latest -cnotmatch '^[a-z0-9][a-z0-9-]{0,62}\z') {
+        throw 'The writer has no single well-formed latest revision to activate.'
+    }
+    $prefix = "$($Config.WriterName)--"
+    if ($latest.Length -le $prefix.Length -or -not $latest.StartsWith($prefix, [StringComparison]::Ordinal)) {
+        throw "The latest revision $latest does not belong to writer $($Config.WriterName); nothing was activated."
+    }
+    $revisions = Assert-VLiteHaWriterStopped $Config -PassThru
+    $named = @($revisions | Where-Object { [string]::Equals($_.name, $latest, [StringComparison]::Ordinal) })
+    if ($named.Count -ne 1) {
+        throw "The latest revision $latest is not listed exactly once in the writer's revision inventory; nothing was activated."
+    }
+    $latest
 }
 
 function Wait-VLiteHaJobExecution([hashtable]$Config, [string]$Execution) {
@@ -248,8 +276,7 @@ function Invoke-VLiteHaMaintenanceStep {
         if (-not $Execute) { return @("activate the latest revision of $($Config.WriterName) and wait until ready") }
         $app = Invoke-VLiteAz (@('containerapp', 'show', '--name', $Config.WriterName) + $scope)
         Assert-VLiteHaOwned $app $Config 'writer'
-        $revision = [string]$app.properties.latestRevisionName
-        if ($revision -cnotmatch '^[a-z0-9][a-z0-9-]{0,62}\z') { throw 'The writer has no latest revision to activate.' }
+        $revision = Assert-VLiteHaWriterStartable $Config $app
         Invoke-VLiteAz (@('containerapp', 'revision', 'activate', '--name', $Config.WriterName, '--revision', $revision) + $scope) | Out-Null
         Wait-VLiteHaReady $Config $Config.WriterName $revision 1
         return @("writer revision $revision ready")
@@ -289,15 +316,17 @@ function Invoke-VLiteHaMaintenanceStep {
     }
 
     $phaseArgs = @{}
-    if ($Step -ceq 'freeze') { $phaseArgs.ExpectedEpoch = $ExpectedEpoch; $phaseArgs.ExpectedRevision = $ExpectedRevision }
-    elseif ($ExpectedEpoch -or $ExpectedRevision) { throw 'ExpectedEpoch and ExpectedRevision are valid only for freeze.' }
+    if ($Step -cin @('freeze', 'recover-claim')) { $phaseArgs.ExpectedEpoch = $ExpectedEpoch; $phaseArgs.ExpectedRevision = $ExpectedRevision }
+    elseif ($ExpectedEpoch -or $ExpectedRevision) { throw 'ExpectedEpoch and ExpectedRevision are valid only for freeze or recover-claim.' }
     if ($AcknowledgeUnarchivedLoss) { $phaseArgs.AcknowledgeUnarchivedLoss = $true }
     $secrets = @{ "archive-target-g$([int]$Config.SecretGeneration)" = ($Config.ArchiveTarget | ConvertTo-Json -Compress -Depth 5) }
     $environmentId = "/subscriptions/$($Config.SubscriptionId)/resourceGroups/$($Config.ResourceGroup)/providers/Microsoft.App/managedEnvironments/$($Config.Environment)"
     $scheduled = $Step -ceq 'schedule'
-    $keyed = $Step -cin @('run', 'abort', 'schedule')
+    $needsStop = $Step -cin @('run', 'abort', 'recover-claim')
+    $keyed = $needsStop -or $scheduled
     $encrypted = $Config.ContainsKey('WriterEncrypted') -and $Config.WriterEncrypted -is [bool] -and $Config.WriterEncrypted
     $keySecretName = "encryption-key-g$([int]$Config.SecretGeneration)"
+    $cutFreeze = $Step -ceq 'freeze' -and (Test-VLiteHaPlannedMaintenanceCut $Config)
     $render = {
         param([hashtable]$Secrets, [hashtable]$KeyArgs)
         if ($scheduled) {
@@ -324,17 +353,18 @@ function Invoke-VLiteHaMaintenanceStep {
         $keyLine = if (-not $keyed) { $null } elseif ($encrypted) {
             "read $($Config.WriterName)'s key secretRef (VLITE_ENCRYPTION_KEY_HEX or VLITE_ENCRYPTION_KEY); copy its value into Job secret $keySecretName, projected as the same variable (value withheld, never in argv)"
         } else { "confirm $($Config.WriterName) reads no encryption key (Config.WriterEncrypted is not set)" }
+        if ($cutFreeze) { $keyLine = "confirm $($Config.WriterName) reads its key from a secretRef (encrypted-v1 planned cut; the key value is not read and freeze gets no key)" }
         if ($scheduled) {
             $plan.Add("az containerapp job create|update --name $jobName --yaml <manifest> (cron $($Config.MaintenanceSchedule) UTC); no manual start")
             $plan.Add($keyLine)
             return $plan.ToArray()
         }
-        if ($Step -cin @('run', 'abort')) { $plan.Insert(0, "confirm $($Config.WriterName) has zero active revisions and replicas") }
+        if ($needsStop) { $plan.Insert(0, "confirm $($Config.WriterName) has zero active revisions and replicas") }
         $plan.Add("az containerapp job create|update --name $jobName --yaml <manifest>; job start; wait for the execution")
         if ($keyLine) { $plan.Add($keyLine) }
         return $plan.ToArray()
     }
-    if ($Step -cin @('run', 'abort')) { Assert-VLiteHaWriterStopped $Config }
+    if ($needsStop) { Assert-VLiteHaWriterStopped $Config }
     $manualJob = Get-VLiteHaMaintenanceJob $Config $scope $manualName
     if (Test-VLiteHaScheduledJob $manualJob) {
         throw "Maintenance Job $manualName was scheduled by an older driver; run unschedule first."
@@ -348,6 +378,9 @@ function Invoke-VLiteHaMaintenanceStep {
     }
     $job = if ($scheduled) { $scheduledJob } else { $manualJob }
     $verb = if ($null -ne $job) { 'update' } else { 'create' }
+    if ($cutFreeze -and $null -eq (Get-VLiteHaWriterKeyReference $Config $scope)) {
+        throw "Config.PlannedMaintenanceCut is set but $($Config.WriterName) reads no key; the Job was not applied."
+    }
     if ($keyed) {
         # Mirror the writer's own key custody, in both directions, before anything is applied.
         $reference = Get-VLiteHaWriterKeyReference $Config $scope

@@ -1883,7 +1883,8 @@ the Job), so grant those identities AcrPull. Without it, no registry is emitted.
 Every phase runs as a one-shot ACA Job execution using the writer identity,
 because the authority store is managed-identity only. The Job mounts only
 the archive target as a secret (`/run/vlite/archive-target.json`) and, for
-`run`, `abort`, `finalize` and `scheduled`, the writer's NFS share at `/data`.
+`run`, `abort`, `recover-claim`, `finalize` and `scheduled`, the writer's NFS
+share at `/data`.
 Encrypted data phases also need the key projection described below. Run the
 phases with the driver; it is a dry run that prints the plan unless
 `-Execute` is given, and it refuses the production resource group, storage
@@ -1906,14 +1907,18 @@ pwsh $d -ConfigPath C:\private\ha-test.psd1 -Step finalize -OperationId $op -Exe
    matches the observed epoch and revision; the serving writer is fenced.
 2. `stop-writer` lists revisions with `--all`, deactivates active revisions
    and confirms zero replicas, including on inactive revisions that may
-   still be draining. `run` and `abort` repeat the inventory check and
+   still be draining. `run`, `abort`, `recover-claim` and `start-writer`
+   repeat the inventory check and
    refuse an empty revision list, any active revision or any remaining
    replica. This is a point-in-time check, not a platform fence.
 3. `run` keeps the frozen file as `<db>.pre-maintenance-<op>`, compacts it
    with the identity-preserving primitive, verifies the candidate, installs
    it, journals the intended handoff (`publishing`) and marks the
    authority `Ready`.
-4. `start-writer` activates the writer. Exactly one startup consumes `Ready`
+4. `start-writer` requires the app's latest revision to belong to the writer
+   and appear exactly once in that inventory before activation. This cannot
+   exclude a later platform action or bind a claim to a deployment.
+   Exactly one startup consumes `Ready`
    (single use), serves the compacted file under the same lineage and
    publishes a fresh archive base; readers roll over to it with the
    nondestructive same-claim baseline rollover.
@@ -1924,7 +1929,7 @@ pwsh $d -ConfigPath C:\private\ha-test.psd1 -Step finalize -OperationId $op -Exe
    and is not proof. If neither witness remains, keep the original and
    reconcile the operation; do not force cleanup.
 
-**Encrypted writers:** `run`, `abort` and `scheduled` read the database, so
+**Encrypted writers:** `run`, `abort`, `recover-claim` and `scheduled` read the database, so
 they need its key from exactly one of `--encryption-key-file`,
 `VLITE_ENCRYPTION_KEY` or `VLITE_ENCRYPTION_KEY_HEX`, parsed as at server
 startup (a 32-byte file is a raw key, any other file a passphrase with
@@ -1935,7 +1940,7 @@ missing or wrong key, or a key for a plaintext database, fails with
 handoff `Frozen`; rerun with the right key or `abort`. The candidate keeps
 the lineage, key ID and encryption descriptor, and the restarted writer
 consumes `Ready` with its own startup key. With `WriterEncrypted = $true` in
-the driver configuration, `run`, `abort` and `schedule` mirror the writer's
+the driver configuration, `run`, `abort`, `recover-claim` and `schedule` mirror the writer's
 own key custody: before applying the Job, the driver reads the writer's
 `vlite` container, requires exactly one `VLITE_ENCRYPTION_KEY_HEX` or
 `VLITE_ENCRYPTION_KEY` env entry backed by a `secretRef` (the provisioning
@@ -1955,7 +1960,7 @@ Plaintext manifests are unchanged.
 **Provisioning-installed writers on Linux:** keep the private
 `<db>.install-claim.json` file in place. The database inode changes during
 compaction; the claim does not. `seed-install` takes a shared lock on that
-file while checking a replay. `run` and `abort` take an exclusive lock
+file while checking a replay. `run`, `abort` and `recover-claim` take an exclusive lock
 before reading the journal and handoff. They hold it through file changes
 and handoff, not while waiting for a successor. If a successor consumed
 the handoff during the lock wait, `abort` leaves its database in place.
@@ -1987,6 +1992,63 @@ file before a startup can claim it. Check both the journal and authority:
 
 Use an upgraded maintenance Job for recovery. Older Jobs do not understand
 `publishing`; stop older executions before switching versions.
+
+**Planned encrypted maintenance (opt-in, TEST only).** Upgrade all readers,
+writers (including replacement revisions), authority tools and Jobs before
+enabling this mode. Older strict parsers reject marked records. Do not
+downgrade with an outstanding operation. Set `PlannedMaintenanceCut = $true`
+and `WriterEncrypted = $true` for the legacy writer (use `-Encrypted` when
+preparing the standalone fixture). The driver adds `--planned-cut encrypted-v1`
+only to `freeze` and `scheduled`. Freeze checks the writer's key reference
+without fetching its value. Omitting the setting keeps the ordinary handoff.
+
+1. Keep the writer running while requesting the cut. A `requested` plan
+   blocks mutations but is not a freeze or evidence of reader freshness.
+   The writer publishes and independently restores a full encrypted archive,
+   drains worker permits and verifies the synced open file against that
+   archive (lineage, sequence, length and ciphertext digest). Only a conditional
+   authority update against the verified version can seal it.
+2. Check `maintenance status` for the new epoch, `maintenance.state: frozen`
+   and `planned.state: sealed`. Both `maintenance.operation_id` and
+   `planned.cut.operation_id` must match the operation. A `frozen` journal
+   entry alone is insufficient. On `maintenance_cut_pending`, check status
+   and retry the same operation with the original revision and planned mode.
+   To cancel a still-unsealed request, use the acknowledged `discard` step.
+   This retires the request authorization; after freeze, discard has the
+   data-loss semantics below.
+3. Follow the stopped-writer procedure. Only a non-strict encrypted follower
+   that restored and pinned the exact sealed generation can renew freshness
+   during recovery. It rechecks the manifest, pin, authority, open generation
+   and ciphertext. Failed checks do not renew the anchor. Ordinary frozen
+   readers and strict enrollment gain no exception. Full-file hashing and
+   restore time count against freshness; the archive limit is 1 GiB.
+4. The successor consumes `Ready` but cannot write until its own verified
+   baseline retires the seal. Before finalizing, require a matching successor
+   head, explicit `maintenance: null` and no `planned` in `maintenance status`.
+   `authority show` omits handoff details. Never treat a missing field there
+   as confirmation. A scheduled execution may report `awaiting_writer`.
+
+**If a sealed successor claimed and then stopped:** a timeout is not proof
+of failure. Unschedule first, reconcile any in-flight Job, stop the writer,
+confirm all replicas are gone and exclude other activations. Use `status`
+for the *current* claimed epoch and revision, not the pre-freeze values:
+
+```powershell
+pwsh $d -ConfigPath C:\private\ha-test.psd1 -Step recover-claim -OperationId $op `
+  -ExpectedEpoch <claimed-epoch> -ExpectedRevision <claimed-revision> -Execute
+```
+
+The Job requires `--writer-stopped confirmed`, a matching sealed operation,
+publication evidence and the database key. It authenticates the locked
+installed file, checks the lifecycle guard, journal version and pathname
+identity, and updates authority conditionally. Open-file identity verification
+fails closed outside Unix. With no published head it reissues the same
+`Ready` outcome (original or compacted) in the same epoch. With a published
+head it independently restores that archive and advances to a new recovering
+epoch using the verified head as base; it does **not** reuse the published
+writer's epoch. The latter path drops the seal and can interrupt reads.
+Recheck status before starting a replacement. Verify the successor, then
+finalize; keep the original if evidence is inconclusive.
 
 **Back out:** before `start-writer`, `abort` reinstalls the original source
 and hands it off instead, so the original resumes after an aborted stop.
@@ -2028,7 +2090,7 @@ the scheduled Job exists, so no cron execution races them: run `unschedule`
 first. Each execution:
 
 - skips when another execution holds `<db>.maintenance.lock`, outside the
-  window, within `--min-interval-hours` (default 20) of the last operation,
+  window, within `--min-interval-hours` (default 20) of a finalized operation,
   or when no archived writer is serving;
 - otherwise freezes the authority; the serving writer fences itself and
   exits, and its restarts refuse while the handoff is `Frozen`;
@@ -2036,9 +2098,10 @@ first. Each execution:
   free, runs, installs the candidate (`Ready`), waits up to
   `--claim-timeout-seconds` for the restarted writer to consume it, then
   finalizes;
-- records the operation in `<authority prefix>maintenance/scheduled.json`;
-  any later execution resumes an unfinished operation, even outside the
-  window.
+- writes the operation journal before pointing
+  `<authority prefix>maintenance/scheduled.json` at it. Later executions
+  resume unfinished operations even outside the window. Neither an abandoned
+  intent nor a legacy pointer without a journal counts as completed maintenance.
 
 The writer-lock probe runs immediately, then every 250 ms for the first
 10 seconds and every 5 seconds thereafter. The remote claim check runs

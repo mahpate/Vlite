@@ -12,6 +12,9 @@ use super::cloud_backup::{
     Cond, ObjectStore, StoreError, is_sha256, lower_hex, random_hex, valid_set_id,
 };
 
+mod planned;
+pub(super) use planned::{Planned, SealedCut};
+
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) const MAX_AUTHORITY_BYTES: u64 = 64 * 1024;
 #[cfg_attr(not(test), allow(dead_code))]
@@ -159,6 +162,12 @@ pub(super) struct Record {
         deserialize_with = "present_maintenance"
     )]
     pub maintenance: Option<Maintenance>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "planned::present"
+    )]
+    pub planned: Option<Box<Planned>>,
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -193,6 +202,9 @@ impl Record {
                 || !maintenance.valid(self.base.as_ref()))
         {
             return Err(AuthorityError::Invalid);
+        }
+        if let Some(plan) = &self.planned {
+            plan.validate(self)?;
         }
         match self.phase {
             Phase::Recovering if self.head.is_none() => Ok(()),
@@ -391,6 +403,7 @@ impl AuthorityStore {
             claimed_unix_ms: None,
             writer_profile: profile,
             maintenance: None,
+            planned: None,
         };
         let bytes = Self::encode(&record)?;
         match self.store.put(&self.key, &bytes, Cond::Create) {
@@ -449,6 +462,15 @@ impl AuthorityStore {
         record.writer_id = Some(claim.writer_id.clone());
         record.revision.clone_from(&claim.revision);
         record.claimed_unix_ms = Some(now_ms);
+        if let Some(Planned::Sealed {
+            successor_sha256, ..
+        }) = record.planned.as_deref_mut()
+        {
+            *successor_sha256 = record
+                .maintenance
+                .as_ref()
+                .and_then(|m| m.database_sha256.clone());
+        }
         record.maintenance = None;
         let bytes = Self::encode(&record)?;
         let observed = match self
@@ -596,7 +618,7 @@ impl AuthorityStore {
         if current.record.epoch != expected_epoch || current.record.revision != expected_revision {
             return Err(AuthorityError::Invalid);
         }
-        if current.record.maintenance.is_some() {
+        if current.record.maintenance.is_some() || current.record.planned.is_some() {
             return Err(AuthorityError::Invalid);
         }
         let mut record = current.record.clone();
@@ -638,7 +660,7 @@ impl AuthorityStore {
         candidate: &Record,
     ) -> Result<Observed, AuthorityError> {
         current.record.validate()?;
-        if current.record.maintenance.is_some() {
+        if current.record.maintenance.is_some() || current.record.planned.is_some() {
             return Err(AuthorityError::Invalid);
         }
         let mut successor = current.record.clone();
@@ -713,11 +735,22 @@ impl AuthorityStore {
         if current.record.epoch != expected_epoch
             || current.record.revision != expected_revision
             || current.record.maintenance.is_some()
+            || current.record.planned.is_some()
             || current.record.writer_profile.is_some()
         {
             return Err(AuthorityError::Invalid);
         }
+        self.freeze_with_plan(current, operation_id, None)
+    }
+
+    fn freeze_with_plan(
+        &self,
+        current: &Observed,
+        operation_id: &str,
+        planned: Option<Box<Planned>>,
+    ) -> Result<Observed, AuthorityError> {
         let mut record = current.record.clone();
+        record.planned = planned;
         record.epoch = record.epoch.checked_add(1).ok_or(AuthorityError::Invalid)?;
         record.base = record.head.take().or(record.base);
         record.writer_id = None;
@@ -809,6 +842,7 @@ impl AuthorityStore {
         record.epoch = record.epoch.checked_add(1).ok_or(AuthorityError::Invalid)?;
         record.revision = Self::fresh_id()?;
         record.maintenance = None;
+        record.planned = None;
         self.put_maintenance(current, record)
     }
 }
@@ -1682,6 +1716,172 @@ mod tests {
     }
 
     const OP: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn planned_cut_requires_full_matching_image_and_survives_claim_until_reverified() {
+        let (_, store) = setup();
+        let (claim, serving) = serving(&store);
+        let request = store.request_cut(&serving, OP).unwrap();
+        assert!(request.record.sealed_cut().is_none());
+        assert!(
+            store
+                .seal_cut(&request, &claim, OP, &"c".repeat(64), 123, 10)
+                .is_err()
+        );
+        assert!(
+            store
+                .maintenance_freeze(&request, 1, &request.record.revision, OP)
+                .is_err()
+        );
+        let mut full = head(1, 10);
+        full.index_sha256 = None;
+        let published = store.advance_head(&claim, &request, full.clone()).unwrap();
+        for (op, digest, length, sequence) in [
+            ("0123456789abcdef0123456789abcdee", "c", 123, 10),
+            (OP, "a", 123, 10),
+            (OP, "c", 0, 10),
+            (OP, "c", 123, 11),
+        ] {
+            assert!(
+                store
+                    .seal_cut(&published, &claim, op, &digest.repeat(64), length, sequence)
+                    .is_err()
+            );
+            assert_eq!(store.read().unwrap(), published);
+        }
+        let frozen = store
+            .seal_cut(&published, &claim, OP, &"c".repeat(64), 123, 10)
+            .unwrap();
+        assert_eq!(frozen.record.base.as_ref(), Some(&full));
+        let cut = frozen.record.sealed_cut().unwrap();
+        assert_eq!(cut.head, full);
+        assert_eq!(cut.writer_id, claim.writer_id);
+        assert!(store.verify_writer(&claim).is_err());
+        let mut altered = frozen.record.clone();
+        altered.base.as_mut().unwrap().manifest_sha256 = "0".repeat(64);
+        assert!(altered.validate().is_err());
+        let sha = "d".repeat(64);
+        assert!(
+            store
+                .maintenance_ready(&frozen, OP, 11, &sha, MaintenanceOutcome::Compacted)
+                .is_err()
+        );
+        let ready = store
+            .maintenance_ready(&frozen, OP, 10, &sha, MaintenanceOutcome::Compacted)
+            .unwrap();
+        assert_eq!(ready.record.sealed_cut().unwrap(), cut);
+        let (next, claimed) = store.claim_maintenance(&ready, OP, 81).unwrap();
+        assert_eq!(claimed.record.sealed_cut().unwrap(), cut);
+        assert!(store.retire_cut(&claimed, &next, &sha, 10).is_err());
+        let mut new_head = head(2, 10);
+        new_head.index_sha256 = None;
+        new_head.set_id = "20261118T000000Z-abcd0123456789ef".into();
+        assert!(
+            store
+                .advance_head(&next, &claimed, new_head.clone())
+                .is_err()
+        );
+        new_head.chain_sha256 = sha.clone();
+        let baseline = store.advance_head(&next, &claimed, new_head).unwrap();
+        assert_eq!(baseline.record.sealed_cut().unwrap(), cut);
+        assert!(store.retire_cut(&baseline, &claim, &sha, 10).is_err());
+        assert!(store.retire_cut(&baseline, &next, &sha, 11).is_err());
+        let retired = store.retire_cut(&baseline, &next, &sha, 10).unwrap();
+        assert!(retired.record.planned.is_none());
+        assert_eq!(store.verify_writer(&next).unwrap(), retired);
+    }
+
+    #[test]
+    fn planned_wire_is_strict_and_ambiguous_cuts_require_exact_readback() {
+        let (memory, store) = setup();
+        let (claim, served) = serving(&store);
+        let mut plain = serde_json::to_value(&served.record).unwrap();
+        assert!(plain.get("planned").is_none());
+        plain["planned"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<Record>(plain).is_err());
+        let mut full = head(1, 10);
+        full.index_sha256 = None;
+        let current = store.advance_head(&claim, &served, full).unwrap();
+        memory.fault(Op::Put, KEY, Fault::After, 0, 1);
+        let request = store.request_cut(&current, OP).unwrap();
+        assert_eq!(store.read().unwrap(), request);
+        let digest = "c".repeat(64);
+        memory.fault(Op::Put, KEY, Fault::Before, 0, 1);
+        assert!(matches!(
+            store.seal_cut(&request, &claim, OP, &digest, 123, 10),
+            Err(AuthorityError::Unresolved)
+        ));
+        assert_eq!(store.read().unwrap(), request);
+        memory.fault(Op::Put, KEY, Fault::After, 0, 1);
+        let frozen = store
+            .seal_cut(&request, &claim, OP, &digest, 123, 10)
+            .unwrap();
+        assert_eq!(store.read().unwrap(), frozen);
+        for (field, value) in [
+            ("successor_sha256", serde_json::Value::Null),
+            ("extra", serde_json::json!(true)),
+            ("state", serde_json::json!("other")),
+        ] {
+            let mut bad = serde_json::to_value(&frozen.record).unwrap();
+            bad["planned"][field] = value;
+            memory.set_raw(KEY, &serde_json::to_vec(&bad).unwrap());
+            assert!(
+                matches!(store.read(), Err(AuthorityError::Invalid)),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn cancellation_cannot_overwrite_a_racing_request_or_claim_ambiguous_success() {
+        for unknown in [false, true] {
+            let (memory, store) = setup();
+            let (_, current) = serving(&store);
+            let rival = store.clone();
+            let prior = current.clone();
+            if unknown {
+                memory.fault(Op::Put, KEY, Fault::Before, 0, 1);
+            }
+            memory.hook(if unknown { Op::Get } else { Op::Put }, KEY, move || {
+                rival.request_cut(&prior, OP).unwrap();
+            });
+            let result = store.cancel_unconfirmed_cut(&current, &current.record.revision);
+            if unknown {
+                assert!(matches!(result, Err(AuthorityError::Unresolved)));
+            } else {
+                assert!(matches!(result, Err(AuthorityError::Lost)));
+            }
+            let winner = store.read().unwrap();
+            assert_eq!(winner.record.planned.as_ref().unwrap().operation_id(), OP);
+            assert!(store.cancel_cut(&winner, &"e".repeat(32)).is_err());
+            assert_eq!(store.read().unwrap(), winner);
+        }
+    }
+
+    #[test]
+    fn planned_cut_cancellation_retires_a_delayed_freeze_and_discard_invalidates_the_cut() {
+        let (_, store) = setup();
+        let (claim, serving) = serving(&store);
+        let mut full = head(1, 10);
+        full.index_sha256 = None;
+        let current = store.advance_head(&claim, &serving, full).unwrap();
+        let request = store.request_cut(&current, OP).unwrap();
+        let cancelled = store.cancel_cut(&request, OP).unwrap();
+        assert!(
+            store
+                .seal_cut(&request, &claim, OP, &"c".repeat(64), 123, 10)
+                .is_err()
+        );
+        assert_eq!(store.read().unwrap(), cancelled);
+        let request = store.request_cut(&cancelled, OP).unwrap();
+        let frozen = store
+            .seal_cut(&request, &claim, OP, &"c".repeat(64), 123, 10)
+            .unwrap();
+        assert!(store.cancel_cut(&frozen, OP).is_err());
+        let discarded = store.maintenance_discard(&frozen, OP).unwrap();
+        assert!(discarded.record.planned.is_none());
+        assert!(discarded.record.sealed_cut().is_none());
+    }
 
     fn frozen(store: &AuthorityStore) -> (Claim, Observed) {
         let (claim, served) = serving(store);

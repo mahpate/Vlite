@@ -26,7 +26,9 @@
 //! Objects live in the baseline set, so the set's pins, retention and sweep
 //! cover the archive with the baseline it depends on.
 use super::*;
-use crate::server::authority::{AuthorityError, AuthorityStore, Claim, HeadRef, Observed, Phase};
+use crate::server::authority::{
+    AuthorityError, AuthorityStore, Claim, HeadRef, Observed, Phase, Record as AuthorityRecord,
+};
 use crate::server::writer_authority::image::note_engine_write;
 use crate::{LogSegment, ReplicaFollower};
 
@@ -347,16 +349,20 @@ impl HaArchive {
         self.head.sequence
     }
 
-    fn check_fetched(&self, fetched: &Fetched) -> Result<(), ApiError> {
+    fn check_fetched(&self, fetched: &Fetched) -> Result<(String, u64), ApiError> {
+        let mismatch = || corrupt("the downloaded baseline differs from the HA head");
         if fetched.record.set_id != self.head.set_id
             || fetched.record.manifest_sha256 != self.head.manifest_sha256
             || fetched.manifest != self.manifest.manifest
             || fetched.ha.as_ref() != Some(&self.manifest.authority)
-            || hash_file(&fetched.database).map_err(internal)?.0 != self.database_sha256
         {
-            return Err(corrupt("the downloaded baseline differs from the HA head"));
+            return Err(mismatch());
         }
-        Ok(())
+        let actual = hash_file(&fetched.database).map_err(internal)?;
+        if actual.0 != self.database_sha256 {
+            return Err(mismatch());
+        }
+        Ok(actual)
     }
 }
 
@@ -603,6 +609,78 @@ impl Sets {
                 bytes.saturating_add(c.checkpoint.segment_bytes)
             }),
         })
+    }
+
+    /// Independently restores the current encrypted full baseline for maintenance.
+    /// The caller still owns the authority CAS and comparison with the drained image.
+    pub(in crate::server) fn verify_maintenance_baseline(
+        &self,
+        authority: &AuthorityRecord,
+        head: &HeadRef,
+        key: &EncryptionKey,
+        scratch_parent: &FilePath,
+        capacity_bytes: u64,
+        now: u64,
+    ) -> Result<(String, u64), ApiError> {
+        authority.validate()?;
+        if authority.phase != Phase::Serving || authority.head.as_ref() != Some(head) {
+            return Err(AuthorityError::Invalid.into());
+        }
+        if head.index_sha256.is_some() {
+            return Err(conflict(
+                "maintenance_full_baseline_required",
+                "maintenance requires a full baseline without a checkpoint index",
+            ));
+        }
+
+        let id = &head.set_id;
+        let pin = self.pin_reader(id, "maintenance baseline verification", now)?;
+        let result: Result<_, ApiError> = (|| {
+            let archive = self.open_archive_ha_at(head)?;
+            archive.manifest.check_authority(authority)?;
+            archive.manifest.manifest.require_key(Some(key))?;
+            let (database, _) = archive.manifest.entries(id, &authority.installation_id)?;
+            let record = self.pinned_record(id, &pin.id)?;
+            if record.manifest_sha256 != head.manifest_sha256 {
+                return Err(corrupt(
+                    "the pinned set no longer matches the authority head",
+                ));
+            }
+            let dir = private_dir(scratch_parent, "maintenance-baseline-").map_err(internal)?;
+            let fetched = self.fetch_published_with_key(
+                record,
+                dir.path(),
+                capacity_bytes,
+                work::Space::Legacy,
+                Some(key),
+            )?;
+            // The keyed fetch verified the sequence, lineage and absence of a
+            // tail against the manifest; hash the restored file itself for evidence.
+            let actual = archive.check_fetched(&fetched)?;
+            if actual.1 != database.bytes {
+                return Err(corrupt(
+                    "the restored baseline size differs from the manifest",
+                ));
+            }
+            dir.close().map_err(internal)?;
+            Ok(actual)
+        })();
+        let released = self.release_reader(id, &pin.id);
+        match result {
+            Ok(evidence) => released.map(|()| evidence),
+            Err(error) => {
+                if let Err(release) = released {
+                    crate::server::logs::stderr(
+                        "error",
+                        "cloud_backup",
+                        serde_json::json!({"event": "maintenance_baseline_pin_release_failed",
+                            "set": id, "pin": pin.id, "cause": error.code, "code": release.code})
+                        .to_string(),
+                    );
+                }
+                Err(error)
+            }
+        }
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1823,6 +1901,209 @@ mod tests {
             &env.authority,
             &env.claim,
         )
+    }
+
+    #[test]
+    fn maintenance_baseline_rejects_non_current_or_indexed_heads() {
+        let key = EncryptionKey::from_bytes([7; 32]);
+        let env = setup_profile(Some(&key));
+        let scratch = tempfile::tempdir().unwrap();
+        let head = &env.archive.head;
+        let record = &env.observed.record;
+        let verify = |record: &AuthorityRecord, head: &HeadRef| {
+            env.sets.verify_maintenance_baseline(
+                record,
+                head,
+                &key,
+                scratch.path(),
+                MAX_DATABASE_BYTES,
+                2,
+            )
+        };
+        let mut different = head.clone();
+        different.sequence += 1;
+        assert!(verify(record, &different).is_err());
+        let mut wrong_sequence = record.clone();
+        wrong_sequence.head = Some(different.clone());
+        assert!(verify(&wrong_sequence, &different).is_err());
+        different.index_sha256 = Some("a".repeat(64));
+        let mut indexed = record.clone();
+        indexed.head = Some(different.clone());
+        assert_eq!(
+            verify(&indexed, &different).unwrap_err().code,
+            "maintenance_full_baseline_required"
+        );
+        let mut recovering = record.clone();
+        recovering.phase = Phase::Recovering;
+        assert!(verify(&recovering, head).is_err());
+        let mut stale = record.clone();
+        stale.epoch += 1;
+        assert!(verify(&stale, head).is_err());
+        assert!(env.sets.reader_pins().unwrap().is_empty());
+        assert!(scratch.path().read_dir().unwrap().next().is_none());
+    }
+
+    #[test]
+    fn maintenance_baseline_checks_published_identity_and_manifest_digest() {
+        let key = EncryptionKey::from_bytes([7; 32]);
+        let env = setup_profile(Some(&key));
+        let head = &env.archive.head;
+        let scratch = tempfile::tempdir().unwrap();
+        let verify = |record: &AuthorityRecord| {
+            env.sets.verify_maintenance_baseline(
+                record,
+                head,
+                &key,
+                scratch.path(),
+                MAX_DATABASE_BYTES,
+                2,
+            )
+        };
+        let record = &env.observed.record;
+        for field in 0..4 {
+            let mut foreign = record.clone();
+            match field {
+                0 => foreign.scope_id = "another-scope".into(),
+                1 => foreign.installation_id = "another-installation".into(),
+                2 => {
+                    foreign.lineage = format!(
+                        "{:016x}",
+                        1 ^ u64::from_str_radix(&record.lineage, 16).unwrap()
+                    )
+                }
+                _ => foreign.writer_id = Some("f".repeat(32)),
+            }
+            assert!(verify(&foreign).is_err(), "identity field {field}");
+        }
+        let name = env.sets.manifest_key(&head.set_id);
+        let mut bytes = env.data.raw(&name).unwrap();
+        bytes.push(b' ');
+        env.data.set_raw(&name, &bytes);
+        assert!(verify(record).is_err());
+        assert!(env.sets.reader_pins().unwrap().is_empty());
+        assert!(scratch.path().read_dir().unwrap().next().is_none());
+    }
+
+    #[test]
+    fn maintenance_baseline_restores_with_key_and_cleans_only_its_pin() {
+        let key = EncryptionKey::from_bytes([7; 32]);
+        let env = setup_profile(Some(&key));
+        let scratch = tempfile::tempdir().unwrap();
+        let head = &env.archive.head;
+        let existing = env
+            .sets
+            .pin_reader(&head.set_id, "another restore", 2)
+            .unwrap();
+        let metadata = env.meta.names();
+        let verify = |key: &EncryptionKey, capacity| {
+            env.sets.verify_maintenance_baseline(
+                &env.observed.record,
+                head,
+                key,
+                scratch.path(),
+                capacity,
+                3,
+            )
+        };
+        let size = env.uploads[0].bytes;
+        assert_eq!(
+            verify(&key, size - 1).unwrap_err().code,
+            "reader_capacity_exceeded"
+        );
+        FREE_BYTES.with(|free| free.set(Some(Some(0))));
+        let no_space = verify(&key, size);
+        FREE_BYTES.with(|free| free.set(None));
+        assert_eq!(no_space.unwrap_err().code, "restore_insufficient_space");
+        assert!(verify(&EncryptionKey::from_bytes([8; 32]), size).is_err());
+        assert_eq!(
+            verify(&key, size).unwrap(),
+            (head.chain_sha256.clone(), size)
+        );
+        let object = env.sets.object_key(&head.set_id, &head.chain_sha256);
+        let mut bytes = env.data.raw(&object).unwrap();
+        bytes[0] ^= 1;
+        env.data.set_raw(&object, &bytes);
+        assert!(verify(&key, size).is_err());
+        assert_eq!(env.meta.names(), metadata);
+        assert!(env.sets.reader_pinned(&head.set_id, &existing.id).unwrap());
+        assert_eq!(env.authority.read().unwrap(), env.observed);
+        assert!(scratch.path().read_dir().unwrap().next().is_none());
+    }
+
+    #[test]
+    fn maintenance_baseline_rejects_plaintext_and_authenticated_metadata_with_tail() {
+        let key = EncryptionKey::from_bytes([7; 32]);
+        let scratch = tempfile::tempdir().unwrap();
+        let plain = setup();
+        assert!(
+            plain
+                .sets
+                .verify_maintenance_baseline(
+                    &plain.observed.record,
+                    &plain.archive.head,
+                    &key,
+                    scratch.path(),
+                    MAX_DATABASE_BYTES,
+                    2,
+                )
+                .is_err()
+        );
+
+        let env = setup_profile(Some(&key));
+        let mut head = env.archive.head.clone();
+        let mut manifest = env.archive.manifest.clone();
+        let name = env.sets.object_key(&head.set_id, &head.chain_sha256);
+        let mut bytes = env.data.raw(&name).unwrap();
+        bytes.extend_from_slice(&env.segment.frames[..1]);
+        let database = &mut manifest.manifest.objects[0];
+        database.sha256 = sha_hex(&bytes);
+        database.bytes = bytes.len() as u64;
+        manifest.manifest.database.bytes = database.bytes;
+        manifest.manifest.database.crc32 = crate::format::crc32(&bytes);
+        head.chain_sha256 = database.sha256.clone();
+        env.data.set_raw(
+            &env.sets.object_key(&head.set_id, &head.chain_sha256),
+            &bytes,
+        );
+        let bundle_bytes = bundle_bytes(&manifest.manifest, &head.chain_sha256);
+        let bundle = &mut manifest.manifest.objects[1];
+        bundle.sha256 = sha_hex(&bundle_bytes);
+        bundle.bytes = bundle_bytes.len() as u64;
+        env.data.set_raw(
+            &env.sets.object_key(&head.set_id, &bundle.sha256),
+            &bundle_bytes,
+        );
+        let manifest_bytes = encode(&manifest).unwrap();
+        head.manifest_sha256 = sha_hex(&manifest_bytes);
+        env.data
+            .set_raw(&env.sets.manifest_key(&head.set_id), &manifest_bytes);
+        let record_key = env.sets.record_key(&head.set_id);
+        let mut published = decode_record(
+            &record_key,
+            &env.meta.raw(&record_key).unwrap(),
+            &head.set_id,
+        )
+        .unwrap();
+        published.manifest_sha256 = head.manifest_sha256.clone();
+        env.meta.set_raw(&record_key, &encode(&published).unwrap());
+        let mut record = env.observed.record.clone();
+        record.head = Some(head.clone());
+        assert!(
+            env.sets
+                .verify_maintenance_baseline(
+                    &record,
+                    &head,
+                    &key,
+                    scratch.path(),
+                    MAX_DATABASE_BYTES,
+                    2
+                )
+                .unwrap_err()
+                .message
+                .contains("incomplete")
+        );
+        assert!(env.sets.reader_pins().unwrap().is_empty());
+        assert!(scratch.path().read_dir().unwrap().next().is_none());
     }
 
     #[test]

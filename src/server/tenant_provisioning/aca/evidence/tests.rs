@@ -199,6 +199,7 @@ pub(in crate::server::tenant_provisioning) fn serving(app: &str, revision: &str)
             claimed_unix_ms: Some(1_000),
             writer_profile: None,
             maintenance: None,
+            planned: None,
         },
         replicas: vec![ReplicaStatus {
             replica: "replica-0".into(),

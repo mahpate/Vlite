@@ -1080,7 +1080,25 @@ function New-VLiteHaWorkerJobTemplate {
 # plain env value, and never as --encryption-key-file (a projected 64-hex file
 # would be read as a passphrase, not the raw key). freeze, discard, finalize
 # and status never receive the key.
+# Opt-in encrypted planned maintenance (Config.PlannedMaintenanceCut = $true,
+# a real [bool], only with WriterEncrypted = $true on a legacy writer): freeze
+# and scheduled append exactly `--planned-cut encrypted-v1`. Absent or $false
+# renders every phase unchanged; no phase gains a key from this option.
 function Get-VLiteHaScheduledMaintenanceJobName([string]$Name) { "$Name-sched" }
+
+function Test-VLiteHaPlannedMaintenanceCut {
+    param([hashtable]$Config)
+    if (-not $Config.ContainsKey('PlannedMaintenanceCut')) { return $false }
+    if ($Config.PlannedMaintenanceCut -isnot [bool]) { throw 'Config.PlannedMaintenanceCut must be $true or $false.' }
+    if (-not $Config.PlannedMaintenanceCut) { return $false }
+    if ((Get-VLiteHaWriterProfile $Config) -cne 'legacy') {
+        throw 'Config.PlannedMaintenanceCut is unsupported for disposable-v1; planned maintenance needs the legacy writer.'
+    }
+    if (-not $Config.ContainsKey('WriterEncrypted') -or $Config.WriterEncrypted -isnot [bool] -or -not $Config.WriterEncrypted) {
+        throw 'Config.PlannedMaintenanceCut requires Config.WriterEncrypted = $true (the encrypted-v1 cut).'
+    }
+    $true
+}
 
 function New-VLiteHaMaintenanceJobTemplate {
     [CmdletBinding()]
@@ -1096,6 +1114,7 @@ function New-VLiteHaMaintenanceJobTemplate {
         [string]$EncryptionKeyVariable
     )
     Test-VLiteHaParameters -Config $Config | Out-Null
+    $plannedCut = Test-VLiteHaPlannedMaintenanceCut $Config
     if ((Get-VLiteHaWriterProfile $Config) -cne 'legacy') {
         throw 'Offline maintenance needs the legacy writer''s shared database volume; disposable-v1 has none.'
     }
@@ -1106,8 +1125,11 @@ function New-VLiteHaMaintenanceJobTemplate {
     if (-not [string]::Equals($EnvironmentId, $expectedEnvironmentId, [StringComparison]::OrdinalIgnoreCase)) {
         throw 'EnvironmentId must be the full resource ID matching Config.SubscriptionId, ResourceGroup and the new HA Environment.'
     }
-    if ($Phase -cnotin @('freeze', 'run', 'abort', 'discard', 'finalize', 'status', 'scheduled')) {
-        throw 'Phase must be exactly freeze, run, abort, discard, finalize, status or scheduled.'
+    if ($Phase -cnotmatch '\A(?:freeze|run|abort|recover-claim|discard|finalize|status|scheduled)\z') {
+        throw 'Phase must be exactly freeze, run, abort, recover-claim, discard, finalize, status or scheduled.'
+    }
+    if ($Phase -ceq 'recover-claim' -and -not $plannedCut) {
+        throw 'recover-claim requires Config.PlannedMaintenanceCut = $true.'
     }
     $scheduled = $Phase -ceq 'scheduled'
     if ($scheduled) {
@@ -1118,13 +1140,13 @@ function New-VLiteHaMaintenanceJobTemplate {
         throw 'OperationId must be 32 lowercase hexadecimal characters.'
     }
     $freezeArgs = @()
-    if ($Phase -ceq 'freeze') {
+    if ($Phase -cin @('freeze', 'recover-claim')) {
         if ($ExpectedEpoch -cnotmatch '^(?:0|[1-9][0-9]{0,18})\z' -or $ExpectedRevision -cnotmatch '^[0-9a-f]{32}\z') {
-            throw 'freeze requires ExpectedEpoch (a decimal epoch) and ExpectedRevision (32 lowercase hex) read from status.'
+            throw "$Phase requires ExpectedEpoch (a decimal epoch) and ExpectedRevision (32 lowercase hex) read from status."
         }
         $freezeArgs = @('--expected-epoch', $ExpectedEpoch, '--expected-revision', $ExpectedRevision)
     } elseif ($PSBoundParameters.ContainsKey('ExpectedEpoch') -or $PSBoundParameters.ContainsKey('ExpectedRevision')) {
-        throw 'ExpectedEpoch and ExpectedRevision are valid only for freeze.'
+        throw 'ExpectedEpoch and ExpectedRevision are valid only for freeze or recover-claim.'
     }
     if ($AcknowledgeUnarchivedLoss -xor ($Phase -ceq 'discard')) {
         throw 'discard, and only discard, requires AcknowledgeUnarchivedLoss: the next writer start restores the archived base and loses unarchived writes.'
@@ -1175,8 +1197,8 @@ function New-VLiteHaMaintenanceJobTemplate {
                 [string]::Equals($EncryptionKeyVariable, 'VLITE_ENCRYPTION_KEY', [StringComparison]::Ordinal))) {
             throw 'EncryptionKeyVariable must be exactly VLITE_ENCRYPTION_KEY_HEX or VLITE_ENCRYPTION_KEY, the writer''s own key variable.'
         }
-        if ($Phase -cnotin @('run', 'abort', 'scheduled')) {
-            throw 'Only run, abort and scheduled receive the database key; freeze, discard, finalize and status never do.'
+        if ($Phase -cnotin @('run', 'abort', 'recover-claim', 'scheduled')) {
+            throw 'Only run, abort, recover-claim and scheduled receive the database key; freeze, discard, finalize and status never do.'
         }
         if (-not $encrypted) { throw 'EncryptionKeyVariable requires Config.WriterEncrypted = $true.' }
         if (-not $Secrets.ContainsKey($keySecretName) -or $Secrets[$keySecretName] -isnot [string]) {
@@ -1189,12 +1211,12 @@ function New-VLiteHaMaintenanceJobTemplate {
             throw "Secret $keySecretName must be a nonempty passphrase."
         }
         $keyEnv = @(@{ name = $EncryptionKeyVariable; secretRef = $keySecretName })
-    } elseif ($encrypted -and $Phase -cin @('run', 'abort', 'scheduled')) {
+    } elseif ($encrypted -and $Phase -cin @('run', 'abort', 'recover-claim', 'scheduled')) {
         throw "Phase $Phase of an encrypted writer needs the writer's key: pass EncryptionKeyVariable and secret $keySecretName."
     }
     $expectedSecrets = 1 + $keyEnv.Count
     if ($Secrets.Count -ne $expectedSecrets -or -not $Secrets.ContainsKey($secretName) -or $Secrets[$secretName] -isnot [string]) {
-        throw "Maintenance Secrets must contain only the $secretName authority-target projection (and, for an encrypted run, abort or scheduled phase, $keySecretName); extra secrets (including admin credentials) are prohibited."
+        throw "Maintenance Secrets must contain only the $secretName authority-target projection (and, for an encrypted run, abort, recover-claim or scheduled phase, $keySecretName); extra secrets (including admin credentials) are prohibited."
     }
     Assert-VLiteHaConfigDocument -Json $Secrets[$secretName] -Expected $Config.ArchiveTarget -Label 'Maintenance authority target projection'
     if ($Config.ArchiveTarget['auth'] -cne 'managed_identity') {
@@ -1204,6 +1226,7 @@ function New-VLiteHaMaintenanceJobTemplate {
 
     $phaseArgs = switch -CaseSensitive ($Phase) {
         'freeze' { $freezeArgs }
+        'recover-claim' { @('--database', '/data/vectors.vlite', '--writer-stopped', 'confirmed') + $freezeArgs }
         'run' { @('--database', '/data/vectors.vlite', '--writer-stopped', 'confirmed') + $window }
         'abort' { @('--database', '/data/vectors.vlite') }
         'finalize' { @('--database', '/data/vectors.vlite') }
@@ -1211,7 +1234,8 @@ function New-VLiteHaMaintenanceJobTemplate {
         'scheduled' { @('--database', '/data/vectors.vlite') + $window }
         default { @() }
     }
-    $mountsData = $Phase -cin @('run', 'abort', 'finalize', 'scheduled')
+    if ($plannedCut -and $Phase -cin @('freeze', 'scheduled')) { $phaseArgs = @($phaseArgs) + @('--planned-cut', 'encrypted-v1') }
+    $mountsData = $Phase -cin @('run', 'abort', 'recover-claim', 'finalize', 'scheduled')
     $volumes = @(@{
         name = 'vlite-config'; storageType = 'Secret'
         secrets = @(@{ secretRef = $secretName; path = 'archive-target.json' })

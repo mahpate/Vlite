@@ -123,6 +123,7 @@ pub(super) struct Measurements {
 
 struct Gate {
     state: State,
+    planned: bool,
     uncertain: bool,
     authority_stop: bool,
     observed_epoch: Option<u64>,
@@ -179,6 +180,7 @@ impl WriterFence {
                 fresh_base: std::sync::atomic::AtomicBool::new(false),
                 gate: Mutex::new(Gate {
                     state: State::Starting,
+                    planned: false,
                     uncertain: false,
                     authority_stop: false,
                     observed_epoch: None,
@@ -265,7 +267,20 @@ impl WriterFence {
     /// never the data latch, the archived position or the budget, which
     /// only archive work can restore.
     pub(super) fn archive_authorized(&self) -> Result<(), ApiError> {
-        self.verify_before_commit()
+        self.verify(false)
+            .map_err(|()| AuthorityError::Unavailable.into())
+    }
+
+    pub(super) fn planned(&self) -> bool {
+        self.inner
+            .as_ref()
+            .is_some_and(|inner| inner.gate.lock().unwrap().planned)
+    }
+
+    pub(super) fn hold_planned(&self) {
+        if let Some(inner) = &self.inner {
+            inner.gate.lock().unwrap().planned = true;
+        }
     }
 
     fn with_admission<T>(
@@ -641,7 +656,7 @@ impl WriterFence {
             return Ok(());
         };
         let gate = inner.gate.lock().unwrap();
-        if gate.state != State::Serving {
+        if gate.state != State::Serving || gate.planned {
             return Err(AuthorityError::Unavailable.into());
         }
         match &gate.admission {
@@ -742,8 +757,12 @@ impl WriterFence {
     }
 
     pub(super) fn verify_before_commit(&self) -> Result<(), ApiError> {
-        self.verify(false)
-            .map_err(|()| AuthorityError::Unavailable.into())
+        if self.inner.is_none()
+            || self.verify_then(false, |_, observed| observed.record.planned.is_none()) == Ok(true)
+        {
+            return Ok(());
+        }
+        Err(AuthorityError::Unavailable.into())
     }
 
     pub(super) fn verify_before_ack(&self) -> Result<(), ApiError> {
@@ -794,6 +813,7 @@ impl WriterFence {
                     && matches!(gate.state, State::Serving | State::AuthorityUnavailable)
                 {
                     gate.state = State::Serving;
+                    gate.planned = observed.record.planned.is_some();
                     return Ok(apply(&mut gate, &observed));
                 }
                 if after_commit {

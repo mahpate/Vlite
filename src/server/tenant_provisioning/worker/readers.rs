@@ -824,6 +824,7 @@ mod tests {
             claimed_unix_ms: Some(NOW),
             writer_profile: None,
             maintenance: None,
+            planned: None,
         };
         FleetObservation::for_test(
             authority,

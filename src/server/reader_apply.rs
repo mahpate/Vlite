@@ -316,6 +316,14 @@ impl Service {
     /// can be advanced again. A refused `next` is closed and the served
     /// generation is kept.
     pub(super) fn swap_reader_generation(&self, next: Database) -> std::io::Result<()> {
+        self.swap_reader_generation_with(next, || {})
+    }
+
+    fn swap_reader_generation_with(
+        &self,
+        next: Database,
+        publish: impl FnOnce(),
+    ) -> std::io::Result<()> {
         let refusal = if !next.is_read_only() {
             Some("the new generation is not read-only")
         } else if next.is_encrypted() != self.encryption_key.is_some() {
@@ -345,7 +353,11 @@ impl Service {
                 {
                     Err((next, "the new generation has another encryption key"))
                 }
-                Some(current) if current.is_read_only() => Ok(std::mem::replace(current, next)),
+                Some(current) if current.is_read_only() => {
+                    let previous = std::mem::replace(current, next);
+                    publish();
+                    Ok(previous)
+                }
                 Some(_) => Err((next, "the served database is writable")),
                 None => Err((next, "the database is closed")),
             }
@@ -3058,6 +3070,137 @@ pub(in crate::server) mod tests {
 
     /// An encrypted HA writer's archive (published by the real backup
     /// runtime) is enrolled, followed and rolled over only with its key.
+    #[test]
+    fn planned_cut_reloads_the_named_encrypted_generation_then_confirms_only_that_handle() {
+        use crate::server::backup_policy::{
+            Handle,
+            tests::{archiving, encrypted_ha},
+        };
+        const OP: &str = "1234567890abcdef1234567890abcdef";
+        let key = crate::EncryptionKey::from_bytes([7; 32]);
+        let (env, store) = encrypted_ha(&key, archiving());
+        let handle = Handle::new(&env.service);
+        env.runtime.run_now(&handle).unwrap();
+        let first = store.read().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let config = ReaderApplyConfig {
+            target_file: root.path().join("target.json"),
+            shared_key_file: None,
+            follower_dir: root.path().join("followers"),
+            capacity_bytes: cloud::MAX_DATABASE_BYTES,
+            staleness_bound_ms: 10_000,
+            poll_interval_ms: 100,
+            isolated_pins: true,
+            enrollment_target: None,
+            encryption_key: Some(key.clone()),
+        };
+        let sets = cloud::Sets::new(
+            env.meta.clone(),
+            env.data.clone(),
+            false,
+            "vlite/prod/".into(),
+        );
+        let apply = ReaderApply::enroll_clocked(
+            sets,
+            config,
+            "replica",
+            1_000,
+            Progress::manual_clock(1_000),
+        )
+        .unwrap();
+        let old_slot = root.path().join("followers/reader-a/database.vlite");
+        let served = Database::open_read_only_encrypted(&old_slot, &key).unwrap();
+        let service = Service::try_new_with_encryption_key(served, key.clone())
+            .unwrap()
+            .with_serve_mode(ServeMode::Reader)
+            .unwrap()
+            .with_reader_apply(&apply);
+        let progress = apply.progress();
+        store.request_cut(&first, OP).unwrap();
+        env.runtime.run_now(&handle).unwrap();
+        let published = store.read().unwrap();
+        let head = published.record.head.as_ref().unwrap();
+        let predecessor = first.record.head.unwrap();
+        assert_ne!(head.set_id, predecessor.set_id);
+        assert_eq!(head.chain_sha256, predecessor.chain_sha256);
+        let (_, claim) = env.service.writer_fence.authority().unwrap();
+        let bytes = env
+            .service
+            .database
+            .read()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .maintenance_image()
+            .unwrap()
+            .1;
+        let frozen = store
+            .seal_cut(
+                &published,
+                claim,
+                OP,
+                &head.chain_sha256,
+                bytes,
+                head.sequence,
+            )
+            .unwrap();
+        let meta = env.meta.clone();
+        let pin_prefix = format!("vlite/prod/reader-pins/{}/", head.set_id);
+        let prefix = pin_prefix.clone();
+        env.data
+            .hook(cloud::fake::Op::Get, "manifest.json", move || {
+                let pin = meta
+                    .names()
+                    .into_iter()
+                    .find(|p| p.starts_with(&prefix))
+                    .unwrap();
+                meta.remove(&pin);
+            });
+        progress.set_clock_ms(1_500);
+        assert_eq!(apply.step(&service, 1_500), Step::Retry);
+        assert_eq!(progress.applied().1, 1_000);
+        progress.set_clock_ms(2_000);
+        assert_eq!(apply.step(&service, 2_000), Step::Swapped);
+        let pin = env
+            .meta
+            .names()
+            .into_iter()
+            .find(|p| p.starts_with(&pin_prefix))
+            .unwrap();
+        let saved = env.meta.raw(&pin).unwrap();
+        env.meta.remove(&pin);
+        progress.set_clock_ms(4_000);
+        assert_eq!(apply.step(&service, 4_000), Step::Retry);
+        env.meta.set_raw(&pin, &saved);
+        let manifest = format!("vlite/prod/sets/{}/manifest.json", head.set_id);
+        let saved = env.data.raw(&manifest).unwrap();
+        env.data.remove(&manifest);
+        progress.set_clock_ms(6_000);
+        assert_eq!(apply.step(&service, 6_000), Step::Retry);
+        assert_eq!(progress.applied().1, 2_000);
+        env.data.set_raw(&manifest, &saved);
+        for at in [9_000, 16_000, 23_000, 30_000] {
+            progress.set_clock_ms(at);
+            assert_eq!(apply.step(&service, at), Step::Confirmed);
+            assert_eq!(progress.applied(), (head.sequence, at));
+            assert_eq!(progress.epoch(), Some(head.epoch));
+            assert!(!service.reader_stale(at));
+        }
+        // Equal ciphertext and position do not identify the selected set.
+        service
+            .swap_reader_generation(Database::open_read_only_encrypted(&old_slot, &key).unwrap())
+            .unwrap();
+        progress.set_clock_ms(41_000);
+        assert_eq!(apply.step(&service, 41_000), Step::Retry);
+        assert!(service.reader_stale(41_000));
+        store.maintenance_discard(&frozen, OP).unwrap();
+        progress.set_clock_ms(45_000);
+        let _ = apply.step(&service, 45_000);
+        assert_eq!(progress.applied().1, 30_000);
+        assert!(service.reader_stale(45_000));
+        apply.stop();
+    }
+
     #[test]
     fn encrypted_ha_reader_follows_and_rolls_over_only_with_its_key() {
         use crate::server::backup_policy::{

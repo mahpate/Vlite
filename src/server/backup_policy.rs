@@ -1811,6 +1811,51 @@ impl Runtime {
         self.cycle(handle, false)
     }
 
+    pub(super) fn maintenance_baseline(
+        &self,
+        handle: &Handle,
+    ) -> Result<(authority::Observed, (String, u64)), ApiError> {
+        let refused = || {
+            conflict(
+                "maintenance_cut_refused",
+                "expected a current encrypted archive baseline for the planned writer",
+            )
+        };
+        let key = handle.key().ok_or_else(refused)?;
+        let (policy, installation) = self.configured()?;
+        policy.archive_interval_ms().ok_or_else(refused)?;
+        let before = handle
+            .check_authority(&policy.target, Some(&installation))?
+            .ok_or_else(refused)?;
+        let plan = before.record.planned.as_deref().ok_or_else(refused)?;
+        // The successor may already have published its exact startup baseline.
+        let published = if before.record.sealed_cut().is_some() && before.record.head.is_some() {
+            None
+        } else {
+            Some(self.run_now(handle)?)
+        };
+        let current = handle
+            .check_authority(&policy.target, Some(&installation))?
+            .ok_or_else(refused)?;
+        let head = current.record.head.as_ref().ok_or_else(refused)?;
+        if current.record.planned.as_deref() != Some(plan)
+            || published
+                .is_some_and(|report| report["set_id"].as_str() != Some(head.set_id.as_str()))
+        {
+            return Err(refused());
+        }
+        let sets = (self.connector)(&policy.target)?;
+        let image = sets.verify_maintenance_baseline(
+            &current.record,
+            head,
+            key,
+            &self.dir,
+            cloud::MAX_DATABASE_BYTES,
+            now(),
+        )?;
+        Ok((current, image))
+    }
+
     pub(super) fn initial_base(&self, handle: &Handle) {
         // DD-009 D-S8-1, S2 interface section 9 step 11: claimed, before the
         // first head and before the run slot, so an exact archive trigger

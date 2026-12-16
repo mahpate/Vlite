@@ -80,13 +80,16 @@ function Invoke-VLiteAz([string[]]$Arguments, [switch]$EmptyDelete) {
             return ,@(@{ name = 'test-reader--r1-0'; properties = @{ createdTime = '2026-12-11T00:00:00Z'; containers = @(@{ name = 'vlite'; ready = $true; started = $true; restartCount = 0; runningState = 'Running' }) } })
         }
         '^containerapp revision list ' {
+            if ($w.ContainsKey('Revisions')) { if ('--all' -cnotin $Arguments) { return ,@() }; return ,@($w.Revisions) }
             if ($w.NoRevisions -or (-not $w.Active -and '--all' -cnotin $Arguments)) { return ,@() }
             return ,@(@{ name = 'test-writer--r1'; properties = @{ active = $w.Active } })
         }
         '^containerapp revision deactivate ' { $w.Active = $false; $w.Replicas = 0; return }
         '^containerapp revision activate ' { $w.Active = $true; $w.Replicas = 1; return ,@{} }
         '^containerapp replica list ' {
-            $r = @(); for ($i = 0; $i -lt $w.Replicas; $i++) {
+            $count = $w.Replicas
+            if ($w.ContainsKey('ReplicaMap')) { $rev = $Arguments[[Array]::IndexOf($Arguments, '--revision') + 1]; $count = [int]$w.ReplicaMap[$rev] }
+            $r = @(); for ($i = 0; $i -lt $count; $i++) {
                 $r += @{ name = "test-writer--r1-$i"; properties = @{ createdTime = '2026-12-12T00:00:00Z'; containers = @(@{ name = 'vlite'; ready = $true; started = $true; restartCount = 3; runningState = 'Running' }) } }
             }
             return ,$r
@@ -99,7 +102,8 @@ function Invoke-VLiteAz([string[]]$Arguments, [switch]$EmptyDelete) {
             return ,@{ tags = $w.ReaderTags; properties = @{ latestRevisionName = 'test-reader--r1'; latestReadyRevisionName = 'test-reader--r1' } }
         }
         '^containerapp show ' {
-            return ,@{ tags = $w.WriterTags; properties = @{ latestRevisionName = 'test-writer--r1'; latestReadyRevisionName = 'test-writer--r1'
+            $latest = 'test-writer--r1'; if ($w.ContainsKey('WriterLatest')) { $latest = $w.WriterLatest }
+            return ,@{ tags = $w.WriterTags; properties = @{ latestRevisionName = $latest; latestReadyRevisionName = 'test-writer--r1'
                     template = @{ containers = $w.WriterContainers } } }
         }
         '^containerapp secret show --name test-writer --secret-name (\S+) ' {
@@ -363,6 +367,38 @@ foreach ($bad in @(@{ ImageRegistryServer = 'other01.azurecr.io' }, @{ ImageRegi
 New-World; $script:world.WriterTags = @{ vliteHaDeployment = 'other'; vliteHaRole = 'writer' }
 Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $config -Step start-writer -Execute } 'unowned'
 Assert (-not ($script:calls -match 'revision activate')) 'An unowned writer was activated.'
+# start-writer rechecks exclusion against the full --all inventory before activating exactly the named latest
+# revision; malformed, foreign, missing, ambiguous or competing evidence is refused before any activation.
+$inactive = { param($n) @{ name = $n; properties = @{ active = $false } } }
+foreach ($case in @(
+        @{ Knobs = @{ WriterLatest = $null }; Pattern = 'latest revision' },
+        @{ Knobs = @{ WriterLatest = '' }; Pattern = 'latest revision' },
+        @{ Knobs = @{ WriterLatest = 7 }; Pattern = 'latest revision' },
+        @{ Knobs = @{ WriterLatest = @('test-writer--r1') }; Pattern = 'latest revision' },
+        @{ Knobs = @{ WriterLatest = @('test-writer--r1', 'test-writer--r2') }; Pattern = 'latest revision' },
+        @{ Knobs = @{ WriterLatest = 'Test-Writer--r1' }; Pattern = 'latest revision' },
+        @{ Knobs = @{ WriterLatest = 'test-reader--r1' }; Pattern = 'does not belong' },
+        @{ Knobs = @{ WriterLatest = 'test-writer-x--r1' }; Pattern = 'does not belong' },
+        @{ Knobs = @{ WriterLatest = 'test-writer--' }; Pattern = 'does not belong' },
+        @{ Knobs = @{ WriterLatest = 'test-writer--r9' }; Pattern = 'exactly once' },
+        @{ Knobs = @{ Revisions = @((& $inactive 'test-writer--r1'), (& $inactive 'test-writer--r1')) }; Pattern = 'exactly once' },
+        @{ Knobs = @{ Revisions = @((& $inactive 'test-writer--r2')) }; Pattern = 'exactly once' },
+        @{ Knobs = @{ Revisions = @((& $inactive 'test-writer--r1'), @{ name = 'test-writer--r2'; properties = @{ active = $true } }) }; Pattern = 'stop-writer first' },
+        @{ Knobs = @{ Revisions = @((& $inactive 'test-writer--r1'), (& $inactive 'test-writer--r2')); ReplicaMap = @{ 'test-writer--r2' = 1 } }; Pattern = 'still running' },
+        @{ Knobs = @{ ReplicaMap = @{ 'test-writer--r1' = 1 } }; Pattern = 'still running' },
+        @{ Knobs = @{ Revisions = @((& $inactive 'test-writer--r1'), @{ name = 'test-writer--r2'; properties = @{ active = 'false' } }) }; Pattern = 'Malformed revision inventory' },
+        @{ Knobs = @{ NoRevisions = $true }; Pattern = 'empty revision inventory' })) {
+    New-World; foreach ($k in $case.Knobs.Keys) { $script:world[$k] = $case.Knobs[$k] }
+    Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $config -Step start-writer -Execute } $case.Pattern
+    Assert (-not ($script:calls -match 'revision activate')) "start-writer activated despite /$($case.Pattern)/: $($script:calls -join ' | ')"
+}
+# A stopped writer with several inactive revisions starts exactly the latest, after an --all inventory read.
+New-World; $script:world.Revisions = @((& $inactive 'test-writer--r0'), (& $inactive 'test-writer--r1'))
+$out = Invoke-VLiteHaMaintenanceStep -Config $config -Step start-writer -Execute
+$activate = [Array]::FindIndex($script:calls.ToArray(), [Predicate[string]] { $args[0] -cmatch '^containerapp revision activate ' })
+Assert ($activate -ge 0 -and $script:calls[$activate] -cmatch '^containerapp revision activate --name test-writer --revision test-writer--r1 ' -and
+    @($script:calls[0..($activate - 1)] -cmatch '^containerapp revision list --name test-writer .*--all').Count -eq 1 -and
+    @($script:calls[0..($activate - 1)] -cmatch '^containerapp replica list --name test-writer ').Count -eq 2 -and $out -cmatch 'ready') "start-writer sequence differs: $($script:calls -join ' | ')"
 
 # An encrypted writer's maintenance Job mirrors the writer's own key custody: run, abort and scheduled carry its
 # secretRef variable, copied into encryption-key-g7; argv, plans and output never hold the key; other phases get none.
@@ -451,6 +487,76 @@ New-World
 Invoke-VLiteHaMaintenanceStep -Config $pf -Step run -OperationId $op -Execute | Out-Null
 Assert ([string]::Equals($plainJson, ($script:manifests[0] | ConvertTo-Json -Depth 30), [StringComparison]::Ordinal) -and
     @($script:manifests[0].properties.template.containers[0].env).Count -eq 0) 'WriterEncrypted = $false changed the plaintext manifest.'
+
+# Opt-in encrypted planned maintenance: freeze and schedule append exactly --planned-cut encrypted-v1; freeze confirms
+# the writer's secretRef custody without reading the key and receives none; absent or $false is unchanged.
+$cut = $ec.Clone(); $cut.PlannedMaintenanceCut = $true
+$scut = $sec.Clone(); $scut.PlannedMaintenanceCut = $true
+$freezeArgs = @{ OperationId = $op; ExpectedEpoch = 4; ExpectedRevision = ('b' * 32) }
+New-World; Set-EncryptedWriter
+Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $ec -Step recover-claim @freezeArgs -Execute } 'PlannedMaintenanceCut'
+Assert ($script:calls.Count -eq 0) 'Claim recovery without planned maintenance reached Azure.'
+$script:world.Replicas = 1
+Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $cut -Step recover-claim @freezeArgs -Execute } 'still running'
+Assert (-not ($script:calls -match 'secret show|^containerapp job')) 'Recovery touched the Job or key before exclusion.'
+New-World; Set-EncryptedWriter
+Invoke-VLiteHaMaintenanceStep -Config $cut -Step recover-claim @freezeArgs -Execute | Out-Null
+$m = $script:manifests[0]
+Assert (($m.properties.template.containers[0].args -join ' ') -ceq "maintenance recover-claim --target-file /run/vlite/archive-target.json --operation-id $op --database /data/vectors.vlite --writer-stopped confirmed --expected-epoch 4 --expected-revision $('b' * 32)" -and
+    @($m.properties.configuration.secrets).Count -eq 2 -and @($m.properties.template.containers[0].env).Count -eq 1 -and
+    @($m.properties.template.volumes.Where({ $_.name -ceq 'vlite-data' })).Count -eq 1) 'Claim recovery lacks exact inputs or key projection.'
+New-World
+$plan = Invoke-VLiteHaMaintenanceStep -Config $cut -Step freeze @freezeArgs
+Assert ($script:calls.Count -eq 0 -and $plan[0] -ceq "vlite-server maintenance freeze --target-file /run/vlite/archive-target.json --operation-id $op --expected-epoch 4 --expected-revision $('b' * 32) --planned-cut encrypted-v1" -and
+    ($plan -join ' ') -cmatch 'secretRef.*not read') "Planned-cut freeze dry run differs: $($plan -join ' | ')"
+$plan = Invoke-VLiteHaMaintenanceStep -Config $scut -Step schedule
+Assert ($plan[0] -ceq 'vlite-server maintenance scheduled --target-file /run/vlite/archive-target.json --database /data/vectors.vlite --window 01:00-03:00 --planned-cut encrypted-v1') "Planned-cut schedule dry run differs: $($plan -join ' | ')"
+New-World; Set-EncryptedWriter
+$out = Invoke-VLiteHaMaintenanceStep -Config $cut -Step freeze @freezeArgs -Execute
+$m = $script:manifests[0]
+Assert ($script:manifests.Count -eq 1 -and ($m.properties.template.containers[0].args -join ' ').EndsWith('--expected-revision ' + ('b' * 32) + ' --planned-cut encrypted-v1') -and
+    @($m.properties.template.containers[0].env).Count -eq 0 -and @($m.properties.configuration.secrets).Count -eq 1) 'Planned-cut freeze manifest differs or carries a key.'
+Assert (-not ($script:calls -match 'secret show') -and ($script:calls -cmatch '^containerapp show --name test-writer ') -and
+    -not (($out -join ' ') + ($script:calls -join ' ') + ($m | ConvertTo-Json -Depth 30)).Contains($hexKey)) 'Planned-cut freeze read or exposed the key.'
+New-World; Set-EncryptedWriter
+Invoke-VLiteHaMaintenanceStep -Config $scut -Step schedule -Execute | Out-Null
+$m = $script:manifests[0]
+Assert (($m.properties.template.containers[0].args -join ' ').EndsWith('--window 01:00-03:00 --planned-cut encrypted-v1') -and
+    @($m.properties.configuration.secrets).Count -eq 2 -and -not ($m.properties.template.containers[0].args -join ' ').Contains($hexKey)) 'Planned-cut schedule manifest differs.'
+foreach ($step in @('run', 'abort', 'finalize', 'status')) {
+    New-World; Set-EncryptedWriter
+    Invoke-VLiteHaMaintenanceStep -Config $cut -Step $step -OperationId $op -Execute | Out-Null
+    Assert (-not (($script:manifests[0].properties.template.containers[0].args -join ' ').Contains('--planned-cut'))) "$step gained --planned-cut."
+}
+# Legacy: absent or $false renders the freeze and schedule manifests byte-identically, without the flag.
+foreach ($pair in @(@{ Step = 'freeze'; Config = $ec; Args = $freezeArgs }, @{ Step = 'schedule'; Config = $sec; Args = @{} })) {
+    $stepArgs = $pair.Args
+    New-World; Set-EncryptedWriter
+    Invoke-VLiteHaMaintenanceStep -Config $pair.Config -Step $pair.Step @stepArgs -Execute | Out-Null
+    $legacyJson = $script:manifests[0] | ConvertTo-Json -Depth 30
+    Assert (-not $legacyJson.Contains('--planned-cut')) "Legacy $($pair.Step) carries --planned-cut."
+    $off = $pair.Config.Clone(); $off.PlannedMaintenanceCut = $false
+    New-World; Set-EncryptedWriter
+    Invoke-VLiteHaMaintenanceStep -Config $off -Step $pair.Step @stepArgs -Execute | Out-Null
+    Assert ([string]::Equals($legacyJson, ($script:manifests[0] | ConvertTo-Json -Depth 30), [StringComparison]::Ordinal)) "PlannedMaintenanceCut = `$false changed $($pair.Step)."
+}
+# Refusals happen before any Job apply.
+New-World
+Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $cut -Step freeze @freezeArgs -Execute } 'PlannedMaintenanceCut is set but'
+Assert ($script:manifests.Count -eq 0) 'A planned-cut freeze was applied for a plaintext writer.'
+foreach ($flag in @('true', 1, $null, 'encrypted-v1')) {
+    $bad = $cut.Clone(); $bad.PlannedMaintenanceCut = $flag
+    New-World
+    Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $bad -Step stop-writer -Execute } 'PlannedMaintenanceCut must be'
+    Assert ($script:calls.Count -eq 0) 'A malformed PlannedMaintenanceCut reached Azure.'
+}
+foreach ($writerFlag in @('absent', $false, 'true')) {
+    $bad = $sc.Clone(); $bad.PlannedMaintenanceCut = $true
+    if ($writerFlag -cne 'absent') { $bad.WriterEncrypted = $writerFlag }
+    New-World; Set-EncryptedWriter
+    Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $bad -Step schedule -Execute } 'requires Config.WriterEncrypted = \$true'
+    Assert ($script:calls.Count -eq 0) 'A planned cut without WriterEncrypted reached Azure.'
+}
 
 # deploy.ps1 never runs maintenance; only this driver does.
 $deploySource = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'deploy.ps1')

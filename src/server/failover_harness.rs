@@ -278,6 +278,7 @@ impl Model {
             claimed_unix_ms: Some(42),
             writer_profile: None,
             maintenance: None,
+            planned: None,
         };
         record.validate().unwrap();
         Self {

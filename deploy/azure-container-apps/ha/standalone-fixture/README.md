@@ -14,7 +14,7 @@ production resources: `prepare.ps1` and `maintenance-driver.ps1` refuse
 | `bootstrap.sh` | Bootstrap Job script (`init`, `route`); also used by the local runner. LF only. |
 | `assert.ps1` | Data/credential assertions through the gateway (`seed`, `churn`, `verify`, `reader`). |
 | `local-topology.py` | Complete local topology qualification (Linux + Azurite, real processes). |
-| `local-topology.test.py` | Offline stdlib tests for the opt-in strict cutover reads (`python3 -B local-topology.test.py`). |
+| `local-topology.test.py` | Offline stdlib tests for strict and planned cutover (`python3 -B local-topology.test.py`). |
 
 Image is a parameter. Label every result with the image's source pin. For
 example, `vlitehaq121346b476.azurecr.io/vlite-s8@sha256:24b8a020...e566` proves
@@ -27,7 +27,7 @@ example, `vlitehaq121346b476.azurecr.io/vlite-s8@sha256:24b8a020...e566` proves
 CARGO_TARGET_DIR=/root/<own-target> cargo build --features server --bin vlite-server
 python3 deploy/azure-container-apps/ha/standalone-fixture/local-topology.py \
   --bin /root/<own-target>/debug/vlite-server --work /root/sa-topo \
-  --result /mnt/q/Temp/<new-dir>/local-topology.json [--keep] [--check-cutover-reads]
+  --result /mnt/q/Temp/<new-dir>/local-topology.json [--keep] [--check-cutover-reads] [--planned-cut]
 ```
 
 Requires docker (Azurite 3.38.0), pwsh 7.2+ and python3. Each run owns:
@@ -108,7 +108,7 @@ unchanged. Topology subclasses whose args lack the attribute also stay on the
 default path.
 
 The retrying phases above can't show whether reads stayed reader-served
-*during* maintenance. A private ACA run had 81/81 reader reads before and after
+*during* maintenance. A local container run had 81/81 reader reads before and after
 maintenance, but 133 HTTP 502s across it. With the flag, the runner samples
 each manual and scheduled cycle separately. It sends one
 `GET /v1/collections/docs/vectors/1` (fixture token, expected `[1.0,0.0]`)
@@ -135,9 +135,11 @@ A cycle passes only if all of the following hold:
 - The last read shows the converged successor. No successor-epoch read was
   below the journal candidate's sequence, even if a later read converged.
 - There were no new `gateway_reader_fallback` events.
-- No interval between read starts exceeded 1 s. This counts a read that
-  blocks in full, and includes the final interval from the last read start to
-  the end of observation.
+- No interval between read starts exceeded 1 s on either the monotonic or wall
+  clock, including the final interval to observation end. Missing wall stamps
+  and backwards wall steps fail the run. This catches gaps such as a host
+  sleep when wall time advances but monotonic time pauses. It does not prove
+  suspend-safe freshness on ACA.
 - At least one complete valid read fell strictly after the old writer exited
   and before the running successor writer was launched. The writer marks are
   monotonic, taken before spawn and after exit. Restarts refused while frozen
@@ -166,12 +168,47 @@ evidence:
 - the cycle start, the old writer exit, the successor launch and
   `observed_end_s`, as seconds from sampling start;
 - `interim_writer_launches`, `gap_samples` and `gap_valid_samples`;
+- `max_wall_start_interval_s` and `wall_clock_backwards_intervals`;
 - `converged_s`, `max_start_interval_s`, the fallback counts and the sampler
   state (`alive_at_stop`, `stopped`, `error`);
 - run-length `segments` (≤ 40, with the middle elided).
 
 No token, response body or header value is stored. Sampler exceptions are
 redacted.
+
+### Encrypted planned cutover (`--planned-cut`, opt-in)
+
+Use a `vlite-server` build that supports `maintenance freeze --planned-cut
+encrypted-v1` and `maintenance scheduled --planned-cut encrypted-v1`. The
+runner checks both parsers without a target or a key, before creating the
+run directory or starting Azurite. An older or incompatible binary is
+rejected without a topology run or result file; there is no legacy fallback.
+
+The runner generates a fresh database key in memory for each run. The
+existing `bootstrap.sh init` creates the encrypted database through its
+temporary server. The legacy standalone writer archives it and the same
+reader tails the encrypted archive across both maintenance cycles. The key
+is supplied as `VLITE_ENCRYPTION_KEY_HEX` only to bootstrap init, writer,
+reader, and the key-consuming `maintenance run`, `abort`, and `scheduled`
+verbs. It is not passed to route, freeze, finalize or gateway, or written
+to arguments, configuration, logs or results.
+
+This mode automatically enables strict cutover probes. It leaves the reader's
+10 s staleness bound unchanged and waits 21 s after each actual writer exit
+before launching any restart. Each cycle must show a measured hold of at
+least 20 s and a complete valid reader response that both starts past 10 s
+after the exit and finishes before the first restart. A refused restart
+cannot lengthen the measured hold. All the strict checks still apply, including
+no retry or fallback and convergence on the journal candidate. Manual
+finalize waits for the successor head, explicit `maintenance: null` and an
+absent `planned` field in that operation's `maintenance status` response.
+`authority show` alone omits handoff details and cannot prove retirement.
+The scheduled command drives its own finalization; the fixture also checks
+that its completed authority has no remaining handoff or planned cut.
+
+The result adds `planned_cut: "encrypted-v1"` and, for each cycle,
+`first_writer_restart_s`, `writer_hold_s`, `successor_launch_gap_s`, and
+`past_bound_valid_samples` in `cutover_reads`.
 
 ### Result recorded at integration
 

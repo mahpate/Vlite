@@ -5878,3 +5878,46 @@ archive position and confirming that position independently on each reader
 while the write hold remains authoritative. Keep ordinary recovering
 observations unconfirmed. The reader-enabled gateway has no per-request
 writer selector; a reader response is not proof of a writer installation.
+
+#### Installed encrypted ACA maintenance: continuity failed (2026-12-16)
+
+An isolated synthetic deployment used the shipped API from
+`9e43075262b018e3191518e1c7fb7b9e345b5efe`, provisioning-generated seed
+installation on NFS, an encrypted archived writer, dedicated readers and
+gateway. This was operator-assembled, **not** dashboard provisioning.
+Both jobs finalized and preserved sequence, but neither passed the
+one-shot reader availability gate:
+
+| Operation | Epoch | Sequence | Bytes reclaimed | Reader responses | Timeouts |
+|---|---|---:|---:|---:|---:|
+| Manual | 1 to 2 | 18 | 1,231,853 | 345/399 | 54 |
+| ACA cron | 2 to 3 | 32 | 1,253,563 | 1,357/1,358 | 1 |
+
+None of the 24 requests entirely within the confirmed 133.270-second manual
+stop succeeded. The first timeout began 10.032 seconds after the frozen
+journal timestamp, consistent with the reader bound. The scheduled Job
+started at 16:30 UTC without manual dispatch. The timeout at 16:31:09.474 UTC
+fell between writer waiting observations. The same writer replica restarted
+its main container. Three reader replicas stayed ready with zero restarts.
+Fallback observations were bounded, not fleet-wide. A later write reached
+sequence 33. Checks confirmed dedicated routing, lineage and encrypted
+archive headers in all three epochs, not the writer's open descriptor.
+
+The schedule, synthetic workloads, probe, mapping, share, 36 objects under
+four owned prefixes and temporary registry image were removed. The four
+prefixes were empty, the ten protected IDs unchanged and 104 private receipt
+hashes verified before removing the private rendering.
+
+The [operator procedure](../../../HA-ACA.md#offline-compaction-with-an-authority-handoff-test-only-unqualified)
+now describes an opt-in encrypted cut. The writer verifies a drained full
+archive; readers confirm only the exact pinned, authenticated generation.
+The successor stays write-blocked until its verified baseline retires the
+seal. Conditional cancellation prevents delayed retries reopening the request.
+Stopped-claim recovery reissues an unpublished handoff or transfers from an
+independently verified published successor into a new epoch. These checks
+do not establish continuous NFS exclusion or intended deployment identity.
+
+Repeat both cutovers with prolonged writer absence and the unchanged reader
+bound. The local sampler checks coverage in wall and monotonic time, not
+guest suspension safety. Require separate live ACA evidence, scale and
+freshness qualification before production admission.

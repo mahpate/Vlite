@@ -708,7 +708,7 @@ pub(in crate::server::tenant_provisioning) fn served_install_report(
 }
 
 #[cfg(unix)]
-fn is_opened_file(pinned: &Path, opened: &std::fs::File) -> bool {
+pub(in crate::server) fn is_opened_file(pinned: &Path, opened: &std::fs::File) -> bool {
     use std::os::unix::fs::MetadataExt;
     let (Ok(entry), Ok(open)) = (std::fs::symlink_metadata(pinned), opened.metadata()) else {
         return false;
@@ -717,7 +717,7 @@ fn is_opened_file(pinned: &Path, opened: &std::fs::File) -> bool {
 }
 
 #[cfg(not(unix))]
-fn is_opened_file(_: &Path, _: &std::fs::File) -> bool {
+pub(in crate::server) fn is_opened_file(_: &Path, _: &std::fs::File) -> bool {
     false
 }
 

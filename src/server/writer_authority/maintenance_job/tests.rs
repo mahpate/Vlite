@@ -478,6 +478,7 @@ fn schedule_options(database: &Path, admin: Option<&Path>) -> ScheduleOptions {
         stop_timeout: 0,
         claim_timeout: 0,
         min_interval_ms: 20 * 3_600_000,
+        sealed: false,
         key: None,
     }
 }
@@ -768,6 +769,7 @@ fn crashed_before_freeze(env: &Env, frozen_epoch: u64) -> String {
         operation_id: op.clone(),
         step: Step::Frozen,
         frozen_epoch,
+        cut_revision: None,
         source: None,
         candidate: None,
         admin_sha256: None,
@@ -1487,6 +1489,10 @@ struct Encrypted {
 }
 
 fn encrypted_writer() -> Encrypted {
+    encrypted_fixture(true)
+}
+
+fn encrypted_fixture(unarchived: bool) -> Encrypted {
     use crate::server::backup_policy::{
         Handle,
         tests::{archiving, encrypted_ha},
@@ -1508,7 +1514,9 @@ fn encrypted_writer() -> Encrypted {
     {
         let mut guard = ha.service.database.write().unwrap();
         let mut db = guard.take().unwrap();
-        db.put(99, &[1.0, 2.0, 3.0], b"unarchived").unwrap();
+        if unarchived {
+            db.put(99, &[1.0, 2.0, 3.0], b"unarchived").unwrap();
+        }
         db.close().unwrap();
     }
     let dir = tempfile::tempdir().unwrap();
@@ -1576,6 +1584,544 @@ fn enc_freeze(e: &Encrypted) {
         &record.revision,
     ];
     enc_cmd(e, "freeze", &args, KeyEnv::default()).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn recover_claim_requires_stopped_authenticated_exact_successor_and_fences_late_publication() {
+    use crate::server::backup_policy::Handle;
+    let e = encrypted_fixture(false);
+    let db = &e.database;
+    let key = crate::EncryptionKey::from_bytes(KEY);
+    let store = encrypted_authority(&e, None).store;
+    let before = store.read().unwrap();
+    let job = Job {
+        log: Log::new(&store, OP),
+        store,
+        op: OP.into(),
+        key: Some(key.clone()),
+    };
+    assert_eq!(
+        code(&job.freeze(1, &before.record.revision, Some(0)).unwrap_err()),
+        "maintenance_cut_pending"
+    );
+    let requested = job.store.read().unwrap();
+    let (_, owner) = e.ha.service.writer_fence.authority().unwrap();
+    let source = facts(db, &before.record.lineage, Some(&key)).unwrap();
+    job.store
+        .seal_cut(
+            &requested,
+            owner,
+            OP,
+            &source.sha256,
+            source.bytes,
+            source.sequence,
+        )
+        .unwrap();
+    enc_run(&e, hex_env(&KEY), &[]).unwrap();
+    let ready = job.store.read().unwrap();
+    let (stale, claimed) = job.store.claim_maintenance(&ready, OP, NOON).unwrap();
+    let recovery = |epoch: &str, revision: &str, stopped: &str, env| {
+        enc_cmd(
+            &e,
+            "recover-claim",
+            &[
+                "--database",
+                db_arg(db),
+                "--writer-stopped",
+                stopped,
+                "--expected-epoch",
+                epoch,
+                "--expected-revision",
+                revision,
+            ],
+            env,
+        )
+    };
+    let revision = &claimed.record.revision;
+    assert!(job.finalize(db).is_err());
+    assert!(original(db).exists());
+    assert!(recovery("2", revision, "no", hex_env(&KEY)).is_err());
+    assert!(recovery("1", revision, "confirmed", hex_env(&KEY)).is_err());
+    assert!(recovery("2", &ready.record.revision, "confirmed", hex_env(&KEY)).is_err());
+    assert!(recovery("2", revision, "confirmed", KeyEnv::default()).is_err());
+    assert!(recovery("2", revision, "confirmed", hex_env(&[8; 32])).is_err());
+    let retry = || recovery("2", revision, "confirmed", hex_env(&KEY));
+    #[cfg(target_os = "linux")]
+    let marker = install_claim(db);
+    #[cfg(target_os = "linux")]
+    {
+        let _replay = replay_interlock(&marker);
+        assert_eq!(code(&retry().unwrap_err()), "maintenance_database_busy");
+    }
+    let active = crate::Database::open_encrypted(db, &key).unwrap();
+    assert!(retry().is_err());
+    active.close().unwrap();
+    let candidate = std::fs::read(db).unwrap();
+    std::fs::copy(original(db), db).unwrap();
+    assert!(
+        retry().is_err(),
+        "same lineage and sequence, different ciphertext"
+    );
+    std::fs::write(db, &candidate).unwrap();
+    assert_eq!(job.store.read().unwrap(), claimed);
+    let guards = super::super::Guards::of(&job.store);
+    let tenant = "a".repeat(32);
+    guards.hold(&tenant, OP).unwrap();
+    assert_eq!(code(&retry().unwrap_err()), "lifecycle_reserved");
+    guards.release(&tenant, OP).unwrap();
+    let held = job.store.read().unwrap();
+    assert_ne!(held.etag, claimed.etag);
+    assert_eq!(held.record, claimed.record);
+    let pinned = db.to_path_buf();
+    let rival = encrypted_authority(&e, None).store;
+    e.ha.meta.hook(Op::Put, "authority.json", move || {
+        assert!(!writer_released(&pinned).unwrap());
+        #[cfg(target_os = "linux")]
+        assert!(!replay_admitted(&marker));
+        rival.barrier().unwrap();
+    });
+    assert!(retry().is_err());
+    let raced = job.store.read().unwrap();
+    assert_ne!(raced.etag, held.etag);
+    assert_eq!(raced.record, held.record);
+    e.ha.meta
+        .fault(Op::Put, "authority.json", Fault::Before, 0, 1);
+    assert!(retry().is_err());
+    assert_eq!(job.store.read().unwrap(), raced);
+    e.ha.meta
+        .fault(Op::Put, "authority.json", Fault::After, 0, 1);
+    retry().unwrap();
+    let reissued = job.store.read().unwrap();
+    assert_eq!(reissued.record.maintenance, ready.record.maintenance);
+    assert_eq!(reissued.record.planned, ready.record.planned);
+    assert!(reissued.record.writer_id.is_none());
+    assert!(job.store.verify_writer(&stale).is_err());
+    assert!(retry().is_err());
+    assert!(job.finalize(db).is_err());
+    assert!(original(db).exists());
+    let mut authority = encrypted_authority(&e, Some(key.clone()));
+    authority.prepare_database(db).unwrap().unwrap();
+    let replacement = crate::server::Service::try_new_with_encryption_key(
+        crate::Database::open_encrypted(db, &key).unwrap(),
+        key,
+    )
+    .unwrap()
+    .with_serve_mode(crate::server::ServeMode::Writer)
+    .unwrap()
+    .with_writer_authority(authority)
+    .unwrap();
+    assert!(replacement.writer_fence.verify_before_commit().is_err());
+    replacement
+        .ops
+        .configure(
+            None,
+            Some(db.clone()),
+            None,
+            &crate::server::ops::Schedule::default(),
+        )
+        .unwrap();
+    e.ha.runtime.run_now(&Handle::new(&replacement)).unwrap();
+    let published = job.store.read().unwrap();
+    let head = published.record.head.as_ref().unwrap();
+    drop(replacement);
+    let recover_published =
+        || recovery("2", &published.record.revision, "confirmed", hex_env(&KEY));
+    e.ha.data
+        .fault(Op::Get, "manifest.json", Fault::Refuse, 0, 1);
+    assert!(recover_published().is_err());
+    assert_eq!(job.store.read().unwrap(), published);
+    assert!(original(db).exists());
+    let replacement_log = Log::new(&job.store, OP);
+    e.ha.data.hook(Op::Get, "manifest.json", move || {
+        let (mut journal, etag) = replacement_log.read().unwrap().unwrap();
+        replacement_log.write(&mut journal, Some(&etag)).unwrap();
+    });
+    assert_eq!(
+        code(&recover_published().unwrap_err()),
+        "maintenance_state_conflict"
+    );
+    assert_eq!(job.store.read().unwrap(), published);
+    assert!(original(db).exists());
+    let path = db.to_path_buf();
+    e.ha.data.hook(Op::Get, "manifest.json", move || {
+        let replacement = path.with_extension("other");
+        std::fs::copy(&path, &replacement).unwrap();
+        std::fs::rename(replacement, path).unwrap();
+    });
+    assert_eq!(
+        code(&recover_published().unwrap_err()),
+        "maintenance_state_conflict"
+    );
+    assert_eq!(job.store.read().unwrap(), published);
+    let path = db.to_path_buf();
+    e.ha.data.hook(Op::Get, "manifest.json", move || {
+        let mut image = std::fs::read(&path).unwrap();
+        *image.last_mut().unwrap() ^= 1;
+        std::fs::write(path, image).unwrap();
+    });
+    assert_eq!(
+        code(&recover_published().unwrap_err()),
+        "maintenance_state_conflict"
+    );
+    assert_eq!(job.store.read().unwrap(), published);
+    std::fs::write(db, &candidate).unwrap();
+    recover_published().unwrap();
+    let transferred = job.store.read().unwrap();
+    assert_eq!(transferred.record.base.as_ref(), Some(head));
+    assert_eq!(transferred.record.epoch, 3);
+    assert!(transferred.record.writer_id.is_none());
+    assert!(transferred.record.planned.is_none());
+    assert!(recover_published().is_err());
+    assert_eq!(std::fs::read(db).unwrap(), candidate);
+    assert!(original(db).exists());
+    job.finalize(db).unwrap();
+    assert!(!original(db).exists());
+}
+
+#[test]
+fn legacy_pointer_without_a_journal_does_not_count_as_maintenance() {
+    let (env, store, owner) = setup_ha();
+    let database = serving_writer(&env, &store, &owner);
+    let options = schedule_options(&database, None);
+    schedule_op(&env);
+    let retry = tick(&env, &options, NOON + 1).unwrap();
+    assert_eq!(retry["journal"]["step"], "ready");
+    assert_ne!(pointer(&env).unwrap().operation_id, OP);
+}
+
+#[test]
+fn planned_schedule_retries_a_racing_archive_with_a_fresh_operation() {
+    use crate::server::backup_policy::{
+        Handle,
+        tests::{archiving, encrypted_ha},
+    };
+    let key = crate::EncryptionKey::from_bytes(KEY);
+    let (env, store) = encrypted_ha(&key, archiving());
+    let handle = Handle::new(&env.service);
+    env.runtime.run_now(&handle).unwrap();
+    let mut options = schedule_options(&env.root.join("live.vlite"), None);
+    options.sealed = true;
+    options.key = Some(key);
+    let tick = || {
+        scheduled(
+            AuthorityStore::new(env.meta.clone(), "vlite/prod/".into()),
+            &options,
+            &|| NOON,
+        )
+    };
+    env.meta
+        .fault(Op::Put, "authority.json", Fault::Before, 0, 1);
+    assert!(tick().is_err());
+    let before = store.read().unwrap();
+    env.runtime.run_now(&handle).unwrap();
+    let after = store.read().unwrap();
+    assert_ne!(before.record.head, after.record.head);
+    let abandoned = tick().unwrap();
+    assert_eq!(abandoned["stage"], "abandoned");
+    assert_eq!(store.read().unwrap(), after);
+    assert_eq!(code(&tick().unwrap_err()), "maintenance_cut_pending");
+    let requested = store.read().unwrap();
+    let op = requested.record.planned.as_ref().unwrap().operation_id();
+    assert_ne!(abandoned["operation_id"], op);
+    env.runtime.run_now(&handle).unwrap();
+    let advanced = store.read().unwrap();
+    assert_ne!(advanced.record.revision, requested.record.revision);
+    assert_eq!(code(&tick().unwrap_err()), "maintenance_cut_pending");
+    assert_eq!(store.read().unwrap(), advanced);
+}
+
+#[test]
+fn cancelling_an_unconfirmed_request_retires_both_etag_and_revision() {
+    let (env, store, owner) = setup_ha();
+    let _db = serving_writer(&env, &store, &owner);
+    let job = job(&env);
+    let before = store.read().unwrap();
+    let epoch = before.record.epoch;
+    let revision = &before.record.revision;
+    env.meta
+        .fault(Op::Put, "authority.json", Fault::Before, 0, 1);
+    assert!(job.freeze(epoch, revision, Some(0)).is_err());
+    assert_eq!(store.read().unwrap(), before);
+    env.meta
+        .fault(Op::Put, "authority.json", Fault::After, 0, 1);
+    env.meta.fault(Op::Put, "maintenance/", Fault::Refuse, 0, 1);
+    assert_eq!(
+        code(&job.discard().unwrap_err()),
+        "maintenance_journal_unavailable"
+    );
+    let after = store.read().unwrap();
+    assert_ne!(after.record.revision, *revision);
+    assert_eq!(after.record.writer_id, before.record.writer_id);
+    assert_eq!(after.record.head, before.record.head);
+    assert!(store.request_cut(&before, OP).is_err());
+    assert!(job.freeze(epoch, revision, Some(0)).is_err());
+    assert_eq!(job.discard().unwrap()["journal"]["step"], "discarded");
+    assert_eq!(store.read().unwrap(), after);
+}
+
+#[test]
+fn planned_journal_requires_a_present_valid_revision_or_legacy_omission() {
+    let (env, _, _) = setup_ha();
+    let mut value = serde_json::to_value(job(&env).begin(1, None).unwrap()).unwrap();
+    assert!(value.get("cut_revision").is_none());
+    for invalid in [Value::Null, json!(false), json!(""), json!("A".repeat(32))] {
+        value["cut_revision"] = invalid;
+        assert!(serde_json::from_value::<Journal>(value.clone()).is_err());
+    }
+}
+
+#[test]
+fn schedule_never_points_at_an_unwritten_journal() {
+    let (env, store, owner) = setup_ha();
+    let database = serving_writer(&env, &store, &owner);
+    let options = schedule_options(&database, None);
+    let before = store.read().unwrap();
+    env.meta.fault(Op::Put, "maintenance/", Fault::Refuse, 1, 1);
+    assert!(tick(&env, &options, NOON).is_err());
+    assert_eq!(store.read().unwrap(), before);
+    assert!(pointer(&env).is_none());
+    let retry = tick(&env, &options, NOON + 1).unwrap();
+    assert_eq!(retry["journal"]["step"], "ready");
+}
+
+#[test]
+fn planned_schedule_abandons_an_obsolete_intent_without_reopening_a_cancelled_request() {
+    let e = encrypted_writer();
+    let store = || encrypted_authority(&e, None).store;
+    let mut options = schedule_options(&e.database, None);
+    options.sealed = true;
+    options.key = Some(crate::EncryptionKey::from_bytes(KEY));
+    let error = scheduled(store(), &options, &|| NOON).unwrap_err();
+    assert_eq!(code(&error), "maintenance_cut_pending");
+    let current = store().read().unwrap();
+    let op = current.record.planned.as_ref().unwrap().operation_id();
+    let cancelled = store().cancel_cut(&current, op).unwrap();
+    // The cancellation CAS succeeded but the journal write was lost.
+    let resumed = scheduled(store(), &options, &|| NOON + 1).unwrap();
+    assert_eq!(resumed["stage"], "abandoned");
+    assert_eq!(resumed["journal"]["step"], "discarded");
+    assert_eq!(store().read().unwrap(), cancelled);
+}
+
+#[test]
+fn a_stale_scheduled_drive_cannot_discard_a_newer_journal() {
+    let (env, store, owner) = setup_ha();
+    let database = serving_writer(&env, &store, &owner);
+    let options = schedule_options(&database, None);
+    let op = crashed_before_freeze(&env, store.read().unwrap().record.epoch + 1);
+    let job = Job {
+        log: Log::new(&store, &op),
+        store: attached(&env).store,
+        op,
+        key: None,
+    };
+    let (stale, _) = job.journal().unwrap();
+    tick(&env, &options, NOON).unwrap();
+    start_writer(&env, &database);
+    job.finalize(&database).unwrap();
+    let finalized = job.journal().unwrap();
+    assert_eq!(finalized.0.step, Step::Finalized);
+    assert!(drive(&job, stale, &options, "resumed").is_err());
+    assert_eq!(job.journal().unwrap(), finalized);
+}
+
+#[test]
+fn planned_schedule_never_downgrades_on_retry_and_can_be_cancelled_before_sealing() {
+    let e = encrypted_writer();
+    let store = || encrypted_authority(&e, None).store;
+    let mut options = schedule_options(&e.database, None);
+    options.sealed = true;
+    options.key = Some(crate::EncryptionKey::from_bytes(KEY));
+    let original = std::fs::read(&e.database).unwrap();
+    let before = store().read().unwrap();
+    let error = scheduled(store(), &options, &|| NOON).unwrap_err();
+    assert_eq!(code(&error), "maintenance_cut_pending");
+    let requested = store().read().unwrap();
+    let op = requested
+        .record
+        .planned
+        .as_ref()
+        .unwrap()
+        .operation_id()
+        .to_owned();
+    assert_eq!(requested.record.epoch, before.record.epoch);
+    assert_eq!(requested.record.writer_id, before.record.writer_id);
+    assert!(requested.record.maintenance.is_none());
+    options.sealed = false;
+    let error = scheduled(store(), &options, &|| NOON + 1).unwrap_err();
+    assert_eq!(code(&error), "maintenance_cut_pending");
+    assert_eq!(store().read().unwrap(), requested);
+    let job = Job {
+        log: Log::new(&store(), &op),
+        store: store(),
+        op,
+        key: None,
+    };
+    assert!(
+        job.freeze(before.record.epoch, &before.record.revision, None)
+            .is_err()
+    );
+    assert!(
+        job.run(&e.database, &e._dir.path().join("work"), None)
+            .is_err()
+    );
+    job.discard().unwrap();
+    assert!(store().read().unwrap().record.planned.is_none());
+    assert!(
+        job.freeze(before.record.epoch, &before.record.revision, Some(0))
+            .is_err()
+    );
+    assert_eq!(std::fs::read(&e.database).unwrap(), original);
+}
+
+#[tokio::test]
+async fn planned_cut_freezes_only_the_drained_encrypted_database_and_blocks_both_writers() {
+    use crate::server::backup_policy::{
+        Handle,
+        tests::{archiving, encrypted_ha},
+    };
+    let key = crate::EncryptionKey::from_bytes(KEY);
+    let (env, store) = encrypted_ha(&key, archiving());
+    let service = &env.service;
+    let fence = &service.writer_fence;
+    assert!(service.admin.cloud.set(env.runtime.clone()).is_ok());
+    env.runtime.run_now(&Handle::new(service)).unwrap();
+    let before = store.read().unwrap();
+    service
+        .run_mutation(0, |db| Ok(db.put(99, &[0.5, 0.25, 1.0], b"last")?))
+        .await
+        .unwrap();
+    let op = OP.to_string();
+    let job = Job {
+        log: Log::new(&store, OP),
+        store,
+        op,
+        key: Some(key.clone()),
+    };
+    let pending = job.freeze(1, &before.record.revision, Some(0)).unwrap_err();
+    assert_eq!(code(&pending), "maintenance_cut_pending");
+    let requested = job.status().unwrap();
+    assert_eq!(
+        requested["authority"]["planned"],
+        json!({"state":"requested","operation_id":OP})
+    );
+    assert!(
+        !requested
+            .to_string()
+            .contains(before.record.writer_id.as_ref().unwrap())
+    );
+    assert!(
+        service
+            .run_mutation(0, |db| Ok(db.delete(99)?))
+            .await
+            .is_err()
+    );
+    assert!(fence.archive_authorized().is_ok());
+    let held = service.workers.clone().try_acquire_owned().unwrap();
+    assert!(service.advance_planned_cut(Duration::ZERO).await.is_err());
+    assert!(job.store.read().unwrap().record.sealed_cut().is_none());
+    drop(held);
+    service
+        .advance_planned_cut(Duration::from_secs(5))
+        .await
+        .unwrap();
+    let frozen = job.store.read().unwrap();
+    let cut = frozen.record.sealed_cut().unwrap();
+    let report = job.status().unwrap();
+    assert_eq!(report["authority"]["planned"]["cut"]["operation_id"], OP);
+    assert!(!report.to_string().contains(&cut.writer_id));
+    assert_eq!(cut.head.sequence, before.record.head.unwrap().sequence + 1);
+    assert_eq!(
+        cut.head.chain_sha256,
+        service
+            .database
+            .read()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .maintenance_image()
+            .unwrap()
+            .0
+    );
+    assert!(fence.verify_before_commit().is_err());
+    job.freeze(1, &before.record.revision, Some(0)).unwrap();
+    let db = env.root.join("live.vlite");
+    service
+        .database
+        .write()
+        .unwrap()
+        .take()
+        .unwrap()
+        .close()
+        .unwrap();
+    job.abort(&db).unwrap();
+    let ready = job.store.read().unwrap();
+    #[cfg(unix)]
+    let ready = {
+        let (_, crashed) = job.store.claim_maintenance(&ready, OP, NOON).unwrap();
+        let sets = crate::server::cloud_backup::Sets::new(
+            env.meta.clone(),
+            env.data.clone(),
+            false,
+            "vlite/prod/".into(),
+        );
+        job.recover_claim(&db, 2, &crashed.record.revision, &sets, NOON)
+            .unwrap();
+        let reissued = job.store.read().unwrap();
+        assert_eq!(reissued.record.maintenance, ready.record.maintenance);
+        assert_eq!(reissued.record.planned, ready.record.planned);
+        reissued
+    };
+    let (claim, claimed) = job.store.claim_maintenance(&ready, OP, NOON).unwrap();
+    let status = job.status().unwrap();
+    assert_eq!(
+        status["authority"]["planned"],
+        report["authority"]["planned"]
+    );
+    assert!(!status.to_string().contains(&cut.writer_id));
+    assert!(
+        !status
+            .to_string()
+            .contains(claimed.record.writer_id.as_ref().unwrap())
+    );
+    let next_fence = crate::server::writer_fence::WriterFence::new(
+        AuthorityStore::new(env.meta.clone(), "vlite/prod/".into()),
+        claim,
+    );
+    for state in [
+        super::super::State::Recovering,
+        super::super::State::Serving,
+    ] {
+        next_fence.transition(state).unwrap();
+    }
+    assert!(next_fence.verify_before_commit().is_err());
+    assert!(job.finalize(&db).is_err());
+    let next = crate::server::Service::try_new_with_encryption_key(
+        crate::Database::open_encrypted(&db, &key).unwrap(),
+        key,
+    )
+    .unwrap()
+    .with_serve_mode(crate::server::ServeMode::Writer)
+    .unwrap()
+    .with_writer_fence(next_fence)
+    .unwrap();
+    next.ops
+        .configure(
+            None,
+            Some(db.clone()),
+            None,
+            &crate::server::ops::Schedule::default(),
+        )
+        .unwrap();
+    assert!(next.admin.cloud.set(env.runtime.clone()).is_ok());
+    next.advance_planned_cut(Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(job.store.read().unwrap().record.planned.is_none());
+    assert!(job.status().unwrap()["authority"].get("planned").is_none());
+    next.writer_fence.verify_before_commit().unwrap();
+    job.finalize(&db).unwrap();
 }
 
 fn enc_step(e: &Encrypted) -> Value {

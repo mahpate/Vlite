@@ -3,7 +3,8 @@
 # renders into a temporary directory and makes no Azure call. The default render
 # stays plaintext; -Encrypted gives the writer, the reader and the boot-init Job
 # one fresh database key, only as ACA secret encryption-key-g<N> read through a
-# secretRef VLITE_ENCRYPTION_KEY_HEX, and discloses it nowhere else.
+# secretRef VLITE_ENCRYPTION_KEY_HEX, and discloses it nowhere else. Config.PlannedMaintenanceCut
+# = $true reaches driver.psd1 only with -Encrypted; other values are refused before any output.
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'maintenance-driver.ps1')
 # The real az is forbidden: the only call answered is the writer read of the key reference check.
@@ -176,6 +177,69 @@ try {
     foreach ($name in $files) {
         $count = Get-KeyCount ([IO.File]::ReadAllText((Join-Path $again.Dir $name))) $key
         Assert ($count -eq 0) "The second encrypted $name holds the first render's key $count time(s)."
+    }
+
+    # Planned encrypted compaction opt-in: Config.PlannedMaintenanceCut = $true with -Encrypted reaches
+    # driver.psd1 as a real [bool]; key custody is unchanged and only freeze gains --planned-cut.
+    $freezeArgs = @{ OperationId = $op; ExpectedEpoch = 4; ExpectedRevision = ('b' * 32) }
+    $cutConfig = New-FixtureConfig 'cut' 3 'PlannedMaintenanceCut = $true'
+    $cut = Invoke-Prepare 'cut' @{ Encrypted = $true; ConfigPath = $cutConfig }
+    Assert-OwnerOnly $cut.Dir 'planned-cut'
+    $names = @(Get-ChildItem -LiteralPath $cut.Dir -File | Sort-Object Name | ForEach-Object Name)
+    Assert (($names -join ',') -ceq ($files -join ',')) "The planned-cut render wrote other files: $($names -join ',')"
+    $cutManifests = @{}
+    foreach ($role in $roles) { $cutManifests[$role] = Read-Manifest $cut.Dir $role }
+    $cutKey = @($cutManifests['writer'].properties.configuration.secrets | Where-Object name -ceq 'encryption-key-g3')[0].value
+    Assert ($cutKey -cmatch '\A[0-9a-f]{64}\z' -and $cutKey -cne $key -and $cutKey -cne $secondKey) 'The planned-cut render did not draw a fresh key.'
+    Assert-KeyCustody $cut $cutKey 'planned-cut'
+    foreach ($role in $roles) {
+        Assert (-not ((ConvertTo-Json $cutManifests[$role] -Depth 30) -match 'planned')) "The planned-cut $role manifest changed."
+    }
+    $cutDriver = Import-PowerShellDataFile -LiteralPath (Join-Path $cut.Dir 'driver.psd1')
+    Assert ($cutDriver.PlannedMaintenanceCut -is [bool] -and $cutDriver.PlannedMaintenanceCut -and
+        $cutDriver.WriterEncrypted -is [bool] -and $cutDriver.WriterEncrypted) 'The planned-cut driver config lacks PlannedMaintenanceCut = $true.'
+    $script:writerApp = $cutManifests['writer']
+    $plan = Invoke-VLiteHaMaintenanceStep -Config $cutDriver -Step freeze @freezeArgs
+    $count = Get-KeyCount ($plan -join ' ') $cutKey
+    Assert ($count -eq 0) "The planned-cut freeze dry run discloses the key $count time(s)."
+    Assert ($plan[0].EndsWith("--expected-revision $('b' * 32) --planned-cut encrypted-v1") -and
+        ($plan -join ' ') -cmatch 'encrypted-v1 planned cut') "The planned-cut freeze dry run differs: $($plan -join ' | ')"
+    $plan = Invoke-VLiteHaMaintenanceStep -Config $cutDriver -Step run -OperationId $op
+    $count = Get-KeyCount ($plan -join ' ') $cutKey
+    Assert ($count -eq 0) "The planned-cut run dry run discloses the key $count time(s)."
+    Assert (-not ($plan -join ' ').Contains('--planned-cut') -and ($plan -join ' ') -cmatch 'Job secret encryption-key-g3') "The planned-cut run dry run differs: $($plan -join ' | ')"
+
+    # An explicit $false behaves as absent in either mode and stays a [bool] $false.
+    foreach ($case in @(@{ Name = 'cut-false-plain'; Args = @{} }, @{ Name = 'cut-false-enc'; Args = @{ Encrypted = $true } })) {
+        $path = New-FixtureConfig $case.Name 1 'PlannedMaintenanceCut = $false'
+        $render = Invoke-Prepare $case.Name ($case.Args + @{ ConfigPath = $path })
+        $driver = Import-PowerShellDataFile -LiteralPath (Join-Path $render.Dir 'driver.psd1')
+        Assert ($driver.PlannedMaintenanceCut -is [bool] -and -not $driver.PlannedMaintenanceCut) "$($case.Name) lost PlannedMaintenanceCut = `$false."
+        Assert (($driver.ContainsKey('WriterEncrypted') -and $driver.WriterEncrypted) -eq $case.Args.ContainsKey('Encrypted')) "$($case.Name) changed WriterEncrypted."
+        $script:writerApp = Read-Manifest $render.Dir 'writer'
+        $plan = Invoke-VLiteHaMaintenanceStep -Config $driver -Step freeze @freezeArgs
+        Assert (-not ($plan -join ' ').Contains('--planned-cut') -and -not ($plan -join ' ').Contains('planned cut')) "$($case.Name) freeze gained the planned cut: $($plan -join ' | ')"
+        if (-not $case.Args.ContainsKey('Encrypted')) {
+            foreach ($name in $files) {
+                Assert ([IO.File]::ReadAllText((Join-Path $render.Dir $name)) -notmatch 'encryption') "$($case.Name) $name mentions encryption."
+            }
+        }
+    }
+    Assert (-not $plainDriver.ContainsKey('PlannedMaintenanceCut') -and -not $encDriver.ContainsKey('PlannedMaintenanceCut')) 'A render without the opt-in set PlannedMaintenanceCut.'
+
+    # A plaintext $true or any non-[bool] value is refused before anything is written.
+    foreach ($case in @(
+            @{ Name = 'cut-true-plain'; Extra = 'PlannedMaintenanceCut = $true'; Args = @{} },
+            @{ Name = 'cut-true-plain-config'; Extra = "PlannedMaintenanceCut = `$true`n    WriterEncrypted = `$true"; Args = @{} },
+            @{ Name = 'cut-string-enc'; Extra = "PlannedMaintenanceCut = 'true'"; Args = @{ Encrypted = $true } },
+            @{ Name = 'cut-string-plain'; Extra = "PlannedMaintenanceCut = 'false'"; Args = @{} },
+            @{ Name = 'cut-int-enc'; Extra = 'PlannedMaintenanceCut = 1'; Args = @{ Encrypted = $true } },
+            @{ Name = 'cut-null-enc'; Extra = 'PlannedMaintenanceCut = $null'; Args = @{ Encrypted = $true } },
+            @{ Name = 'cut-array-enc'; Extra = 'PlannedMaintenanceCut = @($true)'; Args = @{ Encrypted = $true } })) {
+        $path = New-FixtureConfig $case.Name 1 $case.Extra
+        $caseArgs = $case.Args + @{ ConfigPath = $path }
+        Assert-Throws { Invoke-Prepare $case.Name $caseArgs } $(if ($case.Name -ceq 'cut-true-plain-config') { 'WriterEncrypted' } else { 'PlannedMaintenanceCut' })
+        Assert (-not (Test-Path -LiteralPath (Join-Path $root $case.Name))) "$($case.Name) left a render behind."
     }
 
     # Config custody that disagrees with the mode is refused before anything is written.

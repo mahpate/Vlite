@@ -8,7 +8,7 @@ use tokio::sync::watch;
 use super::{
     ApiError, Service,
     authority::{
-        AuthorityError, AuthorityStore, HeadRef, Maintenance, Observed, Phase, Record,
+        AuthorityError, AuthorityStore, HeadRef, Maintenance, Observed, Phase, Planned, Record,
         WriterProfile,
     },
     cloud_backup::{MAX_DATABASE_BYTES, PinKind, Sets},
@@ -29,6 +29,7 @@ mod disposable;
 pub(in crate::server) mod image;
 /// Offline maintenance job: `vlite-server maintenance`.
 mod maintenance_job;
+mod planned;
 pub use maintenance_job::maintenance_command;
 /// DD-009 decision 22(d): a REST request's fault-barrier site.
 #[cfg(any(test, feature = "ha-fault-barriers"))]
@@ -87,6 +88,18 @@ fn summary(record: &Record) -> Value {
     // is unchanged.
     if let Some(profile) = record.writer_profile {
         summary["writer_profile"] = json!(profile);
+    }
+    if let Some(plan) = &record.planned {
+        // The cut also contains a writer ID. Keep it out of operator output.
+        summary["planned"] = match plan.as_ref() {
+            Planned::Requested { operation_id } => {
+                json!({"state": "requested", "operation_id": operation_id})
+            }
+            Planned::Sealed { cut, .. } => json!({
+                "state": "sealed",
+                "cut": {"operation_id": cut.operation_id, "head": cut.head, "bytes": cut.bytes}
+            }),
+        };
     }
     summary
 }
@@ -855,6 +868,9 @@ fn claim_prepared(
     let fence = WriterFence::new(store, claim);
     if maintenance.is_some() {
         fence.require_fresh_base();
+        if observed.record.sealed_cut().is_some() {
+            fence.hold_planned();
+        }
     }
     for state in [State::Claiming, State::Recovering, State::Serving] {
         fence
@@ -923,7 +939,14 @@ impl Service {
         interval: Duration,
         stop: watch::Receiver<bool>,
     ) -> Result<(), String> {
-        recheck(self.writer_fence.clone(), interval, stop).await
+        recheck_parked(
+            self.writer_fence.clone(),
+            interval,
+            stop,
+            monitor_park,
+            Some(self),
+        )
+        .await
     }
 }
 
@@ -936,12 +959,13 @@ pub(super) async fn recheck_for_measurement(
     recheck(fence, interval, stop).await
 }
 
+#[cfg(test)]
 async fn recheck(
     fence: WriterFence,
     interval: Duration,
     stop: watch::Receiver<bool>,
 ) -> Result<(), String> {
-    recheck_parked(fence, interval, stop, monitor_park).await
+    recheck_parked(fence, interval, stop, monitor_park, None).await
 }
 
 /// S7 hook item 4, test and fault-barrier builds only: an active control's
@@ -1002,6 +1026,7 @@ async fn recheck_parked(
     interval: Duration,
     mut stop: watch::Receiver<bool>,
     park: impl Fn() -> Result<(), String> + Send + Sync + 'static,
+    service: Option<&Service>,
 ) -> Result<(), String> {
     let park = std::sync::Arc::new(park);
     loop {
@@ -1020,14 +1045,14 @@ async fn recheck_parked(
         }
         let fence = fence.clone();
         let park = park.clone();
-        tokio::task::spawn_blocking(move || {
+        let planned = tokio::task::spawn_blocking(move || {
             if let Err(error) = park() {
                 fence_on_control_failure(&fence, &error);
                 return Err(error);
             }
             if matches!(fence.state(), State::Serving | State::AuthorityUnavailable) {
                 let before = fence.state();
-                if let Err(error) = fence.verify_before_commit()
+                if let Err(error) = fence.archive_authorized()
                     && before != State::AuthorityUnavailable
                     && fence.state() == State::AuthorityUnavailable
                 {
@@ -1038,12 +1063,26 @@ async fn recheck_parked(
                     );
                 }
             }
-            Ok::<(), String>(())
+            Ok::<bool, String>(fence.state() == State::Serving && fence.planned())
         })
         .await
         .map_err(|_| {
             "internal_error: writer authority recheck stopped unexpectedly".to_owned()
         })??;
+        if planned
+            && !*stop.borrow()
+            && let Some(service) = service
+            && let Err(error) = service.advance_planned_cut(Duration::from_secs(30)).await
+        {
+            super::log_stderr(
+                "warn",
+                "authority",
+                json!({
+                    "event":"writer_planned_cut_deferred", "reason":error
+                })
+                .to_string(),
+            );
+        }
     }
 }
 
@@ -2921,6 +2960,7 @@ mod tests {
             Duration::from_millis(1),
             stop_rx,
             park,
+            None,
         ));
         let wait = Duration::from_secs(10);
         tokio::task::spawn_blocking(move || {

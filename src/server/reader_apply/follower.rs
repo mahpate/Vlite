@@ -13,6 +13,7 @@ use serde_json::json;
 
 use super::{ApiError, Clock, Database, Progress, Service, log_stderr};
 use crate::server::{
+    authority::{Observed, Phase, SealedCut},
     cloud_backup::{
         self as cloud, HaIdentity, Manifest, PinKind, Record, SetState, Sets, archive::Follow,
     },
@@ -150,6 +151,7 @@ impl ReaderApplyConfig {
 
 struct State {
     served: usize,
+    sealed: Option<(Box<SealedCut>, Arc<()>)>,
     released: bool,
     strict_head: Option<crate::server::authority::HeadRef>,
     record: Record,
@@ -598,6 +600,7 @@ impl ReaderApply {
                 progress,
                 state: Mutex::new(State {
                     served: 0,
+                    sealed: None,
                     released: false,
                     strict_head,
                     record: fetched.record,
@@ -712,6 +715,58 @@ fn release(sets: &Sets, isolated: bool, set: &str, pin: &str, now: u64) -> bool 
 }
 
 impl Follower {
+    /// A seal confirms one immutable selection, not just an equal sequence.
+    /// The first poll exchanges a freshly restored generation even if a
+    /// previous set happened to contain the very same ciphertext.
+    fn confirm_sealed(
+        &self,
+        service: &Service,
+        state: &mut State,
+        authority: &Observed,
+        cut: &SealedCut,
+        anchor: Duration,
+        now: u64,
+    ) -> Result<Step, ApiError> {
+        let Some((selected, generation)) = &state.sealed else {
+            return self.rollover(service, state, authority, anchor, now);
+        };
+        let head = &cut.head;
+        if selected.as_ref() != cut || state.record.set_id != head.set_id {
+            return Ok(Step::Retry);
+        }
+        let archive = self.sets.open_archive_ha_at(head)?;
+        if archive.manifest.manifest != state.manifest
+            || Some(&archive.manifest.authority) != state.ha.as_ref()
+            || self
+                .sets
+                .pinned_record(&head.set_id, &state.pin)?
+                .manifest_sha256
+                != head.manifest_sha256
+            || self.sets.read_authority()?.as_ref() != Some(authority)
+        {
+            return Ok(Step::Retry);
+        }
+        let owner = service
+            .database
+            .read()
+            .map_err(|_| error("reader_apply_verify_failed", "reader owner failed"))?;
+        let Some(db) = owner.as_ref() else {
+            return Ok(Step::Retry);
+        };
+        if !db
+            .reader_cut
+            .as_ref()
+            .is_some_and(|id| Arc::ptr_eq(id, generation))
+            || !matches_cut(db, cut)
+            || !self
+                .progress
+                .publish(head.sequence, Some(head.epoch), anchor, now)
+        {
+            return Ok(Step::Retry);
+        }
+        Ok(Step::Confirmed)
+    }
+
     /// Only the unserved slot is disposable. Keep the old baseline and pin
     /// until the new copy is verified against the same authority observation.
     fn rollover(
@@ -722,21 +777,33 @@ impl Follower {
         anchor: Duration,
         now: u64,
     ) -> Result<Step, ApiError> {
-        use crate::server::authority::Phase;
         let refused = || {
             error(
                 "reader_apply_reseed_required",
                 "rollover requires an authoritative nonregressing full baseline",
             )
         };
-        let head = authority.record.head.as_ref().ok_or_else(refused)?;
+        let cut = authority
+            .record
+            .sealed_cut()
+            .filter(|_| authority.record.phase == Phase::Recovering);
+        let (head, writer_id) = match cut {
+            Some(cut)
+                if self.config.enrollment_target.is_none()
+                    && self.config.encryption_key.is_some() =>
+            {
+                (&cut.head, &cut.writer_id)
+            }
+            _ if authority.record.phase == Phase::Serving => (
+                authority.record.head.as_ref().ok_or_else(refused)?,
+                authority.record.writer_id.as_ref().ok_or_else(refused)?,
+            ),
+            _ => return Err(refused()),
+        };
         let identity = state.ha.as_ref().ok_or_else(refused)?;
         identity.check_scope(&state.manifest.installation_id, &authority.record)?;
-        if authority.record.phase != Phase::Serving
-            || authority.record.epoch < identity.epoch
-            || (authority.record.epoch == identity.epoch
-                && authority.record.writer_id.as_ref() != Some(&identity.writer_id))
-            || head.epoch != authority.record.epoch
+        if head.epoch < identity.epoch
+            || (head.epoch == identity.epoch && writer_id != &identity.writer_id)
             || head.sequence < self.progress.applied().0
         {
             return Err(refused());
@@ -745,8 +812,8 @@ impl Follower {
             target.resolve(&self.sets, Some(authority))?;
         }
         let selected_identity = HaIdentity {
-            writer_id: authority.record.writer_id.clone().ok_or_else(refused)?,
-            epoch: authority.record.epoch,
+            writer_id: writer_id.clone(),
+            epoch: head.epoch,
             scope_id: identity.scope_id.clone(),
             lineage: identity.lineage.clone(),
         };
@@ -830,10 +897,26 @@ impl Follower {
                     "the follower exceeds its capacity ceiling",
                 ));
             }
-            let next = open_copy(&fetched.database, key)?;
+            let mut next = open_copy(&fetched.database, key)?;
             if next.lineage().map(cloud::lineage_hex).as_ref() != Some(&identity.lineage) {
                 return Err(refused());
             }
+            let sealed = if let Some(cut) = cut {
+                if !matches_cut(&next, cut)
+                    || self
+                        .sets
+                        .pinned_record(&head.set_id, &pin.id)?
+                        .manifest_sha256
+                        != head.manifest_sha256
+                {
+                    return Err(refused());
+                }
+                let generation = Arc::new(());
+                next.reader_cut = Some(generation.clone());
+                Some((Box::new(cut.clone()), generation))
+            } else {
+                None
+            };
             if let Some(target) = &self.config.enrollment_target {
                 target.validate(&self.config.target_file)?;
             }
@@ -845,11 +928,19 @@ impl Follower {
                 ));
             }
             service
-                .swap_reader_generation(next)
+                .swap_reader_generation_with(next, || {
+                    if !self
+                        .progress
+                        .publish(sequence, Some(head.epoch), anchor, now)
+                    {
+                        self.progress.hold(sequence, Some(head.epoch));
+                        log_clock_invalid();
+                    }
+                })
                 .map_err(|e| error("reader_apply_swap_failed", e.to_string()))?;
-            Ok((fetched, sequence))
+            Ok((fetched, sequence, sealed))
         })();
-        let (fetched, sequence) = match prepared {
+        let (fetched, sequence, sealed) = match prepared {
             Ok(value) => value,
             Err(error) => {
                 if !release(
@@ -869,14 +960,8 @@ impl Follower {
         state.manifest = fetched.manifest;
         state.ha = fetched.ha;
         state.served = standby;
+        state.sealed = sealed;
         state.strict_head = self.config.enrollment_target.as_ref().map(|_| head.clone());
-        if !self
-            .progress
-            .publish(sequence, Some(head.epoch), anchor, now)
-        {
-            self.progress.hold(sequence, Some(head.epoch));
-            log_clock_invalid();
-        }
         if !release(
             &self.sets,
             self.config.isolated_pins,
@@ -931,6 +1016,28 @@ impl Follower {
         };
         let result = (|| {
             let authority = self.sets.read_authority()?;
+            if let Some(observed) = &authority
+                && observed.record.phase == Phase::Recovering
+                && let Some(cut) = observed.record.sealed_cut()
+                && self.config.enrollment_target.is_none()
+                && self.config.encryption_key.is_some()
+            {
+                return match self.confirm_sealed(service, &mut state, observed, cut, anchor, now) {
+                    Ok(step) => Ok(step),
+                    Err(e) => {
+                        log_stderr(
+                            "warn",
+                            "reader_apply",
+                            json!({
+                                "event":"reader_apply_seal_refused", "code":e.code
+                            })
+                            .to_string(),
+                        );
+                        Ok(Step::Retry)
+                    }
+                };
+            }
+            state.sealed = None;
             if authority
                 .as_ref()
                 .and_then(|a| a.record.head.as_ref().or(a.record.base.as_ref()))
@@ -1213,6 +1320,15 @@ impl Follower {
             }
         }
     }
+}
+
+fn matches_cut(db: &Database, cut: &SealedCut) -> bool {
+    db.is_read_only()
+        && db.sequence == cut.head.sequence
+        && db.lineage().map(cloud::lineage_hex).as_ref() == Some(&cut.lineage)
+        && db
+            .maintenance_image()
+            .is_ok_and(|(digest, bytes)| digest == cut.head.chain_sha256 && bytes == cut.bytes)
 }
 
 #[cfg(test)]

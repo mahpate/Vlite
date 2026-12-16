@@ -655,6 +655,7 @@ pub(in crate::server::tenant_provisioning) fn approved_publish(
         claimed_unix_ms: None,
         writer_profile: Some(crate::server::authority::WriterProfile::DisposableV1),
         maintenance: None,
+        planned: None,
     };
     validation.validate().map_err(|_| refused(Code::Identity))?;
     let paths = names(&prefix, &approved.tenant);

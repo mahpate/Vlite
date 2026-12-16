@@ -938,7 +938,7 @@ Assert (($mcont[0].args -join ' ') -ceq
     "maintenance run --target-file /run/vlite/archive-target.json --operation-id $maintOp --database /data/vectors.vlite --writer-stopped confirmed") 'Maintenance invocation changed.'
 Assert ($mcont[0].args[7] -ceq $nfsWriter.properties.template.containers[0].args[0]) 'Maintenance database is not the writer database.'
 $jobSource = Get-Content -Raw -LiteralPath (Get-RustSource @('src', 'server', 'writer_authority', 'maintenance_job.rs'))
-Assert ($jobSource.Contains('[run only: --writer-stopped confirmed (required)') -and
+Assert ($jobSource.Contains('[run and recover-claim: --writer-stopped confirmed (required)]') -and
     $jobSource.Contains('--window HH:MM-HH:MM (UTC)')) 'Maintenance Job invokes a CLI the server does not parse.'
 $mvol = @($mprops.template.volumes)
 Assert ($mvol.Count -eq 2 -and ($mvol[1] | ConvertTo-Json -Compress) -ceq ($nfsVolume[0] | ConvertTo-Json -Compress) -and
@@ -1058,7 +1058,7 @@ foreach ($case in $phaseCases.GetEnumerator() | Where-Object { $_.Key -cne 'abor
     $kjob = New-VLiteHaMaintenanceJobTemplate $encConfig $environmentId (New-MaintSecrets $encConfig) $maintOp -Phase $case.Key @extra
     Assert (@($kjob.properties.template.containers[0].env).Count -eq 0 -and @($kjob.properties.configuration.secrets).Count -eq 1) "Encrypted $($case.Key) must stay keyless."
     Assert-Throws { New-VLiteHaMaintenanceJobTemplate $encConfig $environmentId (New-EncSecrets) $maintOp -Phase $case.Key @extra } 'extra secrets'
-    Assert-Throws { New-VLiteHaMaintenanceJobTemplate $encConfig $environmentId (New-MaintSecrets $encConfig) $maintOp -Phase $case.Key -EncryptionKeyVariable VLITE_ENCRYPTION_KEY_HEX @extra } 'only run, abort and scheduled'
+    Assert-Throws { New-VLiteHaMaintenanceJobTemplate $encConfig $environmentId (New-MaintSecrets $encConfig) $maintOp -Phase $case.Key -EncryptionKeyVariable VLITE_ENCRYPTION_KEY_HEX @extra } 'only run, abort, recover-claim and scheduled'
 }
 Assert-Throws { New-VLiteHaMaintenanceJobTemplate $encConfig $environmentId (New-MaintSecrets $encConfig) $maintOp } 'needs the writer''s key'
 Assert-Throws { New-VLiteHaMaintenanceJobTemplate $encConfig $environmentId (New-MaintSecrets $encConfig) $maintOp -Phase abort } 'needs the writer''s key'
@@ -1080,6 +1080,42 @@ foreach ($flag in @('true', 1, $null)) {
 $explicitPlain = $sched.Clone(); $explicitPlain.WriterEncrypted = $false
 Assert (((New-VLiteHaMaintenanceJobTemplate $explicitPlain $environmentId (New-MaintSecrets) $maintOp) | ConvertTo-Json -Depth 30) -ceq
     ((New-VLiteHaMaintenanceJobTemplate $sched $environmentId (New-MaintSecrets) $maintOp) | ConvertTo-Json -Depth 30)) 'WriterEncrypted = $false changed the plaintext Job.'
+# Opt-in encrypted planned maintenance: only freeze and scheduled append exactly --planned-cut encrypted-v1;
+# absent or $false leaves every phase byte-identical, and no phase gains a key from the option.
+$cutConfig = $encConfig.Clone(); $cutConfig.PlannedMaintenanceCut = $true
+$cutFalse = $encConfig.Clone(); $cutFalse.PlannedMaintenanceCut = $false
+$keyedPhases = @('run', 'abort', 'scheduled')
+foreach ($phase in @('freeze', 'run', 'abort', 'finalize', 'discard', 'status', 'scheduled')) {
+    $extra = if ($phaseCases.Contains($phase)) { $phaseCases[$phase].Extra.Clone() } else { @{} }
+    if ($phase -cne 'scheduled') { $extra.OperationId = $maintOp }
+    $secretsFor = if ($phase -cin $keyedPhases) { { New-EncSecrets } } else { { New-MaintSecrets $encConfig } }
+    if ($phase -cin $keyedPhases) { $extra.EncryptionKeyVariable = 'VLITE_ENCRYPTION_KEY_HEX' }
+    $legacyJson = New-VLiteHaMaintenanceJobTemplate $encConfig $environmentId (& $secretsFor) -Phase $phase @extra | ConvertTo-Json -Depth 30
+    Assert ((New-VLiteHaMaintenanceJobTemplate $cutFalse $environmentId (& $secretsFor) -Phase $phase @extra | ConvertTo-Json -Depth 30) -ceq $legacyJson) "PlannedMaintenanceCut = `$false changed $phase."
+    $legacy = $legacyJson | ConvertFrom-Json -AsHashtable
+    $cut = New-VLiteHaMaintenanceJobTemplate $cutConfig $environmentId (& $secretsFor) -Phase $phase @extra
+    $cutArgs = $cut.properties.template.containers[0].args -join ' '
+    $legacyArgs = $legacy.properties.template.containers[0].args -join ' '
+    $expectedArgs = if ($phase -cin @('freeze', 'scheduled')) { "$legacyArgs --planned-cut encrypted-v1" } else { $legacyArgs }
+    Assert ($cutArgs -ceq $expectedArgs) "PlannedMaintenanceCut $phase argv differs: $cutArgs"
+    Assert ((@($cut.properties.template.containers[0].env) | ConvertTo-Json -Depth 5 -Compress) -ceq (@($legacy.properties.template.containers[0].env) | ConvertTo-Json -Depth 5 -Compress) -and
+        (@($cut.properties.configuration.secrets.name) -join ',') -ceq (@($legacy.properties.configuration.secrets.name) -join ',')) "PlannedMaintenanceCut changed $phase key custody."
+}
+$freezeExtra = $phaseCases.freeze.Extra
+$cutFreeze = New-VLiteHaMaintenanceJobTemplate $cutConfig $environmentId (New-MaintSecrets $encConfig) $maintOp -Phase freeze @freezeExtra
+Assert (@($cutFreeze.properties.template.containers[0].env).Count -eq 0 -and @($cutFreeze.properties.configuration.secrets).Count -eq 1) 'A planned-cut freeze received a key.'
+Assert-Throws { New-VLiteHaMaintenanceJobTemplate $cutConfig $environmentId (New-EncSecrets) $maintOp -Phase freeze -EncryptionKeyVariable VLITE_ENCRYPTION_KEY_HEX @freezeExtra } 'only run, abort, recover-claim and scheduled'
+foreach ($flag in @('true', 1, $null, @($true), 'encrypted-v1')) {
+    $bad = $cutConfig.Clone(); $bad.PlannedMaintenanceCut = $flag
+    Assert-Throws { New-VLiteHaMaintenanceJobTemplate $bad $environmentId (New-MaintSecrets $bad) $maintOp -Phase status } 'PlannedMaintenanceCut must be'
+}
+foreach ($writerFlag in @('absent', $false, 'true')) {
+    $bad = $sched.Clone(); $bad.PlannedMaintenanceCut = $true
+    if ($writerFlag -cne 'absent') { $bad.WriterEncrypted = $writerFlag }
+    Assert-Throws { New-VLiteHaMaintenanceJobTemplate $bad $environmentId (New-MaintSecrets $bad) -Phase scheduled } 'requires Config.WriterEncrypted = \$true'
+}
+$disposableCut = $cutConfig.Clone(); $disposableCut.WriterProfile = 'disposable-v1'
+Assert-Throws { Test-VLiteHaPlannedMaintenanceCut $disposableCut } 'unsupported for disposable-v1'
 
 function Add-WriterRevision([string]$Revision, [bool]$Active) {
     $script:writerRevisions.Add($Revision)

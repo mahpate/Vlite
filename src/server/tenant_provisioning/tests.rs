@@ -5886,6 +5886,7 @@ mod epic_004 {
                 claimed_unix_ms: Some(NOW),
                 writer_profile: None,
                 maintenance: None,
+                planned: None,
             }
         }
 
