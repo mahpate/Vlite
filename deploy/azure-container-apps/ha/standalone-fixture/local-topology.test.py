@@ -37,6 +37,7 @@ BAD_GATEWAY = json.dumps({"error": {"code": "backend_unavailable", "message": "w
 EXIT, LAUNCH = 2.0, 6.5
 # initial writer, old writer exit, one refused restart while frozen, successor launch
 MARKS = [("launch", -100.0), ("exit", EXIT), ("launch", 4.0), ("exit", 4.5), ("launch", LAUNCH)]
+WALL_ORIGIN = 1_700_000_000.0
 
 
 def headers(epoch, sequence, lineage=LINEAGE):
@@ -45,7 +46,7 @@ def headers(epoch, sequence, lineage=LINEAGE):
 
 def read(t, status=200, hdrs=None, body=BODY, dt=0.05, transport=None):
     sample = fixture.cutover_read(status, body, {} if hdrs is None else hdrs, LINEAGE)
-    sample.update(t0=t, t1=t + dt, transport=transport)
+    sample.update(t0=t, t1=t + dt, wall_start=WALL_ORIGIN + t, transport=transport)
     return sample
 
 
@@ -63,9 +64,9 @@ def timeline(override=None):
 
 
 def evaluate(samples=None, **change):
-    kwargs = dict(origin=0.0, cycle_start=0.1, observed_end=12.1, floor=(1, 18), predecessor=1, successor=2,
-                  candidate=30, writer_marks=MARKS, fallbacks=(3, 3), thread_error=None, thread_alive=True,
-                  thread_stopped=True)
+    kwargs = dict(origin=0.0, cycle_start=0.1, observed_end=12.1, wall_end=WALL_ORIGIN + 12.1,
+                  floor=(1, 18), predecessor=1, successor=2, candidate=30, writer_marks=MARKS,
+                  fallbacks=(3, 3), thread_error=None, thread_alive=True, thread_stopped=True)
     kwargs.update(change)
     return fixture.evaluate_cutover(timeline() if samples is None else samples, **kwargs)
 
@@ -85,6 +86,8 @@ class EvaluateCutover(unittest.TestCase):
         self.assertEqual(1, evidence["interim_writer_launches"])
         self.assertEqual(EXIT, evidence["old_writer_exit_s"])
         self.assertEqual(LAUNCH, evidence["successor_launch_s"])
+        self.assertEqual(0.2, evidence["max_wall_start_interval_s"])
+        self.assertEqual(0, evidence["wall_clock_backwards_intervals"])
         self.assertEqual({"1", "2"}, set(evidence["positions"]))
         self.assertEqual(0, evidence["writer_served_200"])
         self.assertEqual(2, len(evidence["segments"]))
@@ -174,9 +177,10 @@ class EvaluateCutover(unittest.TestCase):
         blocked.update({round(3.2 + i * 0.2, 3): None for i in range(19)})
         evidence = evaluate(timeline(blocked))
         self.assertFalse(evidence["passed"])
-        self.assertEqual(1, evidence["failure_count"], failures(evidence))
+        self.assertEqual(2, evidence["failure_count"], failures(evidence))
         self.assertIn("read start interval", failures(evidence))
         self.assertEqual(4.0, evidence["max_start_interval_s"])
+        self.assertEqual(4.0, evidence["max_wall_start_interval_s"])
 
     def test_final_interval_runs_to_observation_end(self):
         evidence = evaluate(observed_end=13.5)  # last start 12.0: a 1.5 s unobserved tail
@@ -187,6 +191,40 @@ class EvaluateCutover(unittest.TestCase):
         self.assertEqual(13.5, evidence["observed_end_s"])
         self.assertIn("observation end", failures(evaluate(observed_end=None)))
         self.assertTrue(evaluate(observed_end=12.9)["passed"])
+
+    def test_wall_gap_fails_with_regular_monotonic_starts(self):
+        samples = timeline()
+        for sample in samples[20:]:
+            sample["wall_start"] += 300
+        evidence = evaluate(samples, wall_end=WALL_ORIGIN + 312.1)
+        self.assertFalse(evidence["passed"])
+        self.assertEqual(1, evidence["failure_count"], failures(evidence))
+        self.assertIn("wall-clock read start interval", failures(evidence))
+        self.assertEqual(0.2, evidence["max_start_interval_s"])
+        self.assertEqual(300.2, evidence["max_wall_start_interval_s"])
+
+    def test_wall_gap_at_observation_end_fails(self):
+        evidence = evaluate(wall_end=WALL_ORIGIN + 312.1)
+        self.assertFalse(evidence["passed"])
+        self.assertIn("wall-clock read start interval", failures(evidence))
+        self.assertEqual(0.2, evidence["max_start_interval_s"])
+        self.assertEqual(300.1, evidence["max_wall_start_interval_s"])
+
+    def test_backwards_wall_clock_fails_between_starts_and_at_end(self):
+        samples = timeline()
+        samples[20]["wall_start"] -= 0.5
+        for evidence in (evaluate(samples), evaluate(wall_end=WALL_ORIGIN + 11.9)):
+            self.assertFalse(evidence["passed"])
+            self.assertEqual(1, evidence["failure_count"], failures(evidence))
+            self.assertIn("wall clock moved backwards", failures(evidence))
+            self.assertEqual(1, evidence["wall_clock_backwards_intervals"])
+
+    def test_missing_wall_clock_stamp_fails(self):
+        samples = timeline()
+        del samples[20]["wall_start"]
+        for evidence in (evaluate(samples), evaluate(wall_end=None)):
+            self.assertFalse(evidence["passed"])
+            self.assertIn("wall-clock coverage timestamps missing", failures(evidence))
 
     def test_sampler_must_be_alive_when_stop_is_requested(self):
         evidence = evaluate(thread_alive=False)
@@ -235,7 +273,7 @@ class PlannedEvidence(unittest.TestCase):
     def proof(self, marks, samples=None):
         if samples is None:
             samples = [read(i / 5, hdrs=headers(1, 20) if i < 120 else headers(2, 30)) for i in range(131)]
-        return evaluate(samples, planned_cut=True, writer_marks=marks, observed_end=26.1)
+        return evaluate(samples, planned_cut=True, writer_marks=marks, observed_end=26.1, wall_end=WALL_ORIGIN + 26.1)
 
     def test_qualifies_only_complete_reader_samples_past_unchanged_bound(self):
         marks = [("exit", 2.0), ("launch", 22.0)]
@@ -378,7 +416,8 @@ class CutoverGet(unittest.TestCase):
         self.assertEqual([True], gateway.auth)  # exactly one request
         sample = fixture.cutover_read(status, body, hdrs, LINEAGE)
         self.assertEqual((302, False, False), (sample["status"], sample["reader"], sample["vector_ok"]))
-        evidence = evaluate(timeline({3.0: lambda t: dict(sample, t0=t, t1=t + 0.05, transport=None)}))
+        evidence = evaluate(timeline({3.0: lambda t: dict(sample, t0=t, t1=t + 0.05, wall_start=WALL_ORIGIN + t,
+                                                          transport=None)}))
         self.assertFalse(evidence["passed"])
         self.assertIn("302", failures(evidence))
 
@@ -712,6 +751,7 @@ class CutoverCycle(unittest.TestCase):
         self.assertEqual(2, value)
         self.assertTrue(evidence["passed"], failures(evidence))
         self.assertGreaterEqual(evidence["gap_valid_samples"], 1)
+        self.assertGreater(evidence["max_wall_start_interval_s"], 0)
         self.assertTrue(self.topo.result["checks"][-1]["ok"])
 
     def test_502_during_gap_fails(self):

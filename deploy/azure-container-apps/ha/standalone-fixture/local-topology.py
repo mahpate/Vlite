@@ -179,13 +179,14 @@ def cutover_read(status, body, headers, lineage):
 
 
 class CutoverSampler:
-    """Background reader: one GET about every interval, no retry, monotonic timestamps."""
+    """Background reader: one GET about every interval, no retry, dual-clock coverage."""
 
     def __init__(self, fetch, lineage, secrets=(), interval=None, clock=time.monotonic):
         self.fetch, self.lineage, self.secrets, self.clock = fetch, lineage, tuple(secrets), clock
         self.interval = CUTOVER_INTERVAL if interval is None else interval
         self.samples, self.error, self.origin = [], None, None
         self.stopping = threading.Event()
+        self.start_lock = threading.Lock()
         self.thread = threading.Thread(target=self._run, name="cutover-sampler", daemon=True)
 
     def start(self):
@@ -194,16 +195,26 @@ class CutoverSampler:
 
     def _run(self):
         try:
-            while not self.stopping.is_set():
-                t0 = self.clock()
+            while True:
+                with self.start_lock:
+                    if self.stopping.is_set():
+                        break
+                    wall_start, t0 = time.time(), self.clock()
                 status, body, headers, transport = self.fetch()
                 t1 = self.clock()
                 sample = cutover_read(status, body, headers, self.lineage)
-                sample.update(t0=t0, t1=t1, transport=transport)
+                sample.update(t0=t0, t1=t1, wall_start=wall_start, transport=transport)
                 self.samples.append(sample)
                 self.stopping.wait(max(0.0, t0 + self.interval - self.clock()))
         except BaseException as error:  # recorded, never raised: the evaluation fails instead
             self.error = redact(f"{type(error).__name__}: {error}", self.secrets)[:200]
+
+    def end_observation(self):
+        # Order the end against read starts, including any read still in flight.
+        with self.start_lock:
+            end = self.clock(), time.time(), self.thread.is_alive()
+            self.stopping.set()
+            return end
 
     def stop(self, timeout=None):
         self.stopping.set()
@@ -235,12 +246,12 @@ def cutover_kind(sample, epochs):
     return f"invalid reader {sample['status']} epoch {sample.get('epoch')}"
 
 
-def evaluate_cutover(samples, *, origin, cycle_start, observed_end, floor, predecessor, successor, candidate,
-                     writer_marks, fallbacks, thread_error, thread_alive, thread_stopped, planned_cut=False):
+def evaluate_cutover(samples, *, origin, cycle_start, observed_end, wall_end, floor, predecessor, successor,
+                     candidate, writer_marks, fallbacks, thread_error, thread_alive, thread_stopped, planned_cut=False):
     """Strict verdict plus bounded, nonsecret evidence for one sampled maintenance cycle.
 
-    observed_end is the monotonic time stop was requested; thread_alive whether
-    the sampler was still running then (an early exit leaves the tail unsampled).
+    observed_end and wall_end mark the stop request in each clock; thread_alive
+    says whether the sampler was still running then (an early exit leaves the tail unsampled).
     """
     failures = []
     origin = origin if origin is not None else (samples[0]["t0"] if samples else 0.0)
@@ -308,6 +319,18 @@ def evaluate_cutover(samples, *, origin, cycle_start, observed_end, floor, prede
         failures.append("observation end unknown")
     if longest > CUTOVER_MAX_START_INTERVAL:
         failures.append(f"read start interval {longest:.3f}s > {CUTOVER_MAX_START_INTERVAL}s")
+    wall_starts = [s.get("wall_start") for s in samples] + [wall_end]
+    wall_longest, wall_backwards = None, None
+    if None in wall_starts:
+        failures.append("wall-clock coverage timestamps missing")
+    elif samples:
+        wall_gaps = [b - a for a, b in zip(wall_starts, wall_starts[1:])]
+        wall_longest = max(0.0, max(wall_gaps))
+        wall_backwards = sum(gap < 0 for gap in wall_gaps)
+        if wall_longest > CUTOVER_MAX_START_INTERVAL:
+            failures.append(f"wall-clock read start interval {wall_longest:.3f}s > {CUTOVER_MAX_START_INTERVAL}s")
+        if wall_backwards:
+            failures.append(f"wall clock moved backwards in {wall_backwards} read start interval(s)")
     if fallbacks[0] != fallbacks[1]:
         failures.append(f"gateway reader fallbacks {fallbacks[0]} -> {fallbacks[1]}")
 
@@ -375,6 +398,8 @@ def evaluate_cutover(samples, *, origin, cycle_start, observed_end, floor, prede
             "gap_samples": len(gap), "gap_valid_samples": sum(gap), "converged_s": rel(converged),
             "last_read_s": rel(samples[-1]["t1"]) if samples else None, "observed_end_s": rel(observed_end),
             "max_start_interval_s": round(longest, 3),
+            "max_wall_start_interval_s": None if wall_longest is None else round(wall_longest, 3),
+            "wall_clock_backwards_intervals": wall_backwards,
             "gateway_reader_fallbacks": {"before": fallbacks[0], "after": fallbacks[1]},
             "sampler": {"alive_at_stop": thread_alive, "stopped": thread_stopped, "error": thread_error},
             "segments": segments, **planned_evidence}
@@ -729,14 +754,14 @@ class Topology:
                    and not (sampler.samples and cutover_converged(sampler.samples[-1], successor, candidate))):
                 time.sleep(CUTOVER_INTERVAL)
         finally:
-            observed_end, alive = time.monotonic(), sampler.thread.is_alive()  # before stop is requested
+            observed_end, wall_end, alive = sampler.end_observation()
             stopped = sampler.stop()
             try:
                 successor, candidate = self.cutover_target(label)
                 info = self.result.get(label) if isinstance(self.result.get(label), dict) else {}
                 evidence = evaluate_cutover(
                     list(sampler.samples), origin=sampler.origin, cycle_start=cycle_start, observed_end=observed_end,
-                    floor=floor, predecessor=info.get("epoch_before", floor[0] if floor else None),
+                    wall_end=wall_end, floor=floor, predecessor=info.get("epoch_before", floor[0] if floor else None),
                     successor=successor, candidate=candidate, writer_marks=list(self.writer_marks),
                     fallbacks=(before, self.fallbacks()), thread_error=sampler.error, thread_alive=alive,
                     thread_stopped=stopped, planned_cut=self.planned_cut)
