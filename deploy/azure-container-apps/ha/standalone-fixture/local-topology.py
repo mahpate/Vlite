@@ -27,14 +27,19 @@ native directory instead of the NFS share, archive interval 60 s instead of
 
 Usage (WSL, as root, docker available):
   python3 local-topology.py --bin /root/sturdy-target/debug/vlite-server \
-      --work /root/sa-topo --result /mnt/q/Temp/<dir>/local-topology.json [--keep]
+      --work /root/sa-topo --result /mnt/q/Temp/<dir>/local-topology.json [--keep] [--check-cutover-reads]
+--check-cutover-reads (opt-in, off by default) additionally samples one
+single-attempt gateway read about every 200 ms across each manual and scheduled
+cycle, from before the freeze until the reader serves the successor, and fails
+unless every read was reader-served (see README "Strict cutover reads").
 Cleanup removes only what this run created: its Azurite container, its own
 processes and its own --work/run-<id> directory. It stops and joins the writer
 restart loop first. The run fails (status "failed", exit 1) unless every check
 passed AND every cleanup flag is true.
 """
-import argparse, base64, datetime, email.utils, hashlib, hmac, json, os, re, secrets
+import argparse, base64, collections, datetime, email.utils, hashlib, hmac, json, os, re, secrets
 import shutil, signal, socket, subprocess, sys, threading, time, urllib.request, urllib.error
+from http.client import HTTPException
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ACCOUNT = "devstoreaccount1"
@@ -45,6 +50,17 @@ SCOPE = "ha-sa-tenant"
 OBJECT = "control.json"
 WINDOW = "00:00-23:59"
 MIN_RECLAIMED = 64 * 1024
+# --check-cutover-reads (opt-in): strict, single-attempt reads during each cycle.
+CUTOVER_PATH = "/v1/collections/docs/vectors/1"
+CUTOVER_VECTOR = [1.0, 0.0]
+CUTOVER_INTERVAL = 0.2           # seconds between read starts
+CUTOVER_TIMEOUT = 5              # per read; a timeout is a failed read
+CUTOVER_JOIN_SECONDS = CUTOVER_TIMEOUT + 5
+CUTOVER_MAX_IDLE = 1.0           # longest allowed pause between reads
+CUTOVER_FIRST_SECONDS = 30       # first complete read, before freeze
+CUTOVER_CONVERGE_SECONDS = 240   # successor convergence after the cycle (assert reader timeout)
+CUTOVER_SEGMENTS = 40
+CUTOVER_FAILURES = 20
 
 
 def free_port():
@@ -96,6 +112,219 @@ def container(endpoint, name):
         return None
 
 
+# ---------- strict cutover reads (--check-cutover-reads) ----------
+def redact(text, secrets_):
+    for secret in secrets_:
+        if secret:
+            text = text.replace(secret, "[REDACTED]")
+    return text
+
+
+def cutover_get(url, token, timeout=None):
+    """One authenticated GET, never retried: (status, body, headers, transport error type)."""
+    request = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout or CUTOVER_TIMEOUT) as r:
+            return r.status, r.read(), dict(r.headers.items()), None
+    except urllib.error.HTTPError as e:
+        try:
+            body = e.read()
+        except (OSError, HTTPException):
+            body = b""
+        return e.code, body, dict(e.headers.items()) if e.headers else {}, None
+    except (OSError, HTTPException) as e:
+        return None, b"", {}, type(getattr(e, "reason", e)).__name__
+
+
+def cutover_read(status, body, headers, lineage):
+    """Classify one read; keeps no body, header value or credential beyond these fields."""
+    h = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
+
+    def number(name):
+        value = h.get(name, "")
+        return int(value) if re.fullmatch(r"[0-9]{1,19}", value) else None
+
+    try:
+        doc = json.loads(body)
+    except (ValueError, TypeError):
+        doc = None
+    vector = doc.get("vector") if isinstance(doc, dict) else None
+    error = doc.get("error") if isinstance(doc, dict) else None
+    code = error.get("code") if isinstance(error, dict) else None
+    return {"status": status, "reader": "x-vlite-applied-sequence" in h,
+            "sequence": number("x-vlite-applied-sequence"), "epoch": number("x-vlite-epoch"),
+            "lineage_ok": h.get("x-vlite-lineage") == lineage,
+            "vector_ok": status == 200 and isinstance(vector, list) and len(vector) == len(CUTOVER_VECTOR) and all(
+                isinstance(x, (int, float)) and not isinstance(x, bool) for x in vector) and vector == CUTOVER_VECTOR,
+            "code": code if isinstance(code, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", code) else None}
+
+
+class CutoverSampler:
+    """Background reader: one GET about every interval, no retry, monotonic timestamps."""
+
+    def __init__(self, fetch, lineage, secrets=(), interval=None, clock=time.monotonic):
+        self.fetch, self.lineage, self.secrets, self.clock = fetch, lineage, tuple(secrets), clock
+        self.interval = CUTOVER_INTERVAL if interval is None else interval
+        self.samples, self.error, self.origin = [], None, None
+        self.stopping = threading.Event()
+        self.thread = threading.Thread(target=self._run, name="cutover-sampler", daemon=True)
+
+    def start(self):
+        self.origin = self.clock()
+        self.thread.start()
+
+    def _run(self):
+        try:
+            while not self.stopping.is_set():
+                t0 = self.clock()
+                status, body, headers, transport = self.fetch()
+                t1 = self.clock()
+                sample = cutover_read(status, body, headers, self.lineage)
+                sample.update(t0=t0, t1=t1, transport=transport)
+                self.samples.append(sample)
+                self.stopping.wait(max(0.0, t0 + self.interval - self.clock()))
+        except BaseException as error:  # recorded, never raised: the evaluation fails instead
+            self.error = redact(f"{type(error).__name__}: {error}", self.secrets)[:200]
+
+    def stop(self, timeout=None):
+        self.stopping.set()
+        if self.thread.ident is not None:
+            self.thread.join(CUTOVER_JOIN_SECONDS if timeout is None else timeout)
+        return not self.thread.is_alive()
+
+
+def cutover_valid(sample, epochs):
+    return (sample.get("status") == 200 and sample.get("reader") is True and isinstance(sample.get("sequence"), int)
+            and sample["sequence"] > 0 and sample.get("lineage_ok") is True and sample.get("vector_ok") is True
+            and sample.get("epoch") in epochs)
+
+
+def cutover_converged(sample, successor, candidate):
+    return (sample is not None and isinstance(successor, int) and isinstance(candidate, int)
+            and cutover_valid(sample, {successor}) and sample["sequence"] >= candidate)
+
+
+def cutover_kind(sample, epochs):
+    if cutover_valid(sample, epochs):
+        return f"reader epoch {sample['epoch']}"
+    if sample.get("status") is None:
+        return f"transport {sample.get('transport') or 'error'}"
+    if not sample.get("reader"):
+        if sample.get("status") == 200:
+            return "200 without reader headers"
+        return f"{sample['status']} {sample.get('code') or ''}".strip()
+    return f"invalid reader {sample['status']} epoch {sample.get('epoch')}"
+
+
+def evaluate_cutover(samples, *, origin, cycle_start, floor, predecessor, successor, candidate, writer_marks,
+                     fallbacks, thread_error, thread_stopped):
+    """Strict verdict plus bounded, nonsecret evidence for one sampled maintenance cycle."""
+    failures = []
+    origin = origin if origin is not None else (samples[0]["t0"] if samples else 0.0)
+
+    def rel(t):
+        return None if t is None else round(t - origin, 3)
+
+    epochs = {e for e in (predecessor, successor) if isinstance(e, int)}
+    valid = [cutover_valid(s, epochs) for s in samples]
+    if thread_error:
+        failures.append(f"sampler thread failed: {thread_error}")
+    if not thread_stopped:
+        failures.append("sampler thread did not stop")
+    if not samples:
+        failures.append("no samples recorded")
+    if floor is None:
+        failures.append("no prior reader round high-water recorded")
+    if not isinstance(predecessor, int):
+        failures.append("predecessor epoch unknown")
+    if not isinstance(successor, int) or not isinstance(candidate, int):
+        failures.append("cycle incomplete: successor epoch or journal candidate unknown")
+
+    statuses = collections.Counter(str(s.get("status")).lower() for s in samples)
+    bad = collections.Counter(cutover_kind(s, epochs) for s in samples if s.get("status") != 200)
+    if bad:
+        failures.append(f"{sum(bad.values())} non-200 reads: " + ", ".join(f"{k} x{n}" for k, n in sorted(bad.items())))
+    writer = sum(1 for s in samples if s.get("status") == 200 and not s.get("reader"))
+    if writer:
+        failures.append(f"{writer} 200 reads without reader headers (writer-served)")
+    served = [s for s in samples if s.get("status") == 200 and s.get("reader")]
+    for count, what in ((sum(1 for s in served if not (isinstance(s.get("sequence"), int) and s["sequence"] > 0)),
+                         "non-positive or missing applied sequence"),
+                        (sum(1 for s in served if not s.get("lineage_ok")), "wrong lineage"),
+                        (sum(1 for s in served if not s.get("vector_ok")), f"vector != {CUTOVER_VECTOR}"),
+                        (sum(1 for s in served if s.get("epoch") not in epochs),
+                         f"epoch outside predecessor/successor {sorted(epochs)}")):
+        if count:
+            failures.append(f"{count} reader reads with {what}")
+
+    positions = [(s["epoch"], s["sequence"]) for s in samples
+                 if s.get("reader") and isinstance(s.get("epoch"), int) and isinstance(s.get("sequence"), int)]
+    regressions = sum(1 for a, b in zip(positions, positions[1:]) if b[0] < a[0] or b[1] < a[1])
+    if regressions:
+        failures.append(f"{regressions} reader position regressions (epoch or applied sequence)")
+    below = sum(1 for e, q in positions if e < floor[0] or q < floor[1]) if floor else 0
+    if below:
+        failures.append(f"{below} reads below prior reader round high-water epoch {floor[0]} sequence {floor[1]}")
+    if not samples or cycle_start is None or not samples[0]["t1"] < cycle_start:
+        failures.append("no complete read before freeze")
+    if not (samples and cutover_converged(samples[-1], successor, candidate)):
+        failures.append(f"reader did not converge to successor epoch {successor} at sequence >= {candidate}")
+    converged = next((s["t1"] for s in samples if cutover_converged(s, successor, candidate)), None)
+    idle = max((b["t0"] - a["t1"] for a, b in zip(samples, samples[1:])), default=0.0)
+    if idle > CUTOVER_MAX_IDLE:
+        failures.append(f"sampling idle {idle:.3f}s > {CUTOVER_MAX_IDLE}s")
+    if fallbacks[0] != fallbacks[1]:
+        failures.append(f"gateway reader fallbacks {fallbacks[0]} -> {fallbacks[1]}")
+
+    # Old writer exit: first exit after the cycle began. Successor launch: the
+    # last launch, with no exit after it (still serving). Refused restarts while
+    # frozen fall between the two.
+    marks = [(k, t) for k, t in writer_marks if cycle_start is not None and t > cycle_start]
+    old_exit = next((t for k, t in marks if k == "exit"), None)
+    later = [(k, t) for k, t in marks if old_exit is not None and t > old_exit]
+    launch = later[-1][1] if later and later[-1][0] == "launch" else None
+    gap = [ok for s, ok in zip(samples, valid)
+           if old_exit is not None and launch is not None and s["t0"] > old_exit and s["t1"] < launch]
+    if old_exit is None:
+        failures.append("no old writer exit observed after the cycle began")
+    elif launch is None:
+        failures.append("no running successor writer launch after the old writer exit")
+    elif not any(gap):
+        failures.append("no complete valid read strictly between old writer exit and successor launch")
+
+    segments = []
+    for s in samples:
+        kind = cutover_kind(s, epochs)
+        if not segments or segments[-1]["kind"] != kind:
+            segments.append({"kind": kind, "from_s": rel(s["t0"]), "to_s": rel(s["t1"]), "samples": 0})
+        segment = segments[-1]
+        segment["to_s"], segment["samples"] = rel(s["t1"]), segment["samples"] + 1
+        if isinstance(s.get("sequence"), int):
+            segment["sequence_min"] = min(segment.get("sequence_min", s["sequence"]), s["sequence"])
+            segment["sequence_max"] = max(segment.get("sequence_max", s["sequence"]), s["sequence"])
+    if len(segments) > CUTOVER_SEGMENTS:
+        half = CUTOVER_SEGMENTS // 2
+        segments = segments[:half] + [{"kind": "omitted", "segments": len(segments) - 2 * half}] + segments[-half:]
+    by_epoch = {}
+    for e, q in positions:
+        entry = by_epoch.setdefault(str(e), {"samples": 0, "sequence_min": q, "sequence_max": q})
+        entry["samples"] += 1
+        entry["sequence_min"], entry["sequence_max"] = min(entry["sequence_min"], q), max(entry["sequence_max"], q)
+    return {"passed": not failures, "failures": failures[:CUTOVER_FAILURES], "failure_count": len(failures),
+            "path": CUTOVER_PATH, "interval_ms": round(CUTOVER_INTERVAL * 1000), "retries": 0,
+            "samples": len(samples), "valid_samples": sum(valid), "status_counts": dict(statuses),
+            "writer_served_200": writer, "floor": {"epoch": floor[0], "sequence": floor[1]} if floor else None,
+            "predecessor_epoch": predecessor, "successor_epoch": successor, "candidate_sequence": candidate,
+            "positions": by_epoch, "position_regressions": regressions, "below_floor": below,
+            "first_read_completed_s": rel(samples[0]["t1"]) if samples else None, "cycle_start_s": rel(cycle_start),
+            "old_writer_exit_s": rel(old_exit), "successor_launch_s": rel(launch),
+            "interim_writer_launches": max(0, sum(1 for k, _ in later if k == "launch") - (launch is not None)),
+            "gap_samples": len(gap), "gap_valid_samples": sum(gap), "converged_s": rel(converged),
+            "last_read_s": rel(samples[-1]["t1"]) if samples else None, "max_idle_s": round(idle, 3),
+            "gateway_reader_fallbacks": {"before": fallbacks[0], "after": fallbacks[1]},
+            "sampler": {"stopped": thread_stopped, "error": thread_error}, "segments": segments}
+
+
 class Topology:
     def __init__(self, args):
         self.args = args
@@ -108,9 +337,17 @@ class Topology:
         self.azurite = f"sa-topo-azurite-{self.run}"
         self.procs = {}
         self.writer_runs = []
+        self.writer_marks = []  # ("launch"|"exit", monotonic): launch before spawn, exit after wait
+        self.cutover_samplers = []
         self.stop_writer = threading.Event()
         self.result = {"schema": "vlite.standalone-local-topology/1", "run": self.run, "steps": [], "checks": []}
+        if self.cutover_opt_in():
+            self.result["cutover_reads"] = {}
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("VLITE_")}
+
+    def cutover_opt_in(self):
+        # Subclasses (the container adapter) build args without this attribute: default off.
+        return bool(getattr(self.args, "check_cutover_reads", False))
 
     # ---------- plumbing ----------
     def step(self, name, **detail):
@@ -214,9 +451,11 @@ class Topology:
                 "--archive-policy-file", self.policy]
         env = {**self.env, "VLITE_CLOUD_BACKUP_SHARED_KEY_FILE": self.key}
         while not self.stop_writer.is_set():
+            self.writer_marks.append(("launch", time.monotonic()))
             proc = self.spawn("writer", argv, env)
             started = time.time()
             code = proc.wait()
+            self.writer_marks.append(("exit", time.monotonic()))
             self.writer_runs.append({"pid": proc.pid, "started": started, "seconds": round(time.time() - started, 1),
                                      "exit": code})
             if not self.stop_writer.is_set():
@@ -282,6 +521,10 @@ class Topology:
         self.check(f"reader/{round_}: every reader answer at epoch >= {min_epoch} with tenant lineage",
                    min(epochs) >= min_epoch and all(r["reader"]["lineage"] == self.lineage
                                                     for r in record["reader_evidence"]["reads"]), f"epochs {epochs}")
+        if self.cutover_opt_in():  # floor for the next strictly sampled cycle
+            reads = record["reader_evidence"]["reads"]
+            self.reader_high_water = (max(int(r["reader"]["epoch"]) for r in reads),
+                                      max(int(r["reader"]["sequence"]) for r in reads))
 
     def route_epoch(self):
         return json.load(open(os.path.join(self.data, "fixture", "routes.json")))[0]["epoch"]
@@ -337,6 +580,78 @@ class Topology:
                    again.get("scheduled") == "skipped" and again.get("reason") == "recently_maintained", json.dumps(again))
         return epoch
 
+    # ---------- strict cutover reads (--check-cutover-reads) ----------
+    def cutover_token(self):
+        with open(self.tokens_file) as f:
+            raw = f.read().strip()
+        if raw.startswith("VLITE_FIXTURE_TOKENS "):
+            raw = raw[len("VLITE_FIXTURE_TOKENS "):]
+        return json.loads(raw)["token"]
+
+    def cutover_target(self, label):
+        """(successor epoch, journal candidate sequence) once the cycle recorded them, else Nones."""
+        info = self.result.get(label) if isinstance(self.result.get(label), dict) else {}
+        candidate = ((info.get("journal") or {}).get("candidate") or {}).get("sequence")
+        successor = info.get("epoch_after")
+        return (successor if isinstance(successor, int) else None,
+                candidate if isinstance(candidate, int) and not isinstance(candidate, bool) else None)
+
+    def cutover_cycle(self, label, cycle):
+        """Run one maintenance cycle; with --check-cutover-reads, sample strict reads across it.
+
+        One single-attempt gateway read about every CUTOVER_INTERVAL, from before
+        the freeze until the reader serves the successor at the journal
+        candidate. Separate from (and stricter than) the retrying assert phases.
+        """
+        if not self.cutover_opt_in():
+            return cycle()
+        reads = self.result["cutover_reads"]
+        reads[label] = {"passed": False, "failures": ["strict cutover sampling did not complete"], "failure_count": 1}
+        token = self.cutover_token()  # kept only in the sampler closure and redaction list, never in the result
+        url = self.gateway_url + CUTOVER_PATH
+        floor = getattr(self, "reader_high_water", None)
+        before = self.fallbacks()
+        sampler = CutoverSampler(lambda: cutover_get(url, token), self.lineage, secrets=(token,))
+        self.cutover_samplers.append(sampler)
+        cycle_start = None
+        try:
+            sampler.start()
+            deadline = time.monotonic() + CUTOVER_FIRST_SECONDS
+            while not sampler.samples and sampler.thread.is_alive() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            cycle_start = time.monotonic()
+            epoch = cycle()
+            successor, candidate = self.cutover_target(label)
+            deadline = time.monotonic() + CUTOVER_CONVERGE_SECONDS
+            while (successor is not None and candidate is not None and sampler.thread.is_alive()
+                   and time.monotonic() < deadline
+                   and not (sampler.samples and cutover_converged(sampler.samples[-1], successor, candidate))):
+                time.sleep(CUTOVER_INTERVAL)
+        finally:
+            stopped = sampler.stop()
+            try:
+                successor, candidate = self.cutover_target(label)
+                info = self.result.get(label) if isinstance(self.result.get(label), dict) else {}
+                evidence = evaluate_cutover(
+                    list(sampler.samples), origin=sampler.origin, cycle_start=cycle_start, floor=floor,
+                    predecessor=info.get("epoch_before", floor[0] if floor else None), successor=successor,
+                    candidate=candidate, writer_marks=list(self.writer_marks), fallbacks=(before, self.fallbacks()),
+                    thread_error=sampler.error, thread_stopped=stopped)
+            except Exception as error:
+                evidence = {"passed": False, "failures": [f"evaluation error: {type(error).__name__}"],
+                            "failure_count": 1, "sampler": {"stopped": stopped, "error": sampler.error}}
+            reads[label] = evidence
+        self.step(f"{label} strict cutover reads", samples=evidence.get("samples"),
+                  valid=evidence.get("valid_samples"), statuses=evidence.get("status_counts"),
+                  gap_valid=evidence.get("gap_valid_samples"), converged_s=evidence.get("converged_s"))
+        self.check(f"{label}: strict cutover reads reader-only, single attempt, freeze through rollover",
+                   evidence["passed"], "; ".join(evidence["failures"][:6]))
+        return epoch
+
+    def cutover_passed(self):
+        reads = self.result.get("cutover_reads") or {}
+        return all((reads.get(label) or {}).get("passed") is True for label in ("manual", "scheduled"))
+
     def run_all(self):
         self.setup()
         self.start()
@@ -344,15 +659,17 @@ class Topology:
         self.assert_phase("churn")
         self.check_reader_round(1, 1)
         reader_pid, gateway_pid = self.reader.pid, self.gateway.pid
-        epoch = self.manual_cycle()
+        epoch = self.cutover_cycle("manual", self.manual_cycle)
         self.assert_phase("verify", 1)
         self.check_reader_round(2, epoch)
         self.assert_phase("churn", 2)  # fresh dead bytes for the scheduled compaction
-        epoch = self.scheduled_cycle()
+        epoch = self.cutover_cycle("scheduled", self.scheduled_cycle)
         self.assert_phase("verify", 2)
         self.check_reader_round(3, epoch)
         self.check("reader and gateway never restarted", self.reader.poll() is None and self.gateway.poll() is None and
                    self.reader.pid == reader_pid and self.gateway.pid == gateway_pid)
+        if self.cutover_opt_in():
+            self.check("strict cutover reads passed for the manual and scheduled cycles", self.cutover_passed())
         self.result["writer_runs"] = self.writer_runs
         self.result["gateway_reader_fallbacks_total"] = self.fallbacks()
         self.result["status"] = "passed"
@@ -372,6 +689,8 @@ class Topology:
                 proc.wait(timeout=20)
 
     def cleanup(self):
+        # Strict cutover samplers first: a sampler that cannot be joined fails cleanup.
+        samplers_stopped = all([sampler.stop() for sampler in getattr(self, "cutover_samplers", [])])
         self.stop_writer.set()
         self.stop_processes()
         # The restart loop may have spawned a writer while the first pass ran:
@@ -384,19 +703,27 @@ class Topology:
         self.result["cleanup"] = {"writer_loop_stopped": thread is None or not thread.is_alive(),
                                   "processes_stopped": all(p.poll() is not None for p in self.procs.values()),
                                   "azurite_removed": removed}
+        if self.cutover_opt_in():
+            self.result["cleanup"]["cutover_samplers_stopped"] = samplers_stopped
         if not self.args.keep:
             shutil.rmtree(self.root, ignore_errors=True)
             self.result["cleanup"]["run_dir_removed"] = not os.path.exists(self.root)
         return all(self.result["cleanup"].values())
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--bin", required=True)
     parser.add_argument("--work", required=True)
     parser.add_argument("--result", required=True)
     parser.add_argument("--keep", action="store_true")
-    args = parser.parse_args()
+    parser.add_argument("--check-cutover-reads", action="store_true",
+                        help="opt-in: strict single-attempt reader reads across each maintenance cycle")
+    return parser.parse_args(argv)
+
+
+def main():
+    args = parse_args()
     topology = Topology(args)
     topology.result["bin_sha256"] = hashlib.sha256(open(args.bin, "rb").read()).hexdigest()
     try:
@@ -415,6 +742,9 @@ def main():
         if not clean and topology.result.get("status") == "passed":
             topology.result["status"] = "failed"
             topology.result["error"] = "cleanup incomplete"
+        if topology.cutover_opt_in() and topology.result.get("status") == "passed" and not topology.cutover_passed():
+            topology.result["status"] = "failed"
+            topology.result["error"] = "strict cutover reads incomplete"
         write_json(args.result, topology.result)
         print(f"result {topology.result['status']}: {args.result}")
     if topology.result["status"] != "passed":

@@ -14,6 +14,7 @@ production resources: `prepare.ps1` and `maintenance-driver.ps1` refuse
 | `bootstrap.sh` | Bootstrap Job script (`init`, `route`); also used by the local runner. LF only. |
 | `assert.ps1` | Data/credential assertions through the gateway (`seed`, `churn`, `verify`, `reader`). |
 | `local-topology.py` | Complete local topology qualification (Linux + Azurite, real processes). |
+| `local-topology.test.py` | Offline stdlib tests for the opt-in strict cutover reads (`python3 -B local-topology.test.py`). |
 
 Image is a parameter. Label every result with the image's source pin. For
 example, `vlitehaq121346b476.azurecr.io/vlite-s8@sha256:24b8a020...e566` proves
@@ -26,7 +27,7 @@ example, `vlitehaq121346b476.azurecr.io/vlite-s8@sha256:24b8a020...e566` proves
 CARGO_TARGET_DIR=/root/<own-target> cargo build --features server --bin vlite-server
 python3 deploy/azure-container-apps/ha/standalone-fixture/local-topology.py \
   --bin /root/<own-target>/debug/vlite-server --work /root/sa-topo \
-  --result /mnt/q/Temp/<new-dir>/local-topology.json [--keep]
+  --result /mnt/q/Temp/<new-dir>/local-topology.json [--keep] [--check-cutover-reads]
 ```
 
 Requires docker (Azurite 3.38.0), pwsh 7.2+ and python3. Each run owns:
@@ -99,6 +100,70 @@ served by the writer.
   - the same reader PID.
   No admission or freshness gate is bypassed: the route is the normal
   fixture route.
+
+### Strict cutover reads (`--check-cutover-reads`, opt-in)
+
+Off by default. Without the flag, the flow, checks and result keys are
+unchanged. Topology subclasses whose args lack the attribute also stay on the
+default path.
+
+The retrying phases above can't show whether reads stayed reader-served
+*during* maintenance. A private ACA run had 81/81 reader reads before and after
+maintenance, but 133 HTTP 502s across it. With the flag, the runner samples
+each manual and scheduled cycle separately. It sends one
+`GET /v1/collections/docs/vectors/1` (fixture token, expected `[1.0,0.0]`)
+through the gateway about every 200 ms. Each read is a single attempt with no
+retry and a 5 s timeout. A background thread stamps every read with
+`time.monotonic()`. Sampling starts before the freeze: the first read must
+complete before the cycle begins. It continues through rollover until the
+reader serves the successor epoch at an applied sequence ≥ the journal
+candidate's sequence (at most 240 s, the same as the reader assert timeout).
+
+A cycle passes only if all of the following hold:
+
+- Every read returned 200 with the reader-only headers. A 502, any other
+  status, a transport error, or a writer-served 200 (no
+  `x-vlite-applied-sequence`) fails the cycle.
+- Every read carried a positive applied sequence, the tenant lineage, the
+  seed vector, and the predecessor or successor epoch.
+- Positions (epoch, applied sequence) never regress.
+- Positions are ≥ the high-water of the preceding `reader` round. The
+  predecessor before the scheduled cycle may lag `churn/2`, but not that
+  floor.
+- The last read shows the converged successor.
+- There were no new `gateway_reader_fallback` events.
+- No pause between reads exceeded 1 s.
+- At least one complete valid read fell strictly after the old writer exited
+  and before the running successor writer was launched. The writer marks are
+  monotonic, taken before spawn and after exit. Restarts refused while frozen
+  fall inside this gap.
+- The sampler thread raised nothing and was joined.
+
+Anything incomplete fails: a cycle exception, an unknown successor, or a
+missing writer mark. So does a final `cutover_reads` entry that is not
+`passed: true` for both cycles. Cleanup stops the samplers first and adds
+`cutover_samplers_stopped` to the cleanup flags. No freshness bound,
+staleness bound or frozen base is changed. If the reader cannot stay within
+its 10 s staleness bound across maintenance, the gateway falls back to the
+stopped writer and the strict check fails. That is the intended signal.
+
+`result.cutover_reads.<manual|scheduled>` records bounded, nonsecret
+evidence:
+
+- `passed`, plus up to 20 `failures` and their `failure_count`;
+- the sample counts and `status_counts`;
+- `writer_served_200`;
+- the floor, the predecessor and successor epochs, and the candidate
+  sequence;
+- the per-epoch sequence range, `position_regressions` and `below_floor`;
+- the cycle start, the old writer exit and the successor launch, as seconds
+  from sampling start;
+- `interim_writer_launches`, `gap_samples` and `gap_valid_samples`;
+- `converged_s`, `max_idle_s`, the fallback counts and the sampler state;
+- run-length `segments` (≤ 40, with the middle elided).
+
+No token, response body or header value is stored. Sampler exceptions are
+redacted.
 
 ### Result recorded at integration
 

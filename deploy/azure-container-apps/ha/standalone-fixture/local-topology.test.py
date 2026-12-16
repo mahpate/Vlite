@@ -1,0 +1,487 @@
+"""Offline tests for local-topology.py's opt-in strict cutover-read mode.
+
+Run (WSL/Linux or Windows, stdlib only): python3 -B local-topology.test.py
+No vlite-server, Docker, Azurite or pwsh is started. The evaluator is fed
+synthetic reads, the sampler a fake fetch, and the cycle wrapper reads through
+an in-process fake gateway on loopback.
+"""
+
+import argparse
+import contextlib
+import http.server
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+
+
+sys.dont_write_bytecode = True
+HERE = Path(__file__).resolve().parent
+SPEC = importlib.util.spec_from_file_location("local_topology", HERE / "local-topology.py")
+fixture = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(fixture)
+
+TOKEN = "fixture-token-never-in-evidence-" + "7" * 32
+LINEAGE = "00c0ffee12345678"
+BODY = json.dumps({"id": "1", "vector": [1.0, 0.0]}).encode()
+BAD_GATEWAY = json.dumps({"error": {"code": "backend_unavailable", "message": "writer down"}}).encode()
+EXIT, LAUNCH = 2.0, 6.5
+# initial writer, old writer exit, one refused restart while frozen, successor launch
+MARKS = [("launch", -100.0), ("exit", EXIT), ("launch", 4.0), ("exit", 4.5), ("launch", LAUNCH)]
+
+
+def headers(epoch, sequence, lineage=LINEAGE):
+    return {"X-Vlite-Applied-Sequence": str(sequence), "X-Vlite-Epoch": str(epoch), "X-Vlite-Lineage": lineage}
+
+
+def read(t, status=200, hdrs=None, body=BODY, dt=0.05, transport=None):
+    sample = fixture.cutover_read(status, body, {} if hdrs is None else hdrs, LINEAGE)
+    sample.update(t0=t, t1=t + dt, transport=transport)
+    return sample
+
+
+def timeline(override=None):
+    """Reads every 0.2 s for 12 s: predecessor (1, 20) until 8 s, then successor (2, 30)."""
+    samples = []
+    for i in range(61):
+        t = round(i * 0.2, 3)
+        if override and t in override:
+            if override[t] is not None:
+                samples.append(override[t](t))
+            continue
+        samples.append(read(t, hdrs=headers(1, 20) if t < 8 else headers(2, 30)))
+    return samples
+
+
+def evaluate(samples=None, **change):
+    kwargs = dict(origin=0.0, cycle_start=0.1, floor=(1, 18), predecessor=1, successor=2, candidate=30,
+                  writer_marks=MARKS, fallbacks=(3, 3), thread_error=None, thread_stopped=True)
+    kwargs.update(change)
+    return fixture.evaluate_cutover(timeline() if samples is None else samples, **kwargs)
+
+
+def failures(evidence):
+    return " | ".join(evidence["failures"])
+
+
+class EvaluateCutover(unittest.TestCase):
+    def test_clean_cutover_passes_with_bounded_evidence(self):
+        evidence = evaluate()
+        self.assertTrue(evidence["passed"], failures(evidence))
+        self.assertEqual([], evidence["failures"])
+        self.assertEqual(61, evidence["samples"])
+        self.assertEqual(61, evidence["valid_samples"])
+        self.assertEqual(22, evidence["gap_valid_samples"])
+        self.assertEqual(1, evidence["interim_writer_launches"])
+        self.assertEqual(EXIT, evidence["old_writer_exit_s"])
+        self.assertEqual(LAUNCH, evidence["successor_launch_s"])
+        self.assertEqual({"1", "2"}, set(evidence["positions"]))
+        self.assertEqual(0, evidence["writer_served_200"])
+        self.assertEqual(2, len(evidence["segments"]))
+        json.dumps(evidence)
+
+    def test_one_502_fails(self):
+        evidence = evaluate(timeline({3.0: lambda t: read(t, 502, {}, BAD_GATEWAY)}))
+        self.assertFalse(evidence["passed"])
+        self.assertIn("502 backend_unavailable", failures(evidence))
+        self.assertEqual({"200": 60, "502": 1}, evidence["status_counts"])
+
+    def test_writer_served_200_fails(self):
+        evidence = evaluate(timeline({3.0: lambda t: read(t, 200, {"X-Vlite-Epoch": "2"})}))
+        self.assertFalse(evidence["passed"])
+        self.assertIn("without reader headers", failures(evidence))
+        self.assertEqual(1, evidence["writer_served_200"])
+
+    def test_transport_error_fails(self):
+        evidence = evaluate(timeline({3.0: lambda t: read(t, None, {}, b"", transport="TimeoutError")}))
+        self.assertFalse(evidence["passed"])
+        self.assertIn("transport TimeoutError", failures(evidence))
+
+    def test_sequence_regression_fails(self):
+        evidence = evaluate(timeline({5.0: lambda t: read(t, hdrs=headers(1, 19))}))
+        self.assertFalse(evidence["passed"])
+        self.assertIn("regress", failures(evidence))
+
+    def test_epoch_regression_after_rollover_fails(self):
+        evidence = evaluate(timeline({9.0: lambda t: read(t, hdrs=headers(1, 30))}))
+        self.assertFalse(evidence["passed"])
+        self.assertIn("regress", failures(evidence))
+
+    def test_position_below_prior_reader_high_water_fails(self):
+        for floor in ((1, 21), (2, 18)):
+            evidence = evaluate(floor=floor)
+            self.assertFalse(evidence["passed"], floor)
+            self.assertIn("below prior reader round high-water", failures(evidence))
+
+    def test_epoch_outside_predecessor_and_successor_fails(self):
+        evidence = evaluate(timeline({11.0: lambda t: read(t, hdrs=headers(3, 30))}))
+        self.assertFalse(evidence["passed"])
+        self.assertIn("epoch outside", failures(evidence))
+
+    def test_wrong_lineage_vector_or_sequence_fails(self):
+        cases = {"lineage": read(3.0, hdrs=headers(1, 20, lineage="ffffffffffffffff")),
+                 "vector": read(3.0, hdrs=headers(1, 20), body=json.dumps({"vector": [0.0, 1.0]}).encode()),
+                 "non-positive": read(3.0, hdrs=headers(1, 0))}
+        for word, sample in cases.items():
+            evidence = evaluate(timeline({3.0: lambda t, s=sample: s}))
+            self.assertFalse(evidence["passed"], word)
+            self.assertIn(word, failures(evidence))
+
+    def test_successor_must_converge_to_journal_candidate(self):
+        evidence = evaluate(candidate=31)
+        self.assertFalse(evidence["passed"])
+        self.assertIn("converge", failures(evidence))
+        evidence = evaluate(timeline({t: None for t in (8.0, 8.2, 8.4) + tuple(round(8.6 + i * 0.2, 3) for i in range(18))}))
+        self.assertFalse(evidence["passed"])
+        self.assertIn("converge", failures(evidence))
+
+    def test_a_complete_read_must_precede_freeze(self):
+        evidence = evaluate(cycle_start=0.05)
+        self.assertFalse(evidence["passed"])
+        self.assertIn("before freeze", failures(evidence))
+        self.assertIn("before freeze", failures(evaluate(cycle_start=None)))
+
+    def gap_samples(self, last_dt):
+        samples = [read(0.0, hdrs=headers(1, 20)), read(0.1, hdrs=headers(1, 20), dt=1.9),
+                   read(EXIT, hdrs=headers(1, 20), dt=2.0), read(4.0, hdrs=headers(1, 20), dt=last_dt)]
+        t = 6.6
+        while t < 9:
+            samples.append(read(round(t, 3), hdrs=headers(2, 30)))
+            t += 0.2
+        return samples
+
+    def test_gap_read_must_be_strictly_between_writer_exit_and_successor_launch(self):
+        evidence = evaluate(self.gap_samples(2.5))  # touches the launch mark: not strictly before
+        self.assertFalse(evidence["passed"])
+        self.assertEqual(1, evidence["failure_count"], failures(evidence))
+        self.assertIn("between old writer exit and successor launch", failures(evidence))
+        self.assertEqual(0, evidence["gap_samples"])
+        evidence = evaluate(self.gap_samples(2.49))
+        self.assertTrue(evidence["passed"], failures(evidence))
+        self.assertEqual(1, evidence["gap_valid_samples"])
+
+    def test_writer_marks_must_show_exit_then_running_successor(self):
+        self.assertIn("successor writer launch", failures(evaluate(writer_marks=MARKS + [("exit", 9.0)])))
+        self.assertIn("old writer exit", failures(evaluate(writer_marks=[("launch", -100.0)])))
+
+    def test_gateway_fallback_delta_fails(self):
+        evidence = evaluate(fallbacks=(3, 4))
+        self.assertFalse(evidence["passed"])
+        self.assertIn("fallback", failures(evidence))
+
+    def test_thread_failure_or_incomplete_sampling_fails(self):
+        self.assertIn("sampler thread", failures(evaluate(thread_error="RuntimeError: boom")))
+        self.assertIn("sampler thread", failures(evaluate(thread_stopped=False)))
+        self.assertIn("no samples", failures(evaluate([])))
+        self.assertFalse(evaluate([])["passed"])
+        idle = evaluate(timeline({round(9.0 + i * 0.2, 3): None for i in range(8)}))
+        self.assertIn("idle", failures(idle))
+
+    def test_unknown_cycle_outcome_or_floor_fails(self):
+        self.assertIn("successor", failures(evaluate(successor=None, candidate=None)))
+        self.assertIn("high-water", failures(evaluate(floor=None)))
+
+    def test_evidence_stays_bounded(self):
+        samples = [read(i * 0.2, *((502, {}, BAD_GATEWAY) if i % 2 else (200, headers(1, 20)))) for i in range(600)]
+        evidence = evaluate(samples)
+        self.assertFalse(evidence["passed"])
+        self.assertLessEqual(len(evidence["segments"]), fixture.CUTOVER_SEGMENTS + 1)
+        self.assertLessEqual(len(evidence["failures"]), 20)
+        self.assertLess(len(json.dumps(evidence)), 20000)
+
+
+class Sampler(unittest.TestCase):
+    def test_one_sample_per_fetch_without_retry(self):
+        answers = [(502, BAD_GATEWAY, {}, None)] + [(200, BODY, headers(1, 20), None)] * 100
+        calls = []
+
+        def fetch():
+            calls.append(time.monotonic())
+            return answers[min(len(calls) - 1, len(answers) - 1)]
+
+        sampler = fixture.CutoverSampler(fetch, LINEAGE, interval=0.02)
+        self.assertIs(time.monotonic, sampler.clock)
+        sampler.start()
+        time.sleep(0.25)
+        self.assertTrue(sampler.stop())
+        self.assertEqual(len(calls), len(sampler.samples))
+        self.assertGreaterEqual(len(calls), 3)
+        self.assertEqual(502, sampler.samples[0]["status"])
+        self.assertEqual(200, sampler.samples[1]["status"])
+        for before, after in zip(calls, calls[1:]):
+            self.assertGreaterEqual(after - before, 0.015)  # a 502 is not retried early
+        for sample in sampler.samples:
+            self.assertLessEqual(sample["t0"], sample["t1"])
+
+    def test_exception_is_recorded_without_token(self):
+        def fetch():
+            raise RuntimeError(f"Authorization: Bearer {TOKEN}")
+
+        sampler = fixture.CutoverSampler(fetch, LINEAGE, secrets=(TOKEN,), interval=0.02)
+        sampler.start()
+        time.sleep(0.1)
+        self.assertTrue(sampler.stop())
+        self.assertTrue(sampler.error.startswith("RuntimeError"))
+        self.assertNotIn(TOKEN, sampler.error)
+        evidence = evaluate(thread_error=sampler.error)
+        self.assertFalse(evidence["passed"])
+        self.assertNotIn(TOKEN, json.dumps(evidence))
+
+    def test_stop_reports_a_stuck_thread(self):
+        release = threading.Event()
+
+        def fetch():
+            release.wait(5)
+            return 200, BODY, headers(1, 20), None
+
+        sampler = fixture.CutoverSampler(fetch, LINEAGE, interval=0.02)
+        sampler.start()
+        time.sleep(0.05)
+        self.assertFalse(sampler.stop(timeout=0.1))
+        release.set()
+        self.assertTrue(sampler.stop(timeout=5))
+        self.assertTrue(fixture.CutoverSampler(fetch, LINEAGE).stop(timeout=0.1))  # never started
+
+
+class FakeGateway:
+    def __init__(self):
+        self.mode = "pred"
+        self.auth = []
+        gateway = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                gateway.auth.append(self.headers.get("Authorization") == f"Bearer {TOKEN}")
+                if self.path != fixture.CUTOVER_PATH or not gateway.auth[-1]:
+                    return self.reply(401, b"{}", {})
+                if gateway.mode == "down":
+                    return self.reply(502, BAD_GATEWAY, {})
+                self.reply(200, BODY, headers(*((1, 20) if gateway.mode == "pred" else (2, 30))))
+
+            def reply(self, status, body, extra):
+                self.send_response(status)
+                for key, value in extra.items():
+                    self.send_header(key, value)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class CutoverGet(unittest.TestCase):
+    def test_single_authenticated_get(self):
+        gateway = FakeGateway()
+        self.addCleanup(gateway.close)
+        gateway.mode = "down"
+        status, body, hdrs, transport = fixture.cutover_get(gateway.url + fixture.CUTOVER_PATH, TOKEN)
+        self.assertEqual((502, None), (status, transport))
+        self.assertEqual([True], gateway.auth)  # exactly one request, bearer token sent
+        sample = fixture.cutover_read(status, body, hdrs, LINEAGE)
+        self.assertEqual(("backend_unavailable", False), (sample["code"], sample["reader"]))
+        gateway.mode = "pred"
+        status, body, hdrs, _ = fixture.cutover_get(gateway.url + fixture.CUTOVER_PATH, TOKEN)
+        sample = fixture.cutover_read(status, body, hdrs, LINEAGE)
+        self.assertEqual((200, True, 20, 1, True, True), (sample["status"], sample["reader"], sample["sequence"],
+                                                          sample["epoch"], sample["lineage_ok"], sample["vector_ok"]))
+        self.assertNotIn(TOKEN, json.dumps(sample))
+
+    def test_transport_failure_is_typed(self):
+        status, _, _, transport = fixture.cutover_get(f"http://127.0.0.1:{fixture.free_port()}/x", TOKEN, timeout=2)
+        self.assertIsNone(status)
+        self.assertIsInstance(transport, str)
+        self.assertNotIn(TOKEN, transport)
+
+
+def topology(work, opt_in=None):
+    args = argparse.Namespace(bin="vlite-server", work=work, keep=False)
+    if opt_in is not None:
+        args.check_cutover_reads = opt_in
+    return fixture.Topology(args)
+
+
+class TopologyCompatibility(unittest.TestCase):
+    def setUp(self):
+        self.work = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.work, True)
+
+    def test_flag_is_opt_in(self):
+        base = ["--bin", "b", "--work", "w", "--result", "r"]
+        self.assertFalse(fixture.parse_args(base).check_cutover_reads)
+        self.assertTrue(fixture.parse_args(base + ["--check-cutover-reads"]).check_cutover_reads)
+
+    def test_adapter_namespace_without_opt_in_runs_plain_cycle(self):
+        for opt_in in (None, False):
+            topo = topology(self.work, opt_in)
+            threads = threading.active_count()
+            calls = []
+            self.assertEqual(7, topo.cutover_cycle("manual", lambda: calls.append(1) or 7))
+            self.assertEqual([1], calls)
+            self.assertFalse(topo.cutover_opt_in())
+            self.assertNotIn("cutover_reads", topo.result)
+            self.assertEqual([], topo.result["checks"])
+            self.assertEqual(threads, threading.active_count())
+
+    def test_cleanup_keys_unchanged_by_default_and_stuck_sampler_fails_opt_in(self):
+        done = subprocess.CompletedProcess([], 0)
+        with mock.patch.object(fixture.subprocess, "run", return_value=done):
+            topo = topology(self.work)
+            self.assertTrue(topo.cleanup())
+            self.assertEqual({"writer_loop_stopped", "processes_stopped", "azurite_removed", "run_dir_removed"},
+                             set(topo.result["cleanup"]))
+            topo = topology(self.work, True)
+            release = threading.Event()
+            sampler = fixture.CutoverSampler(lambda: release.wait(5) and (200, BODY, {}, None), LINEAGE)
+            topo.cutover_samplers.append(sampler)
+            sampler.start()
+            with mock.patch.object(fixture, "CUTOVER_JOIN_SECONDS", 0.1):
+                self.assertFalse(topo.cleanup())
+            self.assertFalse(topo.result["cleanup"]["cutover_samplers_stopped"])
+            release.set()
+            self.assertTrue(sampler.stop(timeout=5))
+            self.assertTrue(topo.cleanup())
+            self.assertTrue(topo.result["cleanup"]["cutover_samplers_stopped"])
+
+    def test_writer_loop_records_monotonic_marks_without_changing_runs(self):
+        topo = topology(self.work)
+        for name in ("database", "trust", "token_file", "archive_target", "key", "policy"):
+            setattr(topo, name, name)
+        topo.writer_port = 1
+
+        class Proc:
+            pid = 42
+
+            def wait(self):
+                topo.stop_writer.set()
+                return 1
+
+        with mock.patch.object(topo, "spawn", return_value=Proc()):
+            topo.writer_loop()
+        self.assertEqual(["launch", "exit"], [kind for kind, _ in topo.writer_marks])
+        self.assertLessEqual(topo.writer_marks[0][1], topo.writer_marks[1][1])
+        self.assertEqual([{"pid", "started", "seconds", "exit"}], [set(run) for run in topo.writer_runs])
+
+    def test_reader_high_water_is_recorded_only_with_opt_in(self):
+        record = {"reader_evidence": {"epochs": [2], "reads": [
+            {"reader": {"sequence": "40", "epoch": "2", "lineage": LINEAGE}},
+            {"reader": {"sequence": "38", "epoch": "2", "lineage": LINEAGE}}]}}
+        for opt_in, expected in ((None, None), (True, (2, 40))):
+            topo = topology(self.work, opt_in)
+            topo.lineage = LINEAGE
+            topo.reader = mock.Mock(pid=7)
+            topo.reader.poll.return_value = None
+            with mock.patch.object(topo, "assert_phase", return_value=record), \
+                    mock.patch.object(topo, "fallbacks", return_value=0), contextlib.redirect_stdout(io.StringIO()):
+                topo.check_reader_round(2, 2)
+            self.assertEqual(expected, getattr(topo, "reader_high_water", None))
+
+    def test_run_requires_both_cycles_evaluated(self):
+        topo = topology(self.work, True)
+        self.assertEqual({}, topo.result["cutover_reads"])
+        self.assertFalse(topo.cutover_passed())
+        topo.result["cutover_reads"]["manual"] = {"passed": True}
+        self.assertFalse(topo.cutover_passed())
+        topo.result["cutover_reads"]["scheduled"] = {"passed": True}
+        self.assertTrue(topo.cutover_passed())
+
+
+class CutoverCycle(unittest.TestCase):
+    def setUp(self):
+        self.gateway = FakeGateway()
+        self.addCleanup(self.gateway.close)
+        work = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, work, True)
+        self.topo = topo = topology(work, True)
+        os.makedirs(topo.logs)
+        self.gateway_log = Path(topo.logs, "gateway.log")
+        self.gateway_log.write_text('{"event":"gateway_reader_fallback"}\n')
+        topo.tokens_file = os.path.join(topo.root, "tokens.txt")
+        Path(topo.tokens_file).write_text("VLITE_FIXTURE_TOKENS " + json.dumps(
+            {"token": TOKEN, "lineage": LINEAGE, "tenant": "t"}))
+        topo.lineage, topo.gateway_url, topo.reader_high_water = LINEAGE, self.gateway.url, (1, 18)
+        patcher = mock.patch.object(fixture, "CUTOVER_INTERVAL", 0.05)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def cycle(self, gap="pred", fallback=False, fail=False):
+        def run():
+            time.sleep(0.3)
+            self.topo.writer_marks.append(("exit", time.monotonic()))
+            self.gateway.mode = gap
+            if fallback:
+                with open(self.gateway_log, "a") as log:
+                    log.write('{"event":"gateway_reader_fallback"}\n')
+            time.sleep(0.4)
+            if fail:
+                raise RuntimeError("cycle broke")
+            self.gateway.mode = "pred"
+            self.topo.writer_marks.append(("launch", time.monotonic()))
+            self.topo.result["manual"] = {"journal": {"candidate": {"sequence": 30}}, "epoch_before": 1,
+                                          "epoch_after": 2}
+            self.gateway.mode = "succ"
+            return 2
+        return run
+
+    def run_cycle(self, **kind):
+        out = io.StringIO()
+        error = None
+        with contextlib.redirect_stdout(out):
+            try:
+                value = self.topo.cutover_cycle("manual", self.cycle(**kind))
+            except BaseException as caught:
+                error, value = caught, None
+        text = json.dumps(self.topo.result) + out.getvalue() + str(error)
+        self.assertNotIn(TOKEN, text)
+        self.assertTrue(all(self.gateway.auth))
+        self.assertTrue(all(not s.thread.is_alive() for s in self.topo.cutover_samplers))
+        return value, error, self.topo.result["cutover_reads"]["manual"]
+
+    def test_clean_cycle_passes(self):
+        value, error, evidence = self.run_cycle()
+        self.assertIsNone(error)
+        self.assertEqual(2, value)
+        self.assertTrue(evidence["passed"], failures(evidence))
+        self.assertGreaterEqual(evidence["gap_valid_samples"], 1)
+        self.assertTrue(self.topo.result["checks"][-1]["ok"])
+
+    def test_502_during_gap_fails(self):
+        value, error, evidence = self.run_cycle(gap="down")
+        self.assertIsInstance(error, SystemExit)
+        self.assertFalse(evidence["passed"])
+        self.assertIn("502", failures(evidence))
+        self.assertIn("between old writer exit and successor launch", failures(evidence))
+        self.assertFalse(self.topo.result["checks"][-1]["ok"])
+
+    def test_fallback_delta_fails(self):
+        _, error, evidence = self.run_cycle(fallback=True)
+        self.assertIsInstance(error, SystemExit)
+        self.assertIn("fallback", failures(evidence))
+
+    def test_cycle_exception_propagates_with_evidence(self):
+        _, error, evidence = self.run_cycle(fail=True)
+        self.assertIsInstance(error, RuntimeError)
+        self.assertFalse(evidence["passed"])
+        self.assertIn("successor", failures(evidence))
+
+
+if __name__ == "__main__":
+    unittest.main()
