@@ -5,11 +5,14 @@
 //! exactly one ACA app secret `{name, value}`, the shape of the existing
 //! app-secret contract (`secret-application.ps1`), sent only after the app
 //! reads absent. A body carrying the generated seed installer
-//! ([`aca::seed_install_operation`]) receives a second secret: the
+//! ([`aca::seed_install_operation`]) receives two more secrets: the
 //! operation-bound install bundle ([`seed::install::bundle`]) its init
-//! container verifies and places before the writer starts. A value-free
-//! intent (binding the bundle's digest) is created before the body exists;
-//! once it exists the key is never sent again, only the app is read back.
+//! container verifies and places before the writer starts, and its
+//! writer's inert startup token (W-AUTH), freshly minted here for the one
+//! create and projected only to the writer as `--token-file`. A value-free
+//! intent (binding the bundle's digest, never the token) is created before
+//! the body exists; once it exists no value is sent again, only the app is
+//! read back.
 //!
 //! Delivery follows `seed-writer`: nothing is read or sent until the exact
 //! seed for this writer is published to its configured storage and still
@@ -183,12 +186,17 @@ fn observe(arm: &dyn Transport, url: &Url) -> Option<Option<Value>> {
     }
 }
 
-/// The secret names a delivery sends: the key, then the install bundle of
-/// a body carrying the generated installer.
-fn secret_names<'a>(name: &'a str, bundle: Option<&'a str>) -> Value {
-    match bundle {
+/// The generated installer's secret names: its bundle's, then its writer's
+/// startup token's.
+type Install<'a> = Option<(&'a str, &'a str)>;
+
+/// The secret names a delivery sends: the key, then, for a body carrying
+/// the generated installer, its install bundle and its writer's startup
+/// token.
+fn secret_names(name: &str, install: Install<'_>) -> Value {
+    match install {
         None => json!([{"name": name}]),
-        Some(bundle) => json!([{"name": name}, {"name": bundle}]),
+        Some((bundle, token)) => json!([{"name": name}, {"name": bundle}, {"name": token}]),
     }
 }
 
@@ -275,7 +283,7 @@ fn bound(
     owner: &str,
     environment: &str,
     name: &str,
-    bundle: Option<&str>,
+    install: Install<'_>,
 ) -> bool {
     let live = environments(found);
     found
@@ -286,7 +294,7 @@ fn bound(
             .get("type")
             .and_then(Value::as_str)
             .is_some_and(|t| t.eq_ignore_ascii_case("Microsoft.App/containerApps"))
-        && found.pointer("/properties/configuration/secrets") == Some(&secret_names(name, bundle))
+        && found.pointer("/properties/configuration/secrets") == Some(&secret_names(name, install))
         && init_bound(found, body)
         && found.pointer("/properties/template/volumes")
             == body.pointer("/properties/template/volumes")
@@ -332,22 +340,29 @@ pub(in crate::server::tenant_provisioning) fn deliver(
         [one] => one,
         _ => return Err(launch()),
     };
-    // A generated installer must be this create's own; its bundle secret
-    // and Secret volume are then the only additions admitted.
-    let bundle_name = match aca::seed_install_operation(body) {
+    // A generated installer must be this create's own; its bundle and
+    // startup token secrets and their Secret volumes are then the only
+    // additions admitted.
+    let install_names = match aca::seed_install_operation(body) {
         None => None,
-        Some(op) if op == intent.operation_id => {
-            Some(aca::seed_bundle_name(&op).ok_or_else(launch)?)
-        }
+        Some(op) if op == intent.operation_id => Some((
+            aca::seed_bundle_name(&op).ok_or_else(launch)?,
+            aca::seed_token_name(&op).ok_or_else(launch)?,
+        )),
         Some(_) => return Err(launch()),
     };
+    let bundle_name = install_names.as_ref().map(|(bundle, _)| bundle.clone());
+    let install = install_names
+        .as_ref()
+        .map(|(bundle, token)| (bundle.as_str(), token.as_str()));
     let screened = aca::without_seed_install_volume(body);
     let mut secrets = Vec::new();
     // The key is referenced once by the writer (and once more by a
-    // generated installer); the bundle only by the installer's volume.
+    // generated installer); the bundle only by the installer's volume, the
+    // token only by the writer's token volume.
     let mut wanted = vec![name];
-    if let Some(bundle) = bundle_name.as_deref() {
-        wanted.extend([name, bundle]);
+    if let Some((bundle, token)) = install {
+        wanted.extend([name, bundle, token]);
     }
     wanted.sort_unstable();
     let refs_ok = refs(body, &mut secrets).is_some() && {
@@ -448,17 +463,7 @@ pub(in crate::server::tenant_provisioning) fn deliver(
             return Err(mismatch());
         }
         match observe(arm, &url).ok_or_else(unconfirmed)? {
-            Some(found)
-                if bound(
-                    &found,
-                    body,
-                    writer,
-                    &owner,
-                    environment,
-                    name,
-                    bundle_name.as_deref(),
-                ) =>
-            {
+            Some(found) if bound(&found, body, writer, &owner, environment, name, install) => {
                 if let (Some(n), Some(bundle)) = (step, bundle.as_deref()) {
                     ops.settle_fenced(
                         &intent.operation_id,
@@ -513,8 +518,10 @@ pub(in crate::server::tenant_provisioning) fn deliver(
     if !ops.create(&key, &record)? {
         return reconcile();
     }
-    let install = bundle_name.as_deref().zip(bundle.as_deref());
-    match original.create_writer(arm, url, body, name, install, &owner) {
+    let installer = install
+        .zip(bundle.as_deref())
+        .map(|((bundle_name, token_name), bytes)| (bundle_name, bytes, token_name));
+    match original.create_writer(arm, url, body, name, installer, &owner) {
         Ok(reply) if (200..300).contains(&reply.status) => Ok(Delivery::Dispatched),
         _ => Err(unconfirmed()),
     }
@@ -549,6 +556,9 @@ pub(in crate::server::tenant_provisioning) struct KeyProvenance {
     environment: String,
     secret_name: String,
     bundle_name: Option<String>,
+    /// For a generated installer's create: its writer's startup token
+    /// secret name (never its value).
+    token_name: Option<String>,
     /// For a generated installer's create: the exact completion receipt
     /// its writer must report for the authorized install.
     completion: Option<Vec<u8>>,
@@ -578,7 +588,7 @@ impl KeyProvenance {
     }
 
     /// The live readback `app` is the delivered writer on its retained
-    /// launch, naming exactly the one key secret.
+    /// launch, naming exactly the delivered secrets.
     pub(in crate::server::tenant_provisioning) fn observed(&self, app: &Value) -> bool {
         bound(
             app,
@@ -587,7 +597,7 @@ impl KeyProvenance {
             &self.owner,
             &self.environment,
             &self.secret_name,
-            self.bundle_name.as_deref(),
+            self.bundle_name.as_deref().zip(self.token_name.as_deref()),
         )
     }
 }
@@ -646,9 +656,12 @@ pub(in crate::server::tenant_provisioning) fn provenance(
     };
     // A generated installer's bundle must be the one recorded: rebuilt from
     // the published seed, it hashes to the recorded digest.
-    let bundle_name = match aca::seed_install_operation(body) {
-        None => None,
-        Some(op) if op == operation_id => aca::seed_bundle_name(&op),
+    let (bundle_name, token_name) = match aca::seed_install_operation(body) {
+        None => (None, None),
+        Some(op) if op == operation_id => (
+            Some(aca::seed_bundle_name(&op).ok_or_else(provenance_unproven)?),
+            Some(aca::seed_token_name(&op).ok_or_else(provenance_unproven)?),
+        ),
         Some(_) => return Err(provenance_unproven()),
     };
     let rebuilt = match &bundle_name {
@@ -694,44 +707,86 @@ pub(in crate::server::tenant_provisioning) fn provenance(
         environment: environment.to_owned(),
         secret_name: secret_name.to_owned(),
         bundle_name,
+        token_name,
         seed: manifest.receipt.seed(),
     }))
 }
 
+/// Where a create's key value and a generated installer's startup token
+/// value sit in the one value-bearing body.
+const KEY_VALUE: &str = "/properties/configuration/secrets/0/value";
+const TOKEN_VALUE: &str = "/properties/configuration/secrets/2/value";
+
+/// A fresh inert startup token (W-AUTH): 32 CSPRNG bytes as 64 lowercase
+/// hex, independent of the key and the bundle. Minted only for the one
+/// create, never returned, logged, stored or derivable afterwards.
+fn startup_token() -> Result<String, ApiError> {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut bytes = Bytes([0; 32]);
+    getrandom::fill(&mut bytes.0).map_err(|_| refused())?;
+    let mut token = String::with_capacity(64);
+    for byte in bytes.0 {
+        token.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        token.push(char::from(DIGITS[usize::from(byte & 15)]));
+    }
+    Ok(token)
+}
+
 impl Original {
     /// The only value-bearing request: shaped in memory from the retained
-    /// body and handed to `arm` once. Never returned, logged or stored.
+    /// body and handed to `arm` once. Never returned, logged or stored. A
+    /// generated installer's create also carries its bundle and a freshly
+    /// minted startup token for its writer.
     fn create_writer(
         &self,
         arm: &dyn Transport,
         url: Url,
         body: &Value,
         name: &str,
-        install: Option<(&str, &[u8])>,
+        install: Option<(&str, &[u8], &str)>,
         owner: &str,
     ) -> Result<Reply, ApiError> {
         let mut body = body.clone();
         body["tags"][aca::OWNER_TAG] = json!(owner);
         let mut secrets = vec![json!({"name": name, "value": "0".repeat(64)})];
-        if let Some((bundle, bytes)) = install {
+        if let Some((bundle, bytes, token)) = install {
             let value = std::str::from_utf8(bytes).map_err(|_| refused())?;
             secrets.push(json!({"name": bundle, "value": value}));
+            secrets.push(json!({"name": token, "value": "0".repeat(64)}));
         }
-        // Size the buffer first so serialization never reallocates the key.
+        // Size the buffer first so serialization never reallocates a value.
         body["properties"]["configuration"]["secrets"] = Value::Array(secrets);
         let size = serde_json::to_vec(&body).map_err(|_| refused())?.len();
         let mut encoded = self.encoded();
         let value = String::from_utf8(encoded.to_vec()).map_err(|_| refused());
         crate::crypto::wipe(&mut encoded);
+        let wipe = |body: &mut Value| {
+            for at in [KEY_VALUE, TOKEN_VALUE] {
+                if let Some(Value::String(value)) = body.pointer_mut(at).map(Value::take) {
+                    crate::crypto::wipe(&mut value.into_bytes());
+                }
+            }
+        };
         body["properties"]["configuration"]["secrets"][0]["value"] = Value::String(value?);
+        if install.is_some() {
+            let token = match startup_token() {
+                Ok(token) => token,
+                Err(e) => {
+                    wipe(&mut body);
+                    return Err(e);
+                }
+            };
+            // Never the key's value (a 2^-256 event, refused all the same).
+            let distinct = body.pointer(KEY_VALUE).and_then(Value::as_str) != Some(&token);
+            body["properties"]["configuration"]["secrets"][2]["value"] = Value::String(token);
+            if !distinct {
+                wipe(&mut body);
+                return Err(refused());
+            }
+        }
         let mut bytes = Vec::with_capacity(size);
         let written = serde_json::to_writer(&mut bytes, &body);
-        if let Some(Value::String(value)) = body
-            .pointer_mut("/properties/configuration/secrets/0/value")
-            .map(Value::take)
-        {
-            crate::crypto::wipe(&mut value.into_bytes());
-        }
+        wipe(&mut body);
         if written.is_err() {
             crate::crypto::wipe(&mut bytes);
             return Err(refused());

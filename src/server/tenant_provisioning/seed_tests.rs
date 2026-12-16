@@ -581,14 +581,19 @@ pub(super) mod create {
     }
 
     /// The first resource's writer launch with the exact generated seed
-    /// installer of create `op` over a `data` Azure Files volume.
+    /// installer of create `op` over a `data` Azure Files volume, its
+    /// writer reading the generated startup token projection (W-AUTH).
     pub(in crate::server::tenant_provisioning) fn installer_for(document: &mut Value, op: &str) {
         let template = &mut document["resources"][0]["body"]["properties"]["template"];
-        template["containers"][0]["volumeMounts"] =
-            json!([{"volumeName": "data", "mountPath": "/data"}]);
+        template["containers"][0]["volumeMounts"] = json!([
+            {"volumeName": "data", "mountPath": "/data"},
+            aca::seed_token_mount()
+        ]);
+        template["containers"][0]["args"] = aca::seed_launch_args(true);
         template["volumes"] = json!([
             {"name": "data", "storageType": "AzureFile", "storageName": "tenant-a-data"},
-            aca::seed_install_volume(op).unwrap()
+            aca::seed_install_volume(op).unwrap(),
+            aca::seed_token_volume(op).unwrap()
         ]);
         template["initContainers"] =
             json!([aca::seed_install_init(op, &template["containers"][0]).unwrap()]);
@@ -714,6 +719,176 @@ pub(super) mod create {
                 );
             }
         }
+    }
+
+    /// vlite-server starts only with exactly one token source, and key
+    /// delivery can send no `VLITE_AUTH_TOKEN` secret: an admitted
+    /// installer's main must name exactly the W-AUTH `--token-file`.
+    #[test]
+    fn an_admitted_installer_main_has_exactly_one_deliverable_token_source() {
+        let mut valid: Value = serde_json::from_slice(&profile(Some(referenced(SECRET)))).unwrap();
+        with_installer(&mut valid);
+        admit(&valid).unwrap();
+        let main = &valid["resources"][0]["body"]["properties"]["template"]["containers"][0];
+        let args: Vec<&str> = main["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap())
+            .collect();
+        let files: Vec<&str> = args
+            .windows(2)
+            .filter(|w| w[0] == "--token-file")
+            .map(|w| w[1])
+            .collect();
+        let env = main["env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| {
+                e["name"]
+                    .as_str()
+                    .is_some_and(|n| n.eq_ignore_ascii_case("VLITE_AUTH_TOKEN"))
+            })
+            .count();
+        assert_eq!(
+            (files.as_slice(), env),
+            ([aca::READER_TOKEN_FILE].as_slice(), 0),
+            "the admitted installer main has no deliverable startup token source"
+        );
+        // The file is the generated operation-bound Secret projection,
+        // mounted on the main alone, under a name distinct from the key's
+        // and the bundle's.
+        let op = Operations::operation_id(ADMIN, IDEMPOTENCY);
+        let template = &valid["resources"][0]["body"]["properties"]["template"];
+        let token = aca::seed_token_name(&op).unwrap();
+        let key = aca::seed_key_reference(&op).unwrap();
+        let key = key.split_once('@').unwrap().0;
+        assert!(![key, aca::seed_bundle_name(&op).unwrap().as_str()].contains(&token.as_str()));
+        assert_ne!(
+            aca::seed_token_name("fedcba9876543210fedcba9876543210"),
+            Some(token.clone())
+        );
+        assert_eq!(
+            template["volumes"][2],
+            json!({"name": "vlite-token", "storageType": "Secret",
+                "secrets": [{"secretRef": token, "path": "backend.token"}]})
+        );
+        assert_eq!(
+            main["volumeMounts"][1],
+            json!({"volumeName": "vlite-token", "mountPath": "/run/vlite-token"})
+        );
+        assert!(
+            !template["initContainers"][0]
+                .to_string()
+                .contains("vlite-token")
+        );
+
+        // Anything but that exact projection on the main alone is refused
+        // and is not this create's installer: the undeliverable launch an
+        // earlier binary admitted included.
+        let other = "fedcba9876543210fedcba9876543210";
+        let t = "/resources/0/body/properties/template";
+        let mut cases: Vec<(String, Value)> = vec![
+            (
+                format!("{t}/containers/0/args"),
+                aca::seed_launch_args(false),
+            ),
+            (
+                format!("{t}/volumes/2/secrets/0/secretRef"),
+                json!("backend-token-g1"),
+            ),
+            (format!("{t}/volumes/2/secrets/0/path"), json!("token")),
+            (format!("{t}/volumes/2/storageType"), json!("EmptyDir")),
+            (format!("{t}/volumes/2/name"), json!("vlite-token2")),
+            (
+                format!("{t}/volumes/2"),
+                aca::seed_token_volume(other).unwrap(),
+            ),
+            (
+                format!("{t}/containers/0/volumeMounts/1/mountPath"),
+                json!("/run/vlite"),
+            ),
+            (
+                format!("{t}/containers/0/volumeMounts/1/volumeName"),
+                json!("data"),
+            ),
+        ];
+        let volumes = template["volumes"].as_array().unwrap();
+        // The earlier shape: no token volume, mount or file.
+        cases.push((format!("{t}/volumes"), json!(volumes[..2])));
+        cases.push((
+            format!("{t}/volumes"),
+            json!([volumes, &volumes[2..]].concat()),
+        ));
+        cases.push((
+            format!("{t}/volumes"),
+            json!(
+                [
+                    volumes.as_slice(),
+                    &[json!({"name": "alt-token", "storageType": "Secret",
+                "secrets": [{"secretRef": token, "path": "backend.token"}]})]
+                ]
+                .concat()
+            ),
+        ));
+        let mounts = main["volumeMounts"].as_array().unwrap();
+        cases.push((format!("{t}/containers/0/volumeMounts"), json!(mounts[..1])));
+        cases.push((
+            format!("{t}/containers/0/volumeMounts"),
+            json!(
+                [
+                    mounts.as_slice(),
+                    &[json!({"volumeName": "vlite-token", "mountPath": "/run/vlite"})]
+                ]
+                .concat()
+            ),
+        ));
+        let mut env = main["env"].clone();
+        env.as_array_mut()
+            .unwrap()
+            .push(json!({"name": "VLITE_AUTH_TOKEN", "secretRef": token}));
+        cases.push((format!("{t}/containers/0/env"), env));
+        let mut init = template["initContainers"][0].clone();
+        init["volumeMounts"]
+            .as_array_mut()
+            .unwrap()
+            .push(aca::seed_token_mount());
+        cases.push((format!("{t}/initContainers"), json!([init])));
+        for (i, (path, replacement)) in cases.into_iter().enumerate() {
+            let mut document = valid.clone();
+            *document
+                .pointer_mut(&path)
+                .unwrap_or_else(|| panic!("{path}")) = replacement;
+            assert!(admit(&document).is_err(), "case {i} ({path}) was admitted");
+            // The argv and env are the launch's, not the installer's shape.
+            if path.ends_with("/args") || path.ends_with("/env") {
+                continue;
+            }
+            assert_ne!(
+                aca::seed_install_operation(&document["resources"][0]["body"]).as_deref(),
+                Some(op.as_str()),
+                "case {i} ({path}) is still this create's installer"
+            );
+        }
+        // The old undeliverable launch shape as a whole.
+        let mut old = valid.clone();
+        let template = old.pointer_mut(t).unwrap();
+        template["containers"][0]["args"] = aca::seed_launch_args(false);
+        template["containers"][0]["volumeMounts"] =
+            json!([{"volumeName": "data", "mountPath": "/data"}]);
+        template["volumes"].as_array_mut().unwrap().pop();
+        template["initContainers"] =
+            json!([aca::seed_install_init(&op, &template["containers"][0]).unwrap()]);
+        assert!(admit(&old).is_err());
+        // A key-only launch keeps its pinned argv: the token file alone
+        // (with no projection to read) is refused.
+        let mut key_only: Value =
+            serde_json::from_slice(&profile(Some(referenced(SECRET)))).unwrap();
+        admit(&key_only).unwrap();
+        key_only["resources"][0]["body"]["properties"]["template"]["containers"][0]["args"] =
+            aca::seed_launch_args(true);
+        assert!(admit(&key_only).is_err());
     }
 
     #[test]
