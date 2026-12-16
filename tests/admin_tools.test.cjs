@@ -2725,6 +2725,12 @@ async function deliveryTests() {
   // Only the server's seed-writer verb records a seed (admin.rs seed_writer, for an admin-held encrypted key), never this panel.
   assert.match(DELIVERY_HINTS.seed_unrecorded, /^No first database \(seed\) is recorded[\s\S]*Nothing was issued or published\.[\s\S]*seed-writer step[\s\S]*encrypted create whose writer key the server's admin directory holds[\s\S]*never from this panel/);
   assert.doesNotMatch(DELIVERY_HINTS.seed_unrecorded, /switched off|needs cloud execution/);
+  // The page's own delivery help says the same: the seed comes from the seed-writer step, not from cloud execution or this panel.
+  const deliveryMarkup = fs.readFileSync("src/dashboard/index.html", "utf8").match(/<legend>Deliver the tenant's first API key[^<]*<\/legend>\s*<p class="field-help">([\s\S]*?)<\/p>/);
+  assert.ok(deliveryMarkup, "static delivery help");
+  const deliveryStatic = deliveryMarkup[1].replace(/<[^>]+>/g, "");
+  assert.match(deliveryStatic, /refuses Issue \(seed_unrecorded\) until the tenant's first database \(seed\) is recorded\.[\s\S]*seed-writer step[\s\S]*encrypted create whose writer key[\s\S]*not this panel\.$/);
+  assert.doesNotMatch(deliveryStatic, /OD-002|cloud execution|switched off/);
   assert.notEqual(DELIVERY_HINTS.candidate_superseded, DEPLOY_HINTS.candidate_superseded);
   assert.match(DELIVERY_HINTS.candidate_superseded, /replaced or cancelled[\s\S]*no token is shown[\s\S]*Check status/);
   for (const code of ["invalid_input", "operation_generation_stale", "operation_indeterminate", "internal_error"]) assert.notEqual(DELIVERY_HINTS[code], DEPLOY_HINTS[code], code);
