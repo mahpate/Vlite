@@ -48,6 +48,11 @@
 //! responses require a valid epoch stamp checked against the freshest usable
 //! same-lineage directory before streaming; an epoch refusal is final, with
 //! no retry or writer fallback.
+//!
+//! Synthetic qualification may explicitly set process-wide `read_policy` to
+//! `reader_only_qualification`: authenticated backend reads require an opted-in
+//! reader on a distinct origin and never fall back to the writer. Absent or
+//! `normal` preserves the usual single writer fallback.
 
 use super::control_state::{self, Feed, Snapshot, Source};
 use super::gateway::{self, Operation, RouteRefusal};
@@ -82,6 +87,27 @@ const SHUTDOWN_SETTLE: Duration = Duration::from_secs(1);
 /// more than the password hashing permits, so a slow body cannot idle them.
 const LOGIN_SLOTS: usize = 16;
 
+/// Process-wide, synthetic qualification only; never selected by a request.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(try_from = "String")]
+enum ReadPolicy {
+    #[default]
+    Normal,
+    ReaderOnlyQualification,
+}
+
+impl TryFrom<String> for ReadPolicy {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        match value.as_str() {
+            "normal" => Ok(Self::Normal),
+            "reader_only_qualification" => Ok(Self::ReaderOnlyQualification),
+            _ => Err("read_policy must be normal or reader_only_qualification"),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct GatewayFile {
@@ -111,6 +137,8 @@ pub(super) struct GatewayFile {
     /// OD-004: dashboard sign-in and sessions for tenant accounts.
     #[serde(default)]
     dashboard: Option<gateway_session::DashboardFile>,
+    #[serde(default)]
+    read_policy: ReadPolicy,
 }
 
 fn invalid(detail: impl std::fmt::Display) -> String {
@@ -278,6 +306,7 @@ pub async fn run_gateway(
         max_request_bytes: file.max_request_bytes,
         envelope_lifetime_ms: file.envelope_lifetime_ms,
         max_replicas: file.max_replicas,
+        read_policy: file.read_policy,
         dashboard,
         secret_projection,
     });
@@ -439,6 +468,7 @@ struct Gateway {
     max_request_bytes: usize,
     envelope_lifetime_ms: u64,
     max_replicas: u32,
+    read_policy: ReadPolicy,
     /// OD-004 dashboard sign-in; `None` without a `dashboard` block.
     dashboard: Option<GatewaySessions>,
     /// Value-free witness of the mounted HA secret files, reported by
@@ -701,6 +731,11 @@ impl Gateway {
         }
         let mut target = gateway::route_target(classification, &grant, &snapshot)
             .map_err(RouteRefusal::error)?;
+        let strict_read = self.read_policy == ReadPolicy::ReaderOnlyQualification
+            && target.operation == Operation::Read;
+        if strict_read {
+            require_qualification_reader(&target)?;
+        }
         if declared_length(&parts.headers)
             .is_some_and(|length| length > self.max_request_bytes as u64)
         {
@@ -846,7 +881,8 @@ impl Gateway {
                     upstream_failure(false, true, target.operation),
                 ),
             };
-            if delivery.may_retry(target.operation)
+            if !strict_read
+                && delivery.may_retry(target.operation)
                 && let Some(writer) = target.fallback.take()
             {
                 log_stderr(
@@ -910,6 +946,25 @@ async fn dispatch<F: Future>(
         () = cancelled(cancel) => Err(drain_cancelled("dispatch", operation, started.load(Ordering::Relaxed))),
         sent = tokio::time::timeout(timeout, send) => Ok(sent),
     }
+}
+
+fn require_qualification_reader(target: &gateway::Target) -> Result<(), ApiError> {
+    let refused = || {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "qualification_reader_required",
+            "reader-only qualification requires an opted-in reader on a distinct valid origin",
+        )
+    };
+    // Keep fallback as the reader marker: clearing it skips response eligibility.
+    let writer = target.fallback.as_deref().ok_or_else(refused)?;
+    let uri = axum::http::Uri::from_static("/");
+    let reader = upstream_url(&target.endpoint, &uri)?;
+    let writer = upstream_url(writer, &uri)?;
+    if reader.origin() == writer.origin() {
+        return Err(refused());
+    }
+    Ok(())
 }
 
 fn eligible_reader(upstream: &reqwest::Response, target: &gateway::Target) -> bool {
@@ -1744,9 +1799,433 @@ mod tests {
             max_request_bytes: 1024,
             envelope_lifetime_ms: 5_000,
             max_replicas: 1,
+            read_policy: ReadPolicy::Normal,
             dashboard,
             secret_projection: None,
         })
+    }
+
+    fn qualification(mut gateway: Arc<Gateway>) -> Arc<Gateway> {
+        let gateway_mut = Arc::get_mut(&mut gateway).unwrap();
+        gateway_mut.read_policy = ReadPolicy::ReaderOnlyQualification;
+        gateway_mut.upstream_timeout = Duration::from_secs(10);
+        gateway
+    }
+
+    #[test]
+    fn read_policy_config_is_explicit_and_rejects_null_or_malformed_values() {
+        let mut config = json!({
+            "bind":"127.0.0.1:8080",
+            "control_state":{"target_file":"unused.json","object":"control/state.json"},
+            "s_ctl_ms":30000, "poll_interval_ms":1000, "max_replicas":1,
+            "envelope_lifetime_ms":5000, "public_key_bundle_file":"public.json",
+            "signing_key_file":"signing.json", "active_kid":"gw-1",
+            "readiness_propagation_ms":0, "drain_timeout_ms":5000,
+            "max_request_bytes":1024, "max_in_flight":8,
+            "upstream_timeout_ms":1000, "max_buckets":8
+        });
+        assert_eq!(
+            serde_json::from_value::<GatewayFile>(config.clone())
+                .unwrap()
+                .read_policy,
+            ReadPolicy::Normal
+        );
+        for (value, expected) in [
+            ("normal", ReadPolicy::Normal),
+            (
+                "reader_only_qualification",
+                ReadPolicy::ReaderOnlyQualification,
+            ),
+        ] {
+            config["read_policy"] = json!(value);
+            assert_eq!(
+                serde_json::from_value::<GatewayFile>(config.clone())
+                    .unwrap()
+                    .read_policy,
+                expected
+            );
+        }
+        for value in [
+            Value::Null,
+            json!("reader_only"),
+            json!(""),
+            json!(true),
+            json!(1),
+            json!([]),
+            json!({}),
+            json!({"normal":null}),
+            json!({"reader_only_qualification":null}),
+        ] {
+            config["read_policy"] = value;
+            assert!(serde_json::from_value::<GatewayFile>(config.clone()).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn qualification_reader_failures_never_dispatch_to_writer() {
+        let mut invalid_headers = Vec::new();
+        for name in [
+            "x-vlite-lineage",
+            "x-vlite-binding-generation",
+            "x-vlite-epoch",
+        ] {
+            for value in [None, Some("invalid"), Some("0")] {
+                let mut headers = reader_headers();
+                headers.remove(name);
+                if let Some(value) = value {
+                    headers.insert(name, value.parse().unwrap());
+                }
+                invalid_headers.push(headers);
+            }
+        }
+        for (status, headers, delay) in std::iter::once((
+            StatusCode::SERVICE_UNAVAILABLE,
+            reader_headers(),
+            Duration::ZERO,
+        ))
+        .chain(
+            invalid_headers
+                .into_iter()
+                .map(|headers| (StatusCode::OK, headers, Duration::ZERO)),
+        )
+        .chain(std::iter::once((
+            StatusCode::OK,
+            reader_headers(),
+            Duration::from_secs(1),
+        ))) {
+            let writer = upstream(
+                StatusCode::OK,
+                map(&[("x-vlite-epoch", "5")]),
+                Duration::ZERO,
+            )
+            .await;
+            let reader = upstream(status, headers, delay).await;
+            let (gateway, token) = routed_gateway(
+                &writer.endpoint,
+                &reader.endpoint,
+                control_state::ReadRouting::Readers,
+            );
+            let mut gateway = qualification(gateway);
+            if !delay.is_zero() {
+                Arc::get_mut(&mut gateway).unwrap().upstream_timeout = Duration::from_millis(100);
+            }
+            let response = routed_request(gateway, &token, false).await;
+            assert_eq!(
+                response.status(),
+                if delay.is_zero() {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    StatusCode::GATEWAY_TIMEOUT
+                }
+            );
+            assert_eq!(reader.requests.lock().unwrap().len(), 1);
+            assert_eq!(writer.requests.lock().unwrap().len(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn qualification_connection_refusal_never_dispatches_to_writer() {
+        let writer = upstream(
+            StatusCode::OK,
+            map(&[("x-vlite-epoch", "5")]),
+            Duration::ZERO,
+        )
+        .await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let reader = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let (gateway, token) = routed_gateway(
+            &writer.endpoint,
+            &reader,
+            control_state::ReadRouting::Readers,
+        );
+        let response = routed_request(qualification(gateway), &token, false).await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(writer.requests.lock().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn qualification_requires_an_opted_in_valid_distinct_reader() {
+        for case in [
+            "missing",
+            "writer_only",
+            "same_origin",
+            "invalid_reader",
+            "invalid_writer",
+        ] {
+            let writer = upstream(StatusCode::OK, reader_headers(), Duration::ZERO).await;
+            let reader = upstream(StatusCode::OK, reader_headers(), Duration::ZERO).await;
+            let mut record = control_state::Route::dedicated_for_test(TENANT, 5);
+            record.writer = writer.endpoint.clone();
+            record.reader = Some(reader.endpoint.clone());
+            record.read_routing = control_state::ReadRouting::Readers;
+            match case {
+                "missing" => {
+                    record.reader = None;
+                    record.read_routing = control_state::ReadRouting::WriterOnly;
+                }
+                "writer_only" => record.read_routing = control_state::ReadRouting::WriterOnly,
+                "same_origin" => record.reader = Some(format!("{}/", writer.endpoint)),
+                "invalid_reader" => record.reader = Some(format!("{}/prefix", reader.endpoint)),
+                "invalid_writer" => record.writer = "not a url".into(),
+                _ => unreachable!(),
+            }
+            let (gateway, token, _) = gateway_with_route(record);
+            let gateway = qualification(gateway);
+            let response = routed_request(gateway.clone(), &token, false).await;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{case}");
+            assert_eq!(writer.requests.lock().unwrap().len(), 0, "{case}");
+            assert_eq!(reader.requests.lock().unwrap().len(), 0, "{case}");
+            if case != "invalid_writer" {
+                let response = routed_request(gateway, &token, true).await;
+                assert_eq!(response.status(), StatusCode::OK, "{case}");
+                assert_eq!(writer.requests.lock().unwrap().len(), 1, "{case}");
+                assert_eq!(reader.requests.lock().unwrap().len(), 0, "{case}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn qualification_local_routes_and_unauthenticated_reads_are_unchanged() {
+        let writer = upstream(StatusCode::OK, reader_headers(), Duration::ZERO).await;
+        let reader = upstream(StatusCode::OK, reader_headers(), Duration::ZERO).await;
+        let (gateway, _) = routed_gateway(
+            &writer.endpoint,
+            &reader.endpoint,
+            control_state::ReadRouting::WriterOnly,
+        );
+        let gateway = qualification(gateway);
+        for (path, expected) in [
+            ("/health", StatusCode::OK),
+            ("/ready", StatusCode::OK),
+            ("/v1/collections", StatusCode::UNAUTHORIZED),
+        ] {
+            let response = gateway
+                .clone()
+                .forward(Request::builder().uri(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap_or_else(IntoResponse::into_response);
+            assert_eq!(response.status(), expected);
+        }
+        assert_eq!(writer.requests.lock().unwrap().len(), 0);
+        assert_eq!(reader.requests.lock().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn qualification_reader_still_requires_fresh_control_state() {
+        let writer = upstream(StatusCode::OK, reader_headers(), Duration::ZERO).await;
+        let reader = upstream(StatusCode::OK, reader_headers(), Duration::from_millis(500)).await;
+        let mut record = control_state::Route::dedicated_for_test(TENANT, 5);
+        record.writer = writer.endpoint.clone();
+        record.reader = Some(reader.endpoint.clone());
+        record.read_routing = control_state::ReadRouting::Readers;
+        let (gateway, token, objects) = gateway_with_route(record);
+        let mut gateway = qualification(gateway);
+        let settings = Arc::get_mut(&mut gateway).unwrap();
+        settings.feed = Arc::new(Feed::new(objects, 250, 10).unwrap());
+        settings.feed.poll_once().unwrap();
+        let response = routed_request(gateway.clone(), &token, false).await;
+        assert!(gateway.feed.current().is_err());
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(writer.requests.lock().unwrap().len(), 0);
+        assert_eq!(reader.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn qualification_healthy_post_reads_and_writes_keep_their_targets() {
+        let writer = upstream(
+            StatusCode::CREATED,
+            map(&[("x-vlite-epoch", "5")]),
+            Duration::ZERO,
+        )
+        .await;
+        let reader = upstream(StatusCode::ACCEPTED, reader_headers(), Duration::ZERO).await;
+        let (gateway, token) = routed_gateway(
+            &writer.endpoint,
+            &reader.endpoint,
+            control_state::ReadRouting::Readers,
+        );
+        let gateway = qualification(gateway);
+        let response = routed_request(gateway.clone(), &token, false).await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap(),
+            "backend answer"
+        );
+        assert_eq!(writer.requests.lock().unwrap().len(), 0);
+        assert_eq!(reader.requests.lock().unwrap().len(), 1);
+        let response = routed_request(gateway, &token, true).await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(writer.requests.lock().unwrap().len(), 1);
+        assert_eq!(reader.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn qualification_stale_refresh_reauthorizes_and_rechecks_reader_policy() {
+        for case in [
+            "unchanged",
+            "revoked",
+            "missing",
+            "writer_only",
+            "same_origin",
+            "failed_reader",
+        ] {
+            let writer = upstream(StatusCode::OK, reader_headers(), Duration::ZERO).await;
+            let reader = stale_backend(false, false).await;
+            let failed_reader = upstream(
+                StatusCode::SERVICE_UNAVAILABLE,
+                reader_headers(),
+                Duration::ZERO,
+            )
+            .await;
+            let mut record = control_state::Route::dedicated_for_test(TENANT, 5);
+            record.writer = writer.endpoint.clone();
+            record.reader = Some(reader.endpoint.clone());
+            record.read_routing = control_state::ReadRouting::Readers;
+            record.audience = "backend-a".into();
+            let (gateway, token, objects) = gateway_with_route(record.clone());
+            let gateway = qualification(gateway);
+            if case == "revoked" {
+                objects
+                    .apply(
+                        admin::now_ms() as u64,
+                        &control_state::Edit::Revoke("aaaaaaaaaaaa".into()),
+                        None,
+                        None,
+                    )
+                    .unwrap();
+            } else {
+                match case {
+                    "missing" => {
+                        record.reader = None;
+                        record.read_routing = control_state::ReadRouting::WriterOnly;
+                    }
+                    "writer_only" => record.read_routing = control_state::ReadRouting::WriterOnly,
+                    "same_origin" => record.reader = Some(format!("{}/", writer.endpoint)),
+                    "failed_reader" => record.reader = Some(failed_reader.endpoint.clone()),
+                    _ => {}
+                }
+                objects
+                    .update(admin::now_ms() as u64, |snapshot| {
+                        Ok(snapshot.clone().with_directory(vec![record.clone()]))
+                    })
+                    .unwrap();
+            }
+            let response = routed_request(gateway.clone(), &token, false).await;
+            let expected = match case {
+                "unchanged" => StatusCode::CREATED,
+                "revoked" => StatusCode::UNAUTHORIZED,
+                _ => StatusCode::SERVICE_UNAVAILABLE,
+            };
+            assert_eq!(response.status(), expected, "{case}");
+            assert_eq!(gateway.feed.current().unwrap().generation(), 2);
+            assert_eq!(writer.requests.lock().unwrap().len(), 0, "{case}");
+            let requests = reader.requests.lock().unwrap();
+            assert_eq!(
+                requests.len(),
+                if case == "unchanged" { 2 } else { 1 },
+                "{case}"
+            );
+            if case == "unchanged" {
+                assert_eq!(requests[0].1, requests[1].1);
+                assert_ne!(
+                    requests[0].0[principal_envelope::HEADER],
+                    requests[1].0[principal_envelope::HEADER]
+                );
+            }
+            assert_eq!(
+                failed_reader.requests.lock().unwrap().len(),
+                usize::from(case == "failed_reader")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn qualification_second_stale_and_generic_401_never_fall_back() {
+        for generic in [false, true] {
+            let writer = upstream(StatusCode::OK, reader_headers(), Duration::ZERO).await;
+            let reader = stale_backend(true, generic).await;
+            let mut record = control_state::Route::dedicated_for_test(TENANT, 5);
+            record.writer = writer.endpoint.clone();
+            record.reader = Some(reader.endpoint.clone());
+            record.read_routing = control_state::ReadRouting::Readers;
+            record.audience = "backend-a".into();
+            let (gateway, token, objects) = gateway_with_route(record);
+            let gateway = qualification(gateway);
+            objects
+                .update(admin::now_ms() as u64, |snapshot| Ok(snapshot.clone()))
+                .unwrap();
+            let response = routed_request(gateway.clone(), &token, false).await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(
+                error_code(response).await,
+                if generic {
+                    "unauthorized"
+                } else {
+                    "envelope_stale"
+                }
+            );
+            assert_eq!(
+                reader.requests.lock().unwrap().len(),
+                if generic { 1 } else { 2 }
+            );
+            assert_eq!(writer.requests.lock().unwrap().len(), 0);
+            assert_eq!(
+                gateway.feed.current().unwrap().generation(),
+                if generic { 1 } else { 2 }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn read_policy_cannot_be_overridden_by_request_headers_or_query() {
+        for strict in [false, true] {
+            let writer = upstream(StatusCode::OK, reader_headers(), Duration::ZERO).await;
+            let reader = upstream(
+                StatusCode::SERVICE_UNAVAILABLE,
+                reader_headers(),
+                Duration::ZERO,
+            )
+            .await;
+            let (mut gateway, token) = routed_gateway(
+                &writer.endpoint,
+                &reader.endpoint,
+                control_state::ReadRouting::Readers,
+            );
+            Arc::get_mut(&mut gateway).unwrap().upstream_timeout = Duration::from_secs(10);
+            if strict {
+                gateway = qualification(gateway);
+            }
+            let override_policy = if strict {
+                "normal"
+            } else {
+                "reader_only_qualification"
+            };
+            let response = gateway
+                .forward(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(format!("/v1/collections?read_policy={override_policy}"))
+                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                        .header("x-vlite-read-policy", override_policy)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap_or_else(IntoResponse::into_response);
+            assert_eq!(
+                response.status(),
+                if strict {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    StatusCode::OK
+                }
+            );
+            assert_eq!(reader.requests.lock().unwrap().len(), 1);
+            assert_eq!(writer.requests.lock().unwrap().len(), usize::from(!strict));
+        }
     }
 
     #[tokio::test]
@@ -1818,17 +2297,19 @@ mod tests {
                 let token = parts.headers[principal_envelope::HEADER].to_str().unwrap();
                 let verified = verifier.verify(token, admin::now_ms() as u64);
                 captured.lock().unwrap().push((parts.headers, body));
-                if generic_401 {
-                    return ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized", "denied")
-                        .into_response();
-                }
-                if always_stale {
-                    return principal_envelope::Refusal::Stale.error().into_response();
-                }
-                match verified {
-                    Err(refusal) => refusal.error().into_response(),
-                    Ok(_) => (StatusCode::CREATED, "executed once").into_response(),
-                }
+                let mut response = if generic_401 {
+                    ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized", "denied")
+                        .into_response()
+                } else if always_stale {
+                    principal_envelope::Refusal::Stale.error().into_response()
+                } else {
+                    match verified {
+                        Err(refusal) => refusal.error().into_response(),
+                        Ok(_) => (StatusCode::CREATED, "executed once").into_response(),
+                    }
+                };
+                response.headers_mut().extend(reader_headers());
+                response
             }
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
