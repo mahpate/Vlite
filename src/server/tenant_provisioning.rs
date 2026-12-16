@@ -2171,63 +2171,92 @@ impl Operations {
 pub(super) fn establish_authority(
     ops: &Operations,
     objects: &Objects,
-    authority: &AuthorityStore,
-    guards: &Guards,
+    sets: &cloud_backup::Sets,
+    fence: &Fence,
     intent: &Intent,
     installation: &str,
     scope: &str,
 ) -> Result<authority::Observed, ApiError> {
-    if intent.kind() != Kind::Create {
-        return Err(invalid("only a create operation establishes authority"));
-    }
-    let (snapshot, _) = objects.read()?;
-    if !matches!(
-        holds(&snapshot, intent),
-        Some(Slot::Reserved {
-            cancellation_requested: false,
-            ..
-        })
-    ) || snapshot.record_for(&intent.tenant_id).is_some()
-    {
-        return Err(conflict(
-            "operation_not_provisionable",
-            "the operation does not hold an uncancelled reservation of an unrouted tenant",
-        ));
-    }
-    let seed = recorded_seed(&ops.journal(&intent.operation_id)?).ok_or_else(seed_unrecorded)?;
-    // A rerun after writes were enabled must not move the guard backwards.
-    let enabled = guards.current()?.is_some_and(|guard| {
-        guard.tenant == intent.tenant_id
-            && guard.operation_id == intent.operation_id
-            && guard.state == guard::State::WriteEnabled
-    });
-    if !enabled {
-        guards.hold(&intent.tenant_id, &intent.operation_id)?;
-    }
+    let operation = &intent.operation_id;
+    ops.holds(operation, fence)?;
+    let (seed, snapshot) = candidate_seed(ops, objects, intent)?;
     let lineage = format!("{:016x}", seed.lineage);
     let profile = snapshot.writer_profile(&intent.tenant_id);
-    let observed = match authority.read() {
-        Ok(observed) => observed,
-        Err(AuthorityError::Missing) => {
+    let (store, prefix) = sets.coordination();
+    let authority = AuthorityStore::new(store, prefix);
+    let guards = Guards::of(&authority);
+    let owner = guard::OwnerTransfer {
+        target: authority.prefix(),
+        tenant: &intent.tenant_id,
+        operation_id: operation,
+        fence,
+    };
+    let mismatch = || {
+        conflict(
+            "authority_identity_mismatch",
+            "the target is not this operation's unclaimed initial writer authority",
+        )
+    };
+    let initial = |record: &authority::Record| {
+        record.installation_id == installation
+            && record.scope_id == scope
+            && record.lineage == lineage
+            && record.writer_profile == profile
+            && record.phase == authority::Phase::Recovering
+            && record.epoch == 1
+            && record.writer_id.is_none()
+            && record.claimed_unix_ms.is_none()
+            && record.base.is_none()
+            && record.head.is_none()
+            && record.maintenance.is_none()
+            && record.planned.is_none()
+    };
+    // Do not run a hold's version-retiring barrier on an unrelated target.
+    // A create can only claim absence; a retry can resume only its own hold.
+    let existing = sets.read_authority()?;
+    let archive_owner = sets.owner()?;
+    if archive_owner
+        .as_deref()
+        .is_some_and(|id| id != installation)
+        || existing.as_ref().is_some_and(|seen| !initial(&seen.record))
+    {
+        return Err(mismatch());
+    }
+    if existing.is_some() || archive_owner.is_some() {
+        guards.check_owner_after_transfer(ops, &owner)?;
+        if archive_owner.is_none() {
+            return Err(mismatch());
+        }
+    }
+    let recheck = || {
+        let (current, state) = candidate_seed(ops, objects, intent)?;
+        if current != seed || state.writer_profile(&intent.tenant_id) != profile {
+            return Err(mismatch());
+        }
+        guards.check_owner_after_transfer(ops, &owner)
+    };
+    let held = guards.hold_bound(&intent.tenant_id, operation, None)?;
+    recheck()?;
+    if held.state == guard::State::Held {
+        sets.ensure_owner(installation, crate::server::admin::now_ms() as u64)?;
+        if sets.read_authority()?.is_none() {
+            guards.check_owner_transfer(ops, &owner)?;
             match authority.create_profiled(installation, scope, &lineage, profile) {
-                Err(AuthorityError::Exists) => authority.read()?,
-                created => created?,
+                Ok(_) | Err(AuthorityError::Exists) => {}
+                Err(error) => return Err(error.into()),
             }
         }
-        Err(error) => return Err(error.into()),
-    };
-    let record = &observed.record;
-    if record.installation_id != installation
-        || record.scope_id != scope
-        || record.lineage != lineage
-        || record.writer_profile != profile
-    {
-        return Err(conflict(
-            "authority_identity_mismatch",
-            "the target's authority belongs to another installation, scope, lineage or writer profile",
-        ));
     }
-    guards.enable_writes(&intent.tenant_id, &intent.operation_id)?;
+    let observed = authority.read()?;
+    if !initial(&observed.record) || sets.owner()?.as_deref() != Some(installation) {
+        return Err(mismatch());
+    }
+    recheck()?;
+    guards.enable_writes(&intent.tenant_id, operation)?;
+    recheck()?;
+    if authority.read()?.etag != observed.etag {
+        return Err(mismatch());
+    }
     Ok(observed)
 }
 

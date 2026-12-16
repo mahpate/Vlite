@@ -260,8 +260,13 @@ impl World {
         let prepared = establish_authority(
             &self.ops,
             &self.objects,
-            &authority,
-            &self.guards(),
+            &cloud_backup::Sets::new(
+                self.memory.clone(),
+                self.memory.clone(),
+                true,
+                TARGET.into(),
+            ),
+            &self.ops.fence_now(self.op(), "worker-a"),
             &self.intent,
             "install-1",
             "scope-1",

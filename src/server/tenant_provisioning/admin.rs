@@ -58,7 +58,7 @@ impl Deployments {
         }
     }
 
-    fn handoff(&self) -> Result<&seed::Handoff, ApiError> {
+    pub(super) fn handoff(&self) -> Result<&seed::Handoff, ApiError> {
         self.handoff.as_ref().ok_or_else(|| {
             conflict(
                 "seed_handoff_unconfigured",
@@ -75,7 +75,7 @@ impl Deployments {
         }
     }
 
-    fn custody(&self) -> Result<seed::custody::Directory, ApiError> {
+    pub(super) fn custody(&self) -> Result<seed::custody::Directory, ApiError> {
         seed::custody::Directory::open(self.locked_admin.as_ref())
     }
 
@@ -2658,17 +2658,22 @@ fn deliver_writer_key(
         attempt: SEED_ATTEMPT.to_owned(),
         epoch: journal.fence,
     };
-    let client =
-        super::worker::delivery_arm(client_id, directory, &intent.operation_id, &writer, body)?;
+    let client = super::worker::delivery_arm(
+        client_id.clone(),
+        directory,
+        &intent.operation_id,
+        &writer,
+        body,
+    )?;
     let owner = format!("{}:{}", super::aca::OWNER_TAG, intent.tenant_id);
     let transport = client.key_delivery(&owner)?;
     let outcome = deliver(
-        &deployments.ops,
+        deployments,
         deployment,
         &fence,
-        || deployments.custody(),
-        deployments.handoff()?,
         &transport,
+        client_id,
+        |target| cloud_backup::azure::connect(target, None),
     )?;
     let outcome = match outcome {
         Delivery::Dispatched => "dispatched",

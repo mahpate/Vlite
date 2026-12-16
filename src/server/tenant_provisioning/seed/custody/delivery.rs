@@ -311,27 +311,33 @@ fn bound(
 }
 
 /// Delivers the retained original to the writer linked to `deployment`, at
-/// most once. Only the locked admin's `custody` can supply the original;
+/// most once. Only the locked admin's custody can supply the original;
 /// the caller supplies no body, name or value. `fence` must still hold the
 /// open operation (the claim that seeded it) before anything is recorded,
 /// written or sent; a generated installer's install is first recorded
 /// as a fenced journal step ([`seed::install::authorize`]) and settled to
-/// the delivered bundle only on the writer's bound readback. A key-only
+/// the delivered bundle only on the writer's bound readback. This same
+/// unresolved install covers authority bootstrap before the app PUT, so
+/// cancellation cannot release the reservation between the two. A key-only
 /// create is likewise a fenced step, recorded once the target reads absent
 /// and before its intent exists, and settled only on that readback.
 pub(in crate::server::tenant_provisioning) fn deliver(
-    ops: &Operations,
+    deployments: &Deployments,
     deployment: &str,
     fence: &Fence,
-    custody: impl FnOnce() -> Result<Directory, ApiError>,
-    handoff: &seed::Handoff,
     arm: &dyn Transport,
+    client_id: Option<String>,
+    connect: impl FnOnce(&cloud_backup::Target) -> Result<cloud_backup::Sets, ApiError>,
 ) -> Result<Delivery, ApiError> {
+    let ops = deployments.ops();
+    let handoff = deployments.handoff()?;
     let (loaded, profile, _) = archive_target::linked_writer(ops, deployment)?;
     if profile.seed_key_version().is_none() {
         return Err(launch());
     }
-    let original = custody()?.original(ops, &loaded, &profile, None)?;
+    let original = deployments
+        .custody()?
+        .original(ops, &loaded, &profile, None)?;
     let intent = &loaded.intent;
     let writer = &original.writer;
     let body = profile.bodies().get(writer).ok_or_else(launch)?;
@@ -413,9 +419,18 @@ pub(in crate::server::tenant_provisioning) fn deliver(
     // Everything above only reads; nothing is recorded, written or sent
     // unless the caller still holds the operation's claim.
     ops.holds(&intent.operation_id, fence)?;
-    let step = match bundle_name {
-        None => None,
-        Some(_) => Some(
+    let key = ops.name(&intent.operation_id, INTENT);
+    if install.is_some() && ops.get(&key)?.is_none() {
+        // A cancelled reservation must not acquire a new uncertain step.
+        // An existing intent still needs read-only reconciliation.
+        let (_, snapshot) = candidate_seed(ops, deployments.objects(), intent)?;
+        if snapshot.writer_profile(&intent.tenant_id).is_some() {
+            return Err(launch());
+        }
+    }
+    let (step, settled) = match bundle_name {
+        None => (None, false),
+        Some(_) => {
             match seed::install::authorize(
                 ops,
                 fence,
@@ -423,9 +438,10 @@ pub(in crate::server::tenant_provisioning) fn deliver(
                 &staged.destination.writer,
                 &staged.receipt,
             )? {
-                Decision::Dispatch(n) | Decision::Reconcile(n) | Decision::Settled(n) => n,
-            },
-        ),
+                Decision::Dispatch(n) | Decision::Reconcile(n) => (Some(n), false),
+                Decision::Settled(n) => (Some(n), true),
+            }
+        }
     };
     let bundle = bundle_name
         .as_ref()
@@ -453,7 +469,6 @@ pub(in crate::server::tenant_provisioning) fn deliver(
         "bundle_digest": bundle.as_deref().map(sha256_hex),
     }))
     .map_err(|_| mismatch())?;
-    let key = ops.name(&intent.operation_id, INTENT);
     let created = bundle_name
         .is_none()
         .then(|| create_action(&intent.operation_id, &record));
@@ -499,8 +514,44 @@ pub(in crate::server::tenant_provisioning) fn deliver(
     if ops.get(&key)?.is_some() {
         return reconcile();
     }
+    if settled {
+        return Err(unconfirmed());
+    }
     if observe(arm, &url).ok_or_else(target)?.is_some() {
         return Err(target());
+    }
+    if install.is_some() {
+        candidate_seed(ops, deployments.objects(), intent)?;
+        let archive = archive_target::writer(ops, &loaded, &profile)?;
+        let target = cloud_backup::Target {
+            account: archive.account,
+            container: archive.container,
+            coordination_container: archive.coordination_container,
+            prefix: archive.prefix,
+            endpoint: None,
+            auth: cloud_backup::AuthMode::ManagedIdentity,
+            client_id,
+        };
+        ops.holds(&intent.operation_id, fence)?;
+        let sets = connect(&target)?;
+        let installation = sha256_hex(
+            format!(
+                "vlite.seed-installation/1\0{}\0{}",
+                intent.operation_id, intent.request_digest
+            )
+            .as_bytes(),
+        );
+        establish_authority(
+            ops,
+            deployments.objects(),
+            &sets,
+            fence,
+            intent,
+            &installation[..16],
+            &intent.tenant_id,
+        )?;
+        candidate_seed(ops, deployments.objects(), intent)?;
+        ops.holds(&intent.operation_id, fence)?;
     }
     // A key-only create is a fenced journal step before its intent exists,
     // as an installer's install is, so the sealing journal CAS orders the

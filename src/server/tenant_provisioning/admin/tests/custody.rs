@@ -6,7 +6,7 @@ fn request(key: &str) -> Submission {
 }
 
 /// The writer's environment storage every seedable create here configures.
-const STORAGE: &str = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-1/providers/Microsoft.App/managedEnvironments/vlite-env/storages/tenant-data";
+const STORAGE: &str = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-1/providers/Microsoft.App/managedEnvironments/vlite-env/storages/tenant-a-data";
 
 fn request_with(key: &str, edit: impl FnOnce(&mut Value)) -> Submission {
     let mut value = create_request(key, "encrypted");
@@ -965,14 +965,27 @@ mod linux {
         }
 
         fn run(d: &Deployments, arm: &dyn Transport) -> Result<Delivery, ApiError> {
-            deliver(
-                &d.ops,
-                "contoso",
-                &fence(d),
-                || d.custody(),
-                d.handoff().unwrap(),
-                arm,
-            )
+            deliver(d, "contoso", &fence(d), arm, None, |target| {
+                let expected = linked(1);
+                assert_eq!(target.account, expected.account);
+                assert_eq!(target.container, expected.container);
+                assert_eq!(
+                    target.coordination_container,
+                    expected.coordination_container
+                );
+                assert_eq!(target.prefix, expected.prefix);
+                assert!(target.endpoint.is_none());
+                assert!(matches!(
+                    target.auth,
+                    cloud_backup::AuthMode::ManagedIdentity
+                ));
+                Ok(cloud_backup::Sets::new(
+                    d.ops.store.clone(),
+                    d.ops.store.clone(),
+                    true,
+                    target.prefix.clone(),
+                ))
+            })
         }
 
         /// The accepted create, seeded and published for its writer.
@@ -1320,8 +1333,8 @@ mod linux {
             let prepared = establish_authority(
                 &d.ops,
                 &d.objects,
-                &store,
-                &guards,
+                &cloud_backup::Sets::new(memory.clone(), memory.clone(), true, TARGET.into()),
+                &fence(&d),
                 intent,
                 "install-1",
                 "scope-1",
@@ -1608,14 +1621,9 @@ mod linux {
             let id = Operations::operation_id(CLI_ACTOR, "contoso");
             let silent = |d: &Deployments, deployment: &str| {
                 let arm = arm([]);
-                let code = deliver(
-                    &d.ops,
-                    deployment,
-                    &fence(d),
-                    || d.custody(),
-                    d.handoff().unwrap(),
-                    &arm,
-                )
+                let code = deliver(d, deployment, &fence(d), &arm, None, |_| {
+                    panic!("a refused delivery must not connect to the archive")
+                })
                 .unwrap_err()
                 .code;
                 assert!(arm.sent.borrow().is_empty());
@@ -2045,6 +2053,128 @@ mod linux {
             (grant, claims)
         }
 
+        #[test]
+        fn installer_bootstrap_refuses_a_foreign_authority_without_creating_the_writer() {
+            use crate::server::authority::AuthorityStore;
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let op = Operations::operation_id(CLI_ACTOR, "contoso");
+            reserved_with(&d, "contoso", |p| seed_tests::create::installer_for(p, &op));
+            seed_writer(&d, None, CLI_ACTOR, "contoso", None).unwrap();
+            let store = AuthorityStore::new(memory, linked(1).prefix);
+            let before = store
+                .create("fedcba9876543210", "foreign", "0000000000000012")
+                .unwrap();
+            let arm = arm([status(404), status(201)]);
+            assert_eq!(
+                run(&d, &arm).unwrap_err().code,
+                "authority_identity_mismatch"
+            );
+            assert_eq!(methods(&arm), ["GET"]);
+            assert_eq!(store.read().unwrap().etag, before.etag);
+            assert!(d.ops.get(&d.ops.name(&op, DELIVERY)).unwrap().is_none());
+        }
+
+        fn stage_installer(d: &Deployments) -> Intent {
+            let op = Operations::operation_id(CLI_ACTOR, "contoso");
+            let accepted =
+                reserved_with(d, "contoso", |p| seed_tests::create::installer_for(p, &op));
+            seed_writer(d, None, CLI_ACTOR, "contoso", None).unwrap();
+            accepted.intent
+        }
+
+        #[test]
+        fn installer_bootstrap_resumes_a_lost_hold_creation_or_enable_without_a_second_put() {
+            use crate::server::cloud_backup::fake::{Fault, Op};
+            for (object, skip, fault) in [
+                (guard::OBJECT, 0, Fault::After),
+                ("authority.json", 0, Fault::Refuse),
+                (guard::OBJECT, 1, Fault::After),
+                (DELIVERY, 0, Fault::Refuse),
+            ] {
+                let dir = seed_tests::private_dir();
+                let memory = Arc::new(Memory::default());
+                let d = open(&memory, dir.path());
+                let intent = stage_installer(&d);
+                let op = &intent.operation_id;
+                let store = AuthorityStore::new(memory.clone(), linked(1).prefix);
+                memory.fault(Op::Put, object, fault, skip, 1);
+                let first = arm([status(404)]);
+                assert!(run(&d, &first).is_err(), "{object} {skip}");
+                assert_eq!(methods(&first), ["GET"]);
+                assert!(d.ops.get(&d.ops.name(op, DELIVERY)).unwrap().is_none());
+                let before = store.read().ok();
+                let second = arm([status(404), status(201)]);
+                assert_eq!(run(&d, &second).unwrap(), Delivery::Dispatched);
+                assert_eq!(methods(&second), ["GET", "PUT"]);
+                if let Some(before) = before {
+                    assert_eq!(store.read().unwrap().record, before.record);
+                }
+                let observed = store.read().unwrap();
+                assert_eq!(observed.record.scope_id, intent.tenant_id);
+                let absent = arm([status(404)]);
+                assert!(run(&d, &absent).is_err());
+                assert_eq!(methods(&absent), ["GET"]);
+                assert_eq!(store.read().unwrap().etag, observed.etag);
+            }
+        }
+
+        #[test]
+        fn installer_bootstrap_never_reuses_a_claim_or_reopens_a_released_guard() {
+            use crate::server::cloud_backup::fake::{Fault, Op};
+            for claimed in [true, false] {
+                let dir = seed_tests::private_dir();
+                let memory = Arc::new(Memory::default());
+                let d = open(&memory, dir.path());
+                let intent = stage_installer(&d);
+                let op = &intent.operation_id;
+                let store = AuthorityStore::new(memory.clone(), linked(1).prefix);
+                memory.fault(Op::Put, DELIVERY, Fault::Refuse, 0, 1);
+                assert!(run(&d, &arm([status(404)])).is_err());
+                let guards = Guards::of(&store);
+                if claimed {
+                    store.claim(&store.read().unwrap(), NOW).unwrap();
+                } else {
+                    guards.release(&intent.tenant_id, op).unwrap();
+                }
+                let before = store.read().unwrap();
+                let guard = guards.version().unwrap();
+                let retry = arm([status(404)]);
+                assert!(run(&d, &retry).is_err());
+                assert_eq!(methods(&retry), ["GET"]);
+                assert_eq!(store.read().unwrap().etag, before.etag);
+                assert_eq!(guards.version().unwrap(), guard);
+                assert!(d.ops.get(&d.ops.name(op, DELIVERY)).unwrap().is_none());
+            }
+        }
+
+        #[test]
+        fn installer_bootstrap_does_not_begin_after_cancellation() {
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let intent = stage_installer(&d);
+            request_cancel(&d.ops, &d.objects, &intent, NOW).unwrap();
+            let attempt = arm([status(404)]);
+            assert_eq!(
+                run(&d, &attempt).unwrap_err().code,
+                "operation_not_provisionable"
+            );
+            assert!(attempt.sent.borrow().is_empty());
+            assert_eq!(unresolved(&d, &intent.operation_id), 0);
+            assert!(
+                Guards::new(memory, &linked(1).prefix)
+                    .current()
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                cancel(&d, &intent.operation_id).unwrap(),
+                TerminalOutcome::Cancelled
+            );
+        }
+
         /// Candidate C's original readiness: the encrypted create's own bound
         /// writer, installed from exactly its delivered bundle, proves ready
         /// only through the operation's published validator, signed by the
@@ -2061,8 +2191,8 @@ mod linux {
             use crate::server::principal_envelope::{Policy, Verifier};
             use crate::server::tenant_provisioning::seed::custody::delivery::provenance;
             use crate::server::tenant_provisioning::{
-                CandidateGrant, Guards, activate_create, establish_authority, projection,
-                publish_candidate, ready, ready_create,
+                CandidateGrant, Guards, activate_create, projection, publish_candidate, ready,
+                ready_create,
             };
             const DOMAIN: &str = "blue-1.westus2.azurecontainerapps.io";
             const PROJECTION: &str = "control/projection-ready.json";
@@ -2120,18 +2250,16 @@ mod linux {
             // validator candidate, published at real wall time so the
             // exported principal is live on a real writer.
             let t = wall_ms();
-            let store = AuthorityStore::new(memory.clone(), "target/".into());
-            let guards = Guards::new(memory.clone(), "target/");
-            let prepared = establish_authority(
-                &d.ops,
-                &d.objects,
-                &store,
-                &guards,
-                intent,
-                "install-1",
-                "scope-1",
-            )
-            .unwrap();
+            let store = AuthorityStore::new(memory.clone(), linked(1).prefix);
+            let guards = Guards::of(&store);
+            let prepared = store.read().unwrap();
+            assert_eq!(prepared.record.installation_id.len(), 16);
+            assert_eq!(prepared.record.scope_id, tenant);
+            assert_eq!(prepared.record.lineage, format!("{:016x}", receipt.lineage));
+            assert_eq!(prepared.record.epoch, 1);
+            assert!(prepared.record.writer_id.is_none());
+            guards.check_write_enable().unwrap();
+            assert!(d.objects.read().unwrap().0.record_for(&tenant).is_none());
             let (claim, observed) = store.claim(&prepared, NOW).unwrap();
             let manifest = "1".repeat(64);
             store
@@ -2587,14 +2715,9 @@ mod linux {
                 ),
             ] {
                 let arm = arm([]);
-                let error = deliver(
-                    &d.ops,
-                    "contoso",
-                    &other,
-                    || d.custody(),
-                    d.handoff().unwrap(),
-                    &arm,
-                )
+                let error = deliver(&d, "contoso", &other, &arm, None, |_| {
+                    panic!("a stale claim must not connect to the archive")
+                })
                 .unwrap_err();
                 assert_eq!(error.code, code, "{}", error.message);
                 assert!(arm.sent.borrow().is_empty());

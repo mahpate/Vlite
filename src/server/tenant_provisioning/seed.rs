@@ -1038,8 +1038,9 @@ pub(super) fn download_create_from(
 /// case-insensitively). The retained profile must match the accepted
 /// inventory and declare exactly one non-singleton writer app and one
 /// environment storage, the storage in the writer's declared environment.
-/// This checks configuration only: it proves neither that the platform
-/// binds them nor that the writer mounts that storage (OD-002).
+/// For a generated installer, the writer's data mount must also resolve
+/// unambiguously to that storage. This checks configuration only, not the
+/// platform's actual binding or the writer's isolated mount (OD-002).
 fn configured(loaded: &Loaded, requested: &Destination) -> Result<Destination, ApiError> {
     let profile = aca::Profile::resolve(loaded)?;
     let destination = configured_destination(&profile)?;
@@ -1084,7 +1085,310 @@ pub(super) fn configured_destination(profile: &aca::Profile) -> Result<Destinati
         (Some(declared), Some(holder)) if declared.eq_ignore_ascii_case(holder) => {}
         _ => return Err(unconfigured()),
     }
+    if aca::seed_install_operation(&bodies[writer]).is_some()
+        && !installer_storage_binding(&bodies[writer], &bodies[storage], storage)
+    {
+        return Err(unconfigured());
+    }
     Destination::new(writer, storage)
+}
+
+fn installer_storage_binding(app: &Value, storage: &Value, storage_id: &str) -> bool {
+    // ARM can interpret another-case spellings of a field; never choose one
+    // spelling while leaving another to the platform.
+    fn field<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+        let mut fields = value
+            .as_object()?
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(key));
+        match (fields.next(), fields.next()) {
+            (Some((name, value)), None) if name == key => Some(value),
+            _ => None,
+        }
+    }
+    fn has_field(value: &Value, key: &str) -> bool {
+        value
+            .as_object()
+            .is_some_and(|map| map.keys().any(|name| name.eq_ignore_ascii_case(key)))
+    }
+    fn binding(app: &Value, storage: &Value, storage_id: &str) -> Option<()> {
+        let properties = field(app, "properties")?;
+        field(properties, "environmentId")?.as_str()?;
+        let template = field(properties, "template")?;
+        let [main] = field(template, "containers")?.as_array()?.as_slice() else {
+            return None;
+        };
+        let mounts = field(main, "volumeMounts")?.as_array()?;
+        let mut data = None;
+        for mount in mounts {
+            let path = field(mount, "mountPath")?.as_str()?;
+            if path == "/data" {
+                if data.replace(mount).is_some() {
+                    return None;
+                }
+            } else if path.starts_with("/data/") {
+                return None;
+            }
+        }
+        let data = data?;
+        if has_field(data, "subPath") || has_field(data, "subPathExpr") {
+            return None;
+        }
+        let mounted = field(data, "volumeName")?
+            .as_str()
+            .filter(|n| !n.is_empty())?;
+        let volumes = field(template, "volumes")?.as_array()?;
+        let mut selected = None;
+        for volume in volumes {
+            let name = field(volume, "name")?.as_str().filter(|n| !n.is_empty())?;
+            if name.eq_ignore_ascii_case(mounted)
+                && (name != mounted || selected.replace(volume).is_some())
+            {
+                return None;
+            }
+        }
+        let selected = selected?;
+        let (_, storage_name) = resource_id::parse(storage_id)?;
+        if field(selected, "storageType")?.as_str()? != "AzureFile"
+            || !field(selected, "storageName")?
+                .as_str()?
+                .eq_ignore_ascii_case(storage_name)
+        {
+            return None;
+        }
+        let properties = field(storage, "properties")?;
+        field(properties, "azureFile")?.as_object()?;
+        if has_field(properties, "nfsAzureFile") {
+            return None;
+        }
+        Some(())
+    }
+    binding(app, storage, storage_id).is_some()
+}
+
+#[cfg(test)]
+mod installer_destination_tests {
+    use super::*;
+    use serde_json::json;
+
+    const OP: &str = "0123456789abcdef0123456789abcdef";
+    const ENV: &str = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-1/providers/Microsoft.App/managedEnvironments/tenant-env";
+    const WRITER: &str = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-1/providers/Microsoft.App/containerApps/tenant-writer";
+    const STORAGE: &str = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-1/providers/Microsoft.App/managedEnvironments/tenant-env/storages/Tenant-Data";
+
+    fn document() -> Value {
+        let main = json!({
+            "name": "vlite", "image": "example.azurecr.io/vlite@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            "resources": {"cpu": 0.5, "memory": "1Gi"},
+            "volumeMounts": [{"volumeName": "data", "mountPath": "/data"}, aca::seed_token_mount()]
+        });
+        json!({
+            "seed_configuration": {"dimensions": 3, "encryption": {
+                "mode": "secret_reference", "secretRef": aca::seed_key_reference(OP).unwrap()
+            }},
+            "resources": [
+                {"id": WRITER, "ownership": "owned", "body": {"properties": {
+                    "environmentId": ENV,
+                    "configuration": {"activeRevisionsMode": "Single"},
+                    "template": {"containers": [main], "scale": {"minReplicas": 1, "maxReplicas": 1},
+                        "volumes": [
+                            {"name": "data", "storageType": "AzureFile", "storageName": "tenant-data"},
+                            aca::seed_install_volume(OP).unwrap(),
+                            aca::seed_token_volume(OP).unwrap()
+                        ],
+                        "initContainers": [aca::seed_install_init(OP, &main).unwrap()]
+                    }
+                }}},
+                {"id": STORAGE, "ownership": "verified", "body": {"properties": {
+                    "azureFile": {"shareName": "share", "accessMode": "ReadWrite"}
+                }}}
+            ]
+        })
+    }
+
+    fn check(document: &Value) -> Result<Destination, ApiError> {
+        let profile = aca::Profile::parse(&serde_json::to_vec(document).unwrap()).unwrap();
+        configured_destination(&profile)
+    }
+
+    fn regenerate(document: &mut Value) {
+        let template = &mut document["resources"][0]["body"]["properties"]["template"];
+        template["initContainers"] =
+            json!([aca::seed_install_init(OP, &template["containers"][0]).unwrap()]);
+    }
+
+    #[test]
+    fn installer_binds_azure_file_to_the_storage_arm_child() {
+        let document = document();
+        assert_eq!(
+            check(&document).unwrap(),
+            Destination::new(WRITER, STORAGE).unwrap()
+        );
+        let mut extra = document.clone();
+        let template = &mut extra["resources"][0]["body"]["properties"]["template"];
+        template["volumes"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name":"cache", "storageType":"EmptyDir"}));
+        template["containers"][0]["volumeMounts"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"volumeName":"cache", "mountPath":"/cache"}));
+        regenerate(&mut extra);
+        assert!(check(&extra).is_ok());
+        let mut no_installer = document;
+        let template = &mut no_installer["resources"][0]["body"]["properties"]["template"];
+        template.as_object_mut().unwrap().remove("initContainers");
+        template["containers"][0]["volumeMounts"]
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        template["volumes"] = json!([{"name":"data","storageType":"EmptyDir"}]);
+        assert!(check(&no_installer).is_ok());
+    }
+
+    #[test]
+    fn installer_refuses_unbound_or_ambiguous_data_storage() {
+        type Mutation = (&'static str, fn(&mut Value));
+        let cases: &[Mutation] = &[
+            ("wrong storage", |d| {
+                d["resources"][0]["body"]["properties"]["template"]["volumes"][0]["storageName"] =
+                    json!("other")
+            }),
+            ("missing storage name", |d| {
+                d["resources"][0]["body"]["properties"]["template"]["volumes"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("storageName");
+            }),
+            ("empty storage name", |d| {
+                d["resources"][0]["body"]["properties"]["template"]["volumes"][0]["storageName"] =
+                    json!("")
+            }),
+            ("ephemeral", |d| {
+                d["resources"][0]["body"]["properties"]["template"]["volumes"][0]["storageType"] =
+                    json!("EmptyDir")
+            }),
+            ("nfs", |d| {
+                d["resources"][0]["body"]["properties"]["template"]["volumes"][0]["storageType"] =
+                    json!("NfsAzureFile")
+            }),
+            ("missing type", |d| {
+                d["resources"][0]["body"]["properties"]["template"]["volumes"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("storageType");
+            }),
+            ("missing volume", |d| {
+                d["resources"][0]["body"]["properties"]["template"]["volumes"]
+                    .as_array_mut()
+                    .unwrap()
+                    .remove(0);
+            }),
+            ("missing volume name", |d| {
+                d["resources"][0]["body"]["properties"]["template"]["volumes"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("name");
+            }),
+            ("empty volume name", |d| {
+                d["resources"][0]["body"]["properties"]["template"]["volumes"][0]["name"] =
+                    json!("")
+            }),
+            ("case mismatch volume name", |d| {
+                d["resources"][0]["body"]["properties"]["template"]["volumes"][0]["name"] =
+                    json!("DATA")
+            }),
+            ("duplicate name", |d| {
+                let vols = d["resources"][0]["body"]["properties"]["template"]["volumes"]
+                    .as_array_mut()
+                    .unwrap();
+                vols.push(vols[0].clone());
+            }),
+            ("case alias name", |d| {
+                let vols = d["resources"][0]["body"]["properties"]["template"]["volumes"]
+                    .as_array_mut()
+                    .unwrap();
+                let mut v = vols[0].clone();
+                v["name"] = json!("DATA");
+                vols.push(v);
+            }),
+            ("aliased volume field", |d| {
+                d["resources"][0]["body"]["properties"]["template"]["volumes"][0]["StorageName"] =
+                    json!("other")
+            }),
+            ("aliased volume type", |d| {
+                d["resources"][0]["body"]["properties"]["template"]["volumes"][0]["StorageType"] =
+                    json!("EmptyDir")
+            }),
+            ("aliased volume name", |d| {
+                d["resources"][0]["body"]["properties"]["template"]["volumes"][0]["Name"] =
+                    json!("other")
+            }),
+            ("missing mount name", |d| {
+                d["resources"][0]["body"]["properties"]["template"]["containers"][0]["volumeMounts"][0].as_object_mut().unwrap().remove("volumeName");
+            }),
+            ("empty mount name", |d| {
+                d["resources"][0]["body"]["properties"]["template"]["containers"][0]["volumeMounts"]
+                    [0]["volumeName"] = json!("")
+            }),
+            ("aliased mount name", |d| {
+                d["resources"][0]["body"]["properties"]["template"]["containers"][0]["volumeMounts"]
+                    [0]["VolumeName"] = json!("other")
+            }),
+            ("aliased mount path", |d| {
+                d["resources"][0]["body"]["properties"]["template"]["containers"][0]["volumeMounts"]
+                    [0]["MountPath"] = json!("/elsewhere")
+            }),
+            ("subpath", |d| {
+                d["resources"][0]["body"]["properties"]["template"]["containers"][0]["volumeMounts"]
+                    [0]["subPath"] = json!("nested")
+            }),
+            ("aliased subpath", |d| {
+                d["resources"][0]["body"]["properties"]["template"]["containers"][0]["volumeMounts"]
+                    [0]["SubPath"] = json!("nested")
+            }),
+            ("subpath expression", |d| {
+                d["resources"][0]["body"]["properties"]["template"]["containers"][0]["volumeMounts"]
+                    [0]["subPathExpr"] = json!("nested")
+            }),
+            ("nested mount", |d| {
+                d["resources"][0]["body"]["properties"]["template"]["containers"][0]["volumeMounts"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"volumeName":"data", "mountPath":"/data/vectors.vlite"}))
+            }),
+            ("aliased environment", |d| {
+                d["resources"][0]["body"]["properties"]["EnvironmentId"] = json!(ENV)
+            }),
+            ("missing azureFile", |d| {
+                d["resources"][1]["body"]["properties"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("azureFile");
+            }),
+            ("invalid azureFile", |d| {
+                d["resources"][1]["body"]["properties"]["azureFile"] = json!(null)
+            }),
+            ("conflicting kind", |d| {
+                d["resources"][1]["body"]["properties"]["nfsAzureFile"] = json!({})
+            }),
+            ("aliased azureFile", |d| {
+                d["resources"][1]["body"]["properties"]["AzureFile"] = json!({})
+            }),
+        ];
+        for (name, mutate) in cases {
+            let mut document = document();
+            mutate(&mut document);
+            regenerate(&mut document);
+            assert!(
+                aca::seed_install_operation(&document["resources"][0]["body"]).is_some(),
+                "{name}"
+            );
+            let error = check(&document).unwrap_err();
+            assert_eq!(error.code, "seed_destination_unconfigured", "{name}");
+        }
+    }
 }
 
 // ------------------------------------------------- immutable Blob handoff

@@ -3528,12 +3528,12 @@ mod epic_004 {
         store: &AuthorityStore,
         intent: &Intent,
     ) -> Result<crate::server::authority::Observed, ApiError> {
-        let guards = Guards::new(w.memory.clone(), TARGET);
+        let sets = cloud_backup::Sets::new(store.objects(), store.objects(), true, TARGET.into());
         establish_authority(
             &w.ops,
             &w.objects,
-            store,
-            &guards,
+            &sets,
+            &w.ops.fence_now(&intent.operation_id, "worker-a"),
             intent,
             "install-1",
             "scope-1",
@@ -3595,14 +3595,14 @@ mod epic_004 {
             establish(&w, &store, &intent).unwrap_err().code,
             "authority_identity_mismatch"
         );
-        // Never reset: the hold only retires the version it found (its
-        // authority barrier), keeping the record byte for byte.
+        // Even the barrier must leave a foreign authority untouched.
+        assert_eq!(store.read().unwrap().etag, before.etag);
         assert_eq!(store.read().unwrap().record, before.record);
         assert_eq!(
             w.memory.raw(&format!("{TARGET}authority.json")).unwrap(),
             serde_json::to_vec(&before.record).unwrap()
         );
-        assert_eq!(guards.current().unwrap().unwrap().state, guard::State::Held);
+        assert!(guards.current().unwrap().is_none());
     }
 
     /// DD-009 CR-S5-L5: the authority record takes the writer profile the

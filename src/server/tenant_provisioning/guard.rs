@@ -27,9 +27,9 @@
 //!
 //! Not covered (see the PRD, section 15): a writer that already serves is
 //! not stopped by a later hold, so the holder must hold before it starts
-//! the writer. The holder side (`hold`, `enable_writes`, `release`) has no
-//! production caller yet: the operation worker that composes it is
-//! ITEM-010/016.
+//! the writer. Generated installer delivery holds the initially absent
+//! guard before creating authority and enables claims only after readback.
+//! This is not evidence of serving readiness or tenant activation.
 //!
 //! DD-009 S5 G2: the holder's own transfer never releases the guard. It is
 //! admitted only by [`Guards::check_owner_transfer`], which needs the exact
