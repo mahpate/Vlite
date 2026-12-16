@@ -573,7 +573,168 @@ impl Profile {
                 return Err(seed_launch_invalid());
             }
         }
+        profile.validate_nfs_installer()?;
         Ok(profile)
+    }
+
+    /// NFS is an installer-only declaration, not a platform isolation proof.
+    /// Destination-to-storage ARM identity is checked separately by the seed
+    /// publication path.
+    fn validate_nfs_installer(&self) -> Result<(), ApiError> {
+        fn mentions_nfs(value: &Value) -> bool {
+            match value {
+                Value::Object(map) => map.iter().any(|(key, value)| {
+                    key.eq_ignore_ascii_case("nfsAzureFile")
+                        || (key.eq_ignore_ascii_case("storageType")
+                            && value
+                                .as_str()
+                                .is_some_and(|s| s.trim().to_ascii_lowercase().starts_with("nfs")))
+                        || mentions_nfs(value)
+                }),
+                Value::Array(values) => values.iter().any(mentions_nfs),
+                _ => false,
+            }
+        }
+        if !self.bodies.values().any(mentions_nfs) {
+            return Ok(());
+        }
+        let invalid_nfs =
+            || invalid("NFS storage requires the exact encrypted seed installer profile");
+        let mut owned = self
+            .resources
+            .iter()
+            .filter(|r| r.ownership == Ownership::Owned);
+        let writer = match (owned.next(), owned.next()) {
+            (Some(writer), None) if writer.app && self.seed_key_version().is_some() => writer,
+            _ => return Err(invalid_nfs()),
+        };
+        let body = &self.bodies[&writer.resource];
+        let operation = seed_install_operation(body).ok_or_else(invalid_nfs)?;
+        let template = at(body, &["properties", "template"])?.ok_or_else(invalid_nfs)?;
+        let volumes = at(template, &["volumes"])?
+            .and_then(Value::as_array)
+            .filter(|v| v.len() == 3)
+            .ok_or_else(invalid_nfs)?;
+        let bundle = seed_install_volume(&operation).ok_or_else(invalid_nfs)?;
+        let token = seed_token_volume(&operation).ok_or_else(invalid_nfs)?;
+        let data = volumes
+            .iter()
+            .filter(|v| **v != bundle && **v != token)
+            .collect::<Vec<_>>();
+        let [data] = data.as_slice() else {
+            return Err(invalid_nfs());
+        };
+        let component = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 64
+                && s.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+                && s.bytes().last().is_some_and(|b| b.is_ascii_alphanumeric())
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        };
+        let volume_name = at(data, &["name"])?
+            .and_then(Value::as_str)
+            .filter(|s| component(s))
+            .ok_or_else(invalid_nfs)?;
+        let storage_name = at(data, &["storageName"])?
+            .and_then(Value::as_str)
+            .filter(|s| component(s))
+            .ok_or_else(invalid_nfs)?;
+        if *data
+            != &serde_json::json!({"name": volume_name, "storageType": "NfsAzureFile", "storageName": storage_name})
+        {
+            return Err(invalid_nfs());
+        }
+        let mut screened = body.clone();
+        let Some(screened_volumes) = screened
+            .pointer_mut("/properties/template/volumes")
+            .and_then(Value::as_array_mut)
+        else {
+            return Err(invalid_nfs());
+        };
+        screened_volumes.retain(|v| v != *data);
+        if mentions_nfs(&screened) {
+            return Err(invalid_nfs());
+        }
+        let main = at(template, &["containers"])?
+            .and_then(Value::as_array)
+            .and_then(|v| v.first())
+            .ok_or_else(invalid_nfs)?;
+        let expected_mounts = serde_json::json!([
+            {"volumeName": volume_name, "mountPath": "/data"},
+            seed_token_mount()
+        ]);
+        if at(main, &["volumeMounts"])? != Some(&expected_mounts) {
+            return Err(invalid_nfs());
+        }
+        let declarations = declarations(body);
+        if declarations.len() != 3
+            || !declarations.contains_key("/properties/template/volumes")
+            || !declarations.contains_key("/properties/template/containers/0/volumeMounts")
+            || !declarations.contains_key("/properties/template/initContainers/0/volumeMounts")
+        {
+            return Err(invalid_nfs());
+        }
+        let storages: Vec<_> = self
+            .resources
+            .iter()
+            .filter(|r| {
+                matches!(
+                    resource_id::parse(&r.resource),
+                    Some((resource_id::Type::Storage, _))
+                )
+            })
+            .collect();
+        let [storage] = storages.as_slice() else {
+            return Err(invalid_nfs());
+        };
+        if storage.ownership != Ownership::Verified {
+            return Err(invalid_nfs());
+        }
+        let storage_body = &self.bodies[&storage.resource];
+        let nfs = at(storage_body, &["properties", "nfsAzureFile"])?.ok_or_else(invalid_nfs)?;
+        let server = at(nfs, &["server"])?
+            .and_then(Value::as_str)
+            .ok_or_else(invalid_nfs)?;
+        let share = at(nfs, &["shareName"])?
+            .and_then(Value::as_str)
+            .ok_or_else(invalid_nfs)?;
+        let dns_label = |label: &str| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label
+                    .bytes()
+                    .next()
+                    .is_some_and(|b| b.is_ascii_alphanumeric())
+                && label
+                    .bytes()
+                    .last()
+                    .is_some_and(|b| b.is_ascii_alphanumeric())
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        };
+        let valid_share = (3..=63).contains(&share.len())
+            && share
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            && !share.starts_with('-')
+            && !share.ends_with('-')
+            && !share.contains("--");
+        if server.len() > 253
+            || !server.split('.').all(dns_label)
+            || !valid_share
+            || *storage_body
+                != serde_json::json!({"properties":{"nfsAzureFile":{
+                    "server":server, "shareName":share, "accessMode":"ReadWrite"
+                }}})
+            || self.bodies.iter().any(|(id, body)| {
+                id != &writer.resource && id != &storage.resource && mentions_nfs(body)
+            })
+        {
+            return Err(invalid_nfs());
+        }
+        Ok(())
     }
 
     /// Each resource's desired body by ID; the ARM adapter is built from it.
