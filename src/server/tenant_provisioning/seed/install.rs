@@ -26,9 +26,9 @@
 //!
 //! Once the seed is durably in place the installer records a completion
 //! receipt binding the operation, step, writer, bundle and seed
-//! ([`completion_path`]); the writer starts only after that. The init
-//! container reruns before every later start, and from then on the
-//! database is the writer's: a replay never places, rewrites or recreates
+//! ([`completion_path`]); the writer starts only after that. A main
+//! container restart need not rerun init. From then on the database
+//! is the writer's: a replay never places, rewrites or recreates
 //! it, but admits it only while it still shows this install's identity
 //! (private single-link file, delivered key, pinned configuration, seed
 //! lineage), keeping and refusing anything else.
@@ -91,6 +91,40 @@ fn install_action(operation_id: &str, writer: &str, receipt: &SeedReceipt) -> Ac
     }
 }
 
+/// A failed bootstrap can leave its exact authorization behind without
+/// consuming the delivery intent. No other action can be resumed this way.
+pub(in crate::server::tenant_provisioning) fn can_dispatch(
+    journal: &Journal,
+    manifest: &HandoffManifest,
+    fence: &Fence,
+) -> bool {
+    let [seed, rest @ ..] = journal.steps.as_slice() else {
+        return false;
+    };
+    let receipt = &manifest.receipt;
+    !journal.closed
+        && journal.operation_id == manifest.operation_id
+        && journal.attempt.as_ref() == Some(&fence.attempt)
+        && journal.fence == fence.epoch
+        && seed.sequence == 1
+        && seed.attempt == fence.attempt
+        && seed.arm_operation.is_none()
+        && seed.action == seed_action(&receipt.database_digest)
+        && matches!(&seed.outcome, StepOutcome::Settled { observed } if observed == &seed_observed(&receipt.seed()))
+        && match rest {
+            [] => true,
+            [step] if step.sequence == 2 && step.arm_operation.is_none() => {
+                unresolved(
+                    journal,
+                    &manifest.operation_id,
+                    &manifest.destination.writer,
+                    receipt,
+                ) == Some(2)
+            }
+            _ => false,
+        }
+}
+
 /// The step of `journal` recording exactly this install, if any.
 fn authorization(
     journal: &Journal,
@@ -99,17 +133,28 @@ fn authorization(
     receipt: &SeedReceipt,
 ) -> Option<(Authorization, StepOutcome)> {
     let action = install_action(operation_id, writer, receipt);
-    journal.steps.iter().find(|s| s.action == action).map(|s| {
-        (
-            Authorization {
-                attempt: s.attempt.clone(),
-                step: s.sequence,
-                writer: writer.to_ascii_lowercase(),
-                request_digest: action.request_digest.clone(),
-            },
-            s.outcome.clone(),
-        )
-    })
+    let mut installs = journal
+        .steps
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.action.resource == INSTALL);
+    let (index, s) = installs.next()?;
+    if installs.next().is_some()
+        || s.action != action
+        || s.sequence != index as u64 + 1
+        || s.arm_operation.is_some()
+    {
+        return None;
+    }
+    Some((
+        Authorization {
+            attempt: s.attempt.clone(),
+            step: s.sequence,
+            writer: writer.to_ascii_lowercase(),
+            request_digest: action.request_digest.clone(),
+        },
+        s.outcome.clone(),
+    ))
 }
 
 fn unauthorized() -> ApiError {
@@ -148,10 +193,24 @@ pub(in crate::server::tenant_provisioning) fn observed(bundle: &[u8]) -> String 
     format!("bundle sha256:{}", sha256_hex(bundle))
 }
 
+/// Only an existing, unresolved install can be settled by background readback.
+/// Unlike `authorize`, this never appends a step.
+pub(super) fn unresolved(
+    journal: &Journal,
+    operation_id: &str,
+    writer: &str,
+    receipt: &SeedReceipt,
+) -> Option<u64> {
+    let (auth, outcome) = authorization(journal, operation_id, writer, receipt)?;
+    (!journal.closed
+        && journal.attempt.as_ref() == Some(&auth.attempt)
+        && outcome == StepOutcome::Uncertain {})
+    .then_some(auth.step)
+}
+
 /// Whether `journal` settled the install of `receipt` into `writer` to
 /// exactly `bundle` (as [`observed`]): delivery evidence of the writer's
 /// bound readback, never proof the installer ran.
-#[cfg(all(test, target_os = "linux"))]
 pub(in crate::server::tenant_provisioning) fn settled(
     journal: &Journal,
     operation_id: &str,

@@ -27,7 +27,8 @@ example, `vlitehaq121346b476.azurecr.io/vlite-s8@sha256:24b8a020...e566` proves
 CARGO_TARGET_DIR=/root/<own-target> cargo build --features server --bin vlite-server
 python3 deploy/azure-container-apps/ha/standalone-fixture/local-topology.py \
   --bin /root/<own-target>/debug/vlite-server --work /root/sa-topo \
-  --result /mnt/q/Temp/<new-dir>/local-topology.json [--keep] [--check-cutover-reads] [--planned-cut]
+  --result /mnt/q/Temp/<new-dir>/local-topology.json [--keep] [--check-cutover-reads] \
+  [--persistent-cutover-reads] [--planned-cut]
 ```
 
 Requires docker (Azurite 3.38.0), pwsh 7.2+ and python3. Each run owns:
@@ -85,7 +86,9 @@ served by the writer in the default configuration.
 
 For a synthetic ACA run, pass `-ReaderOnlyQualification` to `prepare.ps1`
 to set `read_policy: "reader_only_qualification"` in the gateway's generated
-configuration. Authenticated backend reads (including read-classified POSTs)
+configuration and append `--require-reader-only-qualification` to its
+launch. A gateway with that argument refuses a missing or nonmatching
+policy before contacting the control store. Authenticated backend reads (including read-classified POSTs)
 then require a distinct reader origin. A missing or ineligible reader, a
 writer-only route or an upstream failure cannot dispatch the read to the
 writer. Writes still go to the writer. A refreshed request must qualify again.
@@ -95,6 +98,18 @@ Verify the pinned gateway image, mounted configuration, ingress and every
 serving revision and replica before attributing observations to that policy.
 This measures reader availability without fallback; it does not measure
 fallback frequency in normal mode. Bounded log tails are not fleet counters.
+
+`Get-VLiteHaStandaloneGatewaySnapshot` in `gateway-snapshot.ps1` takes
+`-SubscriptionId`, `-ResourceGroup`, `-GatewayName` and a read-only `-Get`
+script block that takes one ARM URL and returns one dictionary. It reads
+the app, all revisions, each revision's replicas (including inactive and
+empty revisions), then the app again. A continuation link or app drift
+invalidates the sample. Keep the raw results private. Pass the returned
+dictionary directly as `@snapshot` to `Test-VLiteHaStandaloneGatewayInventory`
+in `gateway-inventory.ps1`, with `-Render`, `-Config`, `-ExpectedImage`,
+`-ExpectedRevision` and `-ExpectedFqdn`. This checks one inventory, not
+membership between samples. `-ConfigurationAttested` is a caller assertion,
+not independent evidence of mounted bytes or a qualification result.
 
 - **`seed`, `churn`, `verify`: gateway continuity only.** Any backend may
   answer. Because reads go to a reader that tails the archive, each read
@@ -116,9 +131,18 @@ fallback frequency in normal mode. Bounded log tails are not fleet counters.
 
 ### Strict cutover reads (`--check-cutover-reads`, opt-in)
 
-Off by default. Without the flag, the flow, checks and result keys are
-unchanged. Topology subclasses whose args lack the attribute also stay on the
-default path.
+Off by default. `--persistent-cutover-reads` also enables these checks and
+reuses one HTTP connection per cycle. It accepts loopback HTTP or verified
+HTTPS, fixes the origin, and records a dropped connection as a failed sample.
+Only the next sample may reconnect. The default transport, timing limits
+and pass criteria are unchanged.
+
+For scheduled ACA runs, `restart_observations.evaluate_restart` checks a
+chronological sequence of observations of the same writer revision and
+replica. It requires a ready baseline, a not-ready Waiting state during the
+execution, one restart and ready recovery. Its intervals bound the observed
+transitions; they are not process exit/launch timestamps or a qualification
+verdict.
 
 The retrying phases above can't show whether reads stayed reader-served
 *during* maintenance. A local container run had 81/81 reader reads before and after

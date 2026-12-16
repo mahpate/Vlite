@@ -824,13 +824,30 @@ reintroducing reads.
 
 ### Provisioned reader fleets (offline contract, not available)
 
-Dedicated-tenant reader lifecycle (`set_readers`) exists only as offline
-building blocks tested against fake ARM and test-only proofs. No REST/CLI or
-control-worker path runs it, and every present-fleet request still returns 409
-`pin_scope_unproven`. Readers stay out of routing: tenant routing must be
-`writer_only` (otherwise `reader_routing_unqualified`) and no reader grant is
-issued. Use the manual procedure above. The contract below records what a
-future qualified path must keep.
+REST and CLI record `set_readers`. Named `work` can inspect a present fleet,
+but production cannot prove reader pin scope or observe the whole fleet.
+Keep routing `writer_only`. A successful submission is not deployment or
+permission to serve traffic. Use the manual procedure above.
+
+For an encrypted writer, `New-VLiteHaTenantReaderProfile` in
+`tenant-reader-profile.ps1` renders the profile and scaling rule offline.
+Use the authenticated principal and a fresh lowercase v4 request UUID in
+both the generator and dashboard. Match the original archive, projection,
+writer identities and public verification bundle. Check the predicted
+reader app ID before submitting. The administrator verifies the installed
+writer's closed install step, delivery, receipt, lineage and route. This
+evidence does **not** add the writer to the reader plan's stop targets.
+Reader creation uses the retained database key and a distinct startup
+token. Neither belongs in the form.
+
+To scale, pass the **original reader creation operation ID** (32 lowercase
+hex digits) as `-ReaderCreateOperation` and in the dashboard's scaling
+field. Use a new request UUID. Only the minimum and maximum replicas may
+change. The hint is not authorization: the worker verifies both approvals,
+the original settled create and the same immutable runtime generation.
+No credentials are staged again. The ARM readback adapter can poll an
+existing, matching update within its original deadline; it cannot start
+an update without a proven fence.
 
 - **Desired vs observed:** the desired reader count, profile and private
   endpoint are fixed per operation in its durable plan. Observed state is the
@@ -923,8 +940,7 @@ future qualified path must keep.
 - **Missing production proof (all refuse):** reader pin scope (ITEM-008),
   qualified ARM preflight and stop/update evidence, a replica observation source,
   replica clock proof, reader qualification, profile/quota/budget (including
-  the writer-storage mount check, OD-006), reader credentials and the
-  control-worker/REST composition.
+  the writer-storage mount check, OD-006) and end-to-end deployment.
 - **Replica replacement and route drift:** there is no targeted replica
   replacement. The local fixture dispatches one guarded in-place update,
   without resending it. One failed replica keeps the change unsealed until
@@ -947,21 +963,21 @@ future qualified path must keep.
 
 ## Managed tenant deployments (local intent only, not ACA-qualified)
 
-Submitting a lifecycle **intent** does not deploy or route a tenant. The
-[control worker](#control-worker-and-aca-job) and the separate
-writer key delivery command can contact Azure. Neither is an automatic
-production rollout. For managed tenants today, use the manual procedures
-in this guide.
+Submitting a lifecycle **intent** does not dispatch an ARM create or route a
+tenant. A linked encrypted create can also publish a seed. Separately, the
+[control worker](#control-worker-and-aca-job), manual key delivery and
+[approved installer worker](#approved-installer-worker) can contact Azure.
+None establishes production readiness.
 
 | Request | What runs locally today | Qualified on ACA |
 |---------|-------------------------|------------------|
-| `create` | Records the intent, creates **unrouted** tenant metadata from the persisted ID and reserves the tenant (phase `reserved`). It does not dispatch the deployment. | No |
+| `create` | Records the intent, creates **unrouted** VLite tenant metadata from the persisted ID and reserves the tenant (phase `reserved`). REST can also seed a linked encrypted installer when enabled. | No |
 | `status` | Read-only view of the records (below). | No |
 | `work` | Automatically selects only creates. Named reader changes and transfers have separate gates. A create needs its reservation, profile, archive binding and preflight evidence before a new claim. A provisioned tenant is still unrouted. | No |
 | `seed-writer`, `deliver-writer-key` | Separate encrypted-create path. The former claims and publishes the seed; the latter can dispatch a bound writer create inside a proven isolation boundary. Neither proves installation or activates a route. | No |
 | `resume` | Records the action as an idempotent no-op; it never runs a cloud step. A `present` reader change answers 409 `pin_scope_unproven`. | No |
 | `cancel` | Requests cancellation before activation. Sealing and release require settled actions and completed cleanup (`cleanup_pending` otherwise). An activated create needs retirement. Withdraws an unreserved reader change or retirement so it can never reserve; an unreserved `create` or `migrate` answers `transition_unavailable`. | No |
-| `readers`, `retire` | Recorded as intent only (`accepted`, `observed.reserved: false`). The actuators exist only in offline fixtures. | No |
+| `readers`, `retire` | Recorded as intents (`accepted`, `observed.reserved: false`). Named present-fleet work has separate gates; production retirement is not available. | No |
 | `migrate`, `rollback`, `release` | Excluded (see below). | No |
 | `transfer-report`, `transfer` | Command line only, for a managed (`disposable-v1`) target: moves its writer authority to the next epoch (T), and nothing after T ([transfer](#transfer-a-managed-targets-writer-dd-009-command-line-only)). `work` and `cancel` of a transfer also need the target's store. No HTTPS route accepts a transfer. | No |
 | `issue-credentials`, `acknowledge-delivery`, `replace-credentials` | REST only for minting (the CLI refuses `issue-credentials` and `replace-credentials`). Deliver a reserved, seeded create's candidate credential once in the admin response, acknowledge it or replace a lost one ([API](API.md)). Without a recorded seed, issue answers `seed_unrecorded`; delivery never routes the tenant. | No |
@@ -969,7 +985,7 @@ in this guide.
 **Before you start.** REST is off by default. Without the flag, authenticated,
 well-formed requests answer 409 `tenant_deployments_not_configured`;
 authentication and body validation can reject a request before this check. Start with
-`vlite-server <db> --tenant-deployments-file <json>`, where the JSON is
+`vlite-server <db> --tenant-deployments-file <json>`, where the base JSON is
 `{"target_file", "object", "shared_key_file"?}` (the same control-state
 source as `control-state`). This also needs `VLITE_ADMIN_DIR` and an admin
 token, and refuses `--insecure-local` and `--durability none`. While it runs,
@@ -1031,7 +1047,7 @@ control-state object. Routes, bodies and errors are listed in the
 
 **Dashboard.** A super administrator signed in to the server directly can
 list the operations and their phases under **Administration → Users &
-access → Tenants → Dedicated ACA provisioning (intent only)**, 20 at a time.
+access → Tenants → Dedicated ACA provisioning**, 20 at a time.
 Shared namespace creation and tenant lifecycle management now live on this
 same **Tenants** page; there is no separate Tenant deployments navigation entry.
 Existing `#admin-tenant-deployments` links still open the dedicated controls.
@@ -1039,8 +1055,9 @@ Expand the individual forms for dedicated creation, reader configuration,
 retirement or first-key delivery. The same panel can also
 submit `create`, `readers` and `retire` intents, check an operation's status
 and `cancel` it. These forms do not deploy, route, stop or delete Azure
-apps. A separate worker or writer key delivery may already have acted on
-an intent. Reader fleets stay blocked until ITEM-008. Every
+apps. An enabled server may already have published the encrypted seed, or
+a separately authorized worker may have acted. Reader fleets still require
+verified pin scope and fleet evidence. Every
 submission asks for confirmation first, and each field explains where its
 value comes from:
 
@@ -1145,10 +1162,9 @@ REST uses the authenticated admin principal. Switching surface or principal
 creates a different operation and can allocate another unrouted tenant.
 Within the same principal's namespace, the same key with different content
 answers `operation_request_conflict`. The
-tenant stays unrouted. The reserved create's `next_step` text "cloud
-execution is blocked (OD-002)" is not evidence that a worker has not
-dispatched a create. Submission does not grant quota, approve a budget or
-deliver credentials.
+tenant stays unrouted. `next_step` describes the operation records, not live
+Azure state. Submission does not grant quota, approve a budget or deliver
+credentials.
 
 **Bind an encrypted writer at creation.** In **Request a dedicated tenant**,
 use the same lowercase v4 UUID and administrator that planned the writer:
@@ -1172,8 +1188,8 @@ readers include `control_projection` with its own account, container,
 optional coordination container and prefix. In the same account it must
 not share either archive container. Never include a credential or URL.
 Leaving both archive fields blank preserves the unbound request; no later
-step attaches the deployment link. A binding records intent only. It does
-not seed, install or start a writer, approve readers or activate routing.
+step attaches the deployment link. Binding makes a generated installer
+eligible for opt-in seeding, not deployment, reader approval or routing.
 
 **Status.** `GET /v1/admin/tenant-deployment-operations/{operation}` (or
 `status`) shows `phase` (`accepted`, `reserved`, `cancelling`, `activated`,
@@ -1182,7 +1198,10 @@ not seed, install or start a writer, approve readers or activate routing.
 `desired`, and `observed` (`reserved`, `routed`, `cancellation_requested`,
 `release_pending`, `journal_steps`, `uncertain_steps`, `terminal`). It never shows the
 idempotency key, profile contents, secrets or tokens. `observed` reports the
-operation records, not live Azure state.
+operation records, not live Azure state. Linked creates also expose
+`request_digest` in status and list entries. This is the SHA-256 of the
+retained typed payload, **not** a profile hash, a hash of the submitted JSON
+text, the operation ID or the lifecycle receipt.
 
 **Resume and cancel.** Each action is
 `{"idempotency_key", "expected_operation_generation",
@@ -1287,6 +1306,110 @@ writer and janitor on the prefix is upgraded and the cloud grant is qualified.
 Writer-storage mount exclusion is also not enforced (OD-006). Treat every
 permission statement here as a design requirement, not a verified property.
 
+#### Generated encrypted writer
+
+`New-VLiteHaTenantInstallerProfile` in `tenant-installer-profile.ps1` builds
+a submission for the dashboard principal and creation UUID. Use that same
+pair on submission. Bind one writer identity, its archive and a separate
+tenant control projection. The writer's `/data` volume must name the verified
+environment storage child. For `NfsAzureFile`, verify `ReadWrite`, server
+`<account>.file.core.windows.net` and share `/<account>/<share>`. Do not
+apply the `AzureFile` SMB mount options to NFS. Matching declarations do not
+prove mount exclusion or durability.
+
+1. Place `tenant-gateway-public.json` in the locked `VLITE_ADMIN_DIR`: a
+   private, single-link regular file of at most 64 KiB with exactly one
+   gateway public key. The administrator adds the tenant validator public
+   key from custody. Neither signing key belongs in the writer.
+2. Reserve the create, verify automatic seed publication or run `seed-writer`,
+   then use the administrator's
+   `issue-credentials` endpoint. Preserve the one-time response. The
+   published candidate must be live, bound to the seeded lineage, include
+   `read`, and allow only `read`, `search` or `graph_read`. Delivery does
+   not mint a credential. A missing or expired candidate gives
+   `validator_unbound`; unsuitable permissions give `pending_validation_read_only`.
+3. Use the [approved installer worker](#approved-installer-worker) below or
+   run `deliver-writer-key` under the seed claim. After the isolation and
+   absence checks, it establishes an unclaimed epoch-1 authority and publishes
+   a pending witness to the bound projection store **before** recording the
+   one-shot delivery intent. A pre-existing authority with a different
+   identity, a claim or an intended-writer marker is not adopted. Once the
+   intent exists, retries only reconcile the app; they never resend values.
+
+The installer create supplies eight ACA secrets. Init gets the database key
+and install bundle. The writer gets the same database key, an independent
+startup token at `/run/vlite-token/backend.token`, and five files under
+`/run/vlite`: `trust.json`, `public-keys.json`, `control-target.json`,
+`archive-target.json` and `archive-policy.json`. Key-only delivery still
+supplies just the key.
+
+For `ready`, use the generated `backend-<tenant_id>` audience, projection
+object `control/projection.json` under the bound control prefix, and
+`s_ctl_ms: 10000`. The backend polls on startup. Without clock proof, only
+the pending validator can read, for at most ten seconds from first observing
+a witness. Rereading it does not renew the budget. `ready` publishes a new
+checked witness and checks the live installation receipt and lineage. This
+does not by itself provide continuous refresh, activate a route or qualify a reader fleet.
+
+#### Approved installer worker
+
+The following settings in `--tenant-deployments-file` are optional and
+loaded at startup. Both flags default to `false`; approvals default to `[]`.
+Start with no approvals. The file also accepts the existing `ready` settings.
+
+```json
+{
+  "target_file": "target.json",
+  "object": "gateway/control-state.json",
+  "auto_seed_installer": true,
+  "refresh_pending_installers": true,
+  "installer_delivery_approvals": []
+}
+```
+
+1. `auto_seed_installer` publishes an eligible encrypted seed under the
+   server's existing admin-directory lock after the REST create is accepted
+   and reserved. A failure can leave both records intact. Check status,
+   resolve the cause and retry with the **same** principal, UUID and body.
+   Concurrent duplicates share a per-operation lock. An interrupted manifest
+   publication reuses the recorded database; never replace the original key.
+2. Issue the read-only candidate, store its one-time token privately and
+   acknowledge that exact credential. The worker never mints it. Neither
+   acknowledgement nor the two flags authorize a fresh ARM create.
+3. Independently review the retained request and its intended resources.
+   From authenticated status copy `operation_id` and `request_digest`
+   (**Request SHA-256 for operator approval**). To approve that one create,
+   add `{"operation_id":"<32 lowercase hex>","request_digest":"<64 lowercase hex>"}`
+   to `installer_delivery_approvals`, replacing both placeholders. Restart
+   the control service with the reviewed file. No wildcard or duplicate ID
+   is allowed. A nonempty list requires `refresh_pending_installers`.
+4. Before dispatch the worker verifies custody, seed, reservation, validator,
+   claim and exact approval. Qualification, storage, quota, budget and live
+   isolation checks still apply. Missing evidence gives `qualification_missing`;
+   `AzureFile` and `NfsAzureFile` remain `storage_unqualified` for automatic
+   deployment. Do not substitute test proofs.
+
+**Recovery boundary.** Before `writer-key-delivery.json` exists, only the
+settled seed alone or that seed plus its exact unresolved `seed-install`
+under the same claim can proceed. The worker checks absence in ARM and
+cannot replace a different or withdrawn admission. Only the successful
+creator of the immutable delivery record may send values. Once the record
+exists, even a lost response or absent app leads to **readback only**.
+The worker verifies the bound app, rechecks cancellation, credential,
+custody and journal identity after the GET, then settles the original step.
+Readback alone does not prove installation.
+
+`refresh_pending_installers` also reconciles existing deliveries without
+fresh-create approval. It rotates through one candidate per one-second
+tick and joins on shutdown. Renewal requires the same existing Pending
+admission, an unchanged source and a conditional write against the observed
+projection version. It cannot create or restore a withdrawn witness. Watch
+`tenant_pending_refresh_failed` and `tenant_writer_auto_seed_failed`;
+successful automatic dispatch is audited as `worker:installer`. Slow reads
+or too many pending operations can still exhaust the ten-second budget.
+Pending is for signed validation only, never customer traffic. Active
+admission still requires a qualified serving clock.
+
 **Installer startup on ACA (TEST only).** An isolated `seed-install` init
 container read its generated bundle from a Secret volume and its key from
 an app secret. On the same replica, a non-root witness verified the database
@@ -1369,9 +1492,11 @@ the following, once:
    ends `; no operation was attempted`, and nothing is selected or
    claimed. Errors after any confirmed releases list their operation IDs
    and audit-recording status in the error message.
-1. **Select.** With `--operation`, that operation. Otherwise, the unclaimed,
-   unsealed `create` with the lowest operation ID whose reservation is held
-   and not cancelled. If there is none, it prints
+1. **Select.** With `--operation`, that operation. Otherwise, scan unclaimed,
+   unsealed `create` reservations in ascending operation ID, skipping
+   cancellations. Defer valid encrypted creates to avoid starving ordinary
+   creates; keep the first deferred one for diagnostics if no ordinary
+   create is available. If neither exists, print
    `{"outcome": "idle", "releases_recovered": [...]}` and exits 0. An
    unknown ID answers `operation_not_found`. Without
    `--operation`, the worker lists the operations prefix once per invocation
@@ -1411,9 +1536,8 @@ the following, once:
    The worker checks the seed launch and key binding next. For a valid
    `secret_reference` seed it refuses `seed_key_provenance_unproven` before
    building the adapter or claiming the operation. Use `seed-writer` for
-   the separate custody-checked `admin-seed` claim. Repeated automatic
-   runs can select the same unclaimed create; use `--operation` to work
-   another one. This does not release a claim made by a previous worker.
+   the separate custody-checked `admin-seed` claim or enable automatic
+   seeding at REST submission. Neither releases another worker's claim.
 
    A new ARM create requires operation-bound names and a live proof of the
    declared resource group, actuator identity, host apps and environments.
@@ -2272,11 +2396,15 @@ or an eventual 200 from the writer is not enough.
 
 For synthetic runs only, `standalone-fixture\prepare.ps1
 -ReaderOnlyQualification` sets the gateway's `read_policy` to
-`reader_only_qualification`. Reads require an eligible reader distinct
+`reader_only_qualification` and adds `--require-reader-only-qualification`
+to the gateway's immutable arguments. The process refuses a policy mismatch
+before contacting the control store or listening. Reads require an eligible reader distinct
 from the writer and cannot retry on the writer. Writes and local endpoints
 are unchanged. Before using this as evidence, verify the binary and policy
 on every gateway revision and replica receiving traffic, including all
-ingress paths. Bounded log tails alone cannot rule out fleet-wide fallback.
+ingress paths. `Test-VLiteHaStandaloneGatewayInventory` checks the app,
+revision and replica snapshots against the rendered launch. It does not
+measure fleet counters. Bounded log tails alone cannot rule out fleet-wide fallback.
 Omitting the switch keeps normal routing and retry behavior.
 
 Gateway reads that follow a write may reach a reader that has not yet applied

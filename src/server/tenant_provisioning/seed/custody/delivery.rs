@@ -170,6 +170,13 @@ fn container(app: &Value) -> Option<&Value> {
     (containers.len() == 1).then(|| &containers[0])
 }
 
+fn writer_url(writer: &str) -> Result<Url, ApiError> {
+    let mut url = Url::parse(&format!("{BASE}{writer}")).map_err(|_| launch())?;
+    url.query_pairs_mut()
+        .append_pair("api-version", API_VERSION);
+    Ok(url)
+}
+
 /// A read-only GET: `Some(None)` absent, `Some(Some(app))` present, `None`
 /// unknown.
 fn observe(arm: &dyn Transport, url: &Url) -> Option<Option<Value>> {
@@ -323,7 +330,8 @@ pub(in crate::server::tenant_provisioning) fn deliver(
     fence: &Fence,
     arm: &dyn Transport,
     client_id: Option<String>,
-    connect: impl FnOnce(&cloud_backup::Target) -> Result<cloud_backup::Sets, ApiError>,
+    approved: Option<&admin::ApprovedInstaller>,
+    connect: impl Fn(&cloud_backup::Target) -> Result<cloud_backup::Sets, ApiError>,
 ) -> Result<Delivery, ApiError> {
     let ops = deployments.ops();
     let handoff = deployments.handoff()?;
@@ -415,26 +423,29 @@ pub(in crate::server::tenant_provisioning) fn deliver(
     // unless the caller still holds the operation's claim.
     ops.holds(&intent.operation_id, fence)?;
     let key = ops.name(&intent.operation_id, INTENT);
-    let files = if install.is_some() && ops.get(&key)?.is_none() {
+    if let Some(approval) = approved
+        && (&approval.fence != fence
+            || install.is_none()
+            || !seed::install::can_dispatch(&ops.journal(&intent.operation_id)?, &staged, fence))
+    {
+        return Err(install_unproven());
+    }
+    let bootstrap = if install.is_some() && ops.get(&key)?.is_none() {
         // A cancelled reservation must not acquire a new uncertain step.
         // An existing intent still needs read-only reconciliation.
-        let (_, snapshot) = candidate_seed(ops, deployments.objects(), intent)?;
-        if snapshot.writer_profile(&intent.tenant_id).is_some() {
-            return Err(launch());
+        let pending = pending_validator(deployments, intent)?;
+        if let Some(expected) = approved
+            && (expected.validator != pending
+                || ops.delivered(&intent.operation_id)?.credential_id != pending.validator)
+        {
+            return Err(install_unproven());
         }
-        let archive = archive_target::writer(ops, &loaded, &profile)?;
-        let ids = body
-            .pointer("/identity/userAssignedIdentities")
-            .and_then(Value::as_object)
-            .ok_or_else(launch)?;
-        let identity = archive
-            .writer_identities
-            .iter()
-            .find(|i| ids.keys().any(|id| id.eq_ignore_ascii_case(&i.resource_id)))
-            .ok_or_else(launch)?;
-        let files = custody.writer_files(ops, &intent.operation_id, identity)?;
-        candidate_seed(ops, deployments.objects(), intent)?;
-        Some(files)
+        let bound = bound_installer(ops, &loaded, &profile, body)?;
+        let files = custody.writer_files(ops, &bound)?;
+        let (_, snapshot) = candidate_seed(ops, deployments.objects(), intent)?;
+        check_validator(ops, &snapshot, intent, &pending)?;
+        ops.holds(&intent.operation_id, fence)?;
+        Some((files, bound, pending))
     } else {
         None
     };
@@ -458,9 +469,7 @@ pub(in crate::server::tenant_provisioning) fn deliver(
         .map(|_| seed::install::bundle(ops, handoff, &intent.operation_id))
         .transpose()?;
     let owner = format!("{}:{}", aca::OWNER_TAG, intent.tenant_id);
-    let mut url = Url::parse(&format!("{BASE}{writer}")).map_err(|_| launch())?;
-    url.query_pairs_mut()
-        .append_pair("api-version", API_VERSION);
+    let url = writer_url(writer)?;
     let record = serde_json::to_vec(&json!({
         "schema": SCHEMA,
         "deployment_id": deployment,
@@ -524,26 +533,52 @@ pub(in crate::server::tenant_provisioning) fn deliver(
     if ops.get(&key)?.is_some() {
         return reconcile();
     }
-    if settled || (install.is_some() && files.is_none()) {
+    if settled || (install.is_some() && bootstrap.is_none()) {
         return Err(unconfirmed());
     }
     if observe(arm, &url).ok_or_else(target)?.is_some() {
         return Err(target());
     }
-    if install.is_some() {
+    let recheck = |pending: &projection::Pending| {
+        let (recorded, snapshot) = candidate_seed(ops, deployments.objects(), intent)?;
+        if recorded != staged.receipt.seed() {
+            return Err(mismatch());
+        }
+        if approved.is_some() {
+            let journal = ops.journal(&intent.operation_id)?;
+            if !admin::pending_create(&snapshot, intent)
+                || ops.delivered(&intent.operation_id)?.credential_id != pending.validator
+                || journal.steps.len() != 2
+                || !seed::install::can_dispatch(&journal, &staged, fence)
+            {
+                return Err(install_unproven());
+            }
+        }
+        check_validator(ops, &snapshot, intent, pending)?;
+        ops.holds(&intent.operation_id, fence)
+    };
+    if let Some((_, bound, pending)) = &bootstrap {
         candidate_seed(ops, deployments.objects(), intent)?;
-        let archive = archive_target::writer(ops, &loaded, &profile)?;
-        let target = cloud_backup::Target {
-            account: archive.account,
-            container: archive.container,
-            coordination_container: archive.coordination_container,
-            prefix: archive.prefix,
-            endpoint: None,
-            auth: cloud_backup::AuthMode::ManagedIdentity,
-            client_id,
+        // The targets are the writer's, but publication uses the administrator's identity.
+        let connect_as_admin = |target: &cloud_backup::Target| {
+            connect(&cloud_backup::Target {
+                client_id: client_id.clone(),
+                ..target.clone()
+            })
         };
         ops.holds(&intent.operation_id, fence)?;
-        let sets = connect(&target)?;
+        let sets = connect_as_admin(&bound.archive)?;
+        ops.holds(&intent.operation_id, fence)?;
+        let (store, prefix) = connect_as_admin(&bound.control)?.coordination();
+        let (_, snapshot) = candidate_seed(ops, deployments.objects(), intent)?;
+        check_validator(ops, &snapshot, intent, pending)?;
+        let publisher = projection::Publisher::new(
+            deployments.objects().clone(),
+            store,
+            format!("{prefix}{}", runtime::CONTROL_OBJECT),
+            runtime::S_CTL_MS,
+        )
+        .map_err(invalid)?;
         let installation = sha256_hex(
             format!(
                 "vlite.seed-installation/1\0{}\0{}",
@@ -560,8 +595,19 @@ pub(in crate::server::tenant_provisioning) fn deliver(
             &installation[..16],
             &intent.tenant_id,
         )?;
-        candidate_seed(ops, deployments.objects(), intent)?;
-        ops.holds(&intent.operation_id, fence)?;
+        // The backend polls synchronously on startup. Publish only a pending
+        // witness, under the unresolved install, before consuming the one PUT.
+        let check = |snapshot: &Snapshot| {
+            check_validator(ops, snapshot, intent, pending)?;
+            ops.holds(&intent.operation_id, fence)
+        };
+        let wall = crate::server::serve_mode::unix_ms;
+        if approved.is_some() {
+            publisher.bootstrap_pending(&intent.tenant_id, pending, wall, check)?;
+        } else {
+            publisher.publish_checked(&intent.tenant_id, Some(pending), wall, check)?;
+        }
+        recheck(pending)?;
     }
     // A key-only create is a fenced journal step before its intent exists,
     // as an installer's install is, so the sealing journal CAS orders the
@@ -579,8 +625,13 @@ pub(in crate::server::tenant_provisioning) fn deliver(
     if !ops.create(&key, &record)? {
         return reconcile();
     }
-    let installer = match (install, bundle.as_deref(), files.as_ref()) {
-        (Some((bundle, token)), Some(bytes), Some(files)) => Some(Installer {
+    // A replacement or cancellation can win during the intent PUT. Leave
+    // that intent consumed: a later caller may only reconcile, never resend.
+    if let Some((_, _, pending)) = &bootstrap {
+        recheck(pending)?;
+    }
+    let installer = match (install, bundle.as_deref(), bootstrap.as_ref()) {
+        (Some((bundle, token)), Some(bytes), Some((files, _, _))) => Some(Installer {
             bundle,
             bytes,
             token,
@@ -593,6 +644,200 @@ pub(in crate::server::tenant_provisioning) fn deliver(
         Ok(reply) if (200..300).contains(&reply.status) => Ok(Delivery::Dispatched),
         _ => Err(unconfirmed()),
     }
+}
+
+fn bound_installer(
+    ops: &Operations,
+    loaded: &Loaded,
+    profile: &aca::Profile,
+    body: &Value,
+) -> Result<runtime::BoundWriter, ApiError> {
+    let archive = archive_target::writer(ops, loaded, profile)?;
+    let ids = body
+        .pointer("/identity/userAssignedIdentities")
+        .and_then(Value::as_object)
+        .ok_or_else(launch)?;
+    let identity = archive
+        .writer_identities
+        .iter()
+        .find(|i| ids.keys().any(|id| id.eq_ignore_ascii_case(&i.resource_id)))
+        .ok_or_else(launch)?;
+    runtime::bind(ops, &loaded.intent.operation_id, identity)
+}
+
+/// Verify a consumed installer intent against the retained original. A
+/// submission retry may verify it but must never re-stage or re-send it.
+pub(in crate::server::tenant_provisioning) fn recorded_installer(
+    deployments: &Deployments,
+    loaded: &Loaded,
+    profile: &aca::Profile,
+) -> Result<KeyProvenance, ApiError> {
+    let ops = deployments.ops();
+    let original = deployments
+        .custody()?
+        .original(ops, loaded, profile, None)?;
+    let op = &loaded.intent.operation_id;
+    let evidence = provenance(ops, deployments.handoff()?, op, &original.writer)?
+        .ok_or_else(install_unproven)?;
+    if (!evidence.pending_install && evidence.unresolved_install.is_none())
+        || original.writer_binding()["projected_sha256"] != evidence.projected_sha256
+    {
+        return Err(provenance_unproven());
+    }
+    Ok(evidence)
+}
+
+/// Refresh only an existing Pending admission. An unresolved delivery can
+/// be reconciled by a bound GET, never by invoking the dispatch path.
+pub(in crate::server::tenant_provisioning) fn refresh_pending(
+    deployments: &Deployments,
+    intent: &Intent,
+    client_id: Option<String>,
+    connect: impl FnOnce(&cloud_backup::Target) -> Result<cloud_backup::Sets, ApiError>,
+    readback: impl FnOnce(&KeyProvenance) -> Result<(), ApiError>,
+) -> Result<(), ApiError> {
+    let op = &intent.operation_id;
+    let ops = deployments.ops();
+    let Payload::Create {
+        archive_target: Some(target),
+        ..
+    } = &intent.payload
+    else {
+        return Err(launch());
+    };
+    let deployment = target.deployment_id.as_deref().ok_or_else(launch)?;
+    let (loaded, profile, _) = archive_target::linked_writer(ops, deployment)?;
+    if loaded.intent != *intent {
+        return Err(mismatch());
+    }
+    profile.require_bound_creates(op)?;
+    let fence = admin::seed_fence(ops, op)?;
+    ops.holds(op, &fence)?;
+    let acknowledged = ops.delivered(op)?;
+    let pending = pending_validator(deployments, intent)?;
+    if acknowledged.credential_id != pending.validator {
+        return Err(mismatch());
+    }
+    let body = profile.installer_body(op).ok_or_else(launch)?;
+    let bound = bound_installer(ops, &loaded, &profile, body)?;
+    let mut target = bound.control;
+    target.client_id = client_id;
+    let (store, prefix) = connect(&target)?.coordination();
+    let publisher = projection::Publisher::new(
+        deployments.objects().clone(),
+        store,
+        format!("{prefix}{}", runtime::CONTROL_OBJECT),
+        runtime::S_CTL_MS,
+    )
+    .map_err(invalid)?;
+    publisher
+        .renew_pending(
+            &intent.tenant_id,
+            &pending,
+            crate::server::serve_mode::unix_ms,
+            |snapshot| {
+                if !admin::pending_create(snapshot, intent) {
+                    return Err(install_unproven());
+                }
+                let evidence = recorded_installer(deployments, &loaded, &profile)?;
+                if evidence.seed.lineage != pending.lineage {
+                    return Err(install_unproven());
+                }
+                if let Some((step, observation)) = &evidence.unresolved_install {
+                    check_validator(ops, snapshot, intent, &pending)?;
+                    ops.holds(op, &fence)?;
+                    readback(&evidence)?;
+                    // A slow GET may span a cancellation or a change to
+                    // custody. Never settle a different step by sequence.
+                    let (state, _) = deployments.objects().read()?;
+                    if !admin::pending_create(&state, intent) || ops.delivered(op)? != acknowledged
+                    {
+                        return Err(install_unproven());
+                    }
+                    check_validator(ops, &state, intent, &pending)?;
+                    let checked = recorded_installer(deployments, &loaded, &profile)?;
+                    if checked.delivery_digest != evidence.delivery_digest
+                        || (!checked.pending_install
+                            && checked.unresolved_install != evidence.unresolved_install)
+                    {
+                        return Err(install_unproven());
+                    }
+                    ops.settle_fenced(op, &fence, *step, observation)?;
+                    let current = recorded_installer(deployments, &loaded, &profile)?;
+                    if !current.pending_install
+                        || current.delivery_digest != evidence.delivery_digest
+                    {
+                        return Err(install_unproven());
+                    }
+                }
+                if ops.delivered(op)? != acknowledged {
+                    return Err(provenance_unproven());
+                }
+                check_validator(ops, snapshot, intent, &pending)?;
+                ops.holds(op, &fence)
+            },
+        )
+        .map(drop)
+}
+
+/// Credential issuance is a separate administrator action: never mint and
+/// discard the customer's one-time token to get a writer started.
+pub(in crate::server::tenant_provisioning) fn pending_validator(
+    deployments: &Deployments,
+    intent: &Intent,
+) -> Result<projection::Pending, ApiError> {
+    let ops = deployments.ops();
+    let (seed, snapshot) = candidate_seed(ops, deployments.objects(), intent)?;
+    if snapshot.writer_profile(&intent.tenant_id).is_some() {
+        return Err(launch());
+    }
+    let pending = projection::Pending {
+        operation_id: intent.operation_id.clone(),
+        audience: runtime::audience(&intent.tenant_id),
+        lineage: seed.lineage,
+        validator: ops
+            .delivery(&intent.operation_id)?
+            .ok_or_else(|| {
+                conflict(
+                    "validator_unbound",
+                    "publish a read-only candidate before installing the writer",
+                )
+            })?
+            .credential_id,
+    };
+    check_validator(ops, &snapshot, intent, &pending)?;
+    Ok(pending)
+}
+
+fn check_validator(
+    ops: &Operations,
+    snapshot: &Snapshot,
+    intent: &Intent,
+    pending: &projection::Pending,
+) -> Result<(), ApiError> {
+    let grant = validator_bound(
+        ops,
+        snapshot,
+        intent,
+        &pending.validator,
+        pending.lineage,
+        crate::server::serve_mode::unix_ms(),
+    )?;
+    check_installer_grant(snapshot, intent, &grant)
+}
+
+pub(in crate::server::tenant_provisioning) fn check_installer_grant(
+    snapshot: &Snapshot,
+    intent: &Intent,
+    grant: &credentials::Grant,
+) -> Result<(), ApiError> {
+    if !grant.allows(credentials::Op::Read) || !grant.allows_only(projection::READ_ONLY) {
+        return Err(conflict(
+            "pending_validation_read_only",
+            "the installer needs a read-only candidate with collection read access",
+        ));
+    }
+    snapshot.admit(&intent.tenant_id)
 }
 
 pub(in crate::server::tenant_provisioning) fn install_unproven() -> ApiError {
@@ -612,7 +857,7 @@ pub(in crate::server::tenant_provisioning) fn provenance_unproven() -> ApiError 
 /// What readiness needs of an encrypted create's writer: the recorded key
 /// delivery of exactly this operation, tenant and writer, the seed it binds
 /// still published and verifying for that writer, and the retained launch
-/// the live app must still carry while naming only that key secret. Only
+/// the live app must still carry with its exact secret inventory. Only
 /// [`provenance`] builds one. It proves the delivered key belongs to the
 /// published seed, never that the seed is installed in the writer's mount
 /// (OD-002) nor which bytes the writer received.
@@ -626,10 +871,42 @@ pub(in crate::server::tenant_provisioning) struct KeyProvenance {
     /// For a generated installer's create: the exact completion receipt
     /// its writer must report for the authorized install.
     completion: Option<Vec<u8>>,
+    pending_install: bool,
+    unresolved_install: Option<(u64, String)>,
+    pub(in crate::server::tenant_provisioning) settled_install: bool,
+    pub(in crate::server::tenant_provisioning) delivery_digest: String,
+    pub(in crate::server::tenant_provisioning) projected_sha256: String,
     pub(in crate::server::tenant_provisioning) seed: Seed,
 }
 
 impl KeyProvenance {
+    pub(in crate::server::tenant_provisioning) fn read_bound_writer(
+        &self,
+        directory: &std::path::Path,
+        client_id: Option<String>,
+    ) -> Result<(), ApiError> {
+        let client = crate::server::tenant_provisioning::worker::delivery_arm(
+            client_id,
+            directory,
+            &self.operation_id,
+            &self.writer,
+            &self.body,
+        )?;
+        self.read_writer(&client.key_delivery(&self.owner)?)
+    }
+
+    pub(in crate::server::tenant_provisioning) fn read_writer(
+        &self,
+        transport: &dyn Transport,
+    ) -> Result<(), ApiError> {
+        let url = writer_url(&self.writer)?;
+        let app = observe(transport, &url).flatten().ok_or_else(unconfirmed)?;
+        if !self.observed(&app) {
+            return Err(target());
+        }
+        Ok(())
+    }
+
     /// This provenance is `operation_id`'s, for writer `writer_app` and
     /// the journaled `seed`.
     pub(in crate::server::tenant_provisioning) fn binds(
@@ -702,6 +979,9 @@ pub(in crate::server::tenant_provisioning) fn provenance(
     let reference = aca::seed_key_reference(operation_id)?;
     let secret_name = reference.split_once('@').ok_or_else(provenance_unproven)?.0;
     if text("schema") != SCHEMA
+        || !matches!(&intent.payload, Payload::Create { archive_target: Some(target), .. }
+            if target.deployment_id.as_deref() == Some(text("deployment_id")))
+        || !is_hex(text("projected_sha256"), 64)
         || text("operation_id") != intent.operation_id
         || text("tenant_id") != intent.tenant_id
         || text("request_digest") != intent.request_digest
@@ -747,21 +1027,36 @@ pub(in crate::server::tenant_provisioning) fn provenance(
     // must then observe exactly its completion from the live writer. The
     // step's ARM settlement is delivery evidence only and is not required
     // (the writer may report its completion before any readback).
-    let completion = match &rebuilt {
-        None => None,
-        Some(bundle) => Some(
-            seed::install::expected_completion(
-                &ops.journal(operation_id)?,
+    let (completion, settled_install, pending_install, unresolved_install) = match &rebuilt {
+        None => (None, false, false, None),
+        Some(bundle) => {
+            let journal = ops.journal(operation_id)?;
+            let completion = seed::install::expected_completion(
+                &journal,
                 operation_id,
                 writer,
                 &manifest.receipt,
                 bundle,
             )
-            .ok_or_else(install_unproven)?,
-        ),
+            .ok_or_else(install_unproven)?;
+            let settled =
+                seed::install::settled(&journal, operation_id, writer, &manifest.receipt, bundle);
+            (
+                Some(completion),
+                settled && journal.closed,
+                settled && !journal.closed,
+                seed::install::unresolved(&journal, operation_id, writer, &manifest.receipt)
+                    .map(|step| (step, seed::install::observed(bundle))),
+            )
+        }
     };
     Ok(Some(KeyProvenance {
         completion,
+        pending_install,
+        unresolved_install,
+        settled_install,
+        delivery_digest: sha256_hex(&raw),
+        projected_sha256: text("projected_sha256").to_owned(),
         operation_id: intent.operation_id.clone(),
         writer: writer.to_owned(),
         body: body.clone(),

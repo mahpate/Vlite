@@ -13,6 +13,13 @@ const CONTROL: &str = "control-target.json";
 const ARCHIVE: &str = "archive-target.json";
 const POLICY: &str = "archive-policy.json";
 
+pub(in crate::server::tenant_provisioning) const CONTROL_OBJECT: &str = "control/projection.json";
+pub(in crate::server::tenant_provisioning) const S_CTL_MS: u64 = 10_000;
+
+pub(in crate::server::tenant_provisioning) fn audience(tenant: &str) -> String {
+    format!("backend-{tenant}")
+}
+
 pub(in crate::server::tenant_provisioning) const MOUNT: &str = "/run/vlite";
 const FILES: [&str; 5] = [TRUST, VERIFY, CONTROL, ARCHIVE, POLICY];
 
@@ -50,8 +57,8 @@ pub(in crate::server::tenant_provisioning) struct OperatorTrust<'a> {
 pub(in crate::server::tenant_provisioning) struct BoundWriter {
     operation: String,
     tenant: String,
-    archive: Target,
-    control: Target,
+    pub(super) archive: Target,
+    pub(super) control: Target,
 }
 
 fn refused(detail: &'static str) -> ApiError {
@@ -62,10 +69,8 @@ impl Directory {
     pub(super) fn writer_files(
         &self,
         ops: &Operations,
-        operation: &str,
-        identity: &Identity,
+        writer: &BoundWriter,
     ) -> Result<[FileProjection; 5], ApiError> {
-        let writer = bind(ops, operation, identity)?;
         let invalid = || {
             refused(
                 "one verified tenant-gateway-public.json is required in the locked admin directory",
@@ -91,9 +96,9 @@ impl Directory {
         }
         let trust = OperatorTrust {
             gateway_public_bundle: &bundle,
-            audience: &format!("backend-{}", writer.tenant()),
-            control_object: "control/projection.json",
-            s_ctl_ms: 10_000,
+            audience: &audience(writer.tenant()),
+            control_object: CONTROL_OBJECT,
+            s_ctl_ms: S_CTL_MS,
             poll_interval_ms: 1_000,
             skew_ms: 1_000,
             max_lifetime_ms: 60_000,

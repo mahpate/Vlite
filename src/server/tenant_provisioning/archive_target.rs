@@ -622,7 +622,7 @@ impl Binding {
 
     /// The verified create's owned container apps, from its own retained
     /// writer profile (never a reader request or the reader inputs).
-    fn writer_apps(&self) -> Result<Vec<String>, ApiError> {
+    fn writer_apps(&self) -> Result<(Vec<String>, bool), ApiError> {
         let profile = aca::Profile::resolve(&self.loaded)?;
         let Payload::Create {
             archive_target: Some(target),
@@ -632,12 +632,13 @@ impl Binding {
             return Err(unbound());
         };
         identities(&profile, target)?;
-        Ok(profile
+        let apps = profile
             .resources()
             .iter()
             .filter(|desired| desired.app && desired.ownership == aca::Ownership::Owned)
             .map(|desired| desired.resource.clone())
-            .collect())
+            .collect();
+        Ok((apps, profile.seed_key_version().is_some()))
     }
 }
 
@@ -771,6 +772,8 @@ pub(super) fn approve_readers(
 
 /// What the reader worker consumes from the store for one reader change.
 pub(super) struct Reader {
+    pub(super) deployment_id: String,
+    pub(super) encrypted: bool,
     pub(super) create_operation: String,
     pub(super) create_request_digest: String,
     pub(super) target_generation: u64,
@@ -793,7 +796,7 @@ pub(super) struct Reader {
 pub(super) fn for_reader(ops: &Operations, intent: &Intent) -> Result<Reader, ApiError> {
     // The tenant's binding is checked before its profile is interpreted.
     let binding = binding(ops, &intent.tenant_id)?;
-    let writer_apps = binding.writer_apps()?;
+    let (writer_apps, encrypted) = binding.writer_apps()?;
     let approval = match &intent.payload {
         Payload::SetReaders {
             fleet:
@@ -835,6 +838,8 @@ pub(super) fn for_reader(ops: &Operations, intent: &Intent) -> Result<Reader, Ap
         _ => None,
     };
     Ok(Reader {
+        deployment_id: binding.deployment_id,
+        encrypted,
         create_operation: binding.loaded.intent.operation_id,
         create_request_digest: binding.loaded.intent.request_digest,
         target_generation: binding.generation,
@@ -1619,6 +1624,7 @@ pub(super) mod tests {
             endpoint: "https://contoso-reader.internal.contoso.example".into(),
             audience: "vlite-reader-contoso".into(),
             token_secret_ref: "reader-admin-token".into(),
+            key_secret_ref: None,
             delivery: BTreeMap::from([("reader-apply-g1".into(), "c".repeat(64))]),
             identity: Identity {
                 resource_id: WRITER_MI.replace("contoso-writer", "contoso-reader"),

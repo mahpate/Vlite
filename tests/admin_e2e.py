@@ -1193,7 +1193,7 @@ def exercise_tenant_deployment_requests(browser):
     control(page, "#tenant-deployment-secrets").fill("archive-sas@3\n")
     control(page, "#tenant-deployment-create").click()
     confirm_all(page, 'Record a request to create tenant "Contoso EU" (vector limit 1000)?',
-                "Cloud execution is switched off (OD-002), so nothing is deployed, routed, started or stopped in Azure",
+                "Submission does not issue credentials, deploy a writer or activate a route.",
                 f"Initialization settings: {len(INIT)} bytes, SHA-256 {sha(INIT)}",
                 f"Writer profile: {len(WRITER.encode('utf-8'))} bytes, SHA-256 {sha(WRITER)}", accept=False)
     message = page.locator("#tenant-deployment-create-message")
@@ -1203,7 +1203,7 @@ def exercise_tenant_deployment_requests(browser):
     # The server records it but the answer is lost: the same button repeats the same key and is told it was recorded.
     fake.fail = [(503, "operation_indeterminate", True)]
     control(page, "#tenant-deployment-create").click()
-    confirm(page, "only records the request on this server")
+    confirm(page, "Submission does not issue credentials")
     expect(message).to_contain_text("Select the same button again without changing anything")
     inspector = json.loads(page.locator("#inspector").text_content())
     assert inspector["request"]["body"] == {
@@ -1211,7 +1211,7 @@ def exercise_tenant_deployment_requests(browser):
     assert "archive-sas@3" not in json.dumps(inspector)
     control(page, "#tenant-deployment-create").click()
     confirm(page, "repeats your earlier request whose outcome is unknown, with the same request key")
-    expect(message).to_contain_text("This was already recorded earlier with the same request key; nothing new was added.")
+    expect(message).to_contain_text("Reused the same operation. No second tenant was created.")
     expect(message).to_contain_text("Create tenant: Reserved, waiting for cloud execution")
     expect(message).to_contain_text(HOSTILE)
     first, second = posts(DEPLOY_SUBMIT)
@@ -1240,7 +1240,7 @@ def exercise_tenant_deployment_requests(browser):
     control(page, "#tenant-deployment-cancel").click()
     confirm_all(page, f"Cancel operation {operation_id}?",
                 f"It is: Create tenant for tenant {tenant}, now Reserved, waiting for cloud execution.",
-                "Cloud execution is switched off (OD-002), so nothing is deployed, routed, started or stopped in Azure.")
+                "Cancellation does not delete a writer")
     operation_message = page.locator("#tenant-deployment-operation-message")
     expect(operation_message).to_contain_text("The operation changed after its status was read, so nothing was recorded.")
     assert [(item["method"], item["path"]) for item in fake.log if item["path"].startswith(DEPLOY_OPS + "/")][-2:] == [
@@ -1249,7 +1249,7 @@ def exercise_tenant_deployment_requests(browser):
     assert stale["expected_operation_generation"] == 1 and stale["expected_lifecycle_generation"] == 1
     control(page, "#tenant-deployment-cancel").click()
     confirm(page, f"Cancel operation {operation_id}?")
-    expect(operation_message).to_contain_text("Cancelled. Cloud execution is switched off (OD-002), so nothing in Azure was touched.")
+    expect(operation_message).to_contain_text("Cancelled. No Azure resources were deleted by this action.")
     fresh = posts(cancel_path)[-1]["body"]
     assert fresh["expected_operation_generation"] == 2 and fresh["idempotency_key"] != stale["idempotency_key"]
     assert len(calls(fake, f"{DEPLOY_OPS}/{operation_id}", "GET")) == 2
@@ -1269,7 +1269,7 @@ def exercise_tenant_deployment_requests(browser):
     control(page, "#tenant-deployment-readers").click()
     confirm_all(page, f"Record a request for 0 to 2 reader replicas on tenant {tenant}", "ITEM-008",
                 "only records the request on this server")
-    expect(page.locator("#tenant-deployment-readers-message")).to_contain_text("Recorded. Nothing was deployed (cloud execution is switched off, OD-002).")
+    expect(page.locator("#tenant-deployment-readers-message")).to_contain_text("Recorded. Submission did not change Azure apps or routes.")
     readers = posts(f"{DEPLOY_SUBMIT}/{tenant}/readers")[-1]["body"]
     assert readers["request"] == {"kind": "set_readers", "tenant_id": tenant, "fleet": {
         "state": "present", "min_replicas": 0, "max_replicas": 2, "reader_profile": sha(READER),
@@ -1289,7 +1289,7 @@ def exercise_tenant_deployment_requests(browser):
     expect(control(page, "#confirmation-text")).to_contain_text("Reason: Customer left the service")
     expect(control(page, "#confirmation-text")).not_to_contain_text("repeats your earlier request")
     confirm(page, "Reason: Customer left the service")
-    expect(retire_message).to_contain_text("Recorded. Nothing was deployed (cloud execution is switched off, OD-002).")
+    expect(retire_message).to_contain_text("Recorded. Submission did not change Azure apps or routes.")
     expect(retire_message).to_contain_text("Retire tenant: Recorded, nothing reserved yet")
     lost, retire = (item["body"] for item in posts(f"{DEPLOY_SUBMIT}/{tenant}/retire"))
     assert lost["idempotency_key"] != retire["idempotency_key"]
@@ -1305,7 +1305,7 @@ def exercise_tenant_deployment_requests(browser):
         control(page, "#tenant-deployment-writer-text").fill(WRITER)
         control(page, "#tenant-deployment-init-text").fill(INIT)
         control(page, "#tenant-deployment-create").click()
-        confirm(page, "only records the request on this server")
+        confirm(page, "Submission does not issue credentials")
         expect(control(page, "#tenant-deployment-name")).to_have_value("")
         operation = fake.operations[-1]["operation_id"]
         expect(control(page, "#tenant-deployment-operation")).to_have_value(operation)
@@ -1336,7 +1336,7 @@ def exercise_tenant_deployment_requests(browser):
     expect(page.locator("#tenant-deployment-cancel")).to_be_enabled()
     control(page, "#tenant-deployment-cancel").click()
     confirm_all(page, f"Finish cancelling operation {pending_id}?", "resends your earlier cancel exactly")
-    expect(operation_message).to_contain_text("Cancelled. Cloud execution is switched off (OD-002)")
+    expect(operation_message).to_contain_text("Cancelled. No Azure resources were deleted by this action.")
     sealed, resent = (item["body"] for item in posts(pending_path))
     assert sealed == resent and fake.operations[-1]["observed"]["reserved"] is False
     expect(page.locator("#tenant-deployment-cancel")).to_be_disabled()
@@ -1366,7 +1366,7 @@ def exercise_tenant_deployment_requests(browser):
     assert len(posts(lost_path)) == 1
     control(page, "#tenant-deployment-cancel").click()
     confirm_all(page, f"Finish cancelling operation {lost_id}?", "sends a new cancel that quotes the status just read")
-    expect(operation_message).to_contain_text("Cancelled. Cloud execution is switched off (OD-002)")
+    expect(operation_message).to_contain_text("Cancelled. No Azure resources were deleted by this action.")
     sealed, fresh = (item["body"] for item in posts(lost_path))
     lost_operation = next(item for item in fake.operations if item["operation_id"] == lost_id)
     assert fresh["idempotency_key"] != sealed["idempotency_key"]
@@ -1441,7 +1441,7 @@ def exercise_tenant_deployment_requests(browser):
     control(page, "#tenant-deployment-secrets").fill("archive-sas@7")
     fake.fail = [(401, "unauthorized", False)]
     control(page, "#tenant-deployment-create").click()
-    confirm(page, "only records the request on this server")
+    confirm(page, "Submission does not issue credentials")
     expect(page.locator("#app-shell")).to_be_hidden()
     expect(page.locator("#inspector")).to_have_text("")
     expect(page.locator("#tenant-deployment-writer-text")).to_have_value("")

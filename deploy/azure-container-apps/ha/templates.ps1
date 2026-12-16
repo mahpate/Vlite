@@ -567,6 +567,9 @@ function New-VLiteHaAppTemplate {
         $files['gw-seed'] = 'signing-key'
         $files['gateway-config'] = 'gateway.json'
         $arguments = @('gateway', '--config', '/run/vlite/gateway.json')
+        if ($ReaderOnlyQualification) {
+            $arguments += '--require-reader-only-qualification'
+        }
         $minimum = [int]$Config.GatewayMinReplicas
         $maximum = [int]$Config.GatewayMaxReplicas
     } else {

@@ -2,6 +2,7 @@
 # Synthetic, offline recordings only; no Azure commands or external state.
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'standalone-fixture\gateway-inventory.ps1')
+. (Join-Path $PSScriptRoot 'standalone-fixture\gateway-snapshot.ps1')
 function Assert($Condition, [string]$Message) { if (-not $Condition) { throw $Message } }
 function Copy-Recording($Value) { return , (ConvertFrom-Json -AsHashtable -InputObject (ConvertTo-Json -InputObject $Value -Depth 100)) }
 function Assert-Refused([string]$Label, [scriptblock]$Change) {
@@ -14,7 +15,7 @@ function Assert-Refused([string]$Label, [scriptblock]$Change) {
 
 $config = @{
     EnableHa = $true; AllowUnqualifiedWriterStorage = $true; EnableReaders = $true
-    SubscriptionId = 'synthetic-sub'; ResourceGroup = 'synthetic-group'; Location = 'synthetic-region'
+    SubscriptionId = '11111111-2222-3333-4444-555555555555'; ResourceGroup = 'synthetic-group'; Location = 'synthetic-region'
     DeploymentId = 'synthetic-ha'; Environment = 'synthetic-env'
     GatewayName = 'synthetic-gateway'; WriterName = 'synthetic-writer'; ReaderName = 'synthetic-reader'
     ShareName = 'synthetic-share'; WriterStorageName = 'synthetic-storage'
@@ -47,6 +48,9 @@ $secrets = @{
     'verify-g1' = 'synthetic-verification'
 }
 $render = New-VLiteHaGatewayTemplate $config $environment $secrets 'g1' -ReaderOnlyQualification
+Assert ([string]::Equals(($render.properties.template.containers[0].args -join ' '),
+    'gateway --config /run/vlite/gateway.json --require-reader-only-qualification',
+    [StringComparison]::Ordinal)) 'Qualification requires an immutable strict gateway launch.'
 $revisionName = "$($config.GatewayName)--g1"
 $appId = "$group/providers/Microsoft.App/containerApps/$($config.GatewayName)"
 $revisionId = "$appId/revisions/$revisionName"
@@ -100,6 +104,16 @@ $oldId = "$appId/revisions/$oldName"
 $old.Revisions.value += @{ id = $oldId; name = $oldName; properties = @{ active = $false; replicas = 0 } }
 $old.ReplicaInventories += @{ revisionName = $oldName; inventory = @{ value = @() } }
 Assert ((Test-VLiteHaStandaloneGatewayInventory @old).status -ceq 'PartialConfigurationUnverified') 'A completely inventoried inactive empty revision should be accepted.'
+$responses = [Collections.Generic.Queue[object]]::new()
+foreach ($response in @($old.App, $old.Revisions, $old.ReplicaInventories[0].inventory, $old.ReplicaInventories[1].inventory, $old.App)) {
+    $responses.Enqueue($response)
+}
+$snapshot = Get-VLiteHaStandaloneGatewaySnapshot -SubscriptionId $config.SubscriptionId -ResourceGroup $config.ResourceGroup `
+    -GatewayName $config.GatewayName -Get { param($Url) $responses.Dequeue() }
+$collected = Test-VLiteHaStandaloneGatewayInventory @snapshot -Render $render -Config $config -ExpectedImage $config.Image `
+    -ExpectedRevision $revisionName -ExpectedFqdn $fqdn
+Assert ($responses.Count -eq 0 -and $collected.status -ceq 'PartialConfigurationUnverified' -and
+    -not $collected.qualified -and -not $collected.fleetFallbackCounterProven) 'Collection must preserve the full inventory without qualifying it.'
 
 Assert-Refused 'wrong digest' { param($a) $a.App.properties.template.containers[0].image = 'example.invalid/vlite@sha256:' + ('b' * 64) }
 Assert-Refused 'revision digest' { param($a) $a.Revisions.value[0].properties.template.containers[0].image = 'example.invalid/vlite@sha256:' + ('b' * 64) }
@@ -132,6 +146,8 @@ Assert-Refused 'probe change' { param($a) $a.App.properties.template.containers[
 Assert-Refused 'ingress change' { param($a) $a.App.properties.configuration.ingress.targetPort = 9999 }
 Assert-Refused 'role change' { param($a) $a.App.tags.vliteHaRole = 'writer' }
 Assert-Refused 'launch change' { param($a) $a.App.properties.template.containers[0].args[0] = 'writer' }
+Assert-Refused 'omitted policy requirement' { param($a) $a.App.properties.template.containers[0].args = @('gateway', '--config', '/run/vlite/gateway.json') }
+Assert-Refused 'revision lost policy requirement' { param($a) $a.Revisions.value[0].properties.template.containers[0].args = @('gateway', '--config', '/run/vlite/gateway.json') }
 Assert-Refused 'policy default' {
     param($a)
     $s = @($a.Render.properties.configuration.secrets | Where-Object name -CEQ 'gateway-config-g1')[0]

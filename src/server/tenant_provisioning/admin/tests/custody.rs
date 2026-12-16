@@ -9,8 +9,12 @@ fn request(key: &str) -> Submission {
 const STORAGE: &str = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-1/providers/Microsoft.App/managedEnvironments/vlite-env/storages/tenant-a-data";
 
 fn request_with(key: &str, edit: impl FnOnce(&mut Value)) -> Submission {
+    serde_json::from_value(request_for(CLI_ACTOR, key, edit)).unwrap()
+}
+
+fn request_for(actor: &str, key: &str, edit: impl FnOnce(&mut Value)) -> Value {
     let mut value = create_request(key, "encrypted");
-    let reference = aca::seed_key_reference(&Operations::operation_id(CLI_ACTOR, key)).unwrap();
+    let reference = aca::seed_key_reference(&Operations::operation_id(actor, key)).unwrap();
     let mut profile: Value = serde_json::from_str(PROFILE).unwrap();
     profile["seed_configuration"] = json!({
         "dimensions": 3, "encryption": {"mode": "secret_reference", "secretRef": reference},
@@ -47,7 +51,7 @@ fn request_with(key: &str, edit: impl FnOnce(&mut Value)) -> Submission {
     let mut target = linked(1);
     target.deployment_id = Some(key.into());
     value["request"]["archive_target"] = serde_json::to_value(target).unwrap();
-    serde_json::from_value(value).unwrap()
+    value
 }
 
 fn submit(d: &Deployments, key: &str) -> Result<Accepted, ApiError> {
@@ -549,7 +553,7 @@ mod linux {
         let names = memory.names();
         let key = fs::read(key_path(dir.path(), "contoso")).unwrap();
         let code = |d: &Deployments, deployment: &str| {
-            deliver_writer_key(d, None, CLI_ACTOR, deployment, None, None)
+            deliver_writer_key(d, None, CLI_ACTOR, deployment, None, None, None)
                 .unwrap_err()
                 .code
         };
@@ -777,6 +781,302 @@ mod linux {
         assert_eq!(d.ops.journal(&id).unwrap(), seeded);
     }
 
+    #[test]
+    fn an_encrypted_create_waiting_for_custody_does_not_starve_a_plain_create() {
+        let dir = seed_tests::private_dir();
+        let memory = Arc::new(Memory::default());
+        let d = open(&memory, dir.path());
+        let encrypted = reserved(&d, "contoso").intent;
+        let key = (1..1000)
+            .map(|n| format!("plain-{n}"))
+            .find(|key| Operations::operation_id(CLI_ACTOR, key) > encrypted.operation_id)
+            .unwrap();
+        let mut request = create_request(&key, "plain");
+        let mut target = linked(1);
+        target.deployment_id = Some("plain".into());
+        request["request"]["archive_target"] = json!(target);
+        let plain = accept(
+            &d,
+            CLI_ACTOR,
+            Kind::Create,
+            None,
+            serde_json::from_value(request).unwrap(),
+            NOW,
+        )
+        .unwrap()
+        .intent;
+        let tenant = tenants::Tenant::for_test(&plain.tenant_id, None);
+        reserve_for(&d, &plain, Some(&tenant), NOW).unwrap();
+        let select = |operation| {
+            worker::work(
+                &d.objects,
+                &d.ops,
+                &worker::Proofs::default(),
+                &|_, _| panic!("qualification missing"),
+                operation,
+                "worker-mixed",
+                NOW,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        assert_eq!(select(None).intent, plain);
+        assert_eq!(select(Some(&encrypted.operation_id)).intent, encrypted);
+        let provisioned = worker::provision_with_fake(&d.objects, &d.ops, NOW);
+        assert_eq!(provisioned.intent, plain);
+        assert_eq!(provisioned.outcome, worker::Outcome::Provisioned);
+        assert_eq!(select(None).intent, encrypted);
+        assert!(
+            d.ops
+                .journal(&encrypted.operation_id)
+                .unwrap()
+                .attempt
+                .is_none()
+        );
+    }
+
+    fn bound_installer(p: &mut Value, op: &str) {
+        seed_tests::create::installer_for(p, op);
+        let id = p["resources"][0]["id"].as_str().unwrap();
+        p["resources"][0]["id"] = json!(format!(
+            "{}/{}",
+            id.rsplit_once('/').unwrap().0,
+            aca::bound_app_name(op, "writer").unwrap()
+        ));
+    }
+
+    #[test]
+    fn authenticated_installer_submission_can_seed_once_without_an_arm_call() {
+        let dir = seed_tests::private_dir();
+        let mut served = fixture_with(false, Some(TOKEN));
+        let d = open(&served.memory, dir.path());
+        let admin = dir.path().to_owned();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .on_thread_start(move || model_overlay(&admin))
+            .enable_all()
+            .build()
+            .unwrap();
+        let key = "contoso";
+        let op = Operations::operation_id("admin_token", key);
+        let input = request_for("admin_token", key, |p| bound_installer(p, &op));
+        let path = "/v1/admin/tenant-deployments";
+        assert!(!d.auto_seed_installer);
+        let disabled = Arc::new(d);
+        served.app = crate::server::configured_routes(
+            served
+                .service
+                .clone()
+                .with_tenant_deployments(disabled.clone()),
+        );
+        let off = Operations::operation_id("admin_token", "disabled");
+        let mut other = request_for("admin_token", "disabled", |p| bound_installer(p, &off));
+        other["request"]["name"] = json!("disabled");
+        let (status, body) = runtime.block_on(served.call("POST", path, Some(other)));
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert!(disabled.ops.journal(&off).unwrap().attempt.is_none());
+        served.app = Router::new();
+        drop(disabled);
+        let mut d = open(&served.memory, dir.path());
+        d.auto_seed_installer = true;
+        let d = Arc::new(d);
+        served.app = crate::server::configured_routes(
+            served.service.clone().with_tenant_deployments(d.clone()),
+        );
+        let (first, second) = runtime.block_on(async {
+            tokio::join!(
+                served.call("POST", path, Some(input.clone())),
+                served.call("POST", path, Some(input.clone()))
+            )
+        });
+        for (status, body) in [first, second] {
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+            assert_eq!(body["operation"]["operation_id"], op);
+            assert_eq!(
+                body["operation"]["request_digest"],
+                d.ops.load(&op).unwrap().intent.request_digest
+            );
+        }
+        let call = || runtime.block_on(served.call("POST", path, Some(input.clone())));
+        let published = || seed::published(&d.ops, d.handoff().unwrap(), &op).unwrap();
+        let first = published();
+        let journal = d.ops.journal(&op).unwrap();
+        assert_eq!(journal.attempt.as_deref(), Some(SEED_ATTEMPT));
+        assert_eq!(journal.steps.len(), 1);
+        assert!(d.ops.delivery(&op).unwrap().is_none());
+        let (status, body) = call();
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["duplicate"], true);
+        assert_eq!(body["operation"]["observed"]["routed"], false);
+        assert_eq!(published(), first);
+        assert_eq!(d.ops.journal(&op).unwrap(), journal);
+        let original = dir.path().join(format!("tenant-seed-{op}.key"));
+        fs::rename(&original, dir.path().join("withheld.key")).unwrap();
+        let (status, _) = call();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(!original.exists());
+        assert_eq!(published(), first);
+        let mut key_only = request_for("admin_token", "key-only", |_| {});
+        key_only["request"]["name"] = json!("key-only");
+        let (status, body) = runtime.block_on(served.call("POST", path, Some(key_only)));
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert!(
+            d.ops
+                .journal(body["operation"]["operation_id"].as_str().unwrap())
+                .unwrap()
+                .attempt
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn pending_runtime_joins_an_in_flight_control_read_on_service_close() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let dir = seed_tests::private_dir();
+        let memory = Arc::new(Memory::default());
+        let mut deployments = open(&memory, dir.path());
+        reserved(&deployments, "contoso");
+        deployments.pending_refresh = Some(control_state::PollThread::default());
+        let deployments = Arc::new(deployments);
+        let service = Service::new(
+            crate::Database::create_in_memory(1, crate::CreateOptions::default()).unwrap(),
+        )
+        .with_tenant_deployments(deployments.clone());
+        let (started, reading) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let (exited, read) = mpsc::channel();
+        memory.hook(Op::Get, CONTROL, move || {
+            started.send(()).unwrap();
+            blocked.recv_timeout(Duration::from_secs(10)).unwrap();
+            exited.send(()).unwrap();
+        });
+        let (configured, router) =
+            crate::server::admin::configured_service(service.clone(), Default::default(), None)
+                .unwrap();
+        reading.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            deployments.start_pending(None).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        drop(router);
+        let (done, closed) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(service.close())
+                    .unwrap();
+                done.send(()).unwrap();
+            });
+            assert_eq!(
+                closed.recv_timeout(Duration::from_millis(150)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            );
+            release.send(()).unwrap();
+            closed.recv_timeout(Duration::from_secs(5)).unwrap();
+            read.try_recv().unwrap();
+        });
+        assert!(
+            configured
+                .tenant_deployments
+                .as_ref()
+                .unwrap()
+                .pending_refresh
+                .as_ref()
+                .unwrap()
+                .begin_stop()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn seed_lock_waiters_share_only_their_operation() {
+        let d = Deployments::new(Arc::new(Memory::default()), CONTROL, PREFIX);
+        let first = d.seed_lock("first").unwrap();
+        let guard = first.lock().unwrap();
+        let waiting = d.seed_lock("first").unwrap();
+        assert!(waiting.try_lock().is_err());
+        assert!(d.seed_lock("second").unwrap().try_lock().is_ok());
+        drop(guard);
+        drop(first);
+        let _guard = waiting.lock().unwrap();
+        assert!(d.seed_lock("first").unwrap().try_lock().is_err());
+    }
+
+    #[test]
+    fn cancellation_while_waiting_to_seed_prevents_a_new_claim() {
+        let dir = seed_tests::private_dir();
+        let memory = Arc::new(Memory::default());
+        let d = open(&memory, dir.path());
+        let op = Operations::operation_id(CLI_ACTOR, "contoso");
+        let intent = reserved_with(&d, "contoso", |p| bound_installer(p, &op)).intent;
+        let lock = d.seed_lock(&op).unwrap();
+        std::thread::scope(|scope| {
+            let guard = lock.lock().unwrap();
+            let waiting = scope.spawn(|| seed_reserved_installer(&d, None, CLI_ACTOR, &intent));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while Arc::strong_count(&lock) == 1 {
+                assert!(!waiting.is_finished() && std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            request_cancel(&d.ops, &d.objects, &intent, NOW).unwrap();
+            drop(guard);
+            assert_eq!(
+                waiting.join().unwrap().unwrap_err().code,
+                "operation_not_provisionable"
+            );
+        });
+        assert!(d.ops.journal(&op).unwrap().attempt.is_none());
+        assert!(!dir.path().join("tenant-seeds").exists());
+    }
+
+    #[test]
+    fn auto_seed_resumes_an_interrupted_manifest_without_replacing_the_database() {
+        let dir = seed_tests::private_dir();
+        let memory = Arc::new(Memory::default());
+        let d = open(&memory, dir.path());
+        let op = Operations::operation_id(CLI_ACTOR, "contoso");
+        let intent = reserved_with(&d, "contoso", |p| bound_installer(p, &op)).intent;
+        let run = || seed_reserved_installer(&d, None, CLI_ACTOR, &intent);
+        memory.fault(Op::Put, "/manifest.json", Fault::Refuse, 0, 1);
+        assert!(run().is_err());
+        let before = d.ops.journal(&op).unwrap();
+        let receipt = recorded_seed(&before).unwrap();
+        let database = memory
+            .names()
+            .into_iter()
+            .find(|s| s.contains(&format!("/{op}/database-")))
+            .unwrap();
+        let digest = sha256_hex(&memory.raw(&database).unwrap());
+        assert_eq!(receipt.digest, digest);
+        assert!(seed::published(&d.ops, d.handoff().unwrap(), &op).is_err());
+        run().unwrap();
+        let manifest = seed::published(&d.ops, d.handoff().unwrap(), &op).unwrap();
+        assert_eq!(manifest.receipt.database_digest, digest);
+        assert_eq!(d.ops.journal(&op).unwrap(), before);
+        assert!(d.ops.delivery(&op).unwrap().is_none());
+    }
+
+    #[test]
+    fn auto_seed_respects_cancellation_and_foreign_claims() {
+        let dir = seed_tests::private_dir();
+        let memory = Arc::new(Memory::default());
+        let d = open(&memory, dir.path());
+        let op = Operations::operation_id(CLI_ACTOR, "contoso");
+        let intent = reserved_with(&d, "contoso", |p| bound_installer(p, &op)).intent;
+        d.ops.claim(&op, "another", None).unwrap();
+        let run = || seed_reserved_installer(&d, None, CLI_ACTOR, &intent);
+        assert_eq!(run().unwrap_err().code, "actuator_fence_unproven");
+        request_cancel(&d.ops, &d.objects, &intent, NOW).unwrap();
+        run().unwrap();
+        let journal = d.ops.journal(&op).unwrap();
+        assert_eq!(journal.attempt.as_deref(), Some("another"));
+        assert!(journal.steps.is_empty());
+        assert!(!dir.path().join("tenant-seeds").exists());
+    }
+
     /// The serving process runs `seed-writer` and `deliver-writer-key`
     /// in process under the admin directory it holds locked: no CLI (which
     /// stays `admin_dir_busy`), no second lock, no restart. The deployment
@@ -980,14 +1280,31 @@ mod linux {
         }
 
         fn run(d: &Deployments, arm: &dyn Transport) -> Result<Delivery, ApiError> {
-            deliver(d, "contoso", &fence(d), arm, None, |target| {
+            run_with_approval(d, arm, None)
+        }
+
+        fn run_with_approval(
+            d: &Deployments,
+            arm: &dyn Transport,
+            approved: Option<&ApprovedInstaller>,
+        ) -> Result<Delivery, ApiError> {
+            deliver(d, "contoso", &fence(d), arm, None, approved, |target| {
                 let expected = linked(1);
+                let control = expected.control_projection.as_ref().unwrap();
                 assert_eq!(target.account, expected.account);
-                assert_eq!(target.container, expected.container);
-                assert_eq!(
-                    target.coordination_container,
-                    expected.coordination_container
-                );
+                if target.container == control.container {
+                    assert_eq!(
+                        target.coordination_container,
+                        control.coordination_container
+                    );
+                } else {
+                    assert_eq!(target.container, expected.container);
+                    assert_eq!(
+                        target.coordination_container,
+                        expected.coordination_container
+                    );
+                }
+                assert!(target.client_id.is_none());
                 assert_eq!(target.prefix, expected.prefix);
                 assert!(target.endpoint.is_none());
                 assert!(matches!(
@@ -1636,7 +1953,7 @@ mod linux {
             let id = Operations::operation_id(CLI_ACTOR, "contoso");
             let silent = |d: &Deployments, deployment: &str| {
                 let arm = arm([]);
-                let code = deliver(d, deployment, &fence(d), &arm, None, |_| {
+                let code = deliver(d, deployment, &fence(d), &arm, None, None, |_| {
                     panic!("a refused delivery must not connect to the archive")
                 })
                 .unwrap_err()
@@ -1765,7 +2082,7 @@ mod linux {
         /// then its writer's freshly minted startup token (W-AUTH); the
         /// journal binds the bundle digest (never the token) and readiness
         /// provenance requires the live app to still name exactly those
-        /// three secrets on the retained launch.
+        /// eight secrets on the retained launch.
         #[test]
         fn an_installer_create_sends_the_key_then_its_exact_bundle_once() {
             use crate::server::tenant_provisioning::seed::custody::delivery::provenance;
@@ -1773,11 +2090,8 @@ mod linux {
             let memory = Arc::new(Memory::default());
             let d = open(&memory, dir.path());
             let op = Operations::operation_id(CLI_ACTOR, "contoso");
-            let id = reserved_with(&d, "contoso", |p| seed_tests::create::installer_for(p, &op))
-                .intent
-                .operation_id;
+            let id = stage_installer(&d).operation_id;
             assert_eq!(id, op);
-            seed_writer(&d, None, CLI_ACTOR, "contoso", None).unwrap();
             let key = fs::read(key_path(dir.path(), "contoso")).unwrap()[32..].to_vec();
             let name = view(&d, "contoso").unwrap()["writer_key"]["reference"]
                 .as_str()
@@ -1927,9 +2241,15 @@ mod linux {
             fs::remove_file(dir.path().join("tenant-gateway-public.json")).unwrap();
             let readback = self::arm([found(&live(&body))]);
             assert_eq!(
-                deliver(&d, "contoso", &fence(&d), &readback, None, |_| panic!(
-                    "a stored dispatch must not reconnect to the archive"
-                ))
+                deliver(
+                    &d,
+                    "contoso",
+                    &fence(&d),
+                    &readback,
+                    None,
+                    None,
+                    |_| panic!("a stored dispatch must not reconnect to the archive")
+                )
                 .unwrap(),
                 Delivery::NamesPresent
             );
@@ -2100,8 +2420,7 @@ mod linux {
             let memory = Arc::new(Memory::default());
             let d = open(&memory, dir.path());
             let op = Operations::operation_id(CLI_ACTOR, "contoso");
-            reserved_with(&d, "contoso", |p| seed_tests::create::installer_for(p, &op));
-            seed_writer(&d, None, CLI_ACTOR, "contoso", None).unwrap();
+            stage_installer(&d);
             let store = AuthorityStore::new(memory, linked(1).prefix);
             let before = store
                 .create("fedcba9876543210", "foreign", "0000000000000012")
@@ -2116,12 +2435,612 @@ mod linux {
             assert!(d.ops.get(&d.ops.name(&op, DELIVERY)).unwrap().is_none());
         }
 
+        fn issue_validator(d: &Deployments, intent: &Intent) -> CandidateGrant {
+            let t = wall_ms();
+            let grant = CandidateGrant {
+                name: "initial".into(),
+                operations: vec!["read".into()],
+                graphs: None,
+                expires_unix_ms: t + 30 * 24 * 3_600_000,
+            };
+            publish_candidate(&d.ops, &d.objects, intent, &grant, t).unwrap();
+            grant
+        }
+
         fn stage_installer(d: &Deployments) -> Intent {
             let op = Operations::operation_id(CLI_ACTOR, "contoso");
             let accepted =
                 reserved_with(d, "contoso", |p| seed_tests::create::installer_for(p, &op));
             seed_writer(d, None, CLI_ACTOR, "contoso", None).unwrap();
+            issue_validator(d, &accepted.intent);
             accepted.intent
+        }
+
+        #[test]
+        fn installer_needs_its_published_validator_before_dispatch() {
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let op = Operations::operation_id(CLI_ACTOR, "contoso");
+            reserved_with(&d, "contoso", |p| seed_tests::create::installer_for(p, &op));
+            seed_writer(&d, None, CLI_ACTOR, "contoso", None).unwrap();
+            let arm = arm([status(404), status(201)]);
+            assert_eq!(run(&d, &arm).unwrap_err().code, "validator_unbound");
+            assert!(methods(&arm).is_empty());
+            assert_eq!(unresolved(&d, &op), 0);
+            assert!(d.ops.get(&d.ops.name(&op, DELIVERY)).unwrap().is_none());
+        }
+
+        #[test]
+        fn installer_projection_is_pending_for_the_bound_writer_and_validator() {
+            use crate::server::tenant_provisioning::projection;
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let intent = stage_installer(&d);
+            let arm = arm([status(404), status(201)]);
+            let archive = Arc::new(Memory::default());
+            let control = Arc::new(Memory::default());
+            let expected = linked(1);
+            let destination = expected.control_projection.as_ref().unwrap();
+            let result = deliver(&d, "contoso", &fence(&d), &arm, None, None, |target| {
+                let store = if target.container == destination.container {
+                    assert_eq!(
+                        target.coordination_container,
+                        destination.coordination_container
+                    );
+                    &control
+                } else {
+                    assert_eq!(target.container, expected.container);
+                    assert_eq!(
+                        target.coordination_container,
+                        expected.coordination_container
+                    );
+                    &archive
+                };
+                Ok(cloud_backup::Sets::new(
+                    store.clone(),
+                    store.clone(),
+                    true,
+                    target.prefix.clone(),
+                ))
+            })
+            .unwrap();
+            assert_eq!(result, Delivery::Dispatched);
+            assert_eq!(
+                AuthorityStore::new(archive.clone(), expected.prefix)
+                    .read()
+                    .unwrap()
+                    .record
+                    .scope_id,
+                intent.tenant_id
+            );
+            let body: Value =
+                serde_json::from_slice(arm.sent.borrow()[1].3.as_ref().unwrap()).unwrap();
+            let trust: Value = serde_json::from_str(
+                body["properties"]["configuration"]["secrets"][3]["value"]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap();
+            let object = trust["control_projection"]["store"]["object"]
+                .as_str()
+                .unwrap();
+            let path = format!("{}{object}", destination.prefix);
+            assert!(memory.raw(&path).is_none() && archive.raw(&path).is_none());
+            let reader = projection::Reader::new(
+                control,
+                path,
+                &intent.tenant_id,
+                trust["s_ctl_ms"].as_u64().unwrap(),
+                None,
+            )
+            .unwrap();
+            reader.poll().unwrap();
+            let projection = reader.current().unwrap();
+            let lineage = recorded_seed(&d.ops.journal(&intent.operation_id).unwrap())
+                .unwrap()
+                .lineage;
+            assert!(projection.serves(
+                Some(&intent.tenant_id),
+                trust["audience"].as_str().unwrap(),
+                Some(lineage)
+            ));
+            let validator = d
+                .ops
+                .delivery(&intent.operation_id)
+                .unwrap()
+                .unwrap()
+                .credential_id;
+            projection
+                .admit_grant(
+                    &d.objects
+                        .read()
+                        .unwrap()
+                        .0
+                        .live_grant(&validator, wall_ms())
+                        .unwrap(),
+                )
+                .unwrap();
+            assert_eq!(
+                projection.pending_operation(),
+                Some(intent.operation_id.as_str())
+            );
+            assert_eq!(
+                projection.source_generation(),
+                d.objects.read().unwrap().0.generation()
+            );
+            assert!(
+                d.objects
+                    .read()
+                    .unwrap()
+                    .0
+                    .record_for(&intent.tenant_id)
+                    .is_none()
+            );
+        }
+
+        #[test]
+        fn pending_cursor_advances_past_a_failed_candidate_and_wraps() {
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let op = Operations::operation_id(CLI_ACTOR, "contoso");
+            let intent = reserved_with(&d, "contoso", |p| bound_installer(p, &op)).intent;
+            seed_reserved_installer(&d, None, CLI_ACTOR, &intent).unwrap();
+            issue_validator(&d, &intent);
+            let first = arm([status(404), status(201)]);
+            run(&d, &first).unwrap();
+            d.refresh_next(&mut String::new(), |_, _| panic!("not acknowledged"))
+                .unwrap();
+            let candidate = d.ops.delivery(&op).unwrap().unwrap();
+            d.ops
+                .acknowledge_delivery(&op, candidate.generation, &candidate.credential_id)
+                .unwrap();
+            let other = staged_other(&d);
+            let mut cursor = op.clone();
+            memory.fault(
+                Op::Get,
+                &d.ops.name(&other, "delivery.json"),
+                Fault::Before,
+                0,
+                1,
+            );
+            assert!(
+                d.refresh_next(&mut cursor, |_, _| panic!("failed read"))
+                    .is_err()
+            );
+            assert_eq!(cursor, other);
+            let mut calls = 0;
+            for _ in 0..2 {
+                d.refresh_next(&mut cursor, |_, selected| {
+                    assert_eq!(selected, &intent);
+                    calls += 1;
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(cursor, op);
+                d.refresh_next(&mut cursor, |_, _| panic!("no installer intent"))
+                    .unwrap();
+                assert_eq!(cursor, other);
+            }
+            assert_eq!(calls, 2);
+        }
+
+        fn staged_other(d: &Deployments) -> String {
+            let other = reserved(d, "fabrikam").intent;
+            seed_writer(d, None, CLI_ACTOR, "fabrikam", None).unwrap();
+            issue_validator(d, &other);
+            let id = other.operation_id;
+            let delivery = d.ops.delivery(&id).unwrap().unwrap();
+            d.ops
+                .acknowledge_delivery(&id, delivery.generation, &delivery.credential_id)
+                .unwrap();
+            id
+        }
+
+        #[test]
+        fn automatic_install_requires_exact_operator_approval_and_proofs_before_arm() {
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let mut d = open(&memory, dir.path());
+            let op = Operations::operation_id(CLI_ACTOR, "contoso");
+            let intent = reserved_with(&d, "contoso", |p| bound_installer(p, &op)).intent;
+            seed_reserved_installer(&d, None, CLI_ACTOR, &intent).unwrap();
+            issue_validator(&d, &intent);
+            let arm = arm([status(404), status(201)]);
+            let proofs = worker::installer_test_proofs();
+            let dispatch = |d: &Deployments, proofs: &worker::Proofs| {
+                d.deliver_approved(&intent, proofs, |_, approval| {
+                    run_with_approval(d, &arm, Some(approval)).map(drop)
+                })
+            };
+            d.installer_delivery_approvals
+                .insert(op.clone(), intent.request_digest.clone());
+            assert_eq!(
+                dispatch(&d, &proofs).unwrap_err().code,
+                "credential_delivery_unacknowledged"
+            );
+            let delivery = d.ops.delivery(&op).unwrap().unwrap();
+            d.ops
+                .acknowledge_delivery(&op, delivery.generation, &delivery.credential_id)
+                .unwrap();
+            d.installer_delivery_approvals.clear();
+            d.refresh_next(&mut String::new(), |_, _| panic!("no operator approval"))
+                .unwrap();
+            d.installer_delivery_approvals
+                .insert(op.clone(), "0".repeat(64));
+            assert!(dispatch(&d, &proofs).is_err());
+            d.installer_delivery_approvals
+                .insert(op.clone(), intent.request_digest.clone());
+            assert_eq!(
+                dispatch(&d, &worker::Proofs::production(dir.path(), None, NOW))
+                    .unwrap_err()
+                    .code,
+                "qualification_missing"
+            );
+            let record = dir.path().join(aca::preflight_evidence::RECORD);
+            fs::create_dir_all(record.parent().unwrap()).unwrap();
+            fs::write(record, json!({
+                "schema": "vlite.tenant-preflight/1",
+                "environment": STORAGE.split("/storages/").next().unwrap(),
+                "qualification": {"images": [format!("registry/image@sha256:{}", "a".repeat(64))],
+                    "evidence_sha256": "b".repeat(64), "qualified_by": "fixture", "expires_unix_ms": NOW + 1}
+            }).to_string()).unwrap();
+            assert_eq!(
+                dispatch(&d, &worker::Proofs::production(dir.path(), None, NOW))
+                    .unwrap_err()
+                    .code,
+                "storage_unqualified"
+            );
+            assert!(methods(&arm).is_empty());
+            assert_eq!(unresolved(&d, &op), 0);
+            d.refresh_next(&mut String::new(), |d, selected| {
+                assert_eq!(selected, &intent);
+                dispatch(d, &proofs)
+            })
+            .unwrap();
+            assert_eq!(methods(&arm), ["GET", "PUT"]);
+            assert_eq!(unresolved(&d, &op), 1);
+            assert!(dispatch(&d, &proofs).is_err());
+            assert_eq!(methods(&arm), ["GET", "PUT"]);
+            assert!(
+                d.objects
+                    .read()
+                    .unwrap()
+                    .0
+                    .record_for(&intent.tenant_id)
+                    .is_none()
+            );
+        }
+
+        #[test]
+        fn automatic_install_resumes_only_its_exact_unconsumed_authorization() {
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let mut d = open(&memory, dir.path());
+            let op = Operations::operation_id(CLI_ACTOR, "contoso");
+            let intent = reserved_with(&d, "contoso", |p| bound_installer(p, &op)).intent;
+            seed_reserved_installer(&d, None, CLI_ACTOR, &intent).unwrap();
+            issue_validator(&d, &intent);
+            let record = d.ops.delivery(&op).unwrap().unwrap();
+            d.ops
+                .acknowledge_delivery(&op, record.generation, &record.credential_id)
+                .unwrap();
+            d.installer_delivery_approvals
+                .insert(op.clone(), intent.request_digest.clone());
+            let proofs = worker::installer_test_proofs();
+            let attempt = |transport: &Arm| {
+                d.deliver_approved(&intent, &proofs, |_, approval| {
+                    run_with_approval(&d, transport, Some(approval)).map(drop)
+                })
+            };
+            memory.fault(Op::Put, DELIVERY, Fault::Refuse, 0, 1);
+            let interrupted = arm([status(404)]);
+            assert!(attempt(&interrupted).is_err());
+            assert_eq!(methods(&interrupted), ["GET"]);
+            assert!(!seed::custody::delivery::recorded(&d.ops, &op).unwrap());
+            let name = d.ops.name(&op, "journal.json");
+            let journal = d.ops.journal(&op).unwrap();
+            assert_eq!(journal.steps.len(), 2);
+            let mut changed = journal.clone();
+            changed.steps[1].attempt = "other".into();
+            let mut wrong = journal.clone();
+            wrong.steps[1].action.request_digest = "0".repeat(64);
+            let mut settled = journal.clone();
+            settled.steps[1].outcome = StepOutcome::Settled {
+                observed: "created".into(),
+            };
+            let mut misnumbered = journal.clone();
+            misnumbered.steps[1].sequence = 1;
+            let mut duplicate = journal.clone();
+            duplicate.steps.push(journal.steps[1].clone());
+            let mut handle = journal.clone();
+            handle.steps[1].arm_operation = Some("unexpected".into());
+            let mut bad_seed = journal.clone();
+            bad_seed.steps[0].action.destructive = true;
+            for invalid in [
+                changed,
+                wrong,
+                settled,
+                misnumbered,
+                duplicate,
+                handle,
+                bad_seed,
+            ] {
+                memory.set_raw(&name, &serde_json::to_vec(&invalid).unwrap());
+                d.deliver_approved(&intent, &proofs, |_, _| panic!("foreign or settled action"))
+                    .unwrap_err();
+            }
+            memory.set_raw(&name, &serde_json::to_vec(&journal).unwrap());
+            let path = format!(
+                "{}{}",
+                linked(1).prefix,
+                seed::custody::runtime::CONTROL_OBJECT
+            );
+            let publisher = projection::Publisher::new(
+                d.objects.clone(),
+                memory.clone(),
+                &path,
+                seed::custody::runtime::S_CTL_MS,
+            )
+            .unwrap();
+            publisher.publish(&intent.tenant_id, None, wall_ms).unwrap();
+            let withdrawn = memory.raw(&path).unwrap();
+            let retry = arm([status(404)]);
+            assert_eq!(
+                attempt(&retry).unwrap_err().code,
+                "projection_pending_changed"
+            );
+            assert_eq!(methods(&retry), ["GET"]);
+            assert_eq!(memory.raw(&path).unwrap(), withdrawn);
+            assert!(!seed::custody::delivery::recorded(&d.ops, &op).unwrap());
+            let validator = seed::custody::delivery::pending_validator(&d, &intent).unwrap();
+            publisher
+                .publish(&intent.tenant_id, Some(&validator), wall_ms)
+                .unwrap();
+            let mut stale = ApprovedInstaller {
+                fence: fence(&d),
+                validator,
+            };
+            stale.fence.epoch += 1;
+            let recovered = arm([status(404), status(201)]);
+            assert!(run_with_approval(&d, &recovered, Some(&stale)).is_err());
+            assert!(methods(&recovered).is_empty());
+            attempt(&recovered).unwrap();
+            assert_eq!(methods(&recovered), ["GET", "PUT"]);
+            assert_eq!(d.ops.journal(&op).unwrap(), journal);
+            assert!(attempt(&recovered).is_err());
+            assert_eq!(methods(&recovered), ["GET", "PUT"]);
+        }
+
+        #[test]
+        fn cancellation_during_writer_get_cannot_settle_or_refresh_the_pending_install() {
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let op = Operations::operation_id(CLI_ACTOR, "contoso");
+            let intent = reserved_with(&d, "contoso", |p| bound_installer(p, &op)).intent;
+            seed_reserved_installer(&d, None, CLI_ACTOR, &intent).unwrap();
+            issue_validator(&d, &intent);
+            let record = d.ops.delivery(&op).unwrap().unwrap();
+            d.ops
+                .acknowledge_delivery(&op, record.generation, &record.credential_id)
+                .unwrap();
+            let first = arm([status(404), status(201)]);
+            run(&d, &first).unwrap();
+            let path = format!(
+                "{}{}",
+                linked(1).prefix,
+                seed::custody::runtime::CONTROL_OBJECT
+            );
+            let before = memory.raw(&path).unwrap();
+            let sent = first.sent.borrow();
+            let mut app = live(&serde_json::from_slice(sent[1].3.as_ref().unwrap()).unwrap());
+            app["id"] = json!(reqwest::Url::parse(&sent[1].1).unwrap().path());
+            let readback = arm([found(&app)]);
+            let result = seed::custody::delivery::refresh_pending(
+                &d,
+                &intent,
+                None,
+                |target| {
+                    Ok(cloud_backup::Sets::new(
+                        memory.clone(),
+                        memory.clone(),
+                        true,
+                        target.prefix.clone(),
+                    ))
+                },
+                |evidence| {
+                    evidence.read_writer(&readback)?;
+                    request_cancel(&d.ops, &d.objects, &intent, NOW)?;
+                    Ok(())
+                },
+            );
+            assert_eq!(methods(&readback), ["GET"]);
+            assert!(result.is_err());
+            assert_eq!(before, memory.raw(&path).unwrap());
+            assert_eq!(unresolved(&d, &op), 1);
+        }
+
+        #[test]
+        fn renewal_requires_acknowledged_settled_delivery_and_current_custody() {
+            use crate::server::tenant_provisioning::seed::custody::runtime;
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let op = Operations::operation_id(CLI_ACTOR, "contoso");
+            let intent = reserved_with(&d, "contoso", |p| bound_installer(p, &op)).intent;
+            seed_reserved_installer(&d, None, CLI_ACTOR, &intent).unwrap();
+            issue_validator(&d, &intent);
+            let first = arm([status(404), status(201)]);
+            assert_eq!(run(&d, &first).unwrap(), Delivery::Dispatched);
+            let path = format!("{}{}", linked(1).prefix, runtime::CONTROL_OBJECT);
+            let before = memory.raw(&path).unwrap();
+            let renew = |readback: &Arm| {
+                seed::custody::delivery::refresh_pending(
+                    &d,
+                    &intent,
+                    None,
+                    |target| {
+                        assert!(target.client_id.is_none());
+                        assert_eq!(
+                            target.container,
+                            linked(1).control_projection.unwrap().container
+                        );
+                        Ok(cloud_backup::Sets::new(
+                            memory.clone(),
+                            memory.clone(),
+                            true,
+                            target.prefix.clone(),
+                        ))
+                    },
+                    |evidence| evidence.read_writer(readback),
+                )
+            };
+            let absent = arm([status(404)]);
+            assert_eq!(
+                renew(&absent).unwrap_err().code,
+                "credential_delivery_unacknowledged"
+            );
+            assert!(methods(&absent).is_empty());
+            let delivery = d.ops.delivery(&op).unwrap().unwrap();
+            d.ops
+                .acknowledge_delivery(&op, delivery.generation, &delivery.credential_id)
+                .unwrap();
+            assert_eq!(
+                renew(&absent).unwrap_err().code,
+                "writer_key_delivery_unconfirmed"
+            );
+            assert_eq!(methods(&absent), ["GET"]);
+            assert_eq!(memory.raw(&path).unwrap(), before);
+            let sent: Value =
+                serde_json::from_slice(first.sent.borrow()[1].3.as_ref().unwrap()).unwrap();
+            let mut app = live(&sent);
+            app["id"] = json!(
+                reqwest::Url::parse(&first.sent.borrow()[1].1)
+                    .unwrap()
+                    .path()
+            );
+            let mut drift = app.clone();
+            drift["properties"]["template"]["containers"][0]["image"] = json!("other");
+            let readback = arm([found(&drift), found(&app)]);
+            assert_eq!(
+                renew(&readback).unwrap_err().code,
+                "writer_key_delivery_target_unproven"
+            );
+            assert_eq!(unresolved(&d, &op), 1);
+            assert_eq!(memory.raw(&path).unwrap(), before);
+            d.refresh_next(&mut String::new(), |_, current| {
+                assert_eq!(current, &intent);
+                renew(&readback)
+            })
+            .unwrap();
+            assert_eq!(unresolved(&d, &op), 0);
+            let settled = d.ops.journal(&op).unwrap();
+            renew(&readback).unwrap();
+            assert_eq!(methods(&readback), ["GET", "GET"]);
+            let refreshed = memory.raw(&path).unwrap();
+            assert_ne!(refreshed, before);
+            assert_eq!(d.ops.journal(&op).unwrap(), settled);
+            assert!(
+                d.objects
+                    .read()
+                    .unwrap()
+                    .0
+                    .record_for(&intent.tenant_id)
+                    .is_none()
+            );
+            let original = key_path(dir.path(), "contoso");
+            let withheld = dir.path().join("withheld");
+            fs::rename(&original, &withheld).unwrap();
+            assert!(renew(&readback).is_err());
+            fs::rename(&withheld, &original).unwrap();
+            let name = d.ops.name(&op, DELIVERY);
+            let original = memory.raw(&name).unwrap();
+            let mut changed: Value = serde_json::from_slice(&original).unwrap();
+            changed["projected_sha256"] = json!("a".repeat(64));
+            memory.set_raw(&name, &serde_json::to_vec(&changed).unwrap());
+            assert!(renew(&readback).is_err());
+            assert!(seed_reserved_installer(&d, None, CLI_ACTOR, &intent).is_err());
+            memory.set_raw(&name, &original);
+            seed_reserved_installer(&d, None, CLI_ACTOR, &intent).unwrap();
+            assert_eq!(d.ops.journal(&op).unwrap(), settled);
+            request_cancel(&d.ops, &d.objects, &intent, NOW).unwrap();
+            assert!(renew(&readback).is_err());
+            d.refresh_next(&mut String::new(), |_, _| panic!("cancelled"))
+                .unwrap();
+            assert_eq!(memory.raw(&path).unwrap(), refreshed);
+        }
+
+        #[test]
+        fn installer_cannot_adopt_a_bound_initial_authority() {
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let intent = stage_installer(&d);
+            let op = &intent.operation_id;
+            let installation = sha256_hex(
+                format!("vlite.seed-installation/1\0{op}\0{}", intent.request_digest).as_bytes(),
+            );
+            let lineage = recorded_seed(&d.ops.journal(op).unwrap()).unwrap().lineage;
+            let sets =
+                cloud_backup::Sets::new(memory.clone(), memory.clone(), true, linked(1).prefix);
+            let store = AuthorityStore::new(memory, linked(1).prefix);
+            Guards::of(&store)
+                .hold_bound(&intent.tenant_id, op, None)
+                .unwrap();
+            sets.ensure_owner(&installation[..16], NOW).unwrap();
+            let before = store
+                .create_bound(
+                    &installation[..16],
+                    &intent.tenant_id,
+                    &format!("{lineage:016x}"),
+                    None,
+                    Some(&"a".repeat(32)),
+                )
+                .unwrap();
+            let arm = arm([status(404), status(201)]);
+            assert_eq!(
+                run(&d, &arm).unwrap_err().code,
+                "authority_identity_mismatch"
+            );
+            assert_eq!(methods(&arm), ["GET"]);
+            assert_eq!(store.read().unwrap().etag, before.etag);
+            assert!(d.ops.get(&d.ops.name(op, DELIVERY)).unwrap().is_none());
+        }
+
+        #[test]
+        fn installer_rejects_expired_or_unsuitable_candidates_before_authorization() {
+            for (operations, now, code) in [
+                (vec!["read"], NOW, "validator_unbound"),
+                (
+                    vec!["read", "write"],
+                    wall_ms(),
+                    "pending_validation_read_only",
+                ),
+                (vec!["search"], wall_ms(), "pending_validation_read_only"),
+            ] {
+                let dir = seed_tests::private_dir();
+                let memory = Arc::new(Memory::default());
+                let d = open(&memory, dir.path());
+                let op = Operations::operation_id(CLI_ACTOR, "contoso");
+                let accepted =
+                    reserved_with(&d, "contoso", |p| seed_tests::create::installer_for(p, &op));
+                seed_writer(&d, None, CLI_ACTOR, "contoso", None).unwrap();
+                let grant = CandidateGrant {
+                    name: "initial".into(),
+                    operations: operations.into_iter().map(String::from).collect(),
+                    graphs: None,
+                    expires_unix_ms: now + 86_400_000,
+                };
+                publish_candidate(&d.ops, &d.objects, &accepted.intent, &grant, now).unwrap();
+                let arm = arm([]);
+                assert_eq!(run(&d, &arm).unwrap_err().code, code);
+                assert!(methods(&arm).is_empty());
+                assert_eq!(unresolved(&d, &op), 0);
+                assert!(!seed::custody::delivery::recorded(&d.ops, &op).unwrap());
+            }
         }
 
         #[test]
@@ -2152,9 +3071,9 @@ mod linux {
             }
         }
 
-        #[test]
-        #[ignore = "requires Linux pwsh and VLITE_INSTALLER_SERVER pointing at the built vlite-server"]
-        fn generated_dashboard_profiles_reach_installer_delivery() {
+        mod installer_process;
+
+        fn dashboard_plans() -> Vec<Value> {
             let executable = std::env::var("VLITE_INSTALLER_SERVER").unwrap();
             let output = std::process::Command::new("pwsh")
                 .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/azure-container-apps/ha"))
@@ -2163,6 +3082,8 @@ mod linux {
                     . ./tenant-installer-profile.ps1
                     $params.ServerPath = $env:VLITE_INSTALLER_SERVER
                     $params.DeploymentId = 'contoso'
+                    $params.ArchivePrefix = 'tenants/contoso/'
+                    $params.ControlPrefix = 'tenants/contoso/control/'
                     foreach ($principal in $user, 'admin_token') {
                         $params.Principal = $principal
                         foreach ($storage in 'AzureFile', 'NfsAzureFile') {
@@ -2180,27 +3101,42 @@ mod linux {
             );
             let plans = String::from_utf8(output.stdout).unwrap();
             assert_eq!(plans.lines().count(), 4);
-            for line in plans.lines() {
-                let plan: Value = serde_json::from_str(line).unwrap();
+            plans
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        }
+
+        fn seed_dashboard(d: &Deployments, plan: &Value) -> Intent {
+            let empty = tempfile::tempdir().unwrap();
+            let credentials = credentials::Store::load(empty.path()).unwrap();
+            let store = tenants::Store::load(empty.path()).unwrap();
+            d.objects
+                .create(Snapshot::import(&credentials, Some(&store)).unwrap(), NOW)
+                .unwrap();
+            let actor = plan["Principal"].as_str().unwrap();
+            let submission = serde_json::from_value(plan["Submission"].clone()).unwrap();
+            let intent = accept(d, actor, Kind::Create, None, submission, NOW)
+                .unwrap()
+                .intent;
+            assert_eq!(intent.operation_id, plan["OperationId"]);
+            let tenant = tenants::Tenant::for_test(&intent.tenant_id, None);
+            reserve_for(d, &intent, Some(&tenant), NOW).unwrap();
+            seed_reserved_installer(d, None, actor, &intent).unwrap();
+            issue_validator(d, &intent);
+            intent
+        }
+
+        #[test]
+        #[ignore = "requires Linux pwsh and VLITE_INSTALLER_SERVER pointing at the built vlite-server"]
+        fn generated_dashboard_profiles_reach_installer_delivery() {
+            for plan in dashboard_plans() {
                 let dir = seed_tests::private_dir();
                 let memory = Arc::new(Memory::default());
                 let d = open(&memory, dir.path());
-                let empty = tempfile::tempdir().unwrap();
-                let credentials = credentials::Store::load(empty.path()).unwrap();
-                let store = tenants::Store::load(empty.path()).unwrap();
-                d.objects
-                    .create(Snapshot::import(&credentials, Some(&store)).unwrap(), NOW)
-                    .unwrap();
-                let actor = plan["Principal"].as_str().unwrap();
-                let submission = serde_json::from_value(plan["Submission"].clone()).unwrap();
-                let accepted = accept(&d, actor, Kind::Create, None, submission, NOW).unwrap();
-                let intent = &accepted.intent;
-                assert_eq!(intent.operation_id, plan["OperationId"]);
-                let tenant = tenants::Tenant::for_test(&intent.tenant_id, None);
-                reserve_for(&d, intent, Some(&tenant), NOW).unwrap();
-                seed_writer(&d, None, actor, "contoso", Some(&intent.operation_id)).unwrap();
+                let intent = seed_dashboard(&d, &plan);
                 let arm = arm([status(404), status(201)]);
-                let result = deliver(&d, "contoso", &fence(&d), &arm, None, |target| {
+                let result = deliver(&d, "contoso", &fence(&d), &arm, None, None, |target| {
                     Ok(cloud_backup::Sets::new(
                         memory.clone(),
                         memory.clone(),
@@ -2232,12 +3168,34 @@ mod linux {
         }
 
         #[test]
+        fn installer_reconciles_a_lost_authority_create_before_dispatch() {
+            use crate::server::cloud_backup::fake::{Fault, Op};
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let intent = stage_installer(&d);
+            memory.fault(Op::Put, "authority.json", Fault::After, 0, 1);
+            let first = arm([status(404), status(201)]);
+            assert_eq!(run(&d, &first).unwrap(), Delivery::Dispatched);
+            assert_eq!(methods(&first), ["GET", "PUT"]);
+            let store = AuthorityStore::new(memory, linked(1).prefix);
+            let observed = store.read().unwrap();
+            assert_eq!(observed.record.scope_id, intent.tenant_id);
+            let absent = arm([status(404)]);
+            assert!(run(&d, &absent).is_err());
+            assert_eq!(methods(&absent), ["GET"]);
+            assert_eq!(store.read().unwrap().etag, observed.etag);
+        }
+
+        #[test]
         fn installer_bootstrap_resumes_a_lost_hold_creation_or_enable_without_a_second_put() {
             use crate::server::cloud_backup::fake::{Fault, Op};
             for (object, skip, fault) in [
                 (guard::OBJECT, 0, Fault::After),
                 ("authority.json", 0, Fault::Refuse),
                 (guard::OBJECT, 1, Fault::After),
+                ("control/projection.json", 0, Fault::Refuse),
+                ("control/projection.json", 0, Fault::After),
                 (DELIVERY, 0, Fault::Refuse),
             ] {
                 let dir = seed_tests::private_dir();
@@ -2248,7 +3206,13 @@ mod linux {
                 let store = AuthorityStore::new(memory.clone(), linked(1).prefix);
                 memory.fault(Op::Put, object, fault, skip, 1);
                 let first = arm([status(404)]);
-                assert!(run(&d, &first).is_err(), "{object} {skip}");
+                let error = run(&d, &first).unwrap_err();
+                if object == "control/projection.json" {
+                    assert!(matches!(
+                        error.code,
+                        "projection_indeterminate" | "projection_unavailable"
+                    ));
+                }
                 assert_eq!(methods(&first), ["GET"]);
                 assert!(d.ops.get(&d.ops.name(op, DELIVERY)).unwrap().is_none());
                 let before = store.read().ok();
@@ -2264,6 +3228,118 @@ mod linux {
                 assert!(run(&d, &absent).is_err());
                 assert_eq!(methods(&absent), ["GET"]);
                 assert_eq!(store.read().unwrap().etag, observed.etag);
+            }
+        }
+
+        #[test]
+        fn installer_rechecks_ownership_and_candidate_after_connecting() {
+            use crate::server::tenant_provisioning::{
+                ActuatorStopped, replace_published_candidate,
+            };
+            for change in ["cancel", "replace", "takeover"] {
+                let dir = seed_tests::private_dir();
+                let memory = Arc::new(Memory::default());
+                let d = open(&memory, dir.path());
+                let intent = stage_installer(&d);
+                let op = &intent.operation_id;
+                let held = fence(&d);
+                let arm = arm([status(404), status(201)]);
+                let result = deliver(&d, "contoso", &held, &arm, None, None, |target| {
+                    if target.container == "control-projection" {
+                        match change {
+                            "cancel" => request_cancel(&d.ops, &d.objects, &intent, NOW).unwrap(),
+                            "replace" => {
+                                let now = wall_ms();
+                                let grant = CandidateGrant {
+                                    name: "replacement".into(),
+                                    operations: vec!["read".into()],
+                                    graphs: None,
+                                    expires_unix_ms: now + 86_400_000,
+                                };
+                                replace_published_candidate(
+                                    &d.ops, &d.objects, &intent, 1, &grant, now,
+                                )
+                                .unwrap();
+                            }
+                            _ => {
+                                let proof =
+                                    ActuatorStopped::proven_for_test(&held.attempt, held.epoch);
+                                d.ops.claim(op, "other", Some(&proof)).unwrap();
+                            }
+                        }
+                    }
+                    Ok(cloud_backup::Sets::new(
+                        memory.clone(),
+                        memory.clone(),
+                        true,
+                        target.prefix.clone(),
+                    ))
+                });
+                assert_eq!(
+                    result.unwrap_err().code,
+                    match change {
+                        "cancel" => "operation_not_provisionable",
+                        "replace" => "validator_unbound",
+                        _ => "actuator_fence_stale",
+                    }
+                );
+                assert_eq!(methods(&arm), ["GET"]);
+                assert!(d.ops.get(&d.ops.name(op, DELIVERY)).unwrap().is_none());
+                assert!(
+                    memory
+                        .raw("tenants/contoso/control/projection.json")
+                        .is_none()
+                );
+                assert!(memory.raw("tenants/contoso/authority.json").is_none());
+            }
+        }
+
+        #[test]
+        fn installer_rechecks_the_candidate_across_projection_and_intent_writes() {
+            use crate::server::cloud_backup::fake::Op;
+            use crate::server::tenant_provisioning::replace_published_candidate;
+
+            for object in ["control/projection.json", DELIVERY] {
+                let dir = seed_tests::private_dir();
+                let memory = Arc::new(Memory::default());
+                let d = open(&memory, dir.path());
+                let intent = stage_installer(&d);
+                let other = Deployments::new(memory.clone(), CONTROL, PREFIX);
+                let op = intent.operation_id.clone();
+                memory.hook(Op::Put, object, move || {
+                    let now = wall_ms();
+                    let grant = CandidateGrant {
+                        name: "replacement".into(),
+                        operations: vec!["search".into()],
+                        graphs: None,
+                        expires_unix_ms: now + 86_400_000,
+                    };
+                    replace_published_candidate(
+                        &other.ops,
+                        &other.objects,
+                        &intent,
+                        1,
+                        &grant,
+                        now,
+                    )
+                    .unwrap();
+                });
+                let first = arm([status(404), status(201)]);
+                assert!(run(&d, &first).is_err(), "{object}");
+                assert_eq!(methods(&first), ["GET"]);
+                assert_eq!(
+                    d.ops.get(&d.ops.name(&op, DELIVERY)).unwrap().is_some(),
+                    object == DELIVERY
+                );
+                let retry = arm([status(404)]);
+                let error = run(&d, &retry).unwrap_err();
+                if object == DELIVERY {
+                    assert_eq!(error.code, "writer_key_delivery_unconfirmed");
+                    assert_eq!(methods(&retry), ["GET"]);
+                } else {
+                    assert_eq!(error.code, "pending_validation_read_only");
+                    assert!(methods(&retry).is_empty());
+                }
             }
         }
 
@@ -2338,8 +3414,7 @@ mod linux {
             use crate::server::principal_envelope::{Policy, Verifier};
             use crate::server::tenant_provisioning::seed::custody::delivery::provenance;
             use crate::server::tenant_provisioning::{
-                CandidateGrant, Guards, activate_create, projection, publish_candidate, ready,
-                ready_create,
+                Guards, activate_create, projection, ready, ready_create,
             };
             const DOMAIN: &str = "blue-1.westus2.azurecontainerapps.io";
             const PROJECTION: &str = "control/projection-ready.json";
@@ -2359,6 +3434,7 @@ mod linux {
             let tenant = intent.tenant_id.clone();
             assert_eq!(intent.operation_id, op);
             seed_writer(&d, None, CLI_ACTOR, "contoso", None).unwrap();
+            let candidate = issue_validator(&d, intent);
             let key = fs::read(key_path(dir.path(), "contoso")).unwrap()[32..].to_vec();
             let handoff = d.handoff().unwrap();
             let arm = arm([status(404), status(201)]);
@@ -2423,13 +3499,6 @@ mod linux {
                     },
                 )
                 .unwrap();
-            let candidate = CandidateGrant {
-                name: "initial".into(),
-                operations: vec!["read".into()],
-                graphs: None,
-                expires_unix_ms: t + 30 * 24 * 3_600_000,
-            };
-            publish_candidate(&d.ops, &d.objects, intent, &candidate, t).unwrap();
             let validator = d.ops.delivery(&op).unwrap().unwrap().credential_id;
             let p = provenance(&d.ops, handoff, &op, &bound).unwrap().unwrap();
             assert_eq!(p.completion(), Some((expected.as_slice(), receipt.lineage)));
@@ -2840,8 +3909,7 @@ mod linux {
             let memory = Arc::new(Memory::default());
             let d = open(&memory, dir.path());
             let op = Operations::operation_id(CLI_ACTOR, "contoso");
-            reserved_with(&d, "contoso", |p| seed_tests::create::installer_for(p, &op));
-            seed_writer(&d, None, CLI_ACTOR, "contoso", None).unwrap();
+            stage_installer(&d);
             let held = fence(&d);
             let before = memory.names();
             let snapshot: Vec<_> = before.iter().map(|n| memory.raw(n)).collect();
@@ -2862,7 +3930,7 @@ mod linux {
                 ),
             ] {
                 let arm = arm([]);
-                let error = deliver(&d, "contoso", &other, &arm, None, |_| {
+                let error = deliver(&d, "contoso", &other, &arm, None, None, |_| {
                     panic!("a stale claim must not connect to the archive")
                 })
                 .unwrap_err();
@@ -3036,6 +4104,214 @@ mod linux {
             pending(&d, &id, cancel(&d, &id).unwrap_err());
         }
 
+        fn activated_installer(d: &Deployments, memory: &Memory) -> (Intent, Route, Vec<u8>) {
+            use crate::server::tenant_provisioning::{activate, seed::custody::runtime};
+            let op = Operations::operation_id(CLI_ACTOR, "contoso");
+            let name = aca::bound_app_name(&op, "writer").unwrap();
+            let writer = format!("{}/{name}", WRITER.rsplit_once('/').unwrap().0);
+            let accepted = reserved_with(d, "contoso", |p| {
+                seed_tests::create::installer_for(p, &op);
+                p["resources"][0]["id"] = json!(writer);
+            });
+            let intent = &accepted.intent;
+            let tenant = &intent.tenant_id;
+            seed_writer(d, None, CLI_ACTOR, "contoso", None).unwrap();
+            issue_validator(d, intent);
+            let first = arm([status(404), status(201)]);
+            assert_eq!(run(d, &first).unwrap(), Delivery::Dispatched);
+            let sent: Value =
+                serde_json::from_slice(first.sent.borrow()[1].3.as_ref().unwrap()).unwrap();
+            let mut app = live(&sent);
+            app["id"] = json!(writer);
+            let unresolved = memory.raw(&d.ops.name(&op, "journal.json")).unwrap();
+            let readback = arm([found(&app)]);
+            assert_eq!(run(d, &readback).unwrap(), Delivery::NamesPresent);
+            let lineage = seed::published(&d.ops, d.handoff().unwrap(), &op)
+                .unwrap()
+                .receipt
+                .lineage;
+            let route = Route {
+                tenant: tenant.clone(),
+                kind: control_state::Kind::Dedicated,
+                writer: format!("https://{name}.internal.blue-1.westus2.azurecontainerapps.io"),
+                reader: None,
+                audience: runtime::audience(tenant),
+                lineage,
+                epoch: Some(1),
+                authority_mode: None,
+                binding_generation: 0,
+                read_routing: control_state::ReadRouting::WriterOnly,
+            };
+            // Model only the prior sealed activation; production still needs a clock proof.
+            let now = wall_ms();
+            activate(&d.ops, &d.objects, intent, &route, &"a".repeat(64), now).unwrap();
+            d.ops.release(&d.objects, intent, now).unwrap();
+            (accepted.intent, route, unresolved)
+        }
+
+        #[test]
+        fn encrypted_reader_scales_only_from_its_settled_creation() {
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let (_, route, _) = activated_installer(&d, &memory);
+            crate::server::tenant_provisioning::worker::exercise_installed_reader(
+                &d.ops, &d.objects, &memory, route,
+            );
+        }
+
+        #[test]
+        fn first_reader_plan_recognizes_only_the_settled_installed_writer() {
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let (intent, _, unresolved) = activated_installer(&d, &memory);
+            let tenant = &intent.tenant_id;
+            let op = intent.operation_id;
+            let name = aca::bound_app_name(&op, "writer").unwrap();
+            let writer = format!("{}/{name}", WRITER.rsplit_once('/').unwrap().0);
+            let now = wall_ms();
+            let inputs = vec![b"reader profile".to_vec(), b"scale".to_vec()];
+            let change = Payload::SetReaders {
+                tenant_id: tenant.clone(),
+                fleet: Fleet::Present {
+                    min_replicas: 1,
+                    max_replicas: 2,
+                    reader_profile: sha256_hex(&inputs[0]),
+                    scaling_rule: sha256_hex(&inputs[1]),
+                    read_routing: control_state::ReadRouting::WriterOnly,
+                },
+            };
+            let reader = d
+                .ops
+                .accept(CLI_ACTOR, "reader", &change, &inputs, now)
+                .unwrap()
+                .intent;
+            let plan =
+                || aca::reader_apps(&d.ops, &d.objects, &reader, Some("https://reader.internal"));
+            let names = memory.names();
+            let planned = plan().unwrap();
+            assert!(!planned.plan.contains(&writer));
+            assert_eq!(planned.writers, std::slice::from_ref(&writer));
+            assert!(planned.readers.is_empty());
+            assert_eq!(memory.names(), names);
+            let key = d.ops.name(&op, DELIVERY);
+            let delivery = memory.raw(&key).unwrap();
+            for field in [
+                "operation_id",
+                "writer",
+                "bundle_digest",
+                "seed_digest",
+                "deployment_id",
+            ] {
+                let mut bad: Value = serde_json::from_slice(&delivery).unwrap();
+                bad[field] = json!("elsewhere");
+                memory.set_raw(&key, &serde_json::to_vec(&bad).unwrap());
+                assert!(plan().is_err(), "{field}");
+            }
+            memory.remove(&key);
+            assert!(plan().is_err());
+            memory.set_raw(&key, &delivery);
+            let manifest = memory
+                .names()
+                .into_iter()
+                .find(|path| path.ends_with(&format!("/{op}/manifest.json")))
+                .unwrap();
+            let published = memory.raw(&manifest).unwrap();
+            memory.remove(&manifest);
+            assert!(plan().is_err());
+            memory.set_raw(&manifest, &published);
+            let journal = d.ops.name(&op, "journal.json");
+            let sealed = memory.raw(&journal).unwrap();
+            let mut bad = d.ops.journal(&op).unwrap();
+            let installed = bad
+                .steps
+                .iter_mut()
+                .find(|s| s.action.operation == "seed-install")
+                .unwrap();
+            installed.outcome = StepOutcome::Settled {
+                observed: seed::install::observed(b"foreign"),
+            };
+            memory.set_raw(&journal, &serde_json::to_vec(&bad).unwrap());
+            assert!(plan().is_err());
+            memory.set_raw(&d.ops.name(&op, "journal.json"), &unresolved);
+            assert!(plan().is_err());
+            memory.set_raw(&journal, &sealed);
+
+            let port = Port::default();
+            let driver =
+                |intent| aca::Driver::new(&d.ops, &port, intent, "reader-check", None, 1).unwrap();
+            let first = driver(&reader);
+            let reserve = || {
+                first.reserve_readers_checked(
+                    &d.objects,
+                    Some("https://reader.internal"),
+                    &planned,
+                    now,
+                )
+            };
+            let mut altered: Value = serde_json::from_slice(&delivery).unwrap();
+            altered["projected_sha256"] = json!("f".repeat(64));
+            memory.set_raw(&key, &serde_json::to_vec(&altered).unwrap());
+            assert_eq!(reserve().unwrap_err().code, "reader_anchor_changed");
+            assert!(matches!(slot(&d, &op), Slot::Released { .. }));
+            memory.set_raw(&key, &delivery);
+            reserve().unwrap();
+            assert_eq!(plan().unwrap().writers, planned.writers);
+            assert_eq!(
+                cancel(&d, &reader.operation_id).unwrap(),
+                TerminalOutcome::Cancelled
+            );
+
+            // A cancellation hop and a successful no-op removal must not
+            // turn the supplementary writer into a stoppable app.
+            let absent = Payload::SetReaders {
+                tenant_id: tenant.clone(),
+                fleet: Fleet::Absent {},
+            };
+            let remove = d
+                .ops
+                .accept(CLI_ACTOR, "remove", &absent, &[], now)
+                .unwrap()
+                .intent;
+            let removal = driver(&remove);
+            removal.reserve_readers(&d.objects, None, now).unwrap();
+            assert!(aca::removal_stop_ids(&d.ops, &remove).unwrap().is_empty());
+            let outcome = removal
+                .set_readers(&d.objects, None, None, None, now)
+                .unwrap();
+            let TerminalOutcome::Succeeded { receipt } = outcome.outcome() else {
+                panic!("expected removal")
+            };
+            let later = d
+                .ops
+                .accept(CLI_ACTOR, "later", &change, &inputs, now)
+                .unwrap()
+                .intent;
+            let again =
+                aca::reader_apps(&d.ops, &d.objects, &later, Some("https://reader.internal"))
+                    .unwrap();
+            assert_eq!(again.writers, [writer]);
+            let retire = Payload::Retire {
+                tenant_id: tenant.clone(),
+                expected_receipt: receipt_digest(receipt),
+                reason: "test".into(),
+                data_disposition: crate::server::tenant_provisioning::DataDisposition::Retain,
+            };
+            let stop = d
+                .ops
+                .accept(CLI_ACTOR, "retire", &retire, &[], now)
+                .unwrap()
+                .intent;
+            driver(&stop).reserve_retirement(&d.objects, now).unwrap();
+            let retirement = d.ops.journal(&stop.operation_id).unwrap();
+            let StepOutcome::Settled { observed } = &retirement.steps[0].outcome else {
+                panic!("unsettled retirement")
+            };
+            assert_eq!(observed.split(' ').count(), 2);
+            assert_eq!(port.0.get(), 0);
+        }
+
         /// The same for a generated installer's create: its install step,
         /// settled to the bundle by the bound readback, resolves only the
         /// install, never the delivered writer.
@@ -3045,8 +4321,7 @@ mod linux {
             let memory = Arc::new(Memory::default());
             let d = open(&memory, dir.path());
             let op = Operations::operation_id(CLI_ACTOR, "contoso");
-            reserved_with(&d, "contoso", |p| seed_tests::create::installer_for(p, &op));
-            seed_writer(&d, None, CLI_ACTOR, "contoso", None).unwrap();
+            stage_installer(&d);
             let first = arm([status(404), status(201)]);
             assert_eq!(run(&d, &first).unwrap(), Delivery::Dispatched);
             let body: Value =
@@ -3218,12 +4493,13 @@ mod linux {
         /// sent body.
         fn installed(d: &Deployments, resources: Value) -> (String, Value) {
             let op = Operations::operation_id(CLI_ACTOR, "contoso");
-            reserved_with(d, "contoso", |p| {
+            let accepted = reserved_with(d, "contoso", |p| {
                 p["resources"][0]["body"]["properties"]["template"]["containers"][0]["resources"] =
                     resources;
                 seed_tests::create::installer_for(p, &op);
             });
             seed_writer(d, None, CLI_ACTOR, "contoso", None).unwrap();
+            issue_validator(d, &accepted.intent);
             let first = arm([status(404), status(201)]);
             assert_eq!(run(d, &first).unwrap(), Delivery::Dispatched);
             let body = serde_json::from_slice(first.sent.borrow()[1].3.as_ref().unwrap()).unwrap();

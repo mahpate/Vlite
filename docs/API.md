@@ -1271,6 +1271,11 @@ the trust file can supply one, so its start is refused with
 
 ### Gateway configuration
 
+For synthetic runs, `vlite-server gateway --config <json> --require-reader-only-qualification`
+requires the parsed `read_policy` to be `"reader_only_qualification"` before
+contacting the control store or listening. The flag checks the policy; it
+does not change it. Omitting `read_policy` selects normal routing.
+
 `vlite-server gateway --config <json>` validates the whole file and both key
 files, reads the control state once, prints `LISTENING http://<address>` and
 logs JSON events to stderr (`gateway_started`, which also states that gateway
@@ -1673,9 +1678,9 @@ local token configuration.
 ## Managed tenant deployments (intent only, opt-in, off by default)
 
 Submitting an intent records it in the control-state store; it does not
-deploy or route the tenant. The separate control worker and
-`deliver-writer-key` can read live Azure state and dispatch a writer create
-when their respective gates pass. Neither activates a route. Automatic
+deploy or route the tenant. The control worker, approved installer worker
+and `deliver-writer-key` can read live Azure state and dispatch a writer
+create when their respective gates pass. None activates a route. Automatic
 provisioning is not ACA-qualified. The operator runbook and its evidence are
 in [HA-ACA](HA-ACA.md#managed-tenant-deployments-local-intent-only-not-aca-qualified).
 
@@ -1695,10 +1700,29 @@ needs `VLITE_ADMIN_DIR` and an admin token, and refuses `--insecure-local` and
 execution or qualification. The dashboard keeps its Tenant deployments card
 locked unless the flag is `true`.
 
+Optional startup settings in `--tenant-deployments-file` (not request fields):
+
+- `auto_seed_installer` (boolean, default `false`): after reservation,
+  publish an eligible linked installer's encrypted seed. Failure can follow
+  durable acceptance. Check status and retry unchanged with the original
+  principal and idempotency key; do not create another tenant.
+- `refresh_pending_installers` (boolean, default `false`): reconcile existing
+  deliveries by ARM readback and renew matching Pending validation witnesses.
+  It does not reinstate a withdrawn witness or enable Active routing.
+- `installer_delivery_approvals` (array, default `[]`): each entry contains
+  exactly `operation_id` (32 lowercase hex digits, unique) and `request_digest`
+  (64 lowercase hex digits). A nonempty array requires refresh enabled.
+  Linked create status and list entries expose the canonical `request_digest`
+  of the retained typed request. Do not hash the raw POST or use a profile
+  hash or `receipt_digest`. Fresh automatic delivery requires independent
+  operator approval, an acknowledged read-only credential and all
+  [installer checks](HA-ACA.md#approved-installer-worker). After the
+  immutable delivery intent is recorded the worker never resends values.
+
 | Route | Effect today |
 |-------|--------------|
-| `POST /v1/admin/tenant-deployments` | `create`: records the intent, creates unrouted tenant metadata and reserves the tenant (202, phase `reserved`). No deployment is dispatched by submission. |
-| `POST /v1/admin/tenant-deployments/{tenant}/readers` | Records a reader change (202, phase `accepted`, `observed.reserved: false`). Nothing runs it. |
+| `POST /v1/admin/tenant-deployments` | `create`: records the intent, creates unrouted tenant metadata, reserves the tenant and optionally seeds an encrypted installer (202, phase `reserved`). Submission does not dispatch deployment. |
+| `POST /v1/admin/tenant-deployments/{tenant}/readers` | Records a reader change (202, phase `accepted`, `observed.reserved: false`). Named present-fleet work checks approval separately; production pin and fleet evidence remain required. |
 | `POST /v1/admin/tenant-deployments/{tenant}/retire` | Records a retirement naming `expected_receipt` (`data_disposition: "retain"` only). Nothing runs it. |
 | `POST /v1/admin/tenant-deployments/{tenant}/migrations` | **Excluded.** Records an unreserved intent that nothing runs. Migration is not implemented. Do not use it. |
 | `GET /v1/admin/tenant-deployment-operations` | Lists redacted operation status from records (not live Azure state), ascending by operation ID. `limit` is 1-100 (default 50); pass `next_after` back unchanged as the opaque `after` cursor for the next page (`null` means the last page). A legacy 32-character lowercase-hex operation ID is also accepted as `after`. |
@@ -1706,7 +1730,7 @@ locked unless the flag is `true`.
 | `POST /v1/admin/tenant-deployment-operations/{operation}/{action}` | `resume` (no-op, never cloud execution), `cancel` and credential delivery (below). |
 | `POST /v1/admin/tenant-deployment-operations/{operation}/ready` | Checks a create's writer readiness. Body `{"writer_app", "validator"}` only; the trust and authority files come from the server's `ready` configuration (409 `tenant_deployments_ready_not_configured` without it). An encrypted create is refused 409 `seed_key_provenance_unproven` unless its writer is the launch `deliver-writer-key` delivered for its verified published seed. Publishes only the pending validation admission and returns the proof with `activation.state: "refused"` (`serving_freshness_unproven`); it never routes the tenant. Without an explicit `validator_signer_file`, a control service holding `VLITE_ADMIN_DIR` custody creates one `validator-<tenant>` signer per tenant (create-only, never regenerated; 409 `validator_signer_custody_unproven` if its key or record is missing, foreign or tampered), signs with it, and returns its public `validator_key`; until that key is in the writer's bundle the proof stays `unauthenticated`. |
 | `POST /v1/admin/tenant-deployment-operations/{operation}/seed-writer` | Seeds a create's encrypted writer in the serving process, under the admin directory it already holds locked (no restart; the CLI verb is refused `admin_dir_busy` while it runs). Body `{"deployment_id"}` only; a deployment that does not link this path's create is 409 `deployment_operation_mismatch` before any change. Returns `writer_seed` (`deployment_id`, `operation_id`, `seed_lineage`, `seed_digest`, `destination_digest`, `install`, `activation`); a replay republishes the same seed. Sends nothing to ARM; `install` (OD-002) and `activation` are always refused. Audited with the authenticated administrator as actor. |
-| `POST /v1/admin/tenant-deployment-operations/{operation}/deliver-writer-key` | Body `{"deployment_id"}` only, linking this path's create. Under the existing seed claim, can create the operation-bound writer app once with its retained key and, for a generated installer, its separate seed bundle. Requires the server's control target and live isolation proof. No declared boundary gives 409 `create_primitive_unproven`; a declared boundary can require ARM reads and fail `isolation_unproven` before the create. Returns `writer_key_delivery` (`outcome` `dispatched` or `names_present`; neither proves installation or activates a route). |
+| `POST /v1/admin/tenant-deployment-operations/{operation}/deliver-writer-key` | Body `{"deployment_id"}` only, linking this path's create. Under the existing seed claim, can create the operation-bound writer app once with its retained key. A [generated installer](HA-ACA.md#generated-encrypted-writer) also needs a published live read-only candidate with `read` access and the administrator's gateway public bundle. It establishes the initial authority and publishes a pending validator projection before sending the key, install bundle, startup token and five runtime files. Requires the server's control target and live isolation proof. No declared boundary gives 409 `create_primitive_unproven`; a declared boundary can require ARM reads and fail `isolation_unproven` before the create. Returns `writer_key_delivery` (`outcome` `dispatched` or `names_present`; neither proves installation or activates a route). |
 
 Submission responses are 202 while the operation is not terminal; an
 identical retry of an ended operation returns 200 with its recorded state.

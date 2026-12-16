@@ -62,6 +62,8 @@
 use super::*;
 
 mod readers;
+#[cfg(all(test, target_os = "linux"))]
+pub(super) use readers::tests::exercise_installed_reader;
 
 /// Poll budget for one cloud operation. `Driver` does not sleep between
 /// polls, so the production adapter's `poll` must pace itself.
@@ -147,8 +149,8 @@ pub(super) type Built = Result<Box<dyn aca::Arm>, ApiError>;
 ///
 /// With `reader_tokens` (the admin's custody-backed tenant reader tokens), a
 /// bound adapter for an operation also sends a reader's declared secrets on
-/// its create ([`arm::ArmClient::with_reader_source`]); without them, or
-/// unbound, a reader layout still refuses (`reader_secret_source_unproven`).
+/// its create ([`arm::ArmClient::with_reader_source`]). An unbound reader
+/// profile gets readback only; staging still refuses (`reader_secret_source_unproven`).
 /// The reader worker reaches the adapter only past OD-006 preflight and its
 /// pin scope (`pin_scope_unproven` while production supplies none), so this
 /// source is dormant in production until those gates prove.
@@ -159,6 +161,19 @@ pub(super) fn production_arm(
 ) -> impl Fn(Option<&str>, &BTreeMap<String, Value>) -> Built {
     move |operation_id, bodies| {
         let identity = crate::server::cloud_backup::azure::IdentitySource::from_env;
+        // An existing reader is not this operation's bound create. Keep
+        // its exact body for readback, without opening a credential source.
+        if operation_id.is_none()
+            && bodies
+                .values()
+                .any(|body| matches!(aca::reader_delivery(body), Ok(Some(_))))
+        {
+            return Ok(Box::new(arm::ArmClient::reader_readback(
+                bodies.clone(),
+                identity(),
+                client_id.clone(),
+            )?));
+        }
         let (Some(operation_id), Some(directory)) = (operation_id, &admin_dir) else {
             return Ok(Box::new(arm::ArmClient::new(
                 bodies.clone(),
@@ -355,7 +370,7 @@ pub(super) struct Attempt {
 }
 
 /// One worker invocation (blocking): `operation`, or else the first
-/// unclaimed create (ascending ID) that holds an uncancelled reservation,
+/// unclaimed create (ordinary before custody-only, then ascending ID) that holds an uncancelled reservation,
 /// gets exactly one attempt as `attempt`. None: nothing to claim. An error
 /// means no operation was selected (an unknown ID, or a store or record
 /// that could not be read): nothing was claimed or dispatched.
@@ -515,6 +530,7 @@ fn select(
     if page.next_after.is_some() {
         return Err(unavailable());
     }
+    let mut needs_custody = None;
     for id in page.ids {
         let journal = ops.journal(&id)?;
         if journal.attempt.is_some() || journal.closed {
@@ -523,10 +539,19 @@ fn select(
         // Fails closed: an unreadable record stops the scan.
         let loaded = ops.load(&id)?;
         if loaded.intent.kind() == Kind::Create && provisionable(&snapshot, &loaded.intent) {
+            // Only the locked administrator can seed encrypted creates.
+            // Keep the first for diagnostics if no ordinary create exists.
+            // An invalid profile must still reach run's normal refusal.
+            if aca::Profile::resolve(&loaded)
+                .is_ok_and(|profile| profile.seed_key_version().is_some())
+            {
+                needs_custody.get_or_insert(loaded);
+                continue;
+            }
             return Ok(Some(loaded));
         }
     }
-    Ok(None)
+    Ok(needs_custody)
 }
 
 /// Every gate, then the claim, then one provision; never a retry.
@@ -682,6 +707,29 @@ fn ended(ops: &Operations, operation_id: &str, error: &ApiError) -> Outcome {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn installer_test_proofs() -> Proofs {
+    tests::full()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn provision_with_fake(objects: &Objects, ops: &Operations, now: u64) -> Attempt {
+    let arm = tests::FakeArm::default();
+    let result = work(
+        objects,
+        ops,
+        &tests::full(),
+        &|_, _| Ok(Box::new(arm.clone())),
+        None,
+        "mixed",
+        now,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(arm.calls(), 1);
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -748,6 +796,7 @@ mod tests {
     struct State {
         begins: VecDeque<Begin>,
         calls: Vec<Call>,
+        staged_readers: Vec<String>,
         resources: BTreeMap<String, Observed>,
         /// Latency (on the test clock) the next read takes.
         delay: Option<std::time::Duration>,
@@ -795,6 +844,11 @@ mod tests {
             self.0.lock().unwrap().calls.clone()
         }
 
+        #[cfg(target_os = "linux")]
+        pub(super) fn staged_readers(&self) -> Vec<String> {
+            self.0.lock().unwrap().staged_readers.clone()
+        }
+
         /// Models (or, with `false`, stops modelling) an adapter without a
         /// conditional update, as the production one is.
         pub(super) fn refuse_new_updates(&self, refuse: bool) {
@@ -837,6 +891,17 @@ mod tests {
     }
 
     impl Arm for FakeArm {
+        fn stage_reader_secrets(
+            &self,
+            app: &str,
+            _: &str,
+            _: &str,
+            _: &[super::super::reader_inputs::SecretFile],
+        ) -> Result<(), ApiError> {
+            self.0.lock().unwrap().staged_readers.push(app.to_owned());
+            Ok(())
+        }
+
         /// The offline fake models an adapter with a create primitive
         /// unless [`FakeArm::refuse_new_creates`] was called.
         fn dispatches_new_creates(&self) -> bool {
@@ -872,6 +937,15 @@ mod tests {
                     let n = state.calls.len();
                     if let Some(observed) = effect(call, n) {
                         state.resources.insert(call.resource.clone(), observed);
+                    } else if matches!(call.verb, Verb::Stop)
+                        && let Some(Observed {
+                            revisions: Revisions::Complete(revisions),
+                            ..
+                        }) = state.resources.get_mut(&call.resource)
+                    {
+                        for revision in revisions {
+                            revision.active = false;
+                        }
                     }
                     Ok(format!("arm-op-{n}"))
                 }

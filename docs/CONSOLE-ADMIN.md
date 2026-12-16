@@ -66,12 +66,13 @@ Super admins: **Administration → Users & access**.
   REST/gRPC keys, issuance and sign-in, ends sessions and retains data.
   **Resume** restores sign-in and valid keys. Drop collections and graphs
   before **Delete**, which blocks bound keys and removes tenant users.
-- **Dedicated ACA provisioning (intent only)** (`#admin-tenant-deployments`)
-  in **Tenants** requires direct-server super-admin access and
-  `--tenant-deployments-file`. Request creation, reader changes or retirement;
-  check or cancel operations and retrieve the first key. The panel neither
-  deploys nor routes apps. First-key delivery requires server-side
-  [`seed-writer`](HA-ACA.md#managed-tenant-deployments-local-intent-only-not-aca-qualified).
+- **Dedicated ACA provisioning** (`#admin-tenant-deployments`) in **Tenants**
+  requires direct-server super-admin access and `--tenant-deployments-file`.
+  Create reserves an unrouted VLite tenant. Verify automatic seeding or run
+  `seed-writer` before issuing the read-only validator. Store its token
+  privately and acknowledge delivery. For
+  [installer approval](HA-ACA.md#approved-installer-worker), share the
+  operation ID and request SHA-256, never the token.
 - **API keys:** create, list, rotate with a grace period and revoke keys scoped
   to collections, graphs and operations. Optional limits: tenant ID, requests/s
   (`1..1000000`), total/per-collection vectors (`0..9007199254740991`).

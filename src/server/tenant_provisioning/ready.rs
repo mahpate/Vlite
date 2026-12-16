@@ -233,6 +233,18 @@ pub(super) fn ready(
         .map(|handoff| seed::custody::delivery::provenance(ops, handoff, operation, writer_app))
         .transpose()?
         .flatten();
+    if provenance.as_ref().and_then(|p| p.completion()).is_some() {
+        use seed::custody::runtime;
+        if bound.audience != runtime::audience(&loaded.intent.tenant_id)
+            || bound.projection.object != runtime::CONTROL_OBJECT
+            || bound.s_ctl_ms != runtime::S_CTL_MS
+        {
+            return Err(refused(
+                "ready_trust_unbound",
+                "the readiness publisher must match the installed writer's projection",
+            ));
+        }
+    }
     // An explicit signer file wins; else the tenant's automatic signer from
     // the private admin custody; else the proof stays unauthenticated.
     let (validation, validator_key) = match (&files.validator_signer, custody) {

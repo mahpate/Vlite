@@ -1844,6 +1844,47 @@ fn gateway_commands_validate_configuration_and_keep_keys_out_of_output() {
         "upstream_timeout_ms":1000,"max_buckets":16});
     let config = root.join("gateway.json");
     let gateway = [os("gateway"), os("--config"), config.as_os_str()];
+    let require = os("--require-reader-only-qualification");
+    let strict = [gateway[0], gateway[1], gateway[2], require];
+    for policy in [None, Some("normal"), Some("reader_only_qualification")] {
+        let mut value = base.clone();
+        if let Some(policy) = policy {
+            value["read_policy"] = json!(policy);
+        }
+        std::fs::write(&config, value.to_string()).unwrap();
+        let (ok, stdout, stderr) = run(&strict, false);
+        assert!(!ok && !stdout.contains("LISTENING") && !stderr.contains(seed.trim()));
+        // The test control target is intentionally unusable. Only a matching
+        // policy may proceed to the same connection failure as normal launch.
+        if policy == Some("reader_only_qualification") {
+            let (_, _, normal_error) = run(&gateway, false);
+            assert!(!normal_error.is_empty() && !normal_error.contains("invalid_arguments"));
+            assert_eq!(stderr, normal_error);
+        } else {
+            assert!(
+                stderr.contains("gateway_config_invalid")
+                    && stderr.contains("reader_only_qualification"),
+                "{stderr}"
+            );
+        }
+    }
+    for args in [
+        vec![gateway[0], require, gateway[1], gateway[2]],
+        vec![gateway[0], gateway[1], require],
+        vec![gateway[0], gateway[1], gateway[2], require, require],
+        vec![
+            gateway[0],
+            gateway[1],
+            gateway[2],
+            os("--require-reader-only-qualification=true"),
+        ],
+    ] {
+        let (ok, stdout, stderr) = run(&args, false);
+        assert!(
+            !ok && stdout.is_empty() && stderr.contains("invalid_arguments"),
+            "{stderr}"
+        );
+    }
     let mutate = |change: &dyn Fn(&mut Value)| {
         let mut value = base.clone();
         change(&mut value);
@@ -2520,10 +2561,15 @@ fn help_server_flags_match_the_launch_parser_exactly() {
     // parser: an unknown option fails with the bare usage text, while a listed
     // flag, alone or with a value, gets past the parser's unknown-option arm.
     let usage = stdout.split("\nserver flags: ").next().unwrap();
+    assert!(usage.contains("gateway --config <json> [--require-reader-only-qualification]"));
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("missing.vlite");
     let bare_usage = |stderr: &str| stderr.contains("usage: vlite-server <database-path>");
     assert!(bare_usage(&fails(&path, &["--not-a-server-flag"])));
+    assert!(bare_usage(&fails(
+        &path,
+        &["--require-reader-only-qualification"]
+    )));
     for flag in &listed {
         // A whole token: not a prefix of a longer flag such as
         // --group-commit-requests, nor the tail of another word.

@@ -41,7 +41,6 @@
     return { allowed: true, reason: "" };
   }
   // ---- Tenant deployments (Administration > Users): recorded operations, plus create, readers, retire and cancel (EPIC-011) ----
-  // Nothing here deploys anything: the server only records intents while cloud execution is blocked (OD-002).
   const DEPLOY_OPERATIONS = "/v1/admin/tenant-deployment-operations";
   const DEPLOY_PAGE = 20;
   const DEPLOY_KINDS = {
@@ -80,6 +79,12 @@
     operation_indeterminate: "The operation store did not give a definite answer. Try again shortly.",
     operation_state_invalid: "A stored operation record is damaged. Nothing changed; check the server log.",
     operation_input_unavailable: "A profile file stored with this operation is missing or damaged. Do not edit operation records by hand; check the server log.",
+    seed_key_custody_unproven: "The server cannot verify the original writer key. Check the operation and contact the administrator. Do not generate a replacement key.",
+    seed_key_provenance_unproven: "The writer delivery does not match the recorded seed and key. Do not submit a new Create. Give the operation ID to the administrator.",
+    seed_artifact_unverified: "The stored seed could not be verified. Keep the existing files and ask the administrator to check the operation.",
+    seed_handoff_unconfigured: "The server has no valid seed publication location. Check the operation before retrying the same request.",
+    deployment_operation_mismatch: "The deployment belongs to a different Create operation. Check the binding and operation ID with the administrator.",
+    actuator_fence_unproven: "Another worker may still hold this operation. Check its status and do not start another deployment.",
     operation_not_found: "No operation with this ID is recorded on this server. Copy the ID from the list (Use this operation) and try again.",
     tenant_deployment_action_unknown: "This server does not offer that operation action. Nothing was recorded.",
     operation_request_invalid: "The server refused a field (the first line says which). Nothing was recorded. Fix the form and submit again.",
@@ -110,7 +115,7 @@
     transition_unavailable: "That change is not possible for this operation now. For example, a create that has not reserved its tenant yet cannot be cancelled. Nothing was recorded.",
     irreversible_ack_required: "This action is irreversible and needs an explicit acknowledgement, which was not given. Nothing was recorded.",
     insecure_transport: "Issuing or replacing a credential needs HTTPS: the server must confirm the connection (native TLS, or VLITE_TRUSTED_PROXY=1 behind a proxy that sets X-Forwarded-Proto: https) and have user accounts set up. Nothing was issued. Open the dashboard over HTTPS; the dashboard cannot bypass this.",
-    seed_unrecorded: "No first database (seed) is recorded for this tenant yet, so the server refuses this step: no credential can be issued and writer readiness cannot be checked. Nothing was issued or published. Only the server's seed-writer step records a seed, and only for an encrypted create whose writer key the server's admin directory holds. It runs from the server's command line (vlite-server tenant-deployment seed-writer) or the server's own admin route, never from this panel. A create without such a key cannot get a seed today, so this refusal is expected for it.",
+    seed_unrecorded: "No first database (seed) is recorded for this tenant yet. Nothing was issued or published. The server's seed-writer step can run automatically for linked encrypted installers. Check the original Create request or ask the administrator to run seed-writer with the retained key.",
     delivery_candidate_exists: "A credential was already issued for this operation, so no new one was issued (an earlier or repeated request may have issued it). Select Check status: if you have its token, acknowledge it; if you do not, replace it.",
     delivery_stale: "The credential named here is no longer the operation's current unacknowledged candidate, so nothing changed. Select Check status to read the current one.",
     credential_view_unpublished: "This candidate is recorded but was never published as a live credential, so its token cannot work and it cannot be acknowledged. Replace it instead.",
@@ -205,9 +210,9 @@
         : "Route activation is eligible, but this check never activates the route.",
     ].join("\n");
   }
-  const DEPLOY_RETRY = "The server may already have recorded this, or part of it. Select the same button again without changing anything: it repeats the same request key, so the server records it at most once and finishes what it started. Changes require a new request. For an archive binding, plan a new UUID and matching writer first.";
+  const DEPLOY_RETRY = "The server may already have recorded this, or part of it. Select the same button again without changing anything: it repeats the same request key, so the server records it at most once and finishes what it started. Changes require a new request. If you planned the request, use a new UUID and matching profile.";
   // invalid_input may also follow a recorded request, so the key is kept; but resending at once fails the same way.
-  const DEPLOY_RETRY_AFTER_FIX = "Resending does not help until the cause is fixed. \"tenant capacity reached\" means the server already holds 1,024 tenant records; deleted tenants still count, so deleting one does not free a slot: report it to the server operator. This page keeps the request key: once the cause is fixed, select the same button again without changing the form. That repeats the same request key, so the request is recorded at most once and the server finishes what it started. Changes require a new request (a new planned UUID and matching writer for an archive binding); the earlier one then stays listed under Load operations, reserving nothing.";
+  const DEPLOY_RETRY_AFTER_FIX = "Resending does not help until the cause is fixed. \"tenant capacity reached\" means the server already holds 1,024 tenant records; deleted tenants still count, so deleting one does not free a slot: report it to the server operator. This page keeps the request key: once the cause is fixed, select the same button again without changing the form. That repeats the same request key, so the request is recorded at most once and the server finishes what it started. Changes require a new request (a new UUID and matching profile for a planned request); the earlier one then stays listed under Load operations, reserving nothing.";
   const OPERATION_ID = /^[0-9a-f]{32}$/;
   function deploymentListPath(after = null, limit = DEPLOY_PAGE) {
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new Error("The page size must be 1 to 100.");
@@ -253,6 +258,9 @@
       ["Recorded steps", steps],
     ];
     const receipt = typeof o.receipt_digest === "string" && /^[0-9a-f]{64}$/.test(o.receipt_digest) ? o.receipt_digest : null;
+    if (o.kind === "create" && typeof o.request_digest === "string" && HEX64.test(o.request_digest)) {
+      facts.push(["Request SHA-256 for operator approval", o.request_digest]);
+    }
     if (receipt) facts.push(["Receipt (needed to retire this tenant)", receipt]);
     return {
       headline: `${deployLabel(DEPLOY_KINDS, o.kind)}: ${deployLabel(DEPLOY_PHASES, o.phase)}`,
@@ -342,8 +350,8 @@
   const DEPLOY_LIST_MAX = 64;
   const U32_MAX = 4294967295;
   const HEX64 = /^[0-9a-f]{64}$/;
-  const NO_EFFECT = "This only records the request on this server. Cloud execution is switched off (OD-002), so nothing is deployed, routed, started or stopped in Azure.";
-  const READERS_BLOCKED = "Reader replicas also wait for ITEM-008, so a reader fleet will not start either.";
+  const NO_EFFECT = "This only records the request on this server. Submission does not change Azure apps or routes.";
+  const READERS_BLOCKED = "Production reader routing requires verified storage permissions and a healthy reader fleet (ITEM-008).";
   // Mirrors the server's text check: not empty, at most `max` UTF-8 bytes, no control characters.
   function deploymentText(value, label, max = 2048) {
     const text = typeof value === "string" ? value.trim() : "";
@@ -377,6 +385,9 @@
   const ARCHIVE_GUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
   const ARCHIVE_CLIENT_ID = new RegExp(`^${ARCHIVE_GUID}$`);
   const ARCHIVE_IDENTITY = new RegExp(`^/subscriptions/${ARCHIVE_GUID}/resourceGroups/([a-z0-9_.()-]{1,90})/providers/Microsoft\\.ManagedIdentity/userAssignedIdentities/[a-z0-9][a-z0-9_-]{2,127}$`, "i");
+  const TD_REQUEST_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+  // Matches Rust Operations::operation_id for the verified API actor.
+  const deploymentPlannedOperation = (principal, requestId) => sha256Hex(`vlite.tenant-operation/1\0${principal}\0${requestId}`).slice(0, 32);
   const archiveError = (reason) => new Error(`Archive target ${reason}; no request sent`);
   function archiveObject(value, fields, label) {
     if (!object(value)) throw archiveError(`${label} must be a JSON object`);
@@ -444,7 +455,7 @@
       if (requestId) throw archiveError("request UUID cannot be used without an archive target binding");
       return undefined;
     }
-    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(requestId)) {
+    if (!TD_REQUEST_UUID.test(requestId)) {
       throw archiveError("binding requires the lowercase v4 request UUID used to plan this writer");
     }
     if (!TD_PRINCIPAL.test(principal)) throw archiveError("binding requires a verified administrator identity");
@@ -455,8 +466,7 @@
     if (encryption?.mode !== "secret_reference") {
       throw archiveError("binding requires an encrypted writer profile with seed encryption mode secret_reference");
     }
-    // Rust Operations::operation_id and aca::seed_key_reference bind the offline profile to this submission.
-    const operation = sha256Hex(`vlite.tenant-operation/1\0${principal}\0${requestId}`).slice(0, 32);
+    const operation = deploymentPlannedOperation(principal, requestId);
     const reference = `s${sha256Hex(`vlite.seed-key/1\0${operation}`).slice(0, 16)}-g1@${operation}`;
     if (encryption.secretRef !== reference) throw archiveError("writer profile does not match the request UUID and signed-in administrator");
     if (secrets.filter((item) => item === reference).length !== 1) {
@@ -485,18 +495,18 @@
       confirm: [
         `Record a request to create tenant "${name}" (vector limit ${limit === null ? "none" : limit})?`,
         "The server adds the tenant now under a new random ID, with no route, and reserves it for this request. Each new Create request adds another tenant record now, which counts toward the tenant limit and stays even if the request is later cancelled.",
-        NO_EFFECT,
+        "Submission does not issue credentials, deploy a writer or activate a route.",
         ...(archive ? [
           `Bind deployment ${archive.deployment_id} to archive generation ${archive.generation}: ${archive.account}/${archive.container}/${archive.prefix}`,
           archive.control_projection
             ? `Reader control projection: ${archive.control_projection.account}/${archive.control_projection.container}/${archive.control_projection.prefix}`
             : "No reader control projection will be bound.",
-          "This records the named locations and writer identities; it does not verify access or approve readers.",
+          "If configured, the server can publish the encrypted seed for this installer. Retry the same request unchanged if publication is interrupted. The binding does not verify access or approve readers.",
         ] : []),
         contentLine("Writer profile", writer),
         contentLine("Initialization settings", initialization),
         `${plural(resources.length, "Azure resource", "Azure resources")} and ${plural(secrets.length, "secret version", "secret versions")} listed.`,
-        "Cancel on this operation later releases the reservation; the tenant record itself stays.",
+        "Cancellation can leave the reservation in place if writer delivery has started.",
       ].join("\n"),
     };
   }
@@ -504,6 +514,35 @@
     const text = typeof value === "string" ? value.trim() : String(value ?? "");
     if (!/^[0-9]+$/.test(text) || Number(text) < min || Number(text) > U32_MAX) throw new Error(`${label} must be a whole number from ${min} to ${U32_MAX}; no request sent`);
     return Number(text);
+  }
+  const TD_READER_APP_ID = new RegExp(`^/subscriptions/${ARCHIVE_GUID}/resourceGroups/([a-z0-9_.()-]{1,90})/providers/Microsoft\\.App/containerApps/([^/]+)$`, "i");
+  function deploymentReadersPlan(requestId, principal, origin = "") {
+    if (origin !== "" && (typeof origin !== "string" || !OPERATION_ID.test(origin))) {
+      throw new Error("Original reader creation operation ID must be 32 lowercase hexadecimal characters; no request sent");
+    }
+    if (origin && !requestId) throw new Error("Scaling an existing reader requires a new request UUID; no request sent");
+    if (requestId === undefined || requestId === "") return undefined;
+    if (typeof requestId !== "string" || requestId.length !== 36 || !TD_REQUEST_UUID.test(requestId)) {
+      throw new Error("Planned reader request UUID must be a lowercase v4 UUID; no request sent");
+    }
+    if (!TD_PRINCIPAL.test(principal)) throw new Error("A planned reader request requires a verified administrator identity; no request sent");
+    const operation = deploymentPlannedOperation(principal, requestId);
+    if (origin === operation) throw new Error("Scaling an existing reader requires a new request UUID; no request sent");
+    // Rust aca::bound_app_name with the reader label.
+    const appName = `reader-${sha256Hex(`vlite.app-name/1\0${origin || operation}\0reader`).slice(0, 16)}`;
+    return { requestId, operation, appName, origin };
+  }
+  function deploymentCheckReaderPlan(reader, plan) {
+    let profile;
+    try { profile = JSON.parse(reader); }
+    catch { throw new Error("A planned reader request requires a reader profile in JSON; no request sent"); }
+    const id = profile?.reader_app_id;
+    const match = typeof id === "string" && TD_READER_APP_ID.exec(id);
+    const owned = Array.isArray(profile?.resources) ? profile.resources.filter((resource) => resource?.ownership === "owned") : [];
+    if (!match || match[1].endsWith(".") || match[2] !== plan.appName || owned.length !== 1 || owned[0].id !== id) {
+      const source = plan.origin ? "the original creation operation" : "this UUID and signed-in administrator";
+      throw new Error(`Reader profile must name ${plan.appName} as its owned reader app for ${source}; no request sent`);
+    }
   }
   function deploymentReadersSubmission(form) {
     const tenant = tenantId(form?.tenant);
@@ -516,6 +555,7 @@
       };
     }
     if (form?.mode !== "present") throw new Error("Choose whether the tenant should have reader replicas; no request sent");
+    const plan = deploymentReadersPlan(form?.readersRequestId, form?.principal, form?.readerOrigin);
     const min = replicas(form?.min, "Minimum readers", 0);
     const max = replicas(form?.max, "Maximum readers", 1);
     if (min > max) throw new Error("Minimum readers must not be more than maximum readers; no request sent");
@@ -523,6 +563,7 @@
     if (routing !== "writer_only" && routing !== "readers") throw new Error("Choose where reads go; no request sent");
     const reader = deploymentContent(form?.reader, "Reader profile");
     const scaling = deploymentContent(form?.scaling, "Scaling rule");
+    if (plan) deploymentCheckReaderPlan(reader.text, plan);
     return {
       path,
       request: {
@@ -530,9 +571,11 @@
         fleet: { state: "present", min_replicas: min, max_replicas: max, reader_profile: reader.digest, scaling_rule: scaling.digest, read_routing: routing },
       },
       contents: deploymentContents([reader, scaling]),
+      ...(plan ? { plan } : {}),
       confirm: [
         `Record a request for ${min} to ${max} reader replicas on tenant ${tenant}, with reads going to ${routing === "readers" ? "the readers" : "the writer only"}?`,
         NO_EFFECT, READERS_BLOCKED,
+        ...(plan ? [`Planned reader app: ${plan.appName} (operation ${plan.operation}). This does not approve readers or change routing.`] : []),
         contentLine("Reader profile", reader),
         contentLine("Scaling rule", scaling),
         withdraw,
@@ -670,7 +713,7 @@
   }
   const CANCEL_EFFECT = {
     accepted: "It is recorded but nothing is reserved yet, so cancelling withdraws it for good.",
-    reserved: "It holds the tenant's reservation; cancelling releases it. For a create, the tenant record stays.",
+    reserved: "It holds the tenant's reservation; cleanup may keep it reserved after cancellation. For a create, the tenant record stays.",
     cancelling: "Cancellation already started; this finishes it.",
   };
   function deploymentCancelConfirm(op, retrying) {
@@ -679,7 +722,7 @@
       `Cancel operation ${view.operation}?`,
       `It is: ${deployLabel(DEPLOY_KINDS, op.kind)} for tenant ${view.tenant ?? "--"}, now ${deployLabel(DEPLOY_PHASES, op.phase)}.`,
       CANCEL_EFFECT[op.phase] ?? "The server decides whether it can still be cancelled.",
-      "This only records the cancellation on this server. Cloud execution is switched off (OD-002), so nothing is deployed, routed, started or stopped in Azure.",
+      "Cancellation does not delete a writer or undo an earlier deployment.",
       ...(retrying ? ["This repeats your earlier cancel whose outcome is unknown, with the same request key, so it counts once."] : []),
     ].join("\n");
   }
@@ -690,7 +733,7 @@
       RELEASE_PENDING,
       resending ? "This resends your earlier cancel exactly, with the same request key, so the server only finishes releasing the reservation."
         : "This sends a new cancel that quotes the status just read; it only finishes releasing the reservation. If the operation changes first, or this server is older than the dashboard, the server refuses it and nothing changes.",
-      "Cloud execution is switched off (OD-002), so nothing in Azure is touched.",
+      "Releasing the reservation does not change Azure apps or routes.",
     ].join("\n");
   }
   // Without a saved cancel for this account, Cancel sends a new one quoting the status it reads first.
@@ -791,7 +834,7 @@
   const TD = (name) => `tenant-deployment-${name}`;
   const TD_PROFILES = ["writer", "init", "reader", "scaling"];
   const TD_FIELDS = ["operation", "name", "max-vectors", "resources", "secrets", "archive-target", "archive-request-id", "readers-tenant", "readers-mode", "readers-min", "readers-max",
-    "readers-routing", "retire-tenant", "retire-receipt", "retire-reason", "ready-app", "ready-validator",
+    "readers-routing", "readers-request-id", "readers-origin", "retire-tenant", "retire-receipt", "retire-reason", "ready-app", "ready-validator",
     ...TD_PROFILES.flatMap((p) => [`${p}-file`, `${p}-text`])].map(TD);
   const TD_BUTTONS = ["check", "cancel", "create", "readers", "retire", "ready"].map(TD);
   // Delivery (DD-002): grant fields, consent boxes, action buttons and the one-time token box.
@@ -803,7 +846,7 @@
   // Which form each field belongs to: edits invalidate automatic retries.
   const TD_FORM_FIELDS = {
     tdCreate: ["name", "max-vectors", "resources", "secrets", "archive-target", "archive-request-id", "writer-file", "writer-text", "init-file", "init-text"].map(TD),
-    tdReaders: ["readers-tenant", "readers-mode", "readers-min", "readers-max", "readers-routing", "reader-file", "reader-text", "scaling-file", "scaling-text"].map(TD),
+    tdReaders: ["readers-tenant", "readers-mode", "readers-min", "readers-max", "readers-routing", "readers-request-id", "readers-origin", "reader-file", "reader-text", "scaling-file", "scaling-text"].map(TD),
     tdRetire: ["retire-tenant", "retire-receipt", "retire-reason"].map(TD),
   };
   // Profile text from the chosen file (exact bytes, UTF-8 only) or else from the paste box.
@@ -820,19 +863,38 @@
     const controls = [
       "tenant-deployment-status", "tenant-deployment-list", "tenant-deployment-refresh", "tenant-deployment-next", "tenant-deployment-help", "tenant-deployment-result",
       ...TD_FIELDS, ...TD_BUTTONS, ...TD_NOTES, ...Object.values(TD_MESSAGES), ...TD_GRANT_FIELDS, ...TD_DELIVERY,
-      "tenant-deployment-readers-present", "tenant-deployment-operation-status", "tenant-deployment-operation-facts", "tenant-deployment-operation-help",
+      "tenant-deployment-operation-status", "tenant-deployment-operation-facts", "tenant-deployment-operation-help",
+      TD("readers-present"), TD("readers-plan-help"),
     ];
     for (const name of controls) if (!$(name)) throw new Error(`admin markup is missing control #${name}`);
+    const readersPresent = $(TD("readers-present")), readerRequestId = $(TD("readers-request-id")), readerPlanHelp = $(TD("readers-plan-help"));
+    const readerOrigin = $(TD("readers-origin"));
     // Tenant deployments: the list is paged by operation ID and nothing loads until Load operations.
     // The forms below it only record requests (create, readers, retire) or a cancel; each asks for confirmation first.
     let tdAfter = null, tdPage = 0;
     // Request keys kept after an unknown outcome: form -> { text, key, plan }.
     let tdPending = {};
+    // Remember sent plans by actor-derived operation ID, even after a different request replaces the pending retry.
+    // Keep only a fingerprint, not profile text, for the lifetime of the page.
+    const tdSentPlans = new Map();
+    let tdReadersRevision = 0;
     // The cancel kept after an unknown outcome: { operation, principal, scope, path, body } (the body includes its key).
     let tdCancelPending = null;
     // The account the server verified for this sign-in (deploymentPrincipal), and the last one, so that a session found
     // to have ended after the page already let go of it still deletes that account's saved cancels.
     let tdPrincipal = null, tdLastPrincipal = null;
+    function tdShowReadersPlan() {
+      try {
+        const plan = deploymentReadersPlan(readerRequestId.value, tdPrincipal, readerOrigin.value);
+        if (plan?.origin) {
+          readerPlanHelp.textContent = `Scale ${plan.appName} (new operation ${plan.operation}). Keep the original profile and change only the replica limits.`;
+          return;
+        }
+        readerPlanHelp.textContent = plan
+          ? `Planned reader app: ${plan.appName} (operation ${plan.operation}). Render the owned reader app with this name before submitting.`
+          : "Enter a preselected lowercase v4 UUID to show the owned reader app name before rendering its profile. Leave blank for an unplanned request.";
+      } catch (error) { readerPlanHelp.textContent = error.message; }
+    }
     // The operation whose pending release this server refused to finish with a new cancel (operation_terminal):
     // Cancel stays off for it, so the panel does not keep offering what was just refused. Cleared on sign-in and sign-out.
     let tdCancelRefused = null;
@@ -906,7 +968,7 @@
       }
       if (view.tenant) {
         for (const id of [TD("readers-tenant"), TD("retire-tenant")]) $(id).value = view.tenant;
-        delete tdPending.tdReaders; delete tdPending.tdRetire;
+        tdFormEdited("tdReaders"); delete tdPending.tdRetire;
       }
       // A receipt left from another operation would pair this tenant with the wrong receipt.
       if (view.receipt) $(TD("retire-receipt")).value = view.receipt;
@@ -982,7 +1044,7 @@
       $(TD("delivery-help")).textContent = !allowed ? tenantGate().reason
         : !shown ? "Enter a create operation's ID above and select Check status. Delivery applies only to a create that holds its tenant's reservation."
         : !state.open ? state.reason
-        : candidate === null ? "No credential issued yet. Choose the grant, then Issue. Issue needs HTTPS. The server refuses it (seed_unrecorded) until the tenant's first database (seed) is recorded. Only the server's seed-writer step records one, for an encrypted create whose writer key its admin directory holds, from its command line or its own admin route, not this panel."
+        : candidate === null ? "No credential issued yet. Choose the grant, then Issue. Issue needs HTTPS and a recorded seed (seed_unrecorded). The seed-writer step can run automatically for eligible encrypted installers. For validation, include collection read and choose only read-only permissions."
         : pending ? `Candidate ${named} is not acknowledged yet. If you hold its token, tick the first box and select Acknowledge. If its token was lost, tick the second box and select Replace.`
         : `Candidate generation ${candidate.generation}, credential ID ${candidate.credentialId} is acknowledged. Delivery for this operation is done.`;
     }
@@ -1044,26 +1106,43 @@
         else if (id === TD("readers-routing")) $(id).value = "writer_only";
         else $(id).value = "";
       }
-      if (form === "tdReaders") $(TD("readers-present")).hidden = false;
+      if (form === "tdReaders") {
+        tdReadersRevision++;
+        readersPresent.hidden = false;
+        tdShowReadersPlan();
+      }
       for (const p of form === "tdCreate" ? ["writer", "init"] : form === "tdReaders" ? ["reader", "scaling"] : []) $(TD(`${p}-note`)).textContent = "";
       delete tdPending[form];
     }
     // Records one request. The key is reused only while the exact same request is retried after an unknown outcome.
     async function tdSubmit(mark, form, build) {
       need("tenantDeployments");
+      const revision = tdReadersRevision, principal = tdPrincipal;
       const submission = await build();
       if (!current(mark)) return;
       const { request, contents, plan } = submission;
       const text = JSON.stringify([submission.path, request, contents]);
       const pending = tdPending[form];
-      const retrying = pending?.text === text && pending.plan === plan?.operation;
-      if (plan && pending?.key === plan.requestId && !retrying) {
-        throw new Error("The earlier request's outcome is unknown. Retry the original request unchanged or plan the changed writer with a new request UUID; no request sent");
-      }
+      const retrying = pending?.text === text && pending.plan === plan?.operation && (!plan || pending.key === plan.requestId);
+      const fingerprint = plan && sha256Hex(text);
+      const checkPlan = () => {
+        if (!plan) return;
+        if (form === "tdReaders" && (revision !== tdReadersRevision || principal !== tdPrincipal || readerRequestId.value !== plan.requestId || readerOrigin.value !== plan.origin)) {
+          throw new Error("The reader plan changed while preparing this request. Review it and submit again; no request sent");
+        }
+        if (tdSentPlans.has(plan.operation) && tdSentPlans.get(plan.operation) !== fingerprint) {
+          const earlier = tdPending[form]?.plan === plan.operation
+            ? "The earlier request's outcome is unknown." : "This planned UUID was already used.";
+          throw new Error(`${earlier} Retry the original request unchanged or use a new request UUID and matching profile; no request sent`);
+        }
+      };
+      checkPlan();
       const key = plan?.requestId ?? (retrying ? pending.key : idempotencyKey());
       const note = retrying ? "\nThis repeats your earlier request whose outcome is unknown, with the same request key, so it is recorded at most once." : "";
       if (!await ctx.confirm(`${submission.confirm}${note}`)) { if (current(mark)) show(TD_MESSAGES[form], "Nothing was sent."); return; }
       if (!current(mark)) return;
+      checkPlan();
+      if (plan) tdSentPlans.set(plan.operation, fingerprint);
       const entry = { text, key, plan: plan?.operation };
       tdPending[form] = entry;
       show(TD_MESSAGES[form], "Sending…");
@@ -1091,7 +1170,9 @@
       if (tdPending[form] === entry) tdClearForm(form);
       const view = tdShowOperation(ack);
       show(TD_MESSAGES[form], [
-        value.duplicate === true ? "This was already recorded earlier with the same request key; nothing new was added." : "Recorded. Nothing was deployed (cloud execution is switched off, OD-002).",
+        request.kind === "create"
+          ? (value.duplicate === true ? "Reused the same operation. No second tenant was created." : "Recorded. Submission did not deploy a writer or activate a route.")
+          : (value.duplicate === true ? "Reused the same operation." : "Recorded. Submission did not change Azure apps or routes."),
         view.headline,
         `Next step: ${typeof ack.next_step === "string" ? ack.next_step : "--"}`,
         `Operation ID: ${view.operation ?? "--"} (now in the operation box below, where Cancel withdraws it)`,
@@ -1110,6 +1191,7 @@
       return deploymentReadersSubmission({
         tenant: $(TD("readers-tenant")).value, mode: $(TD("readers-mode")).value,
         min: $(TD("readers-min")).value, max: $(TD("readers-max")).value, routing: $(TD("readers-routing")).value,
+        readersRequestId: readerRequestId.value, readerOrigin: readerOrigin.value, principal: tdPrincipal,
         reader: present ? await tdProfile("reader", "Reader profile") : "", scaling: present ? await tdProfile("scaling", "Scaling rule") : "",
       });
     }), deploymentExplain);
@@ -1206,7 +1288,7 @@
       show(TD_MESSAGES.tdOperation, [
         stillReserved ? `${RELEASE_PENDING} Select Cancel again to resend the same cancel and finish the release.`
           : ack.phase === "cancelling" ? "Cancellation started but is not finished. Select Cancel again to finish it."
-          : ack.phase === "cancelled" ? "Cancelled. Cloud execution is switched off (OD-002), so nothing in Azure was touched." : "The server answered:",
+          : ack.phase === "cancelled" ? "Cancelled. No Azure resources were deleted by this action." : "The server answered:",
         view.headline,
         `Next step: ${typeof ack.next_step === "string" ? ack.next_step : "--"}`,
         ...(stillReserved ? [deploymentCancelScope(pending.principal, pending.scope)] : []),
@@ -1251,12 +1333,13 @@
       ] : verb === "acknowledge" ? [
         `Acknowledge ${named} for tenant ${tenant}?`,
         "Confirm only if its token is stored safely: once acknowledged, this candidate can no longer be replaced here.",
+        "A configured worker may verify an existing writer and renew its validator. Creating a writer requires separate operator approval and platform checks.",
       ] : [
         `Replace ${named} for tenant ${tenant}?`,
         "This revokes it for good: its token stops working at once and cannot be restored.",
         `A new candidate (generation ${candidate.generation + 1}) is issued with this grant: ${deliveryGrantText(grant)}. Its token is shown once, on this page only.`,
       ];
-      confirm.push("This does not route the tenant, deploy anything or enable production provisioning; cloud execution is switched off (OD-002).");
+      confirm.push("This does not route the tenant, deploy anything or enable production provisioning by itself.");
       if (!await ctx.confirm(confirm.join("\n"))) { if (current(mark)) show(TD_MESSAGES.tdDelivery, "Nothing was sent."); return; }
       if (!current(mark)) return;
       if (verb !== "acknowledge") tdShowToken(null);
@@ -1283,12 +1366,12 @@
       const revoked = Array.isArray(d.revoked) && d.revoked.length ? ` Revoked: ${d.revoked.filter((r) => typeof r === "string").join(", ")}.` : "";
       if (verb === "acknowledge") {
         tdShowToken(null);
-        show(TD_MESSAGES.tdDelivery, `Acknowledged ${which}. Delivery for this operation is done; any token shown here was removed from the page. Nothing was routed or deployed (OD-002).`);
+        show(TD_MESSAGES.tdDelivery, `Acknowledged ${which}. Delivery for this operation is done; any token shown here was removed from the page. Check writer readiness separately.`);
         return;
       }
       if (typeof value.token === "string" && value.token) {
         tdShowToken({ value: value.token, generation: d.generation, credentialId: d.credential_id, operation: id, tenant: typeof ack.tenant_id === "string" ? ack.tenant_id : null });
-        show(TD_MESSAGES.tdDelivery, `${verb === "issue" ? "Issued" : "Replaced"}: candidate ${which}.${revoked} Copy its token from the box below now, store it safely, then Dismiss and Acknowledge. The tenant is not routed or live (OD-002).`);
+        show(TD_MESSAGES.tdDelivery, `${verb === "issue" ? "Issued" : "Replaced"}: candidate ${which}.${revoked} Copy its token from the box below now, store it safely, then Dismiss and Acknowledge. Issuing a credential does not activate a route.`);
       } else {
         show(TD_MESSAGES.tdDelivery, `The server answered without a token: this request had already been applied, and a token is returned only once. Candidate ${which}.${revoked} If you do not hold its token, replace it.`);
       }
@@ -1323,15 +1406,22 @@
         if ($(TD(`${p}-file`)).files?.length) { $(TD(`${p}-file`)).value = ""; $(TD(`${p}-note`)).textContent = "Using the pasted text instead of the file."; }
       });
     }
-    for (const [form, ids] of Object.entries(TD_FORM_FIELDS)) {
-      for (const id of ids) for (const type of ["input", "change"]) $(id).addEventListener(type, () => {
-        const pending = tdPending[form];
-        // Keep a planned UUID tied to its original body, but don't clear edited fields on a late answer.
-        if (pending?.plan) tdPending[form] = { ...pending };
-        else delete tdPending[form];
-      });
+    function tdFormEdited(form) {
+      if (form === "tdReaders") tdReadersRevision++;
+      const pending = tdPending[form];
+      // Keep the exact planned retry, but don't clear edited fields on a late answer.
+      if (pending?.plan) tdPending[form] = { ...pending };
+      else delete tdPending[form];
     }
-    $(TD("readers-mode")).addEventListener("change", () => { $(TD("readers-present")).hidden = $(TD("readers-mode")).value !== "present"; });
+    for (const [form, ids] of Object.entries(TD_FORM_FIELDS)) {
+      for (const id of ids) for (const type of ["input", "change"]) $(id).addEventListener(type, () => tdFormEdited(form));
+    }
+    for (const field of [readerRequestId, readerOrigin]) {
+      field.addEventListener("input", tdShowReadersPlan);
+      field.addEventListener("change", tdShowReadersPlan);
+    }
+    tdShowReadersPlan();
+    $(TD("readers-mode")).addEventListener("change", () => { readersPresent.hidden = $(TD("readers-mode")).value !== "present"; });
     $(TD("operation")).addEventListener("input", () => {
       if (tdCancelPending?.operation !== tdOperationField()) tdCancelPending = null;
       gateTenantDeployments();
@@ -1350,7 +1440,7 @@
     return {
       reset,
       gate,
-      capabilities(caps) { tdPrincipal = tdLastPrincipal = deploymentPrincipal(caps); tdCancelSweep(() => false); gate(); },
+      capabilities(caps) { tdPrincipal = tdLastPrincipal = deploymentPrincipal(caps); tdShowReadersPlan(); tdCancelSweep(() => false); gate(); },
       disconnect(options = {}) {
         if (options?.sessionEnded === true) {
           const who = tdPrincipal ?? tdLastPrincipal;

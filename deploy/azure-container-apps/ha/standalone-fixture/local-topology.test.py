@@ -355,13 +355,21 @@ class FakeGateway:
     def __init__(self):
         self.mode = "pred"
         self.auth = []
+        self.clients = []
         gateway = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
             def do_GET(self):
+                gateway.clients.append(self.client_address)
                 gateway.auth.append(self.headers.get("Authorization") == f"Bearer {TOKEN}")
                 if self.path != fixture.CUTOVER_PATH or not gateway.auth[-1]:
                     return self.reply(401, b"{}", {})
+                if gateway.mode == "drop":
+                    gateway.mode = "pred"
+                    self.close_connection = True
+                    return
                 if gateway.mode == "down":
                     return self.reply(502, BAD_GATEWAY, {})
                 if gateway.mode == "redirect":  # once: a followed redirect would then get a 200
@@ -391,6 +399,43 @@ class FakeGateway:
 
 
 class CutoverGet(unittest.TestCase):
+    def test_persistent_samples_never_redirect_or_retry_a_failed_request(self):
+        gateway = FakeGateway()
+        self.addCleanup(gateway.close)
+        get = fixture.PersistentCutoverGet()
+        self.addCleanup(get.close)
+        url = gateway.url + fixture.CUTOVER_PATH
+        self.assertEqual((200, BODY), get(url, TOKEN)[:2])
+        gateway.mode = "redirect"
+        self.assertEqual(302, get(url, TOKEN)[0])
+        self.assertEqual([True, True], gateway.auth)
+        gateway.mode = "drop"
+        status, body, _, error = get(url, TOKEN)
+        self.assertEqual((None, b"", "RemoteDisconnected"), (status, body, error))
+        self.assertEqual([True] * 3, gateway.auth)
+        self.assertEqual(1, len(set(gateway.clients)))
+        self.assertEqual((200, BODY), get(url, TOKEN)[:2])
+        self.assertEqual(2, len(set(gateway.clients)))
+        get.close()
+        self.assertEqual(200, get(url, TOKEN)[0])
+        self.assertEqual(3, len(set(gateway.clients)))
+
+    def test_persistent_transport_stays_on_one_origin(self):
+        gateway = FakeGateway()
+        self.addCleanup(gateway.close)
+        get = fixture.PersistentCutoverGet()
+        self.addCleanup(get.close)
+        for bad in ["http://example.invalid", "https://user:pass@example.invalid",
+                    "https://host:0", "https://host:abc", "https:///path", "https://host/#fragment",
+                    "https://bad host", "https://host\n", "ftp://localhost"]:
+            with self.assertRaises(ValueError):
+                get(bad, TOKEN)
+        self.assertEqual(200, get(gateway.url + fixture.CUTOVER_PATH, TOKEN)[0])
+        get.close()
+        with self.assertRaises(ValueError):
+            get("https://example.invalid/", TOKEN)
+        self.assertEqual([True], gateway.auth)
+
     def test_single_authenticated_get(self):
         gateway = FakeGateway()
         self.addCleanup(gateway.close)
@@ -460,6 +505,8 @@ class TopologyCompatibility(unittest.TestCase):
         self.assertFalse(fixture.parse_args(base).check_cutover_reads)
         self.assertTrue(fixture.parse_args(base + ["--check-cutover-reads"]).check_cutover_reads)
         self.assertFalse(fixture.parse_args(base).planned_cut)
+        self.assertFalse(fixture.parse_args(base).persistent_cutover_reads)
+        self.assertTrue(fixture.Topology(fixture.parse_args(base + ["--persistent-cutover-reads"])).cutover_opt_in())
         args = fixture.parse_args(base + ["--planned-cut"])
         self.assertTrue(args.planned_cut)
         self.assertTrue(fixture.Topology(args).cutover_opt_in())
@@ -797,6 +844,17 @@ class CutoverCycle(unittest.TestCase):
         self.assertIsInstance(error, RuntimeError)
         self.assertFalse(evidence["passed"])
         self.assertIn("successor", failures(evidence))
+
+    def test_persistent_transport_is_closed_on_cycle_failure(self):
+        self.topo.args.persistent_cutover_reads = True
+        transport = fixture.PersistentCutoverGet()
+        with mock.patch.object(fixture, "PersistentCutoverGet", return_value=transport):
+            _, error, evidence = self.run_cycle(fail=True)
+        self.assertIsInstance(error, RuntimeError)
+        self.assertFalse(evidence["passed"])
+        self.assertIn("persistent", evidence["transport_mode"])
+        self.assertIsNotNone(transport.origin)
+        self.assertIsNone(transport.connection)
 
     def test_clean_cycle_with_tail_passes(self):
         value, error, evidence = self.run_cycle(tail=1.5)  # sampling continues through the tail

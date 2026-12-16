@@ -739,6 +739,24 @@ impl Snapshot {
         })
     }
 
+    /// Scheduling hints only. Recheck live credentials, the operation and
+    /// the exact admission before issuing any new validation witness.
+    pub(super) fn pending_candidates(&self) -> impl Iterator<Item = &str> {
+        self.candidates.iter().filter_map(|candidate| {
+            match &self.lifecycle(&candidate.tenant)?.slot {
+                Slot::Reserved {
+                    operation_id,
+                    kind: OperationKind::Create,
+                    receipt: None,
+                    cancellation_requested: false,
+                    expected_route: None,
+                    ..
+                } if *operation_id == candidate.operation_id => Some(operation_id.as_str()),
+                _ => None,
+            }
+        })
+    }
+
     /// The directory record for `tenant`, if it is routed.
     pub(super) fn record_for(&self, tenant: &str) -> Option<&Route> {
         self.directory.iter().find(|route| route.tenant == tenant)
@@ -2053,6 +2071,7 @@ fn prepared_for_test() {
 }
 
 /// The control-state object in a coordination store.
+#[derive(Clone)]
 pub(super) struct Objects {
     store: Arc<dyn ObjectStore>,
     name: String,
@@ -2541,8 +2560,15 @@ impl PollThread {
         &self,
         name: &str,
         interval: Duration,
-        tick: impl Fn() + Send + 'static,
+        mut tick: impl FnMut() + Send + 'static,
     ) -> std::io::Result<()> {
+        let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot.is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "poller already started",
+            ));
+        }
         let (stop, stopped) = mpsc::channel::<()>();
         let thread = std::thread::Builder::new()
             .name(name.to_owned())
@@ -2551,7 +2577,7 @@ impl PollThread {
                     tick();
                 }
             })?;
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some((stop, thread));
+        *slot = Some((stop, thread));
         Ok(())
     }
 

@@ -279,7 +279,8 @@ pub(super) fn run(
     let intent = &loaded.intent;
     let (held, fence, class, binding_generation) = startable(objects, ops, loaded, attempt)?;
     let reader = archive_target::for_reader(ops, intent).map_err(blocked)?;
-    let (resolved, verified) = reader_inputs::dispatch(
+    let (resolved, verified) = reader_inputs::dispatch_change(
+        ops,
         class,
         loaded,
         &reader,
@@ -326,19 +327,33 @@ pub(super) fn run(
     aca::readers_precheck(ops, objects, intent, Some(&endpoint)).map_err(blocked)?;
     let (checked, action) =
         anchored(ops, objects, loaded, &reader.writer_apps, &app, &endpoint).map_err(blocked)?;
+    let scale = resolved
+        .reader_create_operation
+        .as_ref()
+        .is_some_and(|id| id != &intent.operation_id);
+    if resolved.key_secret_ref.is_some()
+        && (checked.installed.is_none() || scale != matches!(action, ReaderAction::Update))
+    {
+        return Err(blocked(conflict(
+            "reader_anchor_mismatch",
+            "the encrypted reader action does not match its settled installation",
+        )));
+    }
     materialization.check(ops).map_err(blocked)?;
     // Built after every input gate. Only an operation-bound adapter with the
     // admin's reader-token custody stages a reader's declared secrets (each
     // checked against its digest and the body's names); any other refuses
     // here (`reader_secret_source_unproven`). Staging sends nothing.
     let arm = adapter(bound, &bodies).map_err(blocked)?;
-    arm.stage_reader_secrets(
-        &app,
-        &intent.tenant_id,
-        &resolved.token_secret_ref,
-        &resolved.secrets,
-    )
-    .map_err(blocked)?;
+    if !scale {
+        arm.stage_reader_secrets(
+            &app,
+            &intent.tenant_id,
+            &resolved.token_secret_ref,
+            &resolved.secrets,
+        )
+        .map_err(blocked)?;
+    }
     // A change with no journaled step has nothing to recover: it can only
     // dispatch the plan's new create or in-place update, so one the
     // adapter cannot make is refused here, before claiming would strand
@@ -483,18 +498,14 @@ fn anchored(
     writer_apps: &[String],
     app: &str,
     endpoint: &str,
-) -> Result<(String, ReaderAction), ApiError> {
-    let aca::PlannedApps {
-        plan,
-        writers,
-        readers,
-    } = aca::reader_apps(ops, objects, &loaded.intent, Some(endpoint))?;
+) -> Result<(aca::PlannedApps, ReaderAction), ApiError> {
+    let plan = aca::reader_apps(ops, objects, &loaded.intent, Some(endpoint))?;
     let set = |apps: &[String]| {
         apps.iter()
             .map(|app| app.to_ascii_lowercase())
             .collect::<std::collections::BTreeSet<_>>()
     };
-    let planned = set(&writers);
+    let planned = set(&plan.writers);
     if set(writer_apps) != planned {
         return Err(conflict(
             "reader_anchor_mismatch",
@@ -502,13 +513,13 @@ fn anchored(
         ));
     }
     let app = app.to_ascii_lowercase();
-    if planned.contains(&app) || set(&readers).iter().any(|reader| *reader != app) {
+    if planned.contains(&app) || set(&plan.readers).iter().any(|reader| *reader != app) {
         return Err(conflict(
             "reader_app_mismatch",
             "the profile's reader app is not the reader app the change plans",
         ));
     }
-    let action = if readers.is_empty() {
+    let action = if plan.readers.is_empty() {
         ReaderAction::Create
     } else {
         ReaderAction::Update
@@ -517,7 +528,7 @@ fn anchored(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::tests::{
         Begin, CONTROL, FakeArm, NOW, PREFIX, World, full, refused, world, writer,
     };
@@ -587,6 +598,7 @@ mod tests {
     ) -> reader_inputs::Generated {
         static KEYS: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
         let mut spec = reader_inputs::Spec {
+            encrypted_operation: None,
             tenant_id: tenant.into(),
             reader_app_id: app.into(),
             environment_id: ENV.into(),
@@ -765,6 +777,7 @@ mod tests {
                 endpoint: ENDPOINT.into(),
                 audience: AUDIENCE.into(),
                 token_secret_ref: TOKEN_REF.into(),
+                key_secret_ref: None,
                 delivery: reader_inputs::approved_delivery_for_test(
                     &serde_json::from_slice(&self.profile).unwrap(),
                 ),
@@ -803,11 +816,22 @@ mod tests {
 
     /// [`fleet`] with its replica's age and staleness bound.
     fn fleet_aged(app: &str, revision: &str, age_ms: u64, bound_ms: u64) -> FleetObservation {
+        fleet_for(app, revision, age_ms, bound_ms, 0x1234, 3)
+    }
+
+    fn fleet_for(
+        app: &str,
+        revision: &str,
+        age_ms: u64,
+        bound_ms: u64,
+        lineage: u64,
+        binding_generation: u64,
+    ) -> FleetObservation {
         let authority = Authority {
             schema: "vlite.writer-authority/1".into(),
             installation_id: "install".into(),
             scope_id: "scope".into(),
-            lineage: format!("{:016x}", 0x1234u64),
+            lineage: format!("{lineage:016x}"),
             writer_id: Some("a".repeat(32)),
             epoch: 1,
             revision: "b".repeat(32),
@@ -834,8 +858,8 @@ mod tests {
                 app: app.into(),
                 revision: revision.into(),
                 set_id: HEAD.into(),
-                lineage: 0x1234,
-                binding_generation: 3,
+                lineage,
+                binding_generation,
                 epoch: 1,
                 age_ms,
                 bound_ms,
@@ -1732,6 +1756,287 @@ mod tests {
     fn route_reader(w: &World, tenant: &str) -> Option<String> {
         let (snapshot, _) = w.objects.read().unwrap();
         snapshot.record_for(tenant).unwrap().reader.clone()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::server::tenant_provisioning) fn exercise_installed_reader(
+        ops: &Operations,
+        objects: &Objects,
+        memory: &Memory,
+        route: Route,
+    ) {
+        let tenant = &route.tenant;
+        let origin = Operations::operation_id("admin-1", "first");
+        let app = named(&aca::bound_app_name(&origin, "reader").unwrap());
+        let arm = FakeArm::default();
+        let submit = |key: &str, max: u32, log: &str| {
+            let pair = generated(tenant, &app, log, |spec| {
+                spec.encrypted_operation = Some(origin.clone());
+                spec.projection_deployment_id = Some("contoso".into());
+                spec.token_secret_ref = "backend-token-g1".into();
+                spec.audience.clone_from(&route.audience);
+                spec.max_replicas = max;
+            });
+            let reader = Reader {
+                tenant: tenant.clone(),
+                app: app.clone(),
+                id: Operations::operation_id("admin-1", key),
+                profile: pair.profile,
+                scaling: pair.scaling,
+            };
+            let mut approval = reader.approval();
+            approval.token_secret_ref = "backend-token-g1".into();
+            approval.audience.clone_from(&route.audience);
+            approval.key_secret_ref =
+                Some(reader_inputs::key_reference(&origin, tenant, &app).unwrap());
+            let payload = Payload::SetReaders {
+                tenant_id: tenant.clone(),
+                fleet: Fleet::Present {
+                    min_replicas: 1,
+                    max_replicas: max,
+                    read_routing: ReadRouting::WriterOnly,
+                    reader_profile: approval.reader_profile.clone(),
+                    scaling_rule: approval.scaling_rule.clone(),
+                },
+            };
+            let intent = ops
+                .accept(
+                    "admin-1",
+                    key,
+                    &payload,
+                    &[reader.profile, reader.scaling],
+                    NOW,
+                )
+                .unwrap()
+                .intent;
+            archive_target::approve_readers(
+                ops,
+                &archive_target::ApprovalRequest {
+                    deployment_id: "contoso".into(),
+                    generation: 1,
+                    approval,
+                },
+            )
+            .unwrap();
+            intent
+        };
+        let create = submit("first", 2, "info");
+        let loaded = ops.load(&origin).unwrap();
+        let stored = archive_target::for_reader(ops, &create).unwrap();
+        let resolved = reader_inputs::resolve(
+            reader_inputs::legacy_for_test(),
+            &loaded,
+            &stored.writer_apps,
+            Some(&stored.archive),
+            stored.approval.as_ref(),
+        )
+        .unwrap();
+        let env = resolved
+            .profile
+            .resources()
+            .iter()
+            .find(|d| d.resource == ENV)
+            .unwrap();
+        arm.exists(
+            ENV,
+            Observed {
+                owner: None,
+                config_digest: env.config_digest.clone(),
+                succeeded: true,
+                revisions: Revisions::NotApplicable,
+                mounts: false,
+            },
+        );
+        let run_with = |intent: &Intent, adapter: &Adapter<'_>| {
+            let port = arm.clone();
+            let control = objects.clone();
+            let unchanged = route.clone();
+            let evidence = Evidence {
+                coordination: None,
+                scope: Some(Rc::new(PinScope::for_test())),
+                observe: Some(Box::new(move |app| {
+                    assert_eq!(
+                        control.read()?.0.record_for(&unchanged.tenant),
+                        Some(&unchanged)
+                    );
+                    Ok(fleet_for(
+                        app,
+                        &active(&port, app).unwrap(),
+                        0,
+                        10000,
+                        unchanged.lineage,
+                        unchanged.binding_generation,
+                    ))
+                })),
+            };
+            let done = work_readers(
+                objects,
+                ops,
+                &full(),
+                &evidence,
+                adapter,
+                &intent.operation_id,
+                ATTEMPT,
+                NOW,
+            )
+            .unwrap();
+            (done.outcome, done.error.map(|error| error.code))
+        };
+        let apply = |intent: &Intent| run_with(intent, &|_, _| Ok(Box::new(arm.clone())));
+        let published = Route {
+            reader: Some(ENDPOINT.into()),
+            ..route.clone()
+        };
+        assert_eq!(apply(&create), (Outcome::Applied, None));
+        assert_eq!(
+            objects.read().unwrap().0.record_for(tenant),
+            Some(&published)
+        );
+        let scale = submit("scale", 1, "info");
+        assert_eq!(
+            run_with(&scale, &production_arm(None, None, None)),
+            (Outcome::Blocked, Some("update_fence_unproven"))
+        );
+        arm.refuse_new_updates(true);
+        assert_eq!(
+            apply(&scale),
+            (Outcome::Blocked, Some("update_fence_unproven"))
+        );
+        assert!(ops.journal(&scale.operation_id).unwrap().attempt.is_none());
+        assert_eq!(
+            objects.read().unwrap().0.record_for(tenant),
+            Some(&published)
+        );
+        arm.refuse_new_updates(false);
+        let binding = reader_inputs::Materialization::of(ops, &origin, &resolved);
+        for (name, bytes) in binding.objects() {
+            if name.ends_with("/generation.json") {
+                for bad in [
+                    None,
+                    Some(Value::Null),
+                    Some(json!("unknown")),
+                    Some(json!(scale.operation_id)),
+                    Some(json!("f".repeat(32))),
+                ] {
+                    let mut changed: Value = serde_json::from_slice(bytes).unwrap();
+                    if let Some(value) = bad {
+                        changed["reader_create_operation"] = value;
+                    } else {
+                        changed
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("reader_create_operation");
+                    }
+                    memory.set_raw(&name, &serde_json::to_vec(&changed).unwrap());
+                    assert_eq!(apply(&scale).0, Outcome::Blocked);
+                    assert!(ops.journal(&scale.operation_id).unwrap().attempt.is_none());
+                }
+            }
+            memory.remove(&name);
+            assert_eq!(apply(&scale).0, Outcome::Blocked);
+            let mut different: Value = serde_json::from_slice(bytes).unwrap();
+            different["tenant_id"] = json!("f".repeat(32));
+            memory.set_raw(&name, &serde_json::to_vec(&different).unwrap());
+            assert_eq!(apply(&scale).0, Outcome::Blocked);
+            memory.set_raw(&name, bytes);
+        }
+        let approval = format!(
+            "{}/reader-approvals/{tenant}/g1/{}-{}.json",
+            ops.prefix, resolved.reader_profile, resolved.scaling_rule
+        );
+        let bytes = memory.raw(&approval).unwrap();
+        memory.remove(&approval);
+        assert_eq!(apply(&scale).0, Outcome::Blocked);
+        memory.set_raw(&approval, &bytes);
+        let changed = submit("changed", 1, "debug");
+        assert_eq!(apply(&changed).0, Outcome::Blocked);
+        let cancelled = submit("cancelled", 1, "info");
+        request_cancel(ops, objects, &cancelled, NOW).unwrap();
+        assert_eq!(
+            apply(&cancelled),
+            (Outcome::Blocked, Some("operation_not_provisionable"))
+        );
+        assert!(ops.journal(&scale.operation_id).unwrap().attempt.is_none());
+        assert_eq!(arm.calls(), 1);
+        assert_eq!(apply(&scale), (Outcome::Applied, None));
+        assert_eq!(
+            apply(&scale),
+            (Outcome::Blocked, Some("operation_not_provisionable"))
+        );
+        // The original receipt is no longer the latest lifecycle anchor.
+        // A later change still has to verify the actual create.
+        let again = submit("again", 2, "info");
+        let terminal = ops.name(&origin, "terminal.json");
+        let bytes = memory.raw(&terminal).unwrap();
+        let mut bad = ops.terminal(&origin).unwrap().unwrap();
+        let TerminalOutcome::Succeeded { receipt } = &mut bad.outcome else {
+            panic!("expected a successful creation")
+        };
+        receipt.proof_digest = "0".repeat(64);
+        memory.set_raw(&terminal, &serde_json::to_vec(&bad).unwrap());
+        assert_eq!(
+            apply(&again),
+            (Outcome::Blocked, Some("readers_unanchored"))
+        );
+        memory.set_raw(&terminal, &bytes);
+        let journal = ops.name(&origin, "journal.json");
+        let bytes = memory.raw(&journal).unwrap();
+        let mut bad = ops.journal(&origin).unwrap();
+        let creation = bad
+            .steps
+            .iter_mut()
+            .find(|s| s.action.operation == "create-app")
+            .unwrap();
+        creation.action.request_digest = "0".repeat(64);
+        memory.set_raw(&journal, &serde_json::to_vec(&bad).unwrap());
+        assert_eq!(
+            apply(&again),
+            (Outcome::Blocked, Some("readers_unanchored"))
+        );
+        memory.set_raw(&journal, &bytes);
+        assert!(ops.journal(&again.operation_id).unwrap().attempt.is_none());
+        assert_eq!(arm.calls(), 2);
+        assert_eq!(apply(&again), (Outcome::Applied, None));
+        assert_eq!(arm.staged_readers(), std::slice::from_ref(&app));
+        assert_eq!(
+            objects.read().unwrap().0.record_for(tenant),
+            Some(&published)
+        );
+        let remove = ops
+            .accept(
+                "admin-1",
+                "remove",
+                &Payload::SetReaders {
+                    tenant_id: tenant.clone(),
+                    fleet: Fleet::Absent {},
+                },
+                &[],
+                NOW,
+            )
+            .unwrap()
+            .intent;
+        let driver = aca::Driver::new(ops, &arm, &remove, ATTEMPT, None, 1).unwrap();
+        driver.reserve_readers(objects, None, NOW).unwrap();
+        assert_eq!(
+            aca::removal_stop_ids(ops, &remove).unwrap(),
+            std::slice::from_ref(&app)
+        );
+        driver.set_readers(objects, None, None, None, NOW).unwrap();
+        assert_eq!(objects.read().unwrap().0.record_for(tenant), Some(&route));
+        let sent = arm.sent();
+        assert!(sent.iter().all(|call| call.resource == app));
+        assert!(matches!(
+            sent.iter()
+                .map(|call| &call.verb)
+                .collect::<Vec<_>>()
+                .as_slice(),
+            [
+                Verb::Put { .. },
+                Verb::Update { .. },
+                Verb::Update { .. },
+                Verb::Stop
+            ]
+        ));
     }
 
     #[test]
@@ -3603,6 +3908,8 @@ mod tests {
         assert_eq!(generation["identity_client_id"], READER_CLIENT);
         assert_eq!(generation["generation"], 1);
         assert_eq!(generation["token_secret_ref"], TOKEN_REF);
+        assert!(generation.get("key_secret_ref").is_none());
+        assert!(generation.get("reader_create_operation").is_none());
         let approved = reader.approval().delivery;
         let secrets = generation["secrets"].as_array().unwrap();
         assert_eq!(secrets.len(), approved.len());

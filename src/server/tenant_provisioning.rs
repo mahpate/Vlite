@@ -2202,6 +2202,7 @@ pub(super) fn establish_authority(
             && record.scope_id == scope
             && record.lineage == lineage
             && record.writer_profile == profile
+            && record.binding.is_none()
             && record.phase == authority::Phase::Recovering
             && record.epoch == 1
             && record.writer_id.is_none()
@@ -2240,6 +2241,7 @@ pub(super) fn establish_authority(
     if held.state == guard::State::Held {
         sets.ensure_owner(installation, crate::server::admin::now_ms() as u64)?;
         if sets.read_authority()?.is_none() {
+            recheck()?;
             guards.check_owner_transfer(ops, &owner)?;
             match authority.create_profiled(installation, scope, &lineage, profile) {
                 Ok(_) | Err(AuthorityError::Exists) => {}
@@ -2433,7 +2435,10 @@ impl Served {
         {
             return None;
         }
-        let fqdn = ingress.get("fqdn")?.as_str()?;
+        Self::internal_fqdn(&name, ingress.get("fqdn")?.as_str()?)
+    }
+
+    fn internal_fqdn(name: &str, fqdn: &str) -> Option<String> {
         let labels: Vec<&str> = fqdn.split('.').collect();
         let label = |l: &&str| {
             (1..=63).contains(&l.len())
@@ -2871,14 +2876,14 @@ fn ready_create(
         (true, Some(p)) if p.binds(&intent.operation_id, writer_app_id, &seed) => Some(p),
         _ => return Err(seed::custody::delivery::provenance_unproven()),
     };
-    let grant = validator_bound(
-        ops,
-        publisher.source(),
-        intent,
-        validator,
-        seed.lineage,
-        wall(),
-    )?;
+    let validate = |snapshot: &Snapshot| {
+        let grant = validator_bound(ops, snapshot, intent, validator, seed.lineage, wall())?;
+        if provenance.is_some_and(|p| p.completion().is_some()) {
+            seed::custody::delivery::check_installer_grant(snapshot, intent, &grant)?;
+        }
+        Ok::<_, ApiError>(grant)
+    };
+    let grant = validate(&publisher.source().read()?.0)?;
     if let Some(validation) = validation
         && validation.signer.metadata().active_kid != ValidatorSigner::kid_for(&intent.tenant_id)
     {
@@ -2894,7 +2899,9 @@ fn ready_create(
         validator: validator.to_owned(),
     };
     let projection_generation = publisher
-        .publish(&intent.tenant_id, Some(&pending), &wall)?
+        .publish_checked(&intent.tenant_id, Some(&pending), &wall, |state| {
+            validate(state).map(drop)
+        })?
         .source_generation();
     let mut launched = provenance.is_none();
     let served = Served::fetch(
@@ -2985,7 +2992,7 @@ fn ready_create(
 /// projection is written.
 fn validator_bound(
     ops: &Operations,
-    objects: &Objects,
+    snapshot: &Snapshot,
     intent: &Intent,
     validator: &str,
     lineage: u64,
@@ -3001,7 +3008,6 @@ fn validator_bound(
         .delivery(&intent.operation_id)?
         .filter(|delivery| delivery.credential_id == validator)
         .ok_or_else(unbound)?;
-    let (snapshot, _) = objects.read()?;
     let bound = snapshot.records_publication(
         &intent.tenant_id,
         &intent.operation_id,
@@ -3030,7 +3036,7 @@ pub(super) struct Delivery {
 }
 
 /// An acknowledged delivery. Only [`Operations::delivered`] creates one.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) struct Delivered {
     operation_id: String,
     generation: u64,

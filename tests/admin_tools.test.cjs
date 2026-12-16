@@ -39,7 +39,7 @@ const ids = ["tenant-list", "tenant-name", "tenant-max-vectors", "tenant-create"
   "tenant-deployment-status", "tenant-deployment-list", "tenant-deployment-refresh", "tenant-deployment-next", "tenant-deployment-help", "tenant-deployment-result",
   ...["operation", "operation-status", "operation-facts", "operation-help", "operation-message", "check", "cancel",
     "name", "max-vectors", "resources", "secrets", "archive-target", "archive-request-id", "create", "create-message",
-    "readers-tenant", "readers-mode", "readers-present", "readers-min", "readers-max", "readers-routing", "readers", "readers-message",
+    "readers-tenant", "readers-mode", "readers-present", "readers-request-id", "readers-origin", "readers-plan-help", "readers-min", "readers-max", "readers-routing", "readers", "readers-message",
     "retire-tenant", "retire-receipt", "retire-reason", "retire", "retire-message",
     "grant-name", "grant-days", "grant-graphs", "issue", "ack-confirm", "ack-text", "acknowledge", "replace-confirm", "replace-text", "replace",
     "token", "token-copy", "token-dismiss", "delivery-help", "delivery-message",
@@ -1512,7 +1512,7 @@ async function tenantDeploymentTests() {
 
 // ---- Tenant deployments: recording create, readers and retire requests, and cancelling an operation (ITEM-024). ----
 async function tenantDeploymentWriteTests() {
-  const { sha256Hex, deploymentContent, deploymentCreateSubmission, deploymentReadersSubmission, deploymentRetireSubmission, deploymentTerminal,
+  const { sha256Hex, deploymentContent, deploymentCreateSubmission, deploymentReadersSubmission, deploymentRetireSubmission, deploymentTerminal, deploymentView,
     deploymentCancelRequest, deploymentCancelConfirm, deploymentRetryable, deploymentProfileText, deploymentExplain, DEPLOY_HINTS, DEPLOY_SETTLED,
     deploymentAck, deploymentReleasePending, deploymentReleaseConfirm, deploymentSavedCancel, DEPLOY_PHASES, DEPLOY_KINDS, RELEASE_PENDING, RELEASE_LOST, RELEASE_REFUSED,
     deploymentPrincipal, deploymentCancelOwner, deploymentCancelScope, deploymentApiScope, READY_HINTS } = utils;
@@ -1564,7 +1564,12 @@ async function tenantDeploymentWriteTests() {
     resources: ["/subscriptions/s/a", "/subscriptions/s/b"], secret_versions: ["archive-sas@3"] });
   assert.deepEqual(plain(create.contents), [W, I]);
   assert.match(create.confirm, /^Record a request to create tenant "acme" \(vector limit 1000\)\?\n/);
-  assert.match(create.confirm, /Cloud execution is switched off \(OD-002\), so nothing is deployed, routed, started or stopped in Azure\./);
+  assert.match(create.confirm, /Submission does not issue credentials, deploy a writer or activate a route\./);
+  assert.doesNotMatch(create.confirm, /publish the encrypted seed/);
+  const digest = "d".repeat(64);
+  assert.deepEqual(plain(deploymentView({ kind: "create", request_digest: digest }).facts.at(-1)),
+    ["Request SHA-256 for operator approval", digest]);
+  assert.ok(!deploymentView({ kind: "create", request_digest: "invalid" }).facts.some(([label]) => label.includes("approval")));
   assert.ok(create.confirm.includes(`Writer profile: ${Buffer.byteLength(W)} bytes, SHA-256 ${nodeSha(W)}`));
   assert.match(create.confirm, /2 Azure resources and 1 secret version listed/);
   const same = deploymentCreateSubmission({ name: "b", maxVectors: "", writer: "{}", initialization: "{}", resources: "", secrets: "" });
@@ -1608,6 +1613,7 @@ async function tenantDeploymentWriteTests() {
   assert.deepEqual(plain(bound.contents), [writer, initialization]);
   assert.match(bound.confirm, /acme-ha.*generation 1/);
   assert.match(bound.confirm, /reader-control/);
+  assert.match(bound.confirm, /publish the encrypted seed.*same request/i);
   assert.equal(Object.hasOwn(deploymentCreateSubmission({ ...boundForm, archiveTarget: " \n ", archiveRequestId: "" }).request, "archive_target"), false);
   assert.throws(() => deploymentCreateSubmission({ ...boundForm, archiveTarget: "" }), /without an archive target/i);
   assert.throws(() => deploymentCreateSubmission({ ...boundForm, archiveRequestId: "" }), /request UUID/i);
@@ -1648,7 +1654,7 @@ async function tenantDeploymentWriteTests() {
     fleet: { state: "present", min_replicas: 1, max_replicas: 3, reader_profile: nodeSha(R), scaling_rule: nodeSha(S), read_routing: "writer_only" } });
   assert.deepEqual(plain(readers.contents), [R, S]);
   assert.match(readers.confirm, /^Record a request for 1 to 3 reader replicas on tenant c{32}, with reads going to the writer only\?/);
-  assert.match(readers.confirm, /OD-002[\s\S]*ITEM-008/);
+  assert.match(readers.confirm, /Submission does not change Azure apps or routes[\s\S]*healthy reader fleet/);
   assert.equal(deploymentReadersSubmission({ tenant: T, mode: "present", min: "0", max: "1", routing: "readers", reader: R, scaling: S }).request.fleet.read_routing, "readers");
   const absent = deploymentReadersSubmission({ tenant: T, mode: "absent", min: "junk", reader: "" });
   assert.deepEqual(plain([absent.request, absent.contents]), [{ kind: "set_readers", tenant_id: T, fleet: { state: "absent" } }, []]);
@@ -1690,7 +1696,7 @@ async function tenantDeploymentWriteTests() {
     assert.throws(() => deploymentCancelRequest(bad, "k"), /unexpected operation status/);
   const confirmText = deploymentCancelConfirm(op(A), false);
   assert.match(confirmText, /^Cancel operation a{32}\?\nIt is: Create tenant for tenant c{32}, now Reserved, waiting for cloud execution\.\n/);
-  assert.match(confirmText, /releases it\. For a create, the tenant record stays\.\nThis only records the cancellation on this server\. Cloud execution is switched off \(OD-002\), so nothing is deployed/);
+  assert.match(confirmText, /cleanup may keep it reserved.*tenant record stays\.\nCancellation does not delete a writer/);
   assert.doesNotMatch(confirmText, /same request key/);
   assert.match(deploymentCancelConfirm(op(A, { kind: "set_readers", phase: "accepted" }), true), /Change reader replicas[\s\S]*withdraws it for good[\s\S]*same request key/);
   assert.match(deploymentCancelConfirm(op(A, { kind: "transfer", phase: "reserved" }), false), /^Cancel operation a{32}\?\nIt is: Transfer writer \(command line only\) for tenant c{32}/);
@@ -1839,7 +1845,7 @@ async function tenantDeploymentWriteTests() {
   ]) assert.equal(deploymentReleasePending(flagged), false, JSON.stringify(flagged.phase) + JSON.stringify(flagged.observed));
   assert.match(deploymentReleaseConfirm(op(A, { phase: "cancelled" }), true), /^Finish cancelling operation a{32}\?\n[\s\S]*resends your earlier cancel exactly, with the same request key/);
   const freshRelease = deploymentReleaseConfirm(op(A, { phase: "cancelled" }), false);
-  assert.match(freshRelease, /^Finish cancelling operation a{32}\?\n[\s\S]*sends a new cancel that quotes the status just read[\s\S]*the server refuses it and nothing changes[\s\S]*nothing in Azure is touched/);
+  assert.match(freshRelease, /^Finish cancelling operation a{32}\?\n[\s\S]*sends a new cancel that quotes the status just read[\s\S]*the server refuses it and nothing changes[\s\S]*Releasing the reservation does not change Azure apps or routes/);
   assert.doesNotMatch(freshRelease, /same request key/);
   assert.match(RELEASE_LOST, /^This operation is cancelled, but the server has not released[\s\S]*another account sent it from this tab[\s\S]*can sign in here again to resend it[\s\S]*select Cancel to send a new cancel[\s\S]*should then finish releasing the reservation \(a server older than this dashboard refuses it, and nothing changes\)\.$/);
   assert.doesNotMatch(RELEASE_LOST, /refused|report the operation ID/);
@@ -1977,8 +1983,8 @@ async function tenantDeploymentWriteTests() {
   const tools = init(ctx);
   tools.capabilities(caps);
   const el = (id) => elements[`tenant-deployment-${id}`];
-  const FIELDS = ["operation", "name", "max-vectors", "resources", "secrets", "archive-target", "archive-request-id", "readers-tenant", "readers-mode", "readers-min", "readers-max", "readers-routing",
-    "retire-tenant", "retire-receipt", "retire-reason", ...["writer", "init", "reader", "scaling"].flatMap((p) => [`${p}-file`, `${p}-text`])];
+  const FIELDS = ["operation", "name", "max-vectors", "resources", "secrets", "archive-target", "archive-request-id", "readers-tenant", "readers-mode", "readers-min", "readers-max", "readers-routing", "readers-request-id",
+    "readers-origin", "retire-tenant", "retire-receipt", "retire-reason", ...["writer", "init", "reader", "scaling"].flatMap((p) => [`${p}-file`, `${p}-text`])];
   const BUTTONS = ["check", "cancel", "create", "readers", "retire"];
   const disabled = () => [...FIELDS, ...BUTTONS].filter((id) => el(id).disabled);
   assert.deepEqual(disabled(), []);
@@ -2053,7 +2059,7 @@ async function tenantDeploymentWriteTests() {
   assert.equal(ctx.calls.at(-2).body.idempotency_key, third);
   assert.equal(ctx.calls.at(-1).path, "/v1/admin/tenant-deployment-operations?limit=20");
   assert.equal(el("create-message").textContent, [
-    "This was already recorded earlier with the same request key; nothing new was added.",
+    "Reused the same operation. No second tenant was created.",
     "Create tenant: Reserved, waiting for cloud execution",
     `Next step: ${hostile}`,
     `Operation ID: ${A} (now in the operation box below, where Cancel withdraws it)`,
@@ -2071,7 +2077,7 @@ async function tenantDeploymentWriteTests() {
   await el("create").click();
   assert.notEqual(ctx.calls.at(-2).body.idempotency_key, third);
   assert.deepEqual(plain(ctx.calls.at(-2).body.contents), ["{}"]);
-  assert.match(el("create-message").textContent, /^Recorded\. Nothing was deployed \(cloud execution is switched off, OD-002\)\.\nCreate tenant: Recorded, nothing reserved yet\n/);
+  assert.match(el("create-message").textContent, /^Recorded\. Submission did not deploy a writer or activate a route\.\nCreate tenant: Recorded, nothing reserved yet\n/);
   // Validation errors are shown in the form and send nothing.
   const before = ctx.calls.length;
   el("name").value = "acme";
@@ -2130,7 +2136,7 @@ async function tenantDeploymentWriteTests() {
   assert.equal(ctx.calls.at(-2).body.request.archive_target.generation, 2);
   assert.equal(el("archive-target").value, "");
   assert.equal(el("archive-request-id").value, "");
-  assert.match(el("create-message").textContent, /^Recorded\. Nothing was deployed/);
+  assert.match(el("create-message").textContent, /^Recorded\. Submission did not deploy a writer or activate a route/);
 
   // Readers: profiles hidden and ignored when the tenant should have no readers.
   el("readers-tenant").value = T; el("readers-min").value = "1"; el("readers-max").value = "2";
@@ -2145,17 +2151,117 @@ async function tenantDeploymentWriteTests() {
     documents: 2, resources: 0, secret_versions: 0, profile_digests: [nodeSha(R), nodeSha(S)],
   });
   assert.match(ctx.confirms.at(-1), /ITEM-008/);
-  assert.match(el("readers-message").textContent, /^Recorded\. Nothing was deployed \(cloud execution is switched off, OD-002\)\.\nChange reader replicas: Recorded, nothing reserved yet/);
+  assert.match(el("readers-message").textContent, /^Recorded\. Submission did not change Azure apps or routes\.\nChange reader replicas: Recorded, nothing reserved yet/);
   assert.deepEqual([el("readers-tenant").value, el("readers-min").value, el("readers-mode").value, el("readers-routing").value, el("scaling-file").files.length],
     ["", "", "present", "writer_only", 0]);
   el("readers-mode").value = "absent"; el("readers-mode").change();
   assert.equal(el("readers-present").hidden, true);
+  el("readers-request-id").value = "ignored even though it is not a UUID";
   el("readers-tenant").value = T;
   el("reader-file").files = [{ name: "never.json", size: 2, arrayBuffer: async () => { throw new Error("must not be read"); } }];
   ctx.responses.push({ duplicate: false, operation: op(B, { kind: "set_readers", phase: "accepted" }) }, listed());
   await el("readers").click();
   assert.deepEqual(plain([ctx.calls.at(-2).body.request, ctx.calls.at(-2).body.contents]), [{ kind: "set_readers", tenant_id: T, fleet: { state: "absent" } }, []]);
+  assert.match(ctx.calls.at(-2).body.idempotency_key, uuid);
   assert.equal(el("readers-present").hidden, false);
+
+  // A planned Present request previews the actor-bound name before a profile exists.
+  const readerKey = "abcdef12-3456-4789-abcd-ef1234567890";
+  const readerOperation = (actor, key = readerKey) => nodeSha(`vlite.tenant-operation/1\0${actor}\0${key}`).slice(0, 32);
+  const readerApp = (operation) => `reader-${nodeSha(`vlite.app-name/1\0${operation}\0reader`).slice(0, 16)}`;
+  const readerOp = readerOperation(`user:${ALICE}`), appName = readerApp(readerOp);
+  const appId = (name) => `/subscriptions/12345678-1234-1234-1234-123456789abc/resourceGroups/rg/providers/Microsoft.App/containerApps/${name}`;
+  const readerProfile = (name, ownership = "owned", resourceName = name) => JSON.stringify({
+    reader_app_id: appId(name),
+    resources: [{ id: appId(resourceName), ownership, body: {} }],
+  });
+  const setReaderKey = (value) => { el("readers-request-id").value = value; el("readers-request-id").input(); };
+  const refusedReaders = async (message, confirmations = 0) => {
+    const calls = ctx.calls.length, confirms = ctx.confirms.length;
+    await el("readers").click();
+    assert.equal(ctx.calls.length, calls);
+    assert.equal(ctx.confirms.length, confirms + confirmations);
+    assert.match(el("readers-message").textContent, message);
+  };
+  el("readers-tenant").value = T; el("readers-min").value = "1"; el("readers-max").value = "2";
+  el("scaling-text").value = S;
+  for (const malformed of [readerKey.toUpperCase(), readerKey.replace("-4", "-3"), ` ${readerKey}`, readerKey.replace("-a", "-7")]) {
+    setReaderKey(malformed);
+    await refusedReaders(/lowercase v4 UUID/);
+  }
+  setReaderKey(readerKey);
+  assert.ok(el("readers-plan-help").textContent.includes(appName));
+  assert.equal(el("reader-text").value, "");
+  ctx.caps = { ...caps, identity: undefined };
+  tools.capabilities(ctx.caps);
+  assert.match(el("readers-plan-help").textContent, /verified administrator identity/);
+  await refusedReaders(/verified administrator identity/);
+  ctx.caps = caps;
+  tools.capabilities(caps);
+  for (const profile of [readerProfile(readerApp(readerOperation(`user:${BOB}`))), readerProfile(appName, "verified"),
+    readerProfile(appName, "owned", "different-app")]) {
+    el("reader-text").value = profile;
+    await refusedReaders(/owned reader app for this UUID and signed-in administrator/);
+  }
+  el("reader-text").value = readerProfile(appName);
+  ctx.answer = () => { setReaderKey(newId); return true; };
+  await refusedReaders(/reader plan changed.*submit again/, 1);
+  ctx.answer = true;
+  await refusedReaders(/owned reader app for this UUID and signed-in administrator/);
+  setReaderKey(readerKey);
+  const readerAck = op(readerOp, { kind: "set_readers", phase: "accepted" });
+  ctx.responses.push(fail(503, "operation_store_unavailable"), { duplicate: false, operation: op(B, { kind: "set_readers" }) });
+  await el("readers").click();
+  const plannedReaderPost = ctx.calls.at(-1);
+  assert.equal(plannedReaderPost.path, `/v1/admin/tenant-deployments/${T}/readers`);
+  assert.deepEqual(plain(plannedReaderPost.body), {
+    idempotency_key: readerKey, contents: [readerProfile(appName), S],
+    request: { kind: "set_readers", tenant_id: T, fleet: {
+      state: "present", min_replicas: 1, max_replicas: 2, reader_profile: nodeSha(readerProfile(appName)), scaling_rule: nodeSha(S), read_routing: "writer_only",
+    } },
+  });
+  assert.ok(ctx.confirms.at(-1).includes(appName));
+  await el("readers").click();
+  assert.deepEqual(plain(ctx.calls.at(-1).body), plain(plannedReaderPost.body));
+  assert.match(el("readers-message").textContent, /did not confirm this request/);
+  el("scaling-text").value = "{}"; el("scaling-text").input();
+  await refusedReaders(/original request unchanged.*new request UUID/);
+  el("scaling-text").value = S; el("scaling-text").input();
+  ctx.responses.push({ duplicate: true, operation: readerAck }, listed());
+  await el("readers").click();
+  assert.deepEqual(plain(ctx.calls.at(-2).body), plain(plannedReaderPost.body));
+  assert.equal(el("readers-request-id").value, "");
+  assert.doesNotMatch(el("readers-plan-help").textContent, new RegExp(appName));
+  // Even after success and form clearing, a changed body cannot reuse the UUID.
+  el("readers-tenant").value = T; el("readers-min").value = "1"; el("readers-max").value = "3";
+  el("reader-text").value = readerProfile(appName); el("scaling-text").value = S;
+  setReaderKey(readerKey);
+  await refusedReaders(/UUID was already used.*new request UUID/);
+  const nextReaderKey = "abcdef12-3456-4789-abcd-ef1234567891";
+  const origin = el("readers-origin");
+  origin.value = readerOp; origin.input();
+  await refusedReaders(/new request UUID/);
+  setReaderKey("");
+  await refusedReaders(/new request UUID/);
+  setReaderKey(nextReaderKey);
+  const nextReaderOp = readerOperation(`user:${ALICE}`, nextReaderKey);
+  origin.value = readerOp.toUpperCase(); origin.input();
+  await refusedReaders(/reader creation operation/);
+  origin.value = readerOp; origin.input();
+  assert.ok(el("readers-plan-help").textContent.includes(appName));
+  el("reader-text").value = readerProfile(readerApp(nextReaderOp));
+  await refusedReaders(/owned reader app/);
+  el("reader-text").value = readerProfile(appName);
+  ctx.answer = () => { origin.value = ""; origin.input(); return true; };
+  await refusedReaders(/reader plan changed/, 1);
+  ctx.answer = true;
+  origin.value = readerOp; origin.input();
+  ctx.responses.push({ duplicate: false, operation: op(nextReaderOp, { kind: "set_readers", phase: "accepted" }) }, listed());
+  await el("readers").click();
+  assert.equal(ctx.calls.at(-2).body.idempotency_key, nextReaderKey);
+  assert.equal(ctx.calls.at(-2).body.request.fleet.max_replicas, 3);
+  assert.deepEqual(plain(ctx.calls.at(-2).body.contents), [readerProfile(appName), S]);
+  assert.equal(origin.value, "");
 
   // "Use this operation" fills the operation, tenant and receipt in; Retire then quotes that receipt.
   const finished = op(A, { phase: "succeeded", receipt_digest: RC, observed: { journal_steps: 5, uncertain_steps: 0, terminal: true } });
@@ -2209,7 +2315,7 @@ async function tenantDeploymentWriteTests() {
   assert.deepEqual([ctx.calls.at(-3).method, cancel.method, cancel.path], ["GET", "POST", `/v1/admin/tenant-deployment-operations/${A}/cancel`]);
   assert.match(cancel.body.idempotency_key, uuid);
   assert.deepEqual(plain(cancel.body), { idempotency_key: cancel.body.idempotency_key, expected_operation_generation: 7, expected_lifecycle_generation: 3 });
-  assert.match(el("operation-message").textContent, /^Cancelled\. Cloud execution is switched off \(OD-002\), so nothing in Azure was touched\.\nCreate tenant: Cancelled\n/);
+  assert.match(el("operation-message").textContent, /^Cancelled\. No Azure resources were deleted by this action\.\nCreate tenant: Cancelled\n/);
   // An ended operation cannot be cancelled: the button is disabled while its ID is in the box.
   assert.equal(el("cancel").disabled, true);
   assert.match(el("operation-help").textContent, /has ended, so it cannot be cancelled/);
@@ -2825,14 +2931,12 @@ async function deliveryTests() {
   }
   for (const [code, hint] of Object.entries(DELIVERY_HINTS)) assert.ok(typeof hint === "string" && hint.length > 20 && !/[<>]/.test(hint), code);
   assert.match(DELIVERY_HINTS.insecure_transport, /needs HTTPS[\s\S]*cannot bypass/);
-  // Only the server's seed-writer verb records a seed (admin.rs seed_writer, for an admin-held encrypted key), never this panel.
-  assert.match(DELIVERY_HINTS.seed_unrecorded, /^No first database \(seed\) is recorded[\s\S]*Nothing was issued or published\.[\s\S]*seed-writer step[\s\S]*encrypted create whose writer key the server's admin directory holds[\s\S]*never from this panel/);
+  assert.match(DELIVERY_HINTS.seed_unrecorded, /^No first database \(seed\) is recorded[\s\S]*Nothing was issued or published\.[\s\S]*seed-writer step[\s\S]*automatically/);
   assert.doesNotMatch(DELIVERY_HINTS.seed_unrecorded, /switched off|needs cloud execution/);
-  // The page's own delivery help says the same: the seed comes from the seed-writer step, not from cloud execution or this panel.
   const deliveryMarkup = fs.readFileSync("src/dashboard/index.html", "utf8").match(/<legend>Deliver the tenant's first API key[^<]*<\/legend>\s*<p class="field-help">([\s\S]*?)<\/p>/);
   assert.ok(deliveryMarkup, "static delivery help");
   const deliveryStatic = deliveryMarkup[1].replace(/<[^>]+>/g, "");
-  assert.match(deliveryStatic, /refuses Issue \(seed_unrecorded\) until the tenant's first database \(seed\) is recorded\.[\s\S]*seed-writer step[\s\S]*encrypted create whose writer key[\s\S]*not this panel\.$/);
+  assert.match(deliveryStatic, /refuses Issue \(seed_unrecorded\) until the tenant's first database \(seed\) is recorded\.[\s\S]*seed-writer step[\s\S]*automatically/);
   assert.doesNotMatch(deliveryStatic, /OD-002|cloud execution|switched off/);
   assert.notEqual(DELIVERY_HINTS.candidate_superseded, DEPLOY_HINTS.candidate_superseded);
   assert.match(DELIVERY_HINTS.candidate_superseded, /replaced or cancelled[\s\S]*no token is shown[\s\S]*Check status/);
@@ -2879,7 +2983,7 @@ async function deliveryTests() {
   await el("check").click();
   assert.equal(el("issue").disabled, false);
   assert.equal(el("ack-confirm").disabled, true);
-  assert.match(el("delivery-help").textContent, /^No credential issued yet[\s\S]*needs HTTPS[\s\S]*seed_unrecorded[\s\S]*seed-writer step[\s\S]*encrypted create[\s\S]*not this panel\.$/);
+  assert.match(el("delivery-help").textContent, /^No credential issued yet[\s\S]*needs HTTPS[\s\S]*seed_unrecorded[\s\S]*seed-writer step[\s\S]*automatically/);
   assert.doesNotMatch(el("delivery-help").textContent, /switched off|needs cloud execution/);
 
   // An invalid grant is refused before any request, even the status read.
@@ -2903,7 +3007,7 @@ async function deliveryTests() {
   // Real refusals are shown as the server sent them, with an explanation; each click is a new request (new key).
   const keys = [];
   for (const [error, hint, unknown] of [
-    [fail(409, "seed_unrecorded"), /No first database \(seed\) is recorded[\s\S]*seed-writer step[\s\S]*never from this panel/, false],
+    [fail(409, "seed_unrecorded"), /No first database \(seed\) is recorded[\s\S]*seed-writer step[\s\S]*automatically/, false],
     [fail(403, "insecure_transport"), /needs HTTPS[\s\S]*cannot bypass this/, false],
     [fail(422, "invalid_input"), /refused the grant/, false],
     [fail(503, "operation_store_unavailable"), /./, true],
@@ -2959,7 +3063,7 @@ async function deliveryTests() {
   await el("issue").click();
   assert.equal(el("token").textContent.includes(SECRET), false);
   assert.match(el("token").textContent, /^One-time credential token for tenant c{32}, generation 1, credential ID abcdefghijk2: vlk_abcdefghijk2_\u2022+ \(\d+-character secret hidden\)\. Shown once and stored nowhere/);
-  assert.match(el("delivery-message").textContent, /^Issued: candidate generation 1, credential ID abcdefghijk2\. Copy its token[\s\S]*not routed or live \(OD-002\)/);
+  assert.match(el("delivery-message").textContent, /^Issued: candidate generation 1, credential ID abcdefghijk2\. Copy its token[\s\S]*Issuing a credential does not activate a route/);
   assert.deepEqual([el("token-copy").disabled, el("token-dismiss").disabled, el("issue").disabled, el("ack-confirm").disabled, el("replace-confirm").disabled,
     el("acknowledge").disabled, el("replace").disabled], [false, false, true, false, false, true, true]);
   assert.equal(el("ack-text").textContent, "I have stored the token of generation 1, credential ID abcdefghijk2 safely.");
@@ -3005,6 +3109,7 @@ async function deliveryTests() {
   assert.deepEqual(plain(ack.body), { idempotency_key: ack.body.idempotency_key, expected_operation_generation: 4, expected_lifecycle_generation: 2, delivery_generation: 1, credential_id: "abcdefghijk2" });
   assert.deepEqual(plain(ack.options), { data: false, sensitive: true, inspectorSummary: { action: "acknowledge-delivery", operation: A, delivery_generation: 1, credential_id: "abcdefghijk2" } });
   assert.match(ctx.confirms.at(-1), /^Acknowledge credential ID abcdefghijk2 \(generation 1\) for tenant c{32}\?/);
+  assert.match(ctx.confirms.at(-1), /separate operator approval.*platform checks/);
   assert.match(el("delivery-message").textContent, /^Acknowledged generation 1, credential ID abcdefghijk2\. Delivery for this operation is done/);
   assert.deepEqual([el("issue").disabled, el("acknowledge").disabled, el("replace").disabled, el("ack-confirm").checked, el("ack-confirm").disabled], [true, true, true, false, true]);
   assert.match(el("delivery-help").textContent, /is acknowledged\. Delivery for this operation is done\./);

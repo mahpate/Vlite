@@ -859,6 +859,17 @@ impl Profile {
         }
     }
 
+    pub(super) fn installer_body(&self, operation: &str) -> Option<&Value> {
+        self.seed_key_version()?;
+        let writer = self
+            .resources
+            .iter()
+            .find(|r| r.app && r.ownership == Ownership::Owned)?;
+        self.bodies
+            .get(&writer.resource)
+            .filter(|body| seed_install_operation(body).as_deref() == Some(operation))
+    }
+
     fn seed_launch(&self) -> Result<(), ApiError> {
         let Some(SeedConfiguration {
             encryption: SeedEncryption::SecretReference { secret_ref },
@@ -3451,13 +3462,23 @@ pub(super) fn readers_precheck(
 }
 
 /// ITEM-022: the reader plan a worker checked before its claim, with the
-/// writer and reader app IDs it names.
+/// writer and reader app IDs it must keep disjoint.
+#[derive(PartialEq, Eq)]
 pub(super) struct PlannedApps {
     /// The exact plan: `Driver::reserve_readers_checked` reserves against
     /// it or refuses; it never replans.
     pub(super) plan: String,
     pub(super) writers: Vec<String>,
     pub(super) readers: Vec<String>,
+    pub(super) installed: Option<InstalledWriter>,
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct InstalledWriter {
+    pub(super) create: String,
+    pub(super) projected_sha256: String,
+    terminal_digest: String,
+    delivery_digest: String,
 }
 
 /// ITEM-022 worker prerequisite (read-only): the plan a reader change
@@ -3479,14 +3500,185 @@ pub(super) fn reader_apps(
     }
     .ok_or_else(readers_unverified)?;
     let parsed = ReaderPlan::parse(&planned).ok_or_else(readers_unverified)?;
-    let (readers, writers): (Vec<App>, Vec<App>) =
+    let (readers, mut writers): (Vec<App>, Vec<App>) =
         parsed.apps.into_iter().partition(|app| app.reader);
+    // The serialized app list also grants retirement authority. Keep the
+    // installer-only writer out of it, even across successive reader changes.
+    // Reconstruct its identity for the worker on every attempt instead.
+    let installed = if writers.is_empty() && endpoint.is_some() {
+        let (writer, installed) = installed_reader_anchor(ops, objects, intent, &planned)?;
+        if readers
+            .iter()
+            .any(|app| app.name.eq_ignore_ascii_case(&writer))
+        {
+            return Err(reader_aliases_writer());
+        }
+        writers.push(App {
+            name: writer,
+            reader: false,
+        });
+        Some(installed)
+    } else {
+        None
+    };
     let names = |apps: Vec<App>| apps.into_iter().map(|app| app.name).collect();
     Ok(PlannedApps {
         plan: planned,
         writers: names(writers),
         readers: names(readers),
+        installed,
     })
+}
+
+fn installed_reader_anchor(
+    ops: &Operations,
+    objects: &Objects,
+    intent: &Intent,
+    planned: &str,
+) -> Result<(String, InstalledWriter), ApiError> {
+    use seed::custody::{delivery, runtime};
+    let binding = archive_target::for_reader(ops, intent)?;
+    let op = &binding.create_operation;
+    let [writer] = binding.writer_apps.as_slice() else {
+        return Err(readers_unanchored());
+    };
+    let Some((resource_id::Type::ContainerApp, name)) = resource_id::parse(writer) else {
+        return Err(readers_unanchored());
+    };
+    let (terminal, digest) = ops.read_terminal(op)?.ok_or_else(readers_unanchored)?;
+    let TerminalOutcome::Succeeded { receipt } = terminal.outcome else {
+        return Err(readers_unanchored());
+    };
+    let create = ops.load(op)?.intent;
+    let anchor = planned.split(' ').next().ok_or_else(readers_unanchored)?;
+    if anchor != op {
+        if !is_hex(anchor, 32) {
+            return Err(readers_unanchored());
+        }
+        let previous = ops.load(anchor)?.intent;
+        let previous_terminal = ops.terminal(anchor)?.ok_or_else(readers_unanchored)?;
+        if previous.kind() != Kind::SetReaders
+            || previous.tenant_id != intent.tenant_id
+            || previous_terminal.tenant_id != intent.tenant_id
+            || previous_terminal.request_digest != previous.request_digest
+            || !matches!(previous_terminal.outcome, TerminalOutcome::Succeeded { receipt: ref prior }
+                if prior.operation_id == anchor && prior.request_digest == previous.request_digest
+                    && prior.lineage == receipt.lineage && prior.epoch == receipt.epoch)
+        {
+            return Err(readers_unanchored());
+        }
+    }
+    // A reader change may only have added, replaced or withdrawn the
+    // endpoint. Everything else must still be the sealed create's route.
+    let mut route = objects
+        .read()?
+        .0
+        .record_for(&intent.tenant_id)
+        .cloned()
+        .ok_or_else(readers_unanchored)?;
+    route.reader = None;
+    if !is_bound_app_name(op, name)
+        || terminal.tenant_id != intent.tenant_id
+        || terminal.request_digest != binding.create_request_digest
+        || receipt.operation_id != *op
+        || receipt.request_digest != binding.create_request_digest
+        || receipt.route_digest != control_state::route_digest(&route)
+        || !writer_only(&route, &create, receipt.lineage, receipt.epoch)
+        || route.audience != runtime::audience(&intent.tenant_id)
+        || route
+            .writer
+            .strip_prefix("https://")
+            .and_then(|fqdn| Served::internal_fqdn(name, fqdn))
+            .is_none()
+    {
+        return Err(readers_unanchored());
+    }
+    let handoff = seed::Handoff::for_operations(ops)?;
+    let provenance =
+        delivery::provenance(ops, &handoff, op, writer)?.ok_or_else(delivery::install_unproven)?;
+    if !provenance.settled_install || provenance.seed.lineage != receipt.lineage {
+        return Err(delivery::install_unproven());
+    }
+    let change = ReaderPlan::parse(planned).ok_or_else(readers_unanchored)?;
+    if let Some(reader) = change.readers().next() {
+        let loaded = ops.load(&intent.operation_id)?;
+        if loaded.intent != *intent {
+            return Err(readers_unanchored());
+        }
+        let (desired, original) = reader_inputs::resolve_scale(ops, &loaded, &binding)?;
+        if desired.reader.resource != reader
+            || change.endpoint.as_ref() != Some(&desired.endpoint)
+            || desired.audience != route.audience
+            || change.readers().count() != 1
+        {
+            return Err(readers_unanchored());
+        }
+        route.reader = Some(desired.endpoint);
+        if change.target != control_state::route_digest(&route) {
+            return Err(readers_unanchored());
+        }
+        verify_reader_creation(ops, &original, &route)?;
+    }
+    Ok((
+        writer.clone(),
+        InstalledWriter {
+            create: op.clone(),
+            projected_sha256: provenance.projected_sha256,
+            terminal_digest: digest,
+            delivery_digest: provenance.delivery_digest,
+        },
+    ))
+}
+
+fn verify_reader_creation(
+    ops: &Operations,
+    original: &reader_inputs::Resolved,
+    route: &Route,
+) -> Result<(), ApiError> {
+    let id = original
+        .reader_create_operation
+        .as_deref()
+        .ok_or_else(readers_unanchored)?;
+    let intent = ops.load(id)?.intent;
+    let terminal = ops.terminal(id)?.ok_or_else(readers_unanchored)?;
+    let TerminalOutcome::Succeeded { receipt } = terminal.outcome else {
+        return Err(readers_unanchored());
+    };
+    let journal = ops.journal(id)?;
+    let planned = plan(&journal)
+        .and_then(ReaderPlan::parse)
+        .ok_or_else(readers_unanchored)?;
+    let action = keyed(
+        &intent,
+        &original.reader.resource,
+        CREATE_APP,
+        &original.reader.config_digest,
+        false,
+    );
+    let mut creates = journal
+        .steps
+        .iter()
+        .filter(|step| step.action.operation == CREATE_APP);
+    let target = control_state::route_digest(route);
+    if intent.tenant_id != route.tenant
+        || terminal.tenant_id != route.tenant
+        || terminal.request_digest != intent.request_digest
+        || receipt.operation_id != id
+        || receipt.request_digest != intent.request_digest
+        || receipt.route_digest != target
+        || receipt.lineage != route.lineage
+        || Some(receipt.epoch) != route.epoch
+        || receipt.proof_digest != sha256_hex(format!("readers\0{id}\0{target}").as_bytes())
+        || !journal.closed
+        || planned.target != target
+        || planned.endpoint != route.reader
+        || planned.readers().next().is_some()
+        || !matches!(creates.next(), Some(step) if step.action == action && matches!(&step.outcome, StepOutcome::Settled { observed } if observed == "created"))
+        || creates.next().is_some()
+    {
+        return Err(readers_unanchored());
+    }
+    Ok(())
 }
 
 fn reader_anchor_changed() -> ApiError {
@@ -3652,7 +3844,7 @@ impl Driver<'_> {
         &self,
         objects: &Objects,
         endpoint: Option<&str>,
-        checked: &str,
+        checked: &PlannedApps,
         now: u64,
     ) -> Result<(), ApiError> {
         self.reserve_readers_as(objects, endpoint, Some(checked), now)
@@ -3662,11 +3854,11 @@ impl Driver<'_> {
         &self,
         objects: &Objects,
         endpoint: Option<&str>,
-        checked: Option<&str>,
+        checked: Option<&PlannedApps>,
         now: u64,
     ) -> Result<(), ApiError> {
         if let Some((action, planned)) = reader_plan(self.ops, objects, self.intent, endpoint)? {
-            if checked.is_some_and(|checked| checked != planned) {
+            if checked.is_some_and(|checked| checked.plan != planned) {
                 return Err(reader_anchor_changed());
             }
             match self.ops.record_fenced(self.op(), &self.fence, &action)? {
@@ -3678,10 +3870,15 @@ impl Driver<'_> {
         // same-attempt executor may have settled another one after the
         // lookup above) is immutable once settled: reserve only against
         // the one checked.
-        if let Some(checked) = checked
-            && plan(&self.ops.journal(self.op())?) != Some(checked)
-        {
-            return Err(reader_anchor_changed());
+        if let Some(checked) = checked {
+            if plan(&self.ops.journal(self.op())?) != Some(&checked.plan) {
+                return Err(reader_anchor_changed());
+            }
+            if checked.installed.is_some()
+                && reader_apps(self.ops, objects, self.intent, endpoint)? != *checked
+            {
+                return Err(reader_anchor_changed());
+            }
         }
         planned_readers_disjoint(self.ops, self.intent)?;
         self.reserve_planned(objects, readers_unanchored, now)
@@ -3773,9 +3970,8 @@ impl Driver<'_> {
             return Ok(());
         }
         let journal = self.ops.journal(self.op())?;
-        let plan = plan(&journal)
-            .and_then(ReaderPlan::parse)
-            .ok_or_else(readers_unverified)?;
+        let raw_plan = plan(&journal).ok_or_else(readers_unverified)?;
+        let plan = ReaderPlan::parse(raw_plan).ok_or_else(readers_unverified)?;
         // Before any withdrawal, publication or ARM call.
         readers_disjoint(&plan.apps)?;
         let proof = sha256_hex(format!("readers\0{}\0{}", self.op(), plan.target).as_bytes());
@@ -3828,6 +4024,15 @@ impl Driver<'_> {
                     .any(|app| !app.reader && app.name.eq_ignore_ascii_case(&reader.resource))
                 {
                     return Err(mismatch());
+                }
+                if plan.apps.iter().all(|app| app.reader) {
+                    let (writer, _) =
+                        installed_reader_anchor(self.ops, objects, self.intent, raw_plan)?;
+                    if writer.eq_ignore_ascii_case(&reader.resource)
+                        || plan.readers().any(|app| app.eq_ignore_ascii_case(&writer))
+                    {
+                        return Err(mismatch());
+                    }
                 }
                 self.holding(objects)?;
                 for desired in &profile.profile.resources {

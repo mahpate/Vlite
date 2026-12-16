@@ -49,6 +49,38 @@ pub(super) fn classify(snapshot: &Snapshot, tenant: &str) -> ReaderClass {
     }
 }
 
+/// Only the worker and its evidence collector can resolve an existing
+/// encrypted app. Credential delivery always uses the create-only path.
+pub(super) fn dispatch_change(
+    ops: &Operations,
+    class: ReaderClass,
+    loaded: &Loaded,
+    stored: &archive_target::Reader,
+    coordination: Option<&cloud_backup::Sets>,
+    route_binding_generation: Option<u64>,
+) -> Result<(Resolved, Option<VerifiedEnrollment>), ApiError> {
+    if matches!(class, ReaderClass::Legacy(_))
+        && stored.encrypted
+        && let Some(approval) = &stored.approval
+        && approval.key_secret_ref.is_some()
+        && key_reference(
+            &loaded.intent.operation_id,
+            &loaded.intent.tenant_id,
+            &approval.reader_app_id,
+        )
+        .is_err()
+    {
+        return Ok((resolve_scale(ops, loaded, stored)?.0, None));
+    }
+    dispatch(
+        class,
+        loaded,
+        stored,
+        coordination,
+        route_binding_generation,
+    )
+}
+
 pub(super) fn dispatch(
     class: ReaderClass,
     loaded: &Loaded,
@@ -57,14 +89,24 @@ pub(super) fn dispatch(
     route_binding_generation: Option<u64>,
 ) -> Result<(Resolved, Option<VerifiedEnrollment>), ApiError> {
     match class {
-        ReaderClass::Legacy(legacy) => resolve(
-            legacy,
-            loaded,
-            &stored.writer_apps,
-            Some(&stored.archive),
-            stored.approval.as_ref(),
-        )
-        .map(|resolved| (resolved, None)),
+        ReaderClass::Legacy(legacy) => {
+            let resolved = resolve(
+                legacy,
+                loaded,
+                &stored.writer_apps,
+                Some(&stored.archive),
+                stored.approval.as_ref(),
+            )?;
+            if resolved.key_secret_ref.is_some() != stored.encrypted
+                || (stored.encrypted
+                    && resolved.projection_deployment_id.as_ref() != Some(&stored.deployment_id))
+            {
+                return Err(mismatch(
+                    "the reader's encryption and deployment must match its writer",
+                ));
+            }
+            Ok((resolved, None))
+        }
         ReaderClass::Managed => {
             let port = coordination.ok_or_else(|| {
                 conflict(
@@ -209,6 +251,12 @@ pub(super) struct Approval {
     pub(super) endpoint: String,
     pub(super) audience: String,
     pub(super) token_secret_ref: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_key"
+    )]
+    pub(super) key_secret_ref: Option<String>,
     /// The reader delivery slice: each declared ACA secret projection's
     /// reference and the SHA-256 of the exact file bytes it must deliver.
     /// A binding of the approved content to its declared source, never a
@@ -218,6 +266,37 @@ pub(super) struct Approval {
     /// identity, which the profile must declare and both storage targets
     /// name by client ID. A binding check, never an access grant.
     pub(super) identity: Identity,
+}
+
+fn present_key<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let reference = String::deserialize(d)?;
+    if !reference
+        .strip_prefix('k')
+        .and_then(|s| s.strip_suffix("-g1"))
+        .is_some_and(|s| is_hex(s, 16))
+    {
+        return Err(serde::de::Error::custom("invalid reader key reference"));
+    }
+    Ok(Some(reference))
+}
+
+pub(super) fn key_reference(operation: &str, tenant: &str, app: &str) -> Result<String, ApiError> {
+    if !is_hex(tenant, 32)
+        || !matches!(resource_id::parse(app), Some((resource_id::Type::ContainerApp, name))
+            if aca::bound_app_name(operation, "reader").as_deref() == Some(name))
+    {
+        return Err(mismatch(
+            "the encrypted reader must name its operation-bound app",
+        ));
+    }
+    let digest = sha256_hex(
+        format!(
+            "vlite.reader-key/1\0{operation}\0{tenant}\0{}",
+            app.to_ascii_lowercase()
+        )
+        .as_bytes(),
+    );
+    Ok(format!("k{}-g1", &digest[..16]))
 }
 
 /// ha-reader-identity-contract: one user-assigned managed identity, by its
@@ -316,8 +395,11 @@ pub(super) struct Resolved {
     pub(super) min_replicas: u32,
     pub(super) max_replicas: u32,
     pub(super) staleness_bound_ms: u64,
-    /// The platform secret the reader's `VLITE_AUTH_TOKEN` references.
+    /// The platform secret for the reader's token file or legacy environment.
     pub(super) token_secret_ref: String,
+    pub(super) key_secret_ref: Option<String>,
+    pub(super) reader_create_operation: Option<String>,
+    projection_deployment_id: Option<String>,
     pub(super) files: Vec<ProjectedFile>,
     /// The reader delivery slice: the declared projection of `files` from
     /// existing ACA secrets of one generation (a declaration, not a source).
@@ -341,7 +423,14 @@ pub(super) fn resolve(
 ) -> Result<Resolved, ApiError> {
     #[cfg(test)]
     RESOLVE_CALLS.set(RESOLVE_CALLS.get() + 1);
-    resolve_profile(loaded, writer_apps, archive, approval, None)
+    resolve_profile(
+        loaded,
+        writer_apps,
+        archive,
+        approval,
+        None,
+        &loaded.intent.operation_id,
+    )
 }
 
 fn resolve_profile(
@@ -350,6 +439,7 @@ fn resolve_profile(
     archive: Option<&Archive>,
     approval: Option<&Approval>,
     verified: Option<&VerifiedEnrollment>,
+    key_operation: &str,
 ) -> Result<Resolved, ApiError> {
     let Payload::SetReaders {
         tenant_id,
@@ -558,13 +648,28 @@ fn resolve_profile(
             ));
         }
     }
-    if let Some((app, generation)) = &process.binding {
+    if let Some((_, app, generation)) = &process.binding {
         let owned = doc.reader_app_id.rsplit('/').next().unwrap_or_default();
         if !app.eq_ignore_ascii_case(owned) || u64::from(*generation) != delivery.generation {
             return Err(mismatch(
                 "the reader's projection binding must name its own app and its delivered secret generation",
             ));
         }
+    }
+    if let Some(reference) = &process.key_secret_ref
+        && (verified.is_some()
+            || !process.token_file
+            || process.binding.is_none()
+            || *reference != key_reference(key_operation, tenant_id, &doc.reader_app_id)?
+            || *reference == process.token_secret_ref
+            || delivery
+                .projections
+                .iter()
+                .any(|(name, _)| name == reference))
+    {
+        return Err(role_unsafe(
+            "the reader database key requires an operation-bound legacy reader with its own startup token file",
+        ));
     }
     if delivery
         .projections
@@ -586,6 +691,7 @@ fn resolve_profile(
         || approval.endpoint != doc.endpoint
         || approval.audience != doc.audience
         || approval.token_secret_ref != process.token_secret_ref
+        || approval.key_secret_ref != process.key_secret_ref
         || !approval
             .identity
             .resource_id
@@ -613,6 +719,12 @@ fn resolve_profile(
         max_replicas: scaling.max_replicas,
         staleness_bound_ms,
         token_secret_ref: process.token_secret_ref,
+        reader_create_operation: process
+            .key_secret_ref
+            .as_ref()
+            .map(|_| key_operation.to_owned()),
+        key_secret_ref: process.key_secret_ref,
+        projection_deployment_id: process.binding.map(|(deployment, _, _)| deployment),
         files,
         delivery,
         identity,
@@ -632,7 +744,113 @@ pub(super) fn resolve_dd009(
     approval: Option<&Approval>,
     verified: &VerifiedEnrollment,
 ) -> Result<Resolved, ApiError> {
-    resolve_profile(loaded, writer_apps, archive, approval, Some(verified))
+    resolve_profile(
+        loaded,
+        writer_apps,
+        archive,
+        approval,
+        Some(verified),
+        &loaded.intent.operation_id,
+    )
+}
+
+/// A generation is an index, not proof of creation. Reconstruct the
+/// originating operation from its own approved inputs, then require both
+/// immutable records and an exact scale-only change. The driver separately
+/// checks the settled create, receipt and route against its reservation.
+pub(super) fn resolve_scale(
+    ops: &Operations,
+    loaded: &Loaded,
+    stored: &archive_target::Reader,
+) -> Result<(Resolved, Resolved), ApiError> {
+    let refuse =
+        || mismatch("an encrypted reader scale requires its original approved app and generation");
+    let approval = stored.approval.as_ref().ok_or_else(unapproved)?;
+    let generation = approval
+        .token_secret_ref
+        .strip_prefix(aca::READER_TOKEN_PREFIX)
+        .and_then(|s| s.strip_prefix("-g"))
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|n| aca::reader_generation(*n))
+        .ok_or_else(refuse)?;
+    let tenant = &loaded.intent.tenant_id;
+    let app = &approval.reader_app_id;
+    let root = Materialization::root(ops, tenant, app, generation);
+    let (bytes, _) = ops
+        .get(&format!("{root}generation.json"))?
+        .ok_or_else(refuse)?;
+    let record: GenerationRecord = Operations::parse(&bytes)?;
+    let origin = record
+        .reader_create_operation
+        .filter(|id| is_hex(id, 32))
+        .ok_or_else(refuse)?;
+    if origin == loaded.intent.operation_id
+        || !stored.encrypted
+        || approval.key_secret_ref.as_ref() != Some(&key_reference(&origin, tenant, app)?)
+    {
+        return Err(refuse());
+    }
+    let first = ops.load(&origin)?;
+    if first.intent.tenant_id != *tenant
+        || first.intent.request_digest
+            != sha256_hex(&serde_json::to_vec(&first.intent.payload).map_err(|_| state_invalid())?)
+    {
+        return Err(refuse());
+    }
+    let prior = archive_target::for_reader(ops, &first.intent)?;
+    if prior.create_operation != stored.create_operation
+        || prior.create_request_digest != stored.create_request_digest
+        || prior.target_generation != stored.target_generation
+        || prior.deployment_id != stored.deployment_id
+        || prior.archive != stored.archive
+        || prior.writer_apps != stored.writer_apps
+        || !prior.encrypted
+    {
+        return Err(refuse());
+    }
+    let original = resolve_profile(
+        &first,
+        &prior.writer_apps,
+        Some(&prior.archive),
+        prior.approval.as_ref(),
+        None,
+        &origin,
+    )?;
+    let change = resolve_profile(
+        loaded,
+        &stored.writer_apps,
+        Some(&stored.archive),
+        Some(approval),
+        None,
+        &origin,
+    )?;
+    if original.reader.resource != *app
+        || original.delivery.generation != generation
+        || original.key_secret_ref != change.key_secret_ref
+        || original.identity != change.identity
+        || original.delivery != change.delivery
+        || original.projection_deployment_id.as_ref() != Some(&stored.deployment_id)
+        || original.endpoint != change.endpoint
+        || original.audience != change.audience
+        || original.files != change.files
+    {
+        return Err(refuse());
+    }
+    let mut bodies = original.profile.bodies().clone();
+    let scale = bodies
+        .get_mut(app)
+        .and_then(|body| body.pointer_mut("/properties/template/scale"))
+        .ok_or_else(refuse)?;
+    scale["minReplicas"] = json!(change.min_replicas);
+    scale["maxReplicas"] = json!(change.max_replicas);
+    if &bodies != change.profile.bodies() {
+        return Err(refuse());
+    }
+    let binding = Materialization::of(ops, &origin, &original);
+    same(&bytes, &binding.generation)?;
+    let [_, (name, expected)] = binding.objects();
+    same(&ops.get(&name)?.ok_or_else(refuse)?.0, expected)?;
+    Ok((change, original))
 }
 
 /// Each projection's prepared [SecretFile]: the retained file it delivers,
@@ -672,7 +890,7 @@ fn delivered(
 ///   (`{app}`: the first 32 hex of the SHA-256 of the ASCII-lowercased
 ///   reader app ID): the tenant, the exact reader app ID, environment,
 ///   approved identity, generation, every prepared secret's name, path and
-///   SHA-256, and the token secret reference (never a value, never file
+///   SHA-256, and the token and optional database key references (never values or file
 ///   bytes). Once written, every operation that delivers generation `N` of
 ///   that app must bind exactly the same bytes, so a generation is never
 ///   re-bound to other contents, identity or environment;
@@ -693,6 +911,7 @@ fn delivered(
 pub(super) struct Materialization {
     root: String,
     generation: Vec<u8>,
+    reuse_generation: bool,
     operation: String,
     intent: Vec<u8>,
 }
@@ -712,6 +931,28 @@ struct GenerationRecord {
     generation: u64,
     secrets: Vec<SecretRecord>,
     token_secret_ref: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_key"
+    )]
+    key_secret_ref: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_origin"
+    )]
+    reader_create_operation: Option<String>,
+}
+
+fn present_origin<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let operation = String::deserialize(d)?;
+    if !is_hex(&operation, 32) {
+        return Err(serde::de::Error::custom(
+            "invalid reader creation operation",
+        ));
+    }
+    Ok(Some(operation))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -735,6 +976,14 @@ struct IntentRecord {
 }
 
 impl Materialization {
+    fn root(ops: &Operations, tenant: &str, app: &str, generation: u64) -> String {
+        let key = &sha256_hex(app.to_ascii_lowercase().as_bytes())[..32];
+        format!(
+            "{}/reader-materializations/{tenant}/{key}/g{generation}/",
+            ops.prefix
+        )
+    }
+
     /// The intent of `operation_id` to materialize `resolved`'s generation.
     pub(super) fn of(ops: &Operations, operation_id: &str, resolved: &Resolved) -> Self {
         let app = &resolved.reader.resource;
@@ -757,6 +1006,8 @@ impl Materialization {
                 })
                 .collect(),
             token_secret_ref: resolved.token_secret_ref.clone(),
+            key_secret_ref: resolved.key_secret_ref.clone(),
+            reader_create_operation: resolved.reader_create_operation.clone(),
         };
         let generation_bytes = serde_json::to_vec(&record).expect("a plain record serializes");
         let intent = IntentRecord {
@@ -768,13 +1019,13 @@ impl Materialization {
             generation,
             generation_sha256: sha256_hex(&generation_bytes),
         };
-        let key = &sha256_hex(app.to_ascii_lowercase().as_bytes())[..32];
         Self {
-            root: format!(
-                "{}/reader-materializations/{}/{key}/g{generation}/",
-                ops.prefix, resolved.tenant_id
-            ),
+            root: Self::root(ops, &resolved.tenant_id, app, generation),
             generation: generation_bytes,
+            reuse_generation: resolved
+                .reader_create_operation
+                .as_deref()
+                .is_some_and(|op| op != operation_id),
             operation: operation_id.to_owned(),
             intent: serde_json::to_vec(&intent).expect("a plain record serializes"),
         }
@@ -791,11 +1042,15 @@ impl Materialization {
         ]
     }
 
-    /// Read-only, before the claim: each object is absent or exactly ours.
+    /// A scale can only reuse an existing exact generation, never recreate it.
     pub(super) fn check(&self, ops: &Operations) -> Result<(), ApiError> {
-        for (name, bytes) in self.objects() {
+        for (index, (name, bytes)) in self.objects().into_iter().enumerate() {
             if let Some((found, _)) = ops.get(&name)? {
                 same(&found, bytes)?;
+            } else if index == 0 && self.reuse_generation {
+                return Err(mismatch(
+                    "the original encrypted reader generation is missing",
+                ));
             }
         }
         Ok(())
@@ -810,8 +1065,15 @@ impl Materialization {
     /// holds the operation ([`Operations::holds`]): a superseded attempt
     /// records nothing more, refused `actuator_fence_stale`.
     pub(super) fn record(&self, ops: &Operations, fence: &Fence) -> Result<(), ApiError> {
-        for (name, bytes) in self.objects() {
+        for (index, (name, bytes)) in self.objects().into_iter().enumerate() {
             ops.holds(&self.operation, fence)?;
+            if index == 0 && self.reuse_generation {
+                let (found, _) = ops.get(&name)?.ok_or_else(|| {
+                    mismatch("the original encrypted reader generation is missing")
+                })?;
+                same(&found, bytes)?;
+                continue;
+            }
             match ops.store.put(&name, bytes, Cond::Create) {
                 Ok(_) => continue,
                 Err(StoreError::Conflict | StoreError::Unknown(_)) => {}
@@ -930,6 +1192,8 @@ const READER_PORT: u16 = 8080;
 /// secret value is an input, so none can be emitted.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Spec {
+    /// Set only for a new encrypted legacy reader. No key bytes enter a profile.
+    pub(super) encrypted_operation: Option<String>,
     pub(super) tenant_id: String,
     pub(super) reader_app_id: String,
     pub(super) environment_id: String,
@@ -1008,6 +1272,11 @@ pub(super) struct Generated {
 /// what the named secrets hold; resolution remains the only authority and
 /// production adapters still refuse delivery (`reader_secret_source_unproven`).
 pub(super) fn generate(spec: &Spec) -> Result<Generated, ApiError> {
+    if spec.encrypted_operation.is_some() && spec.projection_deployment_id.is_none() {
+        return Err(role_unsafe(
+            "encrypted readers require projection binding and a startup token file",
+        ));
+    }
     if !aca::reader_generation(spec.generation) {
         return Err(profile_invalid(
             "the reader secret generation starts at 1 and its secret names fit the supported bound",
@@ -1130,11 +1399,15 @@ pub(super) fn generate(spec: &Spec) -> Result<Generated, ApiError> {
             let app = spec.reader_app_id.rsplit('/').next().unwrap_or_default();
             let generation = spec.generation.to_string();
             let values = [deployment.as_str(), app, "reader", &generation];
-            let env: Vec<Value> = aca::READER_PROJECTION_ENV
+            let mut env: Vec<Value> = aca::READER_PROJECTION_ENV
                 .iter()
                 .zip(values)
                 .map(|(name, value)| serde_json::json!({"name": name, "value": value}))
                 .collect();
+            if let Some(op) = &spec.encrypted_operation {
+                let key = key_reference(op, &spec.tenant_id, &spec.reader_app_id)?;
+                env.push(json!({"name":"VLITE_ENCRYPTION_KEY_HEX", "secretRef":key}));
+            }
             (aca::reader_token_layout(spec.generation), Value::Array(env))
         }
     };
@@ -1222,6 +1495,9 @@ pub(super) fn generate_dd009(
     spec: &Spec,
     verified: &VerifiedEnrollment,
 ) -> Result<Generated, ApiError> {
+    if spec.encrypted_operation.is_some() {
+        return Err(enrollment_unproven());
+    }
     let mut generated = generate(spec)?;
     let bytes = retained_archive_target(&generated.profile)?;
     if spec.archive.prefix != verified.target().authority_prefix
@@ -1379,10 +1655,11 @@ struct Process {
     /// From `VLITE_AUTH_TOKEN`'s secret reference, or (with `token_file`)
     /// from the delivery's startup token volume once that is resolved.
     token_secret_ref: String,
+    key_secret_ref: Option<String>,
     /// `--token-file` at [`aca::READER_TOKEN_FILE`] (the current template).
     token_file: bool,
-    /// The declared projection-witness binding: `(app name, generation)`.
-    binding: Option<(String, u32)>,
+    /// The declared projection-witness binding: `(deployment, app name, generation)`.
+    binding: Option<(String, String, u32)>,
 }
 
 /// The container keys a reader may set; anything else (`command`, `Args`
@@ -1441,8 +1718,9 @@ fn app(body: &Value, doc: &ProfileDoc, min: u32, max: u32) -> Result<Process, Ap
         ));
     }
     let (mut process, port) = args(container.get("args"))?;
-    let (reference, binding) = token(container.get("env"))?;
+    let (reference, key, binding) = token(container.get("env"))?;
     process.binding = binding;
+    process.key_secret_ref = key;
     match (process.token_file, reference) {
         // The delivery's token volume supplies it (`resolve_profile`).
         (true, None) => {}
@@ -1549,6 +1827,7 @@ fn args(args: Option<&Value>) -> Result<(Process, u16), ApiError> {
             apply_file: apply.to_owned(),
             trust_file: trust.to_owned(),
             token_secret_ref: String::new(),
+            key_secret_ref: None,
             token_file: token_file.is_some(),
             binding: None,
         },
@@ -1564,17 +1843,23 @@ fn credential_unresolved() -> ApiError {
     )
 }
 
-/// The reader's environment: logging only, `VLITE_AUTH_TOKEN` from a
-/// platform secret reference (returned, if set), and the template's
-/// non-secret projection-witness binding, all four or none, checked as the
-/// server checks it and naming the reader role (returned as `(app name,
-/// generation)`). No writer, admin or second token setting; names compare
-/// case-insensitively.
+/// Logging, optional token and database key secret references, and the
+/// server's complete reader witness (deployment, app, generation) or none.
+/// Only canonical names are accepted; duplicates compare case-insensitively.
 #[allow(clippy::type_complexity)]
-fn token(env: Option<&Value>) -> Result<(Option<String>, Option<(String, u32)>), ApiError> {
+fn token(
+    env: Option<&Value>,
+) -> Result<
+    (
+        Option<String>,
+        Option<String>,
+        Option<(String, String, u32)>,
+    ),
+    ApiError,
+> {
     let unsafe_env = || {
         role_unsafe(
-            "the reader environment may set only RUST_LOG, VLITE_SLOW_QUERY_MS, the VLITE_AUTH_TOKEN secret reference and the VLITE_HA_PROJECTION_* binding values, each once",
+            "the reader environment permits only logging, approved token and database key references and the projection binding, each once",
         )
     };
     let entries = match env {
@@ -1584,6 +1869,7 @@ fn token(env: Option<&Value>) -> Result<(Option<String>, Option<(String, u32)>),
     };
     let mut names = BTreeSet::new();
     let mut reference = None;
+    let mut key = None;
     let mut binding = BTreeMap::new();
     for entry in entries {
         let entry = entry
@@ -1600,6 +1886,7 @@ fn token(env: Option<&Value>) -> Result<(Option<String>, Option<(String, u32)>),
         match (name, entry.get("value"), entry.get("secretRef")) {
             ("RUST_LOG" | "VLITE_SLOW_QUERY_MS", Some(Value::String(_)), None) => {}
             ("VLITE_AUTH_TOKEN", None, Some(Value::String(r))) => reference = Some(r.clone()),
+            ("VLITE_ENCRYPTION_KEY_HEX", None, Some(Value::String(r))) => key = Some(r.clone()),
             (name, Some(Value::String(value)), None)
                 if aca::READER_PROJECTION_ENV.contains(&name) =>
             {
@@ -1618,14 +1905,33 @@ fn token(env: Option<&Value>) -> Result<(Option<String>, Option<(String, u32)>),
     })?;
     let binding = match binding {
         None => None,
-        Some((_, app, "reader", generation)) => Some((app, generation)),
+        Some((deployment, app, "reader", generation)) => Some((deployment, app, generation)),
         Some(_) => {
             return Err(role_unsafe(
                 "the reader's projection binding must name the reader role",
             ));
         }
     };
-    Ok((reference, binding))
+    Ok((reference, key, binding))
+}
+
+/// Parse the same environment at the value-bearing boundary. Never treat
+/// another reference to the token or a projected file as a database key.
+pub(super) fn staged_key(
+    body: &Value,
+    operation: &str,
+    tenant: &str,
+    app: &str,
+) -> Result<Option<String>, ApiError> {
+    let (startup, key, binding) = token(body.pointer("/properties/template/containers/0/env"))?;
+    if let Some(key) = &key
+        && (startup.is_some()
+            || binding.is_none()
+            || *key != key_reference(operation, tenant, app)?)
+    {
+        return Err(credential_unresolved());
+    }
+    Ok(key)
 }
 
 // ------------------------------------------------------------ the files
@@ -2475,6 +2781,7 @@ mod tests {
                 endpoint: field("endpoint"),
                 audience: field("audience"),
                 token_secret_ref: token,
+                key_secret_ref: None,
                 delivery: approved_delivery_for_test(&doc),
                 identity: reader_identity(),
             }
@@ -4562,6 +4869,7 @@ mod tests {
     /// generation `generation`.
     fn spec(generation: u64) -> Spec {
         Spec {
+            encrypted_operation: None,
             tenant_id: TENANT.into(),
             reader_app_id: reader_app(),
             environment_id: env_id(),
@@ -4610,11 +4918,12 @@ mod tests {
     }
 
     fn generated_body(doc: &mut Value) -> &mut Value {
+        let reader = doc["reader_app_id"].clone();
         let app = doc["resources"]
             .as_array_mut()
             .unwrap()
             .iter_mut()
-            .find(|r| r["id"] == json!(reader_app()))
+            .find(|r| r["id"] == reader)
             .unwrap();
         &mut app["body"]
     }
@@ -4797,6 +5106,67 @@ mod tests {
             token_secret_ref: format!("backend-token-g{generation}"),
             projection_deployment_id: Some(template()["deployment_id"].as_str().unwrap().into()),
             ..spec(generation)
+        }
+    }
+
+    #[test]
+    fn encrypted_reader_reference_binds_the_exact_approved_operation() {
+        let op = "a".repeat(32);
+        let app = aca::bound_app_name(&op, "reader").unwrap();
+        let mut input = current(7);
+        input.reader_app_id = format!("{SUB}/containerApps/{app}");
+        input.endpoint = format!("https://{app}.internal.contoso.example");
+        let digest = sha(format!(
+            "vlite.reader-key/1\0{op}\0{TENANT}\0{}",
+            input.reader_app_id.to_ascii_lowercase()
+        )
+        .as_bytes());
+        let reference = format!("k{}-g1", &digest[..16]);
+        input.encrypted_operation = Some(op.clone());
+        let generated = generate(&input).unwrap();
+        let case = generated_case(&generated);
+        let mut loaded = case.loaded();
+        loaded.intent.operation_id.clone_from(&op);
+        let check = |loaded: &Loaded, approval: &Approval| {
+            resolve(loaded, &case.writers, case.archive.as_ref(), Some(approval))
+        };
+        let mut approval = case.approval();
+        refused(check(&loaded, &approval), "reader_profile_unapproved");
+        approval.key_secret_ref = Some(reference.clone());
+        let resolved = check(&loaded, &approval).unwrap();
+        assert_eq!(resolved.key_secret_ref.as_ref(), Some(&reference));
+        assert_eq!(resolved.secrets.len(), 5);
+        assert!(resolved.secrets.iter().all(|file| file.name != reference));
+        let body = &resolved.profile.bodies()[&input.reader_app_id];
+        let staged = |body: &Value| staged_key(body, &op, TENANT, &input.reader_app_id);
+        assert_eq!(staged(body).unwrap(), Some(reference.clone()));
+        for bad in [
+            json!({"name":"VLITE_ENCRYPTION_KEY_HEX","value":SENTINEL}),
+            json!({"name":"vlite_encryption_key_hex","secretRef":reference}),
+            json!({"name":"VLITE_ENCRYPTION_KEY_HEX","secretRef":"backend-token-g7"}),
+            json!({"name":"VLITE_ENCRYPTION_KEY_HEX","secretRef":"verify-g7"}),
+        ] {
+            let mut altered = body.clone();
+            let env = altered["properties"]["template"]["containers"][0]["env"]
+                .as_array_mut()
+                .unwrap();
+            env.push(bad.clone());
+            assert!(token(Some(&json!(env))).is_err());
+            env.pop();
+            *env.iter_mut()
+                .find(|v| v["name"] == "VLITE_ENCRYPTION_KEY_HEX")
+                .unwrap() = bad;
+            let error = staged(&altered).unwrap_err();
+            assert!(!error.message.contains(SENTINEL));
+        }
+        loaded.intent.operation_id = "b".repeat(32);
+        assert!(check(&loaded, &approval).is_err());
+        input.projection_deployment_id = None;
+        assert!(generate(&input).is_err());
+        for bad in [Value::Null, json!(SENTINEL), json!("0".repeat(64))] {
+            let mut doc = serde_json::to_value(&approval).unwrap();
+            doc["key_secret_ref"] = bad;
+            assert!(serde_json::from_value::<Approval>(doc).is_err());
         }
     }
 

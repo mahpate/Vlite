@@ -942,7 +942,11 @@ impl Service {
         let webhooks = self.webhooks.clone();
         let group = self.group_commit.clone();
         let cloud = self.admin.cloud.get().cloned();
+        let deployments = self.tenant_deployments.clone();
         tokio::task::spawn_blocking(move || {
+            if let Some(deployments) = deployments {
+                deployments.stop_pending();
+            }
             if let Some(group) = group {
                 group.shutdown()?;
             }

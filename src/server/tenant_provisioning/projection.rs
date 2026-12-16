@@ -56,7 +56,7 @@ use std::time::{Duration, Instant};
 pub(in crate::server) const SCHEMA: &str = "vlite.control-projection/1";
 const MAX_PROJECTION_BYTES: u64 = 64 * 1024;
 /// The only operations a pending validator's grant may allow.
-const READ_ONLY: &[Op] = &[Op::Read, Op::Search, Op::GraphRead];
+pub(super) const READ_ONLY: &[Op] = &[Op::Read, Op::Search, Op::GraphRead];
 
 /// An operation-bound validation admission: only the control worker's
 /// validator credential for `operation_id`, read-only, at one backend.
@@ -286,6 +286,12 @@ fn read(
     Ok(Some((projection, sha256_hex(&blob.bytes), blob.etag)))
 }
 
+enum Publication {
+    Explicit,
+    Bootstrap,
+    Renewal,
+}
+
 /// The control worker's side: one tenant's projection object.
 pub(in crate::server) struct Publisher {
     source: Objects,
@@ -325,6 +331,50 @@ impl Publisher {
         pending: Option<&Pending>,
         wall: impl Fn() -> u64,
     ) -> Result<Projection, ApiError> {
+        self.publish_checked(tenant, pending, wall, |_| Ok(()))
+    }
+
+    /// Check the operation against the very snapshot that supplies the witness.
+    pub(super) fn publish_checked(
+        &self,
+        tenant: &str,
+        pending: Option<&Pending>,
+        wall: impl Fn() -> u64,
+        check: impl FnOnce(&Snapshot) -> Result<(), ApiError>,
+    ) -> Result<Projection, ApiError> {
+        self.update(tenant, pending, Publication::Explicit, wall, check)
+    }
+
+    /// Automated bootstrap may start a new witness, not undo a withdrawal.
+    pub(super) fn bootstrap_pending(
+        &self,
+        tenant: &str,
+        pending: &Pending,
+        wall: impl Fn() -> u64,
+        check: impl FnOnce(&Snapshot) -> Result<(), ApiError>,
+    ) -> Result<Projection, ApiError> {
+        self.update(tenant, Some(pending), Publication::Bootstrap, wall, check)
+    }
+
+    /// A periodic refresh has no authority to start or restore admission.
+    pub(super) fn renew_pending(
+        &self,
+        tenant: &str,
+        pending: &Pending,
+        wall: impl Fn() -> u64,
+        check: impl FnOnce(&Snapshot) -> Result<(), ApiError>,
+    ) -> Result<Projection, ApiError> {
+        self.update(tenant, Some(pending), Publication::Renewal, wall, check)
+    }
+
+    fn update(
+        &self,
+        tenant: &str,
+        pending: Option<&Pending>,
+        publication: Publication,
+        wall: impl Fn() -> u64,
+        check: impl FnOnce(&Snapshot) -> Result<(), ApiError>,
+    ) -> Result<Projection, ApiError> {
         if !is_hex(tenant, 32) {
             return Err(ApiError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -333,11 +383,22 @@ impl Publisher {
             ));
         }
         let read_start = wall();
-        let (snapshot, _) = self.source.read()?;
+        let (snapshot, source_etag) = self.source.read()?;
         let (record, admission) = derive(&snapshot, tenant, pending)?;
         let source_digest =
             sha256_hex(&serde_json::to_vec(&snapshot).expect("a snapshot always serializes"));
         let current = read(&*self.store, &self.name, tenant, self.s_ctl_ms)?;
+        if !matches!(publication, Publication::Explicit)
+            && match &current {
+                None => matches!(publication, Publication::Renewal),
+                Some((old, _, _)) => old.admission != admission,
+            }
+        {
+            return Err(conflict(
+                "projection_pending_changed",
+                "the existing projection does not admit this pending validator",
+            ));
+        }
         // Other content at the same `A` is a fork, not a newer source.
         if let Some((current, _, _)) = &current
             && (current.source_generation > snapshot.generation()
@@ -371,6 +432,13 @@ impl Publisher {
             Some((_, _, etag)) => Cond::Match(etag),
             None => Cond::Create,
         };
+        check(&snapshot)?;
+        if !matches!(publication, Publication::Explicit) && self.source.read()?.1 != source_etag {
+            return Err(conflict(
+                "projection_source_changed",
+                "control state changed during pending validation",
+            ));
+        }
         match self.store.put(&self.name, &bytes, cond) {
             Ok(_) => Ok(projection),
             Err(StoreError::Conflict) => Err(conflict(
@@ -1082,13 +1150,72 @@ pub(in crate::server) mod tests {
         assert_eq!(code(reader.current_at(0, 100 + S_CTL)), "projection_stale");
         // A republished pending witness (a new source read) renews it.
         publisher(&memory)
-            .publish(T, Some(&pending), || 2_000)
+            .renew_pending(T, &pending, || 2_000, |_| Ok(()))
             .unwrap();
         assert_eq!(reader.poll_at(0, 200 + S_CTL).unwrap(), 2);
         assert!(reader.current_at(0, 199 + 2 * S_CTL).is_ok());
         assert_eq!(
             code(reader.current_at(0, 200 + 2 * S_CTL)),
             "projection_stale"
+        );
+    }
+
+    #[test]
+    fn renewal_never_creates_or_replaces_a_different_or_withdrawn_admission() {
+        let memory = world(false, 0x1234);
+        let p = publisher(&memory);
+        let pending = pending("backend-t", 0x1234);
+        let renew = || p.renew_pending(T, &pending, || 2_000, |_| Ok(()));
+        assert_eq!(code(renew()), "projection_pending_changed");
+        assert!(memory.raw(NAME).is_none());
+        let bootstrap = || p.bootstrap_pending(T, &pending, || 1_000, |_| Ok(()));
+        bootstrap().unwrap();
+        bootstrap().unwrap();
+        let mut other = pending.clone();
+        other.validator = "aaaaaaaaaaaa".into();
+        p.publish(T, Some(&other), || 1_000).unwrap();
+        assert_eq!(code(renew()), "projection_pending_changed");
+        assert_eq!(code(bootstrap()), "projection_pending_changed");
+        p.publish(T, Some(&pending), || 1_001).unwrap();
+        let raced = p.renew_pending(
+            T,
+            &pending,
+            || 2_000,
+            |_| p.publish(T, None, || 2_000).map(drop),
+        );
+        assert_eq!(code(raced), "projection_conflict");
+        let withdrawn = memory.raw(NAME).unwrap();
+        assert_eq!(code(renew()), "projection_pending_changed");
+        assert_eq!(code(bootstrap()), "projection_pending_changed");
+        assert_eq!(memory.raw(NAME).unwrap(), withdrawn);
+        let active = world(true, 0x1234);
+        publisher(&active).publish(T, None, || 1_000).unwrap();
+        memory.set_raw(NAME, &active.raw(NAME).unwrap());
+        assert_eq!(code(renew()), "projection_pending_changed");
+    }
+
+    #[test]
+    fn renewal_rechecks_the_control_source_after_validating_the_claim() {
+        let memory = world(false, 0x1234);
+        let p = publisher(&memory);
+        let pending = pending("backend-t", 0x1234);
+        p.publish(T, Some(&pending), || 1_000).unwrap();
+        let before = memory.raw(NAME);
+        let raced = p.renew_pending(
+            T,
+            &pending,
+            || 2_000,
+            |_| {
+                p.source()
+                    .update(2, |c| c.request_cancel(T, OP, 1))
+                    .map(drop)
+            },
+        );
+        assert_eq!(code(raced), "projection_source_changed");
+        assert_eq!(memory.raw(NAME), before);
+        assert_eq!(
+            code(p.renew_pending(T, &pending, || 2_001, |_| Ok(()))),
+            "projection_pending_unbound"
         );
     }
 

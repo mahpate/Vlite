@@ -121,14 +121,17 @@ try {
     }
     $normal = Get-GatewayDocument $plainManifests.gateway
     Assert (-not $normal.ContainsKey('read_policy')) 'Normal fixture must use the runtime default.'
+    Assert (($plainManifests.gateway.properties.template.containers[0].args -join ' ') -ceq 'gateway --config /run/vlite/gateway.json') 'Normal gateway launch changed.'
     $strict = Invoke-Prepare 'reader-only' @{ ReaderOnlyQualification = $true; Encrypted = $true }
     $strictGateway = Read-Manifest $strict.Dir 'gateway'
     $strictDocument = Get-GatewayDocument $strictGateway
     Assert ($strictDocument.read_policy -ceq 'reader_only_qualification') 'Synthetic gateway did not require reader responses.'
+    Assert (($strictGateway.properties.template.containers[0].args -join ' ') -ceq 'gateway --config /run/vlite/gateway.json --require-reader-only-qualification') 'Strict policy must be required by immutable arguments.'
     $strictDocument.Remove('read_policy')
     Assert-VLiteHaConfigDocument -Json ($strictDocument | ConvertTo-Json -Depth 10) -Expected $normal -Label 'Other gateway fields'
     foreach ($role in 'boot-init', 'boot-route', 'writer', 'reader') {
         Assert (-not [IO.File]::ReadAllText((Join-Path $strict.Dir "$role.json")).Contains('reader_only_qualification')) "Policy leaked to $role."
+        Assert (-not [IO.File]::ReadAllText((Join-Path $strict.Dir "$role.json")).Contains('--require-reader-only-qualification')) "Gateway-only argument leaked to $role."
     }
 
     # Encrypted render with a non-default generation: one key, three carriers, secretRef only.

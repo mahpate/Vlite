@@ -34,6 +34,7 @@ cycle, from before the freeze until the reader serves the successor, and fails
 unless every read was reader-served (see README "Strict cutover reads").
 --planned-cut additionally qualifies encrypted planned maintenance and holds
 writer restarts past the unchanged reader staleness bound.
+--persistent-cutover-reads opts into strict sampling over a reusable connection.
 Cleanup removes only what this run created: its Azurite container, its own
 processes and its own --work/run-<id> directory. It stops and joins the writer
 restart loop first. The run fails (status "failed", exit 1) unless every check
@@ -41,7 +42,8 @@ passed AND every cleanup flag is true.
 """
 import argparse, base64, collections, datetime, email.utils, hashlib, hmac, json, os, re, secrets
 import shutil, signal, socket, subprocess, sys, threading, time, urllib.request, urllib.error
-from http.client import HTTPException
+from http.client import HTTPConnection, HTTPException, HTTPSConnection
+from urllib.parse import urlsplit
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ACCOUNT = "devstoreaccount1"
@@ -153,6 +155,44 @@ def cutover_get(url, token, timeout=None):
         return e.code, body, dict(e.headers.items()) if e.headers else {}, None
     except (OSError, HTTPException) as e:
         return None, b"", {}, type(getattr(e, "reason", e)).__name__
+
+
+class PersistentCutoverGet:
+    """Single-sampler cutover_get transport. A failed GET is never reissued."""
+
+    def __init__(self):
+        self.origin = self.connection = None
+
+    def close(self):
+        if self.connection is not None:
+            self.connection.close()
+            self.connection = None
+
+    def __call__(self, url, token, timeout=None):
+        if re.search(r"[\x00-\x20\x7f\\#]", url):
+            raise ValueError("invalid cutover URL")
+        parts = urlsplit(url)
+        if (not parts.hostname or parts.username is not None or parts.port == 0
+                or parts.netloc.endswith(":") or parts.scheme not in ("https", "http")
+                or (parts.scheme == "http" and parts.hostname not in ("127.0.0.1", "::1", "localhost"))):
+            raise ValueError("cutover reads require HTTPS or loopback HTTP")
+        origin = (parts.scheme, parts.hostname, parts.port)
+        if self.origin is not None and self.origin != origin:
+            raise ValueError("cutover origin changed")
+        self.origin = origin
+        limit = timeout or CUTOVER_TIMEOUT
+        if self.connection is None or self.connection.timeout != limit:
+            self.close()
+            connection = HTTPSConnection if parts.scheme == "https" else HTTPConnection
+            self.connection = connection(parts.hostname, parts.port, timeout=limit)
+        path = (parts.path or "/") + ("?" + parts.query if parts.query else "")
+        try:
+            self.connection.request("GET", path, headers={"Authorization": f"Bearer {token}"})
+            with self.connection.getresponse() as response:
+                return response.status, response.read(), dict(response.headers.items()), None
+        except (OSError, HTTPException) as error:
+            self.close()
+            return None, b"", {}, type(error).__name__
 
 
 def cutover_read(status, body, headers, lineage):
@@ -431,7 +471,8 @@ class Topology:
 
     def cutover_opt_in(self):
         # Subclasses (the container adapter) build args without this attribute: default off.
-        return self.planned_cut or bool(getattr(self.args, "check_cutover_reads", False))
+        return self.planned_cut or bool(getattr(self.args, "check_cutover_reads", False)
+                                        or getattr(self.args, "persistent_cutover_reads", False))
 
     def database_env(self, env):
         if self.encryption_key is None:
@@ -745,7 +786,9 @@ class Topology:
         url = self.gateway_url + CUTOVER_PATH
         floor = getattr(self, "reader_high_water", None)
         before = self.fallbacks()
-        sampler = CutoverSampler(lambda: cutover_get(url, token), self.lineage, secrets=(token, self.encryption_key))
+        persistent = getattr(self.args, "persistent_cutover_reads", False)
+        get = PersistentCutoverGet() if persistent else cutover_get
+        sampler = CutoverSampler(lambda: get(url, token), self.lineage, secrets=(token, self.encryption_key))
         self.cutover_samplers.append(sampler)
         cycle_start = None
         try:
@@ -768,6 +811,8 @@ class Topology:
         finally:
             observed_end, wall_end, alive = sampler.end_observation()
             stopped = sampler.stop()
+            if persistent:
+                get.close()
             try:
                 successor, candidate = self.cutover_target(label)
                 info = self.result.get(label) if isinstance(self.result.get(label), dict) else {}
@@ -781,6 +826,8 @@ class Topology:
                 evidence = {"passed": False, "failures": [f"evaluation error: {type(error).__name__}"],
                             "failure_count": 1,
                             "sampler": {"alive_at_stop": alive, "stopped": stopped, "error": sampler.error}}
+            if persistent:
+                evidence["transport_mode"] = "persistent; no retries or redirects"
             reads[label] = evidence
         self.step(f"{label} strict cutover reads", samples=evidence.get("samples"),
                   valid=evidence.get("valid_samples"), statuses=evidence.get("status_counts"),
@@ -860,6 +907,8 @@ def parse_args(argv=None):
     parser.add_argument("--keep", action="store_true")
     parser.add_argument("--check-cutover-reads", action="store_true",
                         help="opt-in: strict single-attempt reader reads across each maintenance cycle")
+    parser.add_argument("--persistent-cutover-reads", action="store_true",
+                        help="enable strict reads and reuse one connection per cycle without retrying failures")
     parser.add_argument("--planned-cut", action="store_true",
                         help="opt-in: encrypted planned maintenance with strict cutover reads and a writer hold")
     return parser.parse_args(argv)

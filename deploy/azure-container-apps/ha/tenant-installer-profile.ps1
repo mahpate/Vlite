@@ -40,9 +40,9 @@ The profile declares the expected ARM subset; it does not read or verify Azure.
 
 Use the returned Dashboard fields as text in the dashboard create form, under the
 same principal. Submission is the equivalent REST body, not a CLI create request.
-The result declares only the key, bundle and startup-token references supported by
-installer key delivery. It supplies no gateway trust or archive runtime files, no
-storage qualification, and does not establish that the writer can start or be routed.
+The result declares the key, bundle, startup token and five writer runtime file
+references. Only the locked administrator supplies their values during delivery.
+This does not qualify storage or establish that the writer can start or be routed.
 #>
 function New-VLiteHaTenantInstallerProfile {
     [CmdletBinding(PositionalBinding = $false)]

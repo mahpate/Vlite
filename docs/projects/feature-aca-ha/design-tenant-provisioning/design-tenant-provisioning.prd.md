@@ -5969,3 +5969,57 @@ pass. Neither the new reader-only policy nor the intended-writer marker
 was in that image. The separate bound-writer Azurite process exercise
 refused both missing and wrong markers without changing Ready or the
 database, then served with the matching marker.
+
+### 2026-12-16: scheduled sealed maintenance on ACA (ITEM-010, partial)
+
+Scheduled execution `ha-si-46b476f-maint-sched-29957505` finalized operation
+`910c15c2f17686b3a58f37366e6b1b0c`. The 1,275,938-byte encrypted source
+became 22,375 bytes, reclaiming 1,253,563 bytes at sequence 32. The epoch-3
+successor published that candidate as its head, retired the seal and
+served sequence 33 after a write. The same writer replica went from Ready
+to Waiting and back to Ready, with its restart count rising from zero to
+one. The schedule was removed and its absence verified.
+
+All 1,726 scheduled single-attempt probes returned the expected reader
+data, with a maximum start interval of 0.740 seconds on both clocks. Of
+these, 217 started during the Job execution, **not** a measured process
+outage. The reader fleet grew from two to three, preserving both original
+replicas. Gateway log tails went from four to two. Across both cycles
+2,594/2,594 reads were correct, with no observed fallback or regression.
+The manual cadence failure, missing direct process times and lack of
+fleet-wide fallback counts still prevent strict qualification.
+
+Five encrypted archive objects were checked across three epochs. All
+eight test workloads, the temporary Blob prefixes, probe, NFS mapping and
+share, and temporary image digest were retired. The ten protected resource
+IDs, retained storage and other registry manifests matched baseline. The
+118-entry evidence manifest SHA-256 is
+`9080f2992d58a4c1f5b5dfe0f382d73d12d00564c75503b86822ae8b61817e83`.
+This exercise did not use the newer dashboard-generated installer or
+strict gateway launch.
+
+#### Generated encrypted installers and readers: local evidence only
+
+Concurrent authenticated Create submissions use the same encrypted seed.
+An identical retry can finish a missing manifest, but cannot regenerate the
+original key. Automatic delivery is opt-in, requires the retained operation
+and request digest, and does not issue or acknowledge the candidate token.
+An interrupted authorization can resume only under its original claim before
+immutable delivery. Wrong attempts, action digests, sequences, duplicates,
+ARM handles, settled actions and withdrawn admissions refuse. After the
+intent exists, only readback can settle the step. Cancellation during GET
+prevents settlement and renewal.
+
+The Linux Docker/Azurite exercise used generated PowerShell profiles, a
+recording ARM adapter and **test-only** deployment proofs. Non-root init
+installed the encrypted writer at the fixed paths. A separate test control
+state provided the activated anchor for reader planning; the original
+tenant stayed unrouted. Signed writer and reader validation continued for
+more than two ten-second windows as Pending revisions advanced. Withdrawal
+returned 503 on both backends. Active admission without clock proof refused.
+
+Encrypted scaling verifies the original successful reader create, approval
+and immutable generation and changes only replica bounds. A loopback ARM
+exercise polled a retained matching update without staging secrets or issuing
+a fresh mutation. These checks do not qualify ACA storage, actuator isolation,
+reader pins, fleet observations, serving freshness, or production cutovers.

@@ -1537,6 +1537,10 @@ pub(super) struct Handoff {
 }
 
 impl Handoff {
+    pub(super) fn for_operations(ops: &Operations) -> Result<Self, ApiError> {
+        Self::new(ops.store.clone(), &format!("{}-seed-handoff", ops.prefix))
+    }
+
     /// `prefix`: 1-200 lowercase letters, digits, `.`, `_`, `-` in `/`
     /// separated segments, none empty, `.` or `..`.
     pub(super) fn new(store: Arc<dyn ObjectStore>, prefix: &str) -> Result<Self, ApiError> {

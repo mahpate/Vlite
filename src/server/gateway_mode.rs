@@ -72,7 +72,8 @@ use std::sync::PoisonError;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-const GATEWAY_USAGE: &str = "vlite-server gateway --config <json>";
+const GATEWAY_USAGE: &str =
+    "vlite-server gateway --config <json> [--require-reader-only-qualification]";
 const KEYGEN_USAGE: &str = "vlite-server gateway-keygen --kid <kid> --generation <n> --signing-key-out <new-file> --public-bundle-out <new-file>";
 const CONTROL_USAGE: &str = "vlite-server control-state publish|update --target-file <json> --object <name> [--shared-key-file <path>] --admin-dir <dir> [--directory-file <json>] [update only, at most one of: --revoke-credential <id> | --suspend-tenant <id> | --resume-tenant <id> | --reimport-if-generation <n>]";
 /// A signing seed file is 43 base64url characters; allow whitespace.
@@ -238,8 +239,12 @@ pub async fn run_gateway(
     args: Vec<OsString>,
     shutdown: impl Future<Output = std::io::Result<()>> + Send,
 ) -> Result<(), String> {
-    let path = match args.as_slice() {
-        [flag, path] if flag == "--config" => PathBuf::from(path),
+    const REQUIRE: &str = "--require-reader-only-qualification";
+    let (path, require_reader_only) = match args.as_slice() {
+        [flag, path] if flag == "--config" && path != REQUIRE => (PathBuf::from(path), false),
+        [flag, path, policy] if flag == "--config" && path != REQUIRE && policy == REQUIRE => {
+            (PathBuf::from(path), true)
+        }
         _ => return Err(format!("invalid_arguments: usage: {GATEWAY_USAGE}")),
     };
     let secret_projection = super::secret_projection::SecretProjection::from_env()?;
@@ -251,6 +256,11 @@ pub async fn run_gateway(
         signer,
         dashboard,
     } = read_config(&path)?;
+    if require_reader_only && file.read_policy != ReadPolicy::ReaderOnlyQualification {
+        return Err(invalid(
+            "this launch requires read_policy reader_only_qualification",
+        ));
+    }
     let upstream = Duration::from_millis(file.upstream_timeout_ms);
     // No client-wide `timeout`: reqwest would count it from the connect to
     // the end of the body and cut a long streamed response short. A connect

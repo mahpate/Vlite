@@ -7,8 +7,9 @@
 //! persisted create-only before it is applied, and a replay returns the
 //! stored result. Transitions whose handlers belong to later epics are
 //! refused before anything is persisted. `create` writes the tenant's
-//! metadata under the operation's persisted ID, non-routable: no route is
-//! published and no cloud action is dispatched (OD-002).
+//! metadata under the operation's persisted ID. An opted-in server also
+//! publishes the encrypted installer's seed. Neither step routes the tenant
+//! or dispatches an ARM action.
 //!
 //! ITEM-005: `vlite-server tenant-deployment`, the same contracts from the
 //! command line. Requests are read from files, never from arguments.
@@ -22,6 +23,14 @@ use crate::server::failover::operations::phase_two::lifecycle::{ControlSlots, St
 use crate::server::{audit, cloud_recovery, credentials, tenants, users};
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::sync::{Mutex, Weak};
+
+type SeedLocks = Mutex<BTreeMap<String, Weak<Mutex<()>>>>;
+
+pub(super) struct ApprovedInstaller {
+    pub(super) fence: Fence,
+    pub(super) validator: projection::Pending,
+}
 
 /// The coordination objects one deployment surface works on.
 pub(in crate::server) struct Deployments {
@@ -30,6 +39,12 @@ pub(in crate::server) struct Deployments {
     /// A serving process's hold on its admin directory's control-state
     /// lock (`TenantDeploymentsConfig::open`); the OS releases it on exit.
     locked_admin: Option<(PathBuf, std::fs::File)>,
+    // The directory lock excludes other processes, not simultaneous POSTs
+    // using the same admin-seed claim. Never expose a partially staged file.
+    seed_locks: SeedLocks,
+    auto_seed_installer: bool,
+    pending_refresh: Option<control_state::PollThread>,
+    installer_delivery_approvals: BTreeMap<String, String>,
     /// The control target a serving process was opened over, whose
     /// managed identity `deliver-writer-key` authenticates to ARM as.
     control: Option<control_state::Source>,
@@ -48,14 +63,30 @@ impl Deployments {
         control_object: &str,
         ops_prefix: &str,
     ) -> Self {
+        let ops = Operations::new(store.clone(), ops_prefix);
         Self {
-            objects: Objects::new(store.clone(), control_object),
-            handoff: seed::Handoff::new(store.clone(), &format!("{ops_prefix}-seed-handoff")).ok(),
-            ops: Operations::new(store, ops_prefix),
+            objects: Objects::new(store, control_object),
+            handoff: seed::Handoff::for_operations(&ops).ok(),
+            ops,
             locked_admin: None,
+            seed_locks: SeedLocks::default(),
+            auto_seed_installer: false,
+            pending_refresh: None,
+            installer_delivery_approvals: BTreeMap::new(),
             control: None,
             ready: None,
         }
+    }
+
+    fn seed_lock(&self, operation: &str) -> Result<Arc<Mutex<()>>, ApiError> {
+        let mut locks = self.seed_locks.lock().map_err(crate::server::internal)?;
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = locks.get(operation).and_then(Weak::upgrade) {
+            return Ok(lock);
+        }
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(operation.to_owned(), Arc::downgrade(&lock));
+        Ok(lock)
     }
 
     pub(super) fn handoff(&self) -> Result<&seed::Handoff, ApiError> {
@@ -77,6 +108,15 @@ impl Deployments {
 
     pub(super) fn custody(&self) -> Result<seed::custody::Directory, ApiError> {
         seed::custody::Directory::open(self.locked_admin.as_ref())
+    }
+
+    fn reader_source(&self) -> Result<super::arm::ReaderTokens, ApiError> {
+        let custody = self.custody()?;
+        let ops = self.ops.clone();
+        let objects = self.objects.clone();
+        Ok(Arc::new(move |request| {
+            custody.reader_credentials(&ops, &objects, request)
+        }))
     }
 
     /// The control-state object of `source` and the operation records beside
@@ -107,6 +147,179 @@ impl Deployments {
 
     pub(in crate::server) fn objects(&self) -> &Objects {
         &self.objects
+    }
+
+    pub(in crate::server) fn start_pending(
+        self: &Arc<Self>,
+        log: Option<Arc<audit::Log>>,
+    ) -> std::io::Result<()> {
+        self.start_pending_with(move |d, intent| {
+            let client_id = d.client_id()?;
+            if !seed::custody::delivery::recorded(&d.ops, &intent.operation_id)? {
+                let (directory, _) = d.locked_admin.as_ref().ok_or_else(state_invalid)?;
+                let proofs = worker::Proofs::production(directory, client_id.clone(), now());
+                return d.deliver_approved(intent, &proofs, |deployment, approval| {
+                    deliver_writer_key(
+                        d,
+                        log.as_deref(),
+                        "worker:installer",
+                        deployment,
+                        Some(&intent.operation_id),
+                        client_id,
+                        Some(approval),
+                    )
+                    .map(drop)
+                });
+            }
+            seed::custody::delivery::refresh_pending(
+                d,
+                intent,
+                client_id.clone(),
+                |target| cloud_backup::azure::connect(target, None),
+                |evidence| {
+                    let (directory, _) = d.locked_admin.as_ref().ok_or_else(state_invalid)?;
+                    evidence.read_bound_writer(directory, client_id)
+                },
+            )
+        })
+    }
+
+    /// An acknowledgement is not authority to create an app. Require a
+    /// separate operator approval for the exact retained request, and run
+    /// production capacity and storage checks before the isolation adapter.
+    fn deliver_approved(
+        &self,
+        intent: &Intent,
+        proofs: &worker::Proofs,
+        dispatch: impl FnOnce(&str, &ApprovedInstaller) -> Result<(), ApiError>,
+    ) -> Result<(), ApiError> {
+        let op = &intent.operation_id;
+        let Payload::Create {
+            archive_target: Some(target),
+            ..
+        } = &intent.payload
+        else {
+            return Err(state_invalid());
+        };
+        let deployment = target.deployment_id.as_deref().ok_or_else(state_invalid)?;
+        let (loaded, profile, _) = linked_writer(self, deployment, Some(op))?;
+        if self.installer_delivery_approvals.get(op) != Some(&intent.request_digest)
+            || loaded.intent != *intent
+            || sha256_hex(&serde_json::to_vec(&intent.payload).map_err(|_| state_invalid())?)
+                != intent.request_digest
+            || profile.installer_body(op).is_none()
+        {
+            return Err(seed::custody::delivery::provenance_unproven());
+        }
+        profile.require_bound_creates(op)?;
+        let fence = seed_fence(&self.ops, op)?;
+        let acknowledged = self.ops.delivered(op)?;
+        let pending = seed::custody::delivery::pending_validator(self, intent)?;
+        if pending.validator != acknowledged.credential_id {
+            return Err(seed::custody::delivery::install_unproven());
+        }
+        self.custody()?
+            .original(&self.ops, &loaded, &profile, None)?;
+        let manifest = seed::published(&self.ops, self.handoff()?, op)?;
+        let check = || {
+            self.ops.holds(op, &fence)?;
+            if self.ops.delivered(op)? != acknowledged
+                || seed::custody::delivery::pending_validator(self, intent)? != pending
+                || !pending_create(&self.objects.read()?.0, intent)
+                || !seed::install::can_dispatch(&self.ops.journal(op)?, &manifest, &fence)
+                || seed::custody::delivery::recorded(&self.ops, op)?
+            {
+                return Err(seed::custody::delivery::install_unproven());
+            }
+            Ok(())
+        };
+        check()?;
+        proofs.preflight(profile)?;
+        check()?;
+        dispatch(
+            deployment,
+            &ApprovedInstaller {
+                fence,
+                validator: pending,
+            },
+        )
+    }
+
+    fn client_id(&self) -> Result<Option<String>, ApiError> {
+        let source = self
+            .control
+            .as_ref()
+            .ok_or_else(|| invalid("writer key delivery needs the server's control target"))?;
+        cloud_recovery::target_client_id(&source.target_file).map_err(|error| {
+            ApiError::new(StatusCode::SERVICE_UNAVAILABLE, error.code, error.message)
+        })
+    }
+
+    fn start_pending_with(
+        self: &Arc<Self>,
+        refresh: impl Fn(&Self, &Intent) -> Result<(), ApiError> + Send + 'static,
+    ) -> std::io::Result<()> {
+        let Some(worker) = &self.pending_refresh else {
+            return Ok(());
+        };
+        let deployments = Arc::downgrade(self);
+        let mut after = String::new();
+        worker.start(
+            "tenant-pending-refresh",
+            std::time::Duration::from_secs(1),
+            move || {
+                if let Some(d) = deployments.upgrade()
+                    && let Err(error) = d.refresh_next(&mut after, &refresh)
+                {
+                    log_stderr(
+                        "warn",
+                        "tenant_provisioning",
+                        json!({"event":"tenant_pending_refresh_failed","code":error.code})
+                            .to_string(),
+                    );
+                }
+            },
+        )
+    }
+
+    /// One candidate per tick. Advance before loading its objects so a
+    /// broken or withdrawn installation cannot monopolize the worker.
+    fn refresh_next(
+        &self,
+        after: &mut String,
+        refresh: impl FnOnce(&Self, &Intent) -> Result<(), ApiError>,
+    ) -> Result<(), ApiError> {
+        let (snapshot, _) = self.objects.read()?;
+        let Some(op) = snapshot
+            .pending_candidates()
+            .min_by_key(|op| (*op <= after.as_str(), *op))
+        else {
+            return Ok(());
+        };
+        op.clone_into(after);
+        if !self
+            .ops
+            .delivery(op)?
+            .is_some_and(|record| record.acknowledged)
+            || (!self.installer_delivery_approvals.contains_key(op)
+                && !seed::custody::delivery::recorded(&self.ops, op)?)
+        {
+            return Ok(());
+        }
+        let loaded = self.ops.load(op)?;
+        if !pending_create(&snapshot, &loaded.intent) {
+            return Err(state_invalid());
+        }
+        if aca::Profile::resolve(&loaded)?.installer_body(op).is_some() {
+            refresh(self, &loaded.intent)?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::server) fn stop_pending(&self) {
+        if let Some(worker) = &self.pending_refresh {
+            worker.stop();
+        }
     }
 
     /// DD-009 CR-S5-L1: the production lifecycle slot port over exactly
@@ -146,6 +359,9 @@ impl Service {
 /// yet.
 pub struct TenantDeploymentsConfig {
     source: control_state::Source,
+    auto_seed_installer: bool,
+    refresh_pending_installers: bool,
+    installer_delivery_approvals: BTreeMap<String, String>,
     ready: Option<super::ready::Files>,
 }
 
@@ -155,9 +371,22 @@ fn runtime_invalid(detail: impl std::fmt::Display) -> String {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct InstallerApproval {
+    operation_id: String,
+    request_digest: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ConfigFile {
     target_file: PathBuf,
     object: String,
+    #[serde(default)]
+    auto_seed_installer: bool,
+    #[serde(default)]
+    refresh_pending_installers: bool,
+    #[serde(default)]
+    installer_delivery_approvals: Vec<InstallerApproval>,
     #[serde(default)]
     shared_key_file: Option<PathBuf>,
     #[serde(default)]
@@ -176,8 +405,25 @@ impl TenantDeploymentsConfig {
             shared_key_file: file.shared_key_file,
         };
         source.validate().map_err(runtime_invalid)?;
+        let mut approvals = BTreeMap::new();
+        for approval in file.installer_delivery_approvals {
+            if !file.refresh_pending_installers
+                || !is_hex(&approval.operation_id, 32)
+                || !is_hex(&approval.request_digest, 64)
+                || approvals
+                    .insert(approval.operation_id, approval.request_digest)
+                    .is_some()
+            {
+                return Err(runtime_invalid(
+                    "installer delivery requires refresh_pending_installers and unique operation IDs with exact request digests",
+                ));
+            }
+        }
         Ok(Self {
             source,
+            auto_seed_installer: file.auto_seed_installer,
+            refresh_pending_installers: file.refresh_pending_installers,
+            installer_delivery_approvals: approvals,
             ready: file.ready,
         })
     }
@@ -212,6 +458,11 @@ impl TenantDeploymentsConfig {
         };
         Ok(TenantDeployments(Arc::new(Deployments {
             locked_admin: Some((directory, lock)),
+            auto_seed_installer: self.auto_seed_installer,
+            installer_delivery_approvals: self.installer_delivery_approvals,
+            pending_refresh: self
+                .refresh_pending_installers
+                .then(control_state::PollThread::default),
             control: Some(self.source),
             ..deployments
         })))
@@ -425,6 +676,18 @@ fn accept(
         .collect();
     // Refuse an unverifiable custody host before committing even the
     // intent. Ordinary creates and non-create commands need no key store.
+    let lock = (kind == Kind::Create && deployments.locked_admin.is_some())
+        .then(|| {
+            deployments.seed_lock(&Operations::operation_id(
+                actor,
+                &submission.idempotency_key,
+            ))
+        })
+        .transpose()?;
+    let _guard = lock
+        .as_ref()
+        .map(|lock| lock.lock().map_err(crate::server::internal))
+        .transpose()?;
     let mut custody = None;
     let accepted = deployments.ops.accept_with_custody(
         actor,
@@ -830,7 +1093,7 @@ fn render(
         .iter()
         .filter(|step| step.outcome == StepOutcome::Uncertain {})
         .count();
-    json!({
+    let mut status = json!({
         "operation_id": intent.operation_id,
         "kind": intent.kind(),
         "tenant_id": intent.tenant_id,
@@ -857,7 +1120,25 @@ fn render(
                 "acknowledged": delivery.acknowledged,
             })),
         },
-    })
+    });
+    if matches!(&intent.payload, Payload::Create { archive_target: Some(target), .. }
+        if target.deployment_id.is_some())
+    {
+        status["request_digest"] = json!(intent.request_digest);
+        if phase == "reserved" && !activated && journal.attempt.as_deref() == Some(SEED_ATTEMPT) {
+            status["next_step"] = json!(match delivery {
+                None =>
+                    "verify seed publication, then issue a read-only validator with collection read access",
+                Some(d) if !d.acknowledged =>
+                    "store the candidate token safely, then acknowledge that exact credential",
+                _ if uncertain > 0 =>
+                    "reconcile the existing writer installation; do not repeat the create",
+                _ =>
+                    "check writer delivery and readiness; production routing requires separate qualification",
+            });
+        }
+    }
+    status
 }
 
 fn load(deployments: &Deployments, operation_id: &str) -> Result<Intent, ApiError> {
@@ -1473,7 +1754,25 @@ async fn submit(
     if !accepted.duplicate {
         record(&service, accepted_event(&actor, &accepted));
     }
-    let view = blocking(move || view(&deployments, &intent)).await?;
+    let log = service.admin.audit_log.clone();
+    let view = blocking(move || {
+        if !ended
+            && deployments.auto_seed_installer
+            && let Err(error) =
+                seed_reserved_installer(&deployments, log.as_deref(), &actor, &intent)
+        {
+            audit_event(
+                log.as_deref(),
+                json!({
+                    "event":"tenant_writer_auto_seed_failed", "actor":actor,
+                    "operation_id":intent.operation_id, "code":error.code,
+                }),
+            );
+            return Err(error);
+        }
+        view(&deployments, &intent)
+    })
+    .await?;
     let status = if ended {
         StatusCode::OK
     } else {
@@ -1732,18 +2031,7 @@ async fn writer_stage(
         if stage == "seed-writer" {
             return seed_writer(&deployments, log, &actor, deployment, Some(&operation));
         }
-        let client_id = match &deployments.control {
-            Some(control) => {
-                cloud_recovery::target_client_id(&control.target_file).map_err(|error| {
-                    ApiError::new(StatusCode::SERVICE_UNAVAILABLE, error.code, error.message)
-                })?
-            }
-            None => {
-                return Err(invalid(
-                    "writer key delivery needs the server's control target",
-                ));
-            }
-        };
+        let client_id = deployments.client_id()?;
         deliver_writer_key(
             &deployments,
             log,
@@ -1751,6 +2039,7 @@ async fn writer_stage(
             deployment,
             Some(&operation),
             client_id,
+            None,
         )
     })
     .await?;
@@ -2624,6 +2913,7 @@ fn deliver_writer_key(
     deployment: &str,
     operation: Option<&str>,
     client_id: Option<String>,
+    approved: Option<&ApprovedInstaller>,
 ) -> Result<Value, ApiError> {
     use super::seed::custody::delivery::{Delivery, deliver};
     let (loaded, profile, _) = linked_writer(deployments, deployment, operation)?;
@@ -2646,18 +2936,17 @@ fn deliver_writer_key(
     // seeded the create ([`seed_writer`]'s, still current), never one it
     // could win from another attempt. Nothing, not even a token, is
     // requested without it.
-    let journal = deployments.ops.journal(&intent.operation_id)?;
-    if journal.attempt.as_deref() != Some(SEED_ATTEMPT) || super::recorded_seed(&journal).is_none()
-    {
-        return Err(conflict(
-            "seed_install_unauthorized",
-            "the create is not held by the claim that seeded it; nothing is sent",
-        ));
+    let fence = seed_fence(&deployments.ops, &intent.operation_id)?;
+    if approved.is_some_and(|approval| approval.fence != fence) {
+        return Err(fence_stale());
     }
-    let fence = super::Fence {
-        attempt: SEED_ATTEMPT.to_owned(),
-        epoch: journal.fence,
-    };
+    // Isolation preflight itself reads ARM. Reconciliation of a recorded
+    // delivery must still work after the candidate is gone.
+    if super::aca::seed_install_operation(body).is_some()
+        && !seed::custody::delivery::recorded(&deployments.ops, &intent.operation_id)?
+    {
+        seed::custody::delivery::pending_validator(deployments, intent)?;
+    }
     let client = super::worker::delivery_arm(
         client_id.clone(),
         directory,
@@ -2673,6 +2962,7 @@ fn deliver_writer_key(
         &fence,
         &transport,
         client_id,
+        approved,
         |target| cloud_backup::azure::connect(target, None),
     )?;
     let outcome = match outcome {
@@ -2723,6 +3013,72 @@ fn linked_writer(
 /// The actuator attempt under which the locked admin seeds a create.
 const SEED_ATTEMPT: &str = "admin-seed";
 
+pub(super) fn seed_fence(ops: &Operations, op: &str) -> Result<Fence, ApiError> {
+    let journal = ops.journal(op)?;
+    if journal.attempt.as_deref() != Some(SEED_ATTEMPT) || recorded_seed(&journal).is_none() {
+        return Err(conflict(
+            "seed_install_unauthorized",
+            "the create is not held by the claim that seeded it; nothing is sent",
+        ));
+    }
+    Ok(Fence {
+        attempt: SEED_ATTEMPT.to_owned(),
+        epoch: journal.fence,
+    })
+}
+
+/// Only the linked installer opts into the existing custody protocol.
+/// An exact submission retry can finish a seed interrupted after reservation.
+fn seed_reserved_installer(
+    deployments: &Deployments,
+    log: Option<&audit::Log>,
+    actor: &str,
+    intent: &Intent,
+) -> Result<(), ApiError> {
+    let Payload::Create {
+        archive_target: Some(target),
+        ..
+    } = &intent.payload
+    else {
+        return Ok(());
+    };
+    let Some(deployment) = target.deployment_id.as_deref() else {
+        return Ok(());
+    };
+    let op = &intent.operation_id;
+    let loaded = deployments.ops.load(op)?;
+    if loaded.intent != *intent {
+        return Err(state_invalid());
+    }
+    let profile = aca::Profile::resolve(&loaded)?;
+    if profile.installer_body(op).is_none() {
+        return Ok(());
+    }
+    let (snapshot, _) = deployments.objects.read()?;
+    if !pending_create(&snapshot, intent) {
+        return Ok(());
+    }
+    profile.require_bound_creates(op)?;
+    if seed::custody::delivery::recorded(&deployments.ops, op)? {
+        let (linked, profile, _) = linked_writer(deployments, deployment, Some(op))?;
+        let fence = seed_fence(&deployments.ops, op)?;
+        seed::custody::delivery::recorded_installer(deployments, &linked, &profile)?;
+        deployments.ops.holds(op, &fence)?;
+        return Ok(());
+    }
+    seed_writer(deployments, log, actor, deployment, Some(op))?;
+    Ok(())
+}
+
+pub(super) fn pending_create(snapshot: &Snapshot, intent: &Intent) -> bool {
+    matches!(holds(snapshot, intent), Some(Slot::Reserved {
+        kind: Kind::Create, request_digest, cancellation_requested: false,
+        receipt: None, expected_route: None, ..
+    }) if request_digest == &intent.request_digest)
+        && snapshot.record_for(&intent.tenant_id).is_none()
+        && snapshot.writer_profile(&intent.tenant_id).is_none()
+}
+
 /// `seed-writer`: the deployment's linked encrypted create seeded under the
 /// locked admin directory with its retained original, then published to
 /// the writer and storage its accepted profile configures. It claims the
@@ -2745,11 +3101,22 @@ fn seed_writer(
         ));
     }
     let intent = &loaded.intent;
+    let lock = deployments.seed_lock(&intent.operation_id)?;
+    let _guard = lock.lock().map_err(crate::server::internal)?;
     let custody = deployments.custody()?;
     let original = custody.original(&deployments.ops, &loaded, &profile, None)?;
     let handoff = deployments.handoff()?;
     // Refuse an unconfigured destination before the claim changes anything.
     super::seed::configured_destination(&profile)?;
+    // Cancellation may have won while this submission waited for the seed lock.
+    if deployments.ops.terminal(&intent.operation_id)?.is_some()
+        || !pending_create(&deployments.objects.read()?.0, intent)
+    {
+        return Err(conflict(
+            "operation_not_provisionable",
+            "the create no longer holds an uncancelled reservation",
+        ));
+    }
     let fence = deployments
         .ops
         .claim(&intent.operation_id, SEED_ATTEMPT, None)?;
@@ -2959,7 +3326,15 @@ pub(super) fn run_to(
         Command::DeliverWriterKey {
             deployment,
             client_id,
-        } => deliver_writer_key(deployments, log, CLI_ACTOR, &deployment, None, client_id),
+        } => deliver_writer_key(
+            deployments,
+            log,
+            CLI_ACTOR,
+            &deployment,
+            None,
+            client_id,
+            None,
+        ),
         Command::SeedWriter { deployment } => {
             seed_writer(deployments, log, CLI_ACTOR, &deployment, None)
         }
@@ -3039,14 +3414,8 @@ pub(super) fn run_to(
             &super::worker::production_arm(
                 client_id,
                 preflight.clone(),
-                // The tenant reader tokens are held in this runtime's own
-                // custody; without it a reader's secrets stay refused.
-                deployments.custody().ok().map(|custody| {
-                    let ops = deployments.ops.clone();
-                    let tokens: super::arm::ReaderTokens =
-                        std::sync::Arc::new(move |tenant: &str| custody.reader_token(&ops, tenant));
-                    tokens
-                }),
+                // Without private custody the adapter refuses reader creation.
+                deployments.reader_source().ok(),
             ),
             operation.as_deref(),
             &attempt,
@@ -7246,7 +7615,34 @@ mod tests {
     fn runtime_configuration_is_bounded_strict_and_validated() {
         let directory = tempfile::tempdir().unwrap();
         let (config, base) = runtime_files(directory.path());
-        assert!(TenantDeploymentsConfig::read(&config).is_ok());
+        assert!(
+            !TenantDeploymentsConfig::read(&config)
+                .unwrap()
+                .auto_seed_installer
+        );
+        let mut enabled = base.clone();
+        enabled["auto_seed_installer"] = json!(true);
+        std::fs::write(&config, enabled.to_string()).unwrap();
+        assert!(
+            TenantDeploymentsConfig::read(&config)
+                .unwrap()
+                .auto_seed_installer
+        );
+        assert!(
+            !TenantDeploymentsConfig::read(&config)
+                .unwrap()
+                .refresh_pending_installers
+        );
+        enabled["refresh_pending_installers"] = json!(true);
+        let approval = json!({"operation_id":"a".repeat(32), "request_digest":"b".repeat(64)});
+        enabled["installer_delivery_approvals"] = json!([approval]);
+        std::fs::write(&config, enabled.to_string()).unwrap();
+        let parsed = TenantDeploymentsConfig::read(&config).unwrap();
+        assert!(parsed.refresh_pending_installers);
+        assert_eq!(
+            parsed.installer_delivery_approvals[&"a".repeat(32)],
+            "b".repeat(64)
+        );
         let mut ready = base.clone();
         ready["ready"] = json!({"gateway_trust_file": "trust.json",
             "authority_target_file": "authority.json"});
@@ -7259,6 +7655,17 @@ mod tests {
         );
         for change in [
             json!({"unknown": true}),
+            json!({"auto_seed_installer": "true"}),
+            json!({"auto_seed_installer": null}),
+            json!({"refresh_pending_installers": null}),
+            json!({"refresh_pending_installers": "true"}),
+            json!({"installer_delivery_approvals": [approval]}),
+            json!({"refresh_pending_installers": true, "installer_delivery_approvals": null}),
+            json!({"refresh_pending_installers": true, "installer_delivery_approvals": [approval, approval]}),
+            json!({"refresh_pending_installers": true, "installer_delivery_approvals": [
+                {"operation_id":"A".repeat(32), "request_digest":"a".repeat(64)}]}),
+            json!({"refresh_pending_installers": true, "installer_delivery_approvals": [
+                {"operation_id":"a".repeat(32), "request_digest":"*"}]}),
             json!({"object": "../escape"}),
             json!({"object": "owner.json"}),
             json!({"ready": {"gateway_trust_file": "trust.json"}}),

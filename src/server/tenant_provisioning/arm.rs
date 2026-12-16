@@ -122,7 +122,7 @@ pub(super) struct ArmClient {
     bound: Option<String>,
     /// The object ID a create's token must carry ([`Self::with_actuator`]).
     actuator: Option<String>,
-    /// The tenant reader token source ([`Self::with_reader_source`]);
+    /// The tenant reader credential source ([`Self::with_reader_source`]);
     /// `None` refuses every reader secret staging.
     reader_tokens: Option<ReaderTokens>,
     /// Secret values staged for a bound reader app's create, by
@@ -130,17 +130,30 @@ pub(super) struct ArmClient {
     staged: Mutex<BTreeMap<String, Staged>>,
 }
 
-/// The custody-backed source of a tenant's reader token.
-pub(super) type ReaderTokens = std::sync::Arc<
-    dyn Fn(&str) -> Result<super::seed::custody::reader_token::ReaderToken, ApiError> + Send + Sync,
->;
+/// Nonsecret inputs to the administrator's private reader credential source.
+pub(super) struct ReaderRequest<'a> {
+    pub(super) operation: &'a str,
+    pub(super) tenant: &'a str,
+    pub(super) app: &'a str,
+    pub(super) body: &'a Value,
+    pub(super) files: &'a [super::reader_inputs::SecretFile],
+    pub(super) key_ref: Option<&'a str>,
+}
+
+use super::seed::custody::reader_token::ReaderCredentials;
+
+pub(super) type ReaderTokens =
+    std::sync::Arc<dyn Fn(ReaderRequest<'_>) -> Result<ReaderCredentials, ApiError> + Send + Sync>;
 
 /// Staged `(name, value)` secrets, wiped on drop.
-struct Staged(Vec<(String, String)>);
+struct Staged {
+    owner: String,
+    values: Vec<(String, String)>,
+}
 
 impl Drop for Staged {
     fn drop(&mut self) {
-        for (_, value) in &mut self.0 {
+        for (_, value) in &mut self.values {
             crate::crypto::wipe(&mut std::mem::take(value).into_bytes());
         }
     }
@@ -212,15 +225,25 @@ impl ArmClient {
         client_id: Option<String>,
         tokens: ReaderTokens,
     ) -> Result<Self, ApiError> {
-        Self::reader_source_at(BASE, bodies, identity, client_id, tokens, false)
+        Self::reader_at(BASE, bodies, identity, client_id, Some(tokens), false)
     }
 
-    fn reader_source_at(
+    /// No bound creates, no staging, no new updates. Retained update
+    /// handles can still be polled and checked against the exact profile.
+    pub(super) fn reader_readback(
+        bodies: BTreeMap<String, Value>,
+        identity: IdentitySource,
+        client_id: Option<String>,
+    ) -> Result<Self, ApiError> {
+        Self::reader_at(BASE, bodies, identity, client_id, None, false)
+    }
+
+    fn reader_at(
         base: &str,
         bodies: BTreeMap<String, Value>,
         identity: IdentitySource,
         client_id: Option<String>,
-        tokens: ReaderTokens,
+        tokens: Option<ReaderTokens>,
         no_proxy: bool,
     ) -> Result<Self, ApiError> {
         if bodies.values().any(|body| {
@@ -229,7 +252,7 @@ impl ArmClient {
             return Err(reader_source_refused());
         }
         let mut client = Self::with_base(base, bodies, identity, client_id, no_proxy)?;
-        client.reader_tokens = Some(tokens);
+        client.reader_tokens = tokens;
         Ok(client)
     }
 
@@ -573,7 +596,10 @@ impl ArmClient {
                 let Some(secrets) = staged.get(&call.resource.to_ascii_lowercase()) else {
                     return Err(refused("reader_secret_source_unproven"));
                 };
-                with_secrets(sent, &secrets.0)
+                if secrets.owner != call.owner {
+                    return Err(refused("reader_secret_source_unproven"));
+                }
+                with_secrets(sent, &secrets.values)
             }
             Verb::Update { config_digest } => {
                 sendable(config_digest)?;
@@ -919,6 +945,10 @@ impl Arm for ArmClient {
         token_ref: &str,
         secrets: &[super::reader_inputs::SecretFile],
     ) -> Result<(), ApiError> {
+        self.staged
+            .lock()
+            .map_err(|_| reader_source_refused())?
+            .remove(&app.to_ascii_lowercase());
         let tokens = self
             .reader_tokens
             .as_ref()
@@ -932,6 +962,9 @@ impl Arm for ArmClient {
             _ => return Err(reader_source_refused()),
         };
         let want = aca::reader_secret_names(body).ok_or_else(reader_source_refused)?;
+        let operation = self.bound.as_deref().ok_or_else(reader_source_refused)?;
+        let key_ref = super::reader_inputs::staged_key(body, operation, tenant, app)
+            .map_err(|_| reader_source_refused())?;
         if delivery
             .projections
             .iter()
@@ -945,7 +978,15 @@ impl Arm for ArmClient {
             return Err(reader_source_refused());
         }
         let mut names: BTreeSet<String> = BTreeSet::from([token_ref.to_owned()]);
-        let mut staged = Staged(Vec::with_capacity(secrets.len() + 1));
+        if let Some(reference) = &key_ref
+            && (delivery.token.is_none() || !names.insert(reference.clone()))
+        {
+            return Err(reader_source_refused());
+        }
+        let mut staged = Staged {
+            owner: format!("{}:{tenant}", aca::OWNER_TAG),
+            values: Vec::with_capacity(want.len()),
+        };
         for file in secrets {
             if !names.insert(file.name.clone()) || super::sha256_hex(&file.bytes) != file.sha256 {
                 return Err(reader_source_refused());
@@ -954,15 +995,29 @@ impl Arm for ArmClient {
                 crate::crypto::wipe(&mut e.into_bytes());
                 reader_source_refused()
             })?;
-            staged.0.push((file.name.clone(), value));
+            staged.values.push((file.name.clone(), value));
         }
         if names != want {
             return Err(reader_source_refused());
         }
-        let token = tokens(tenant)?;
+        let credentials = tokens(ReaderRequest {
+            operation,
+            tenant,
+            app,
+            body,
+            files: secrets,
+            key_ref: key_ref.as_deref(),
+        })?;
         staged
-            .0
-            .push((token_ref.to_owned(), token.expose().to_owned()));
+            .values
+            .push((token_ref.to_owned(), credentials.token.expose().to_owned()));
+        match (key_ref, credentials.database) {
+            (Some(name), Some(original)) => {
+                staged.values.push((name, original.reader_projection()))
+            }
+            (None, None) => {}
+            _ => return Err(reader_source_refused()),
+        }
         self.staged
             .lock()
             .map_err(|_| reader_source_refused())?
@@ -1508,8 +1563,8 @@ impl ArmClient {
 /// asked for: a GET reads it (an app present but not recorded as created by
 /// our identity is unknown, never present-and-ours), and one PUT, only
 /// after this adapter read it absent, sends exactly the mapped profile body
-/// with our owner tag and one 64-hex secret it references, with a token of
-/// the proven actuator. Nothing is retried, redirected or resent.
+/// with our owner tag and the exact key-only or installer secret inventory,
+/// with a token of the proven actuator. Nothing is retried, redirected or resent.
 pub(super) struct KeyDelivery<'a> {
     arm: &'a ArmClient,
     owner: String,
@@ -1786,6 +1841,9 @@ impl super::seed::custody::delivery::Transport for KeyDelivery<'_> {
         })
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) use tests::record_reader_create;
 
 #[cfg(test)]
 mod tests {
@@ -6146,9 +6204,13 @@ mod tests {
     fn reader_adapter(base: &str, id: &str, token: Option<&'static str>) -> ArmClient {
         let mut arm = adapter(base, vec![(id.to_owned(), reader_body())], None);
         arm.reader_tokens = token.map(|token| -> ReaderTokens {
-            Arc::new(move |tenant: &str| {
-                assert_eq!(tenant, OWNER);
-                Ok(super::super::seed::custody::reader_token::ReaderToken::for_test(token))
+            Arc::new(move |request| {
+                assert_eq!(request.tenant, "t-1");
+                assert!(request.key_ref.is_none());
+                Ok(ReaderCredentials {
+                    token: super::super::seed::custody::reader_token::ReaderToken::for_test(token),
+                    database: None,
+                })
             })
         });
         arm.with_bound_creates(BOUND_OP).unwrap()
@@ -6158,6 +6220,109 @@ mod tests {
         Verb::Put {
             config_digest: digest::config_digest(&reader_body()),
         }
+    }
+
+    #[test]
+    fn reader_readback_polls_an_exact_update_without_staging_or_dispatch() {
+        let (listener, base) = bind();
+        let id = app("app-1");
+        let body = reader_body();
+        let digest = digest::config_digest(&body);
+        let mut live = found(IMAGE, Some(OWNER));
+        live["properties"]["template"] = body["properties"]["template"].clone();
+        let fake = serve(listener, vec![token(), on(line("GET", &id), ok(live))]);
+        let mut arm = ArmClient::reader_at(
+            &base,
+            BTreeMap::from([(id.clone(), body)]),
+            IdentitySource::Platform {
+                endpoint: format!("{base}/msi/token"),
+                header: "hdr-secret".into(),
+            },
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        TestClock::install(&mut arm, START);
+        assert_eq!(
+            arm.stage_reader_secrets(&id, "t-1", "reader-token", &reader_files())
+                .unwrap_err()
+                .code,
+            "reader_secret_source_unproven"
+        );
+        assert_eq!(
+            arm.begin(&call(&id, reader_create())),
+            Err(refused("create_primitive_unproven"))
+        );
+        assert_eq!(
+            arm.begin(&call(
+                &id,
+                Verb::Update {
+                    config_digest: digest.clone()
+                }
+            )),
+            Err(refused("update_fence_unproven"))
+        );
+        assert_eq!(
+            arm.poll(&v1(format!("update:{id}@{}", "0".repeat(64)))),
+            Err(ArmError::Unknown)
+        );
+        assert_eq!(
+            arm.poll(&v1(format!("update:{id}@{digest}"))),
+            Ok(Poll::Succeeded)
+        );
+        assert_eq!(fake.finish().len(), 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::server::tenant_provisioning) fn record_reader_create(
+        operation: &str,
+        resolved: &super::super::reader_inputs::Resolved,
+        source: ReaderTokens,
+    ) -> Value {
+        let (listener, base) = bind();
+        let id = &resolved.reader.resource;
+        let client = ArmClient::reader_at(
+            &base,
+            resolved.profile.bodies().clone(),
+            IdentitySource::Platform {
+                endpoint: format!("{base}/msi/token"),
+                header: "hdr-secret".into(),
+            },
+            None,
+            Some(source),
+            true,
+        )
+        .unwrap()
+        .with_bound_creates(operation)
+        .unwrap();
+        client
+            .stage_reader_secrets(
+                id,
+                &resolved.tenant_id,
+                &resolved.token_secret_ref,
+                &resolved.secrets,
+            )
+            .unwrap();
+        let mut put = call(
+            id,
+            Verb::Put {
+                config_digest: resolved.reader.config_digest.clone(),
+            },
+        );
+        assert_eq!(
+            client.admit(&put).err(),
+            Some(refused("reader_secret_source_unproven"))
+        );
+        put.owner = format!("{}:{}", aca::OWNER_TAG, resolved.tenant_id);
+        let fake = serve(
+            listener,
+            vec![jwt_token(), on(line("PUT", id), reply(201, &[], "{}"))],
+        );
+        client.begin(&put).unwrap();
+        let seen = fake.finish();
+        assert_eq!(seen.len(), 2);
+        serde_json::from_slice(&seen[1].body).unwrap()
     }
 
     /// The reader secret source: a bound create of a reader body sends the
@@ -6183,10 +6348,10 @@ mod tests {
         );
         let arm = reader_adapter(&base, &id, Some(READER_TOKEN));
         let files = reader_files();
-        arm.stage_reader_secrets(&id, OWNER, "reader-token", &files)
+        arm.stage_reader_secrets(&id, "t-1", "reader-token", &files)
             .unwrap();
         // Restaging replaces the one entry.
-        arm.stage_reader_secrets(&id, OWNER, "reader-token", &files)
+        arm.stage_reader_secrets(&id, "t-1", "reader-token", &files)
             .unwrap();
         assert_eq!(arm.staged.lock().unwrap().len(), 1);
         arm.begin(&call(&id, reader_create())).unwrap();
@@ -6321,7 +6486,7 @@ mod tests {
         ];
         for (at, (arm, app_id, token_ref, files)) in cases.into_iter().enumerate() {
             let error = arm
-                .stage_reader_secrets(&app_id, OWNER, token_ref, &files)
+                .stage_reader_secrets(&app_id, "t-1", token_ref, &files)
                 .unwrap_err();
             assert_eq!(
                 (error.status, error.code),
@@ -6344,12 +6509,12 @@ mod tests {
         }
         // A custody refusal is the source's own, with nothing staged.
         let mut arm = adapter(&base, vec![(id.clone(), reader_body())], None);
-        arm.reader_tokens = Some(Arc::new(|_: &str| {
+        arm.reader_tokens = Some(Arc::new(|_| {
             Err(super::super::conflict("reader_token_custody_unproven", "x"))
         }));
         let arm = arm.with_bound_creates(BOUND_OP).unwrap();
         assert_eq!(
-            arm.stage_reader_secrets(&id, OWNER, "reader-token", &files)
+            arm.stage_reader_secrets(&id, "t-1", "reader-token", &files)
                 .unwrap_err()
                 .code,
             "reader_token_custody_unproven"
@@ -6357,7 +6522,7 @@ mod tests {
         assert!(arm.staged.lock().unwrap().is_empty());
         // Staged, an update is still unfenced.
         let arm = reader_adapter(&base, &id, Some(READER_TOKEN));
-        arm.stage_reader_secrets(&id, OWNER, "reader-token", &files)
+        arm.stage_reader_secrets(&id, "t-1", "reader-token", &files)
             .unwrap();
         let update = Verb::Update {
             config_digest: digest::config_digest(&reader_body()),
@@ -6365,6 +6530,17 @@ mod tests {
         assert_eq!(
             arm.begin(&call(&id, update)),
             Err(refused("update_fence_unproven"))
+        );
+        // A failed restage, even through a differently cased ARM ID, must
+        // not leave the last valid generation available to a later create.
+        assert!(arm.admit(&call(&id, reader_create())).is_ok());
+        assert!(
+            arm.stage_reader_secrets(&id.to_ascii_uppercase(), "t-1", "reader-token", &files[1..])
+                .is_err()
+        );
+        assert_eq!(
+            arm.begin(&call(&id, reader_create())),
+            Err(refused("reader_secret_source_unproven"))
         );
         assert!(fake.finish().is_empty());
     }
@@ -6375,7 +6551,7 @@ mod tests {
     #[test]
     fn the_reader_source_adapter_refuses_other_secret_volumes_and_stated_secrets() {
         let id = app("app-1");
-        let tokens: ReaderTokens = Arc::new(|_: &str| Err(super::super::conflict("unused", "x")));
+        let tokens: ReaderTokens = Arc::new(|_| Err(super::super::conflict("unused", "x")));
         let mut other = reader_body();
         other["properties"]["template"]["volumes"][0]["storageType"] = json!("secret");
         let error = ArmClient::with_reader_source(

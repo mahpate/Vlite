@@ -560,6 +560,9 @@ pub(super) fn configured_service(
             .ops
             .configure_cloud(runtime.clone(), super::backup_policy::Handle::new(&service));
     }
+    if let Some(deployments) = &service.tenant_deployments {
+        deployments.start_pending(service.admin.audit_log.clone())?;
+    }
     Ok((service.clone(), super::routes(service)))
 }
 

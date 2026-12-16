@@ -723,7 +723,7 @@
   </section>
   <section id="tenants" class="wide">
     <h2>Tenants</h2>
-    <p>Manage tenant records and provisioning requests in one place. <a href="#tenant-shared-create">Create a shared tenant</a> for namespace isolation on this server, <a href="#tenant-manage">manage an existing tenant</a>, or inspect <a href="#admin-tenant-deployments">dedicated ACA provisioning</a>. Dedicated requests are recorded only; they do not deploy writer or reader apps yet.</p>
+    <p>Manage tenant records and provisioning requests in one place. <a href="#tenant-shared-create">Create a shared tenant</a> for namespace isolation on this server, <a href="#tenant-manage">manage an existing tenant</a>, or inspect <a href="#admin-tenant-deployments">dedicated ACA provisioning</a>. A dedicated tenant starts without a route. Deployment and routing require separate checks.</p>
     <p id="tenant-note" data-admin-availability="tenants">Sign in as a super admin. Tenants require admin authentication and a private VLITE_ADMIN_DIR.</p>
     <button id="tenant-list" type="button" data-admin data-feature="tenants">List active tenants</button>
     <pre id="tenant-result" aria-live="polite"></pre>
@@ -750,8 +750,8 @@
     <button id="tenant-delete" type="button" class="danger" data-admin data-feature="tenants">Delete empty tenant</button>
     </details>
     <details id="admin-tenant-deployments">
-    <summary>Dedicated ACA provisioning (intent only)</summary>
-    <p>Record a request to create a tenant, change its reader replicas or retire it, and see where each request stands. Recording is all that happens today: nothing is deployed, routed, started or stopped in Azure, because cloud execution is not available yet (OD-002). Every request asks you to confirm first.</p>
+    <summary>Dedicated ACA provisioning</summary>
+    <p>Create a VLite tenant, request a reader change or retirement, and track each operation. Each request asks you to confirm first. A reservation or a ready validator does not mean the tenant is serving customer traffic.</p>
     <p>Off unless the server starts with <code>--tenant-deployments-file</code>. Needs a super admin signed in to the server directly; the HA gateway refuses admin routes.</p>
     <p id="tenant-deployment-status" class="tenant-deployment-status" role="status" aria-live="polite" data-tone="idle">Tenant deployment operations not loaded.</p>
     <ol id="tenant-deployment-list" hidden></ol>
@@ -777,7 +777,7 @@
     <summary>Deliver the tenant's first API key</summary>
     <fieldset class="tenant-deployment-schedule td-form">
       <legend>Deliver the tenant's first API key (create requests only)</legend>
-      <p class="field-help">Acts on the create operation in <strong>Operation ID</strong> above; select <strong>Check status</strong> first. Issue asks the server for the tenant's first API key, bound to that tenant and every collection in it, with the grant chosen here. Its token is shown once, on this page only, and is never saved. Then acknowledge the exact key you stored. Issue and Replace need HTTPS. This does not route or deploy the tenant or enable production provisioning. The server refuses Issue (<code>seed_unrecorded</code>) until the tenant's first database (seed) is recorded. Only the server's seed-writer step records one, for an encrypted create whose writer key its admin directory holds, from the server's command line or its own admin route, not this panel.</p>
+      <p class="field-help">Use <strong>Check status</strong> on a Create operation first. Issue and Replace require HTTPS. The server refuses Issue (<code>seed_unrecorded</code>) until the tenant's first database (seed) is recorded. The server's seed-writer step can run automatically for eligible encrypted installers. For validation, include collection read and grant only read-only operations. Store the token when it appears: it is shown only once. Acknowledge only the key you stored. Acknowledgement lets a configured worker verify the writer and renew existing validation access. A new deployment also requires separate operator approval and platform checks.</p>
       <div class="tenant-deployment-grid">
         <label>Key name (required, up to 64 characters)<input id="tenant-deployment-grant-name" data-admin maxlength="64" autocomplete="off"></label>
         <label>Expires in days (1 to 365; the key always expires)<input id="tenant-deployment-grant-days" data-admin type="number" min="1" max="365" step="1" value="30"></label>
@@ -835,7 +835,7 @@
     <summary>Request a dedicated tenant</summary>
     <fieldset class="tenant-deployment-schedule td-form">
       <legend>Dedicated tenant configuration</legend>
-      <p class="field-help">Adds the tenant on this server now, under a new random ID and with no route, and records a request to deploy it. Each Create request adds another tenant record right away; it counts toward the server's tenant limit and stays even if the request is later cancelled. You need two files from whoever plans the deployment: the writer profile and the initialization settings. Their format is not final yet (OD-006); the server stores them exactly as given and does not check them now.</p>
+      <p class="field-help">Each new Create request adds an unrouted tenant under a random ID. It counts toward the tenant limit and stays even after cancellation. Supply the approved writer profile and initialization settings without secrets. The server can publish the encrypted seed for a linked installer if configured. If that step fails, retry the same request unchanged. Credentials and route activation are separate.</p>
       <div class="tenant-deployment-grid">
         <label>Tenant name (required, up to 64 characters; accented letters and emoji count as more than one; names need not be unique)<input id="tenant-deployment-name" data-admin maxlength="64" autocomplete="off"></label>
         <label>Vector limit (a whole number above 0; leave blank for no limit)<input id="tenant-deployment-max-vectors" data-admin inputmode="numeric" placeholder="No limit" autocomplete="off"></label>
@@ -861,15 +861,18 @@
     <summary>Configure reader replicas</summary>
     <fieldset class="tenant-deployment-schedule td-form">
       <legend>Change reader replicas</legend>
-      <p class="field-help">Reader replicas are read-only copies of a tenant that can take search traffic off its writer. They are not available yet (ITEM-008): the request is recorded but will not start any replica.</p>
+      <p class="field-help">This form records a reader change. The worker needs proof of reader storage permissions and a live fleet before publishing an endpoint. Production reader routing is not available yet; keep reads on the writer.</p>
       <div class="tenant-deployment-grid">
         <label>Tenant ID (32 letters and digits: <strong>Use this operation</strong> on the tenant's create request fills it in)<input id="tenant-deployment-readers-tenant" data-admin maxlength="32" spellcheck="false" autocomplete="off"></label>
         <label>Reader replicas<select id="tenant-deployment-readers-mode" data-admin><option value="present">Run reader replicas</option><option value="absent">No reader replicas (remove them all)</option></select></label>
       </div>
       <div id="tenant-deployment-readers-present" class="tenant-deployment-grid">
+        <label>Planned reader request UUID (optional)<input id="tenant-deployment-readers-request-id" data-admin autocomplete="off" spellcheck="false" aria-describedby="tenant-deployment-readers-plan-help"></label>
+        <label>Original reader creation operation ID (scaling only)<input id="tenant-deployment-readers-origin" data-admin autocomplete="off" spellcheck="false" aria-describedby="tenant-deployment-readers-plan-help"></label>
+        <p id="tenant-deployment-readers-plan-help" class="field-help" aria-live="polite"></p>
         <label>Fewest readers (0 or more)<input id="tenant-deployment-readers-min" data-admin inputmode="numeric" autocomplete="off"></label>
         <label>Most readers (1 or more, at least the fewest)<input id="tenant-deployment-readers-max" data-admin inputmode="numeric" autocomplete="off"></label>
-        <label>Where searches go<select id="tenant-deployment-readers-routing" data-admin><option value="writer_only">Writer only (recommended; readers stand by)</option><option value="readers">Readers (recorded only; not acted on yet)</option></select></label>
+        <label>Where searches go<select id="tenant-deployment-readers-routing" data-admin><option value="writer_only">Writer only (recommended; readers stand by)</option><option value="readers">Readers (production routing not yet available)</option></select></label>
         <label>Reader profile file (describes the reader apps)<input id="tenant-deployment-reader-file" data-admin type="file" accept=".json,application/json,text/plain"></label>
         <label>…or paste the reader profile<textarea id="tenant-deployment-reader-text" data-admin rows="3" spellcheck="false"></textarea></label>
         <p id="tenant-deployment-reader-note" class="field-help" aria-live="polite"></p>
@@ -885,7 +888,7 @@
     <summary>Retire a dedicated tenant</summary>
     <fieldset class="tenant-deployment-schedule td-form">
       <legend>Retire a tenant</legend>
-      <p class="field-help">When it runs, retiring removes the tenant's route and stops its apps. No data is deleted. It needs the receipt of the tenant's latest finished operation: select <strong>Use this operation</strong> on it, or check its status and copy "Receipt". No operation can finish until cloud execution exists, so there is no receipt to use yet.</p>
+      <p class="field-help">Retirement requests removal of the tenant's route and stops for its apps. No data is deleted. Select <strong>Use this operation</strong> on the latest successful operation, or check its status and copy "Receipt". A request SHA-256 is not a receipt.</p>
       <div class="tenant-deployment-grid">
         <label>Tenant ID (32 letters and digits)<input id="tenant-deployment-retire-tenant" data-admin maxlength="32" spellcheck="false" autocomplete="off"></label>
         <label>Receipt (64 letters and digits)<input id="tenant-deployment-retire-receipt" data-admin maxlength="64" spellcheck="false" autocomplete="off"></label>

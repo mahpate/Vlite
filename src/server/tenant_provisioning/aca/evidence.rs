@@ -88,7 +88,8 @@ impl Binding {
             epoch: ops.journal(&intent.operation_id)?.claim_epoch(attempt),
         };
         let (snapshot, _) = objects.read()?;
-        let (resolved, _) = reader_inputs::dispatch(
+        let (resolved, _) = reader_inputs::dispatch_change(
+            ops,
             reader_inputs::classify(&snapshot, &intent.tenant_id),
             &loaded,
             &stored,
