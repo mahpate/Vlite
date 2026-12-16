@@ -17,10 +17,31 @@ function Assert-Throws([scriptblock]$Action, [string]$Pattern) {
     try { & $Action | Out-Null } catch { $failure = $_.Exception.Message }
     Assert ($failure -and $failure -match $Pattern) "Expected refusal /$Pattern/; received: $failure"
 }
+# Occurrences of the hex key in any letter case; failure messages report counts, never the key.
+function Get-KeyCount([string]$Text, [string]$Key) { [regex]::Matches($Text, [regex]::Escape($Key), 'IgnoreCase').Count }
+function Assert-OwnerOnly([string]$Dir, [string]$Label) {
+    if ($IsWindows) {
+        $acl = Get-Acl -LiteralPath $Dir
+        $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+        $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+        Assert ($acl.AreAccessRulesProtected -and $rules.Count -eq 1 -and $rules[0].IdentityReference -eq $sid) "The $Label render directory is not owner-only."
+    } else {
+        Assert ([IO.File]::GetUnixFileMode($Dir) -eq ([IO.UnixFileMode]::UserRead -bor [IO.UnixFileMode]::UserWrite -bor
+                [IO.UnixFileMode]::UserExecute)) "The $Label render directory is not owner-only."
+    }
+}
+# Every entry's relative path and content hash, so a same-length rewrite still shows.
+function Get-TreeState([string]$Dir) {
+    @(Get-ChildItem -LiteralPath $Dir -Recurse -Force | Sort-Object FullName | ForEach-Object {
+            $relative = [IO.Path]::GetRelativePath($Dir, $_.FullName)
+            if ($_.PSIsContainer) { $relative + '/' } else { $relative + '=' + (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash }
+        }) -join '|'
+}
 
 $prepare = Join-Path $PSScriptRoot 'standalone-fixture\prepare.ps1'
 $shipped = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'standalone-fixture\config.psd1'))
 $root = Join-Path ([IO.Path]::GetTempPath()) "vlite-fixture-prepare-$([Guid]::NewGuid().ToString('N'))"
+$cleanupError = $null
 New-Item -ItemType Directory -Path $root | Out-Null
 try {
     $signing = Join-Path $root 'sk'; $bundle = Join-Path $root 'pk.json'
@@ -55,6 +76,24 @@ try {
     $roles = @('writer', 'reader', 'gateway', 'boot-init', 'boot-route')
     $carriers = @('writer', 'reader', 'boot-init')
     $op = '0123456789abcdef0123456789abcdef'
+    # The key appears exactly once in each carrier, as its encryption-key-g3 secret that
+    # VLITE_ENCRYPTION_KEY_HEX references, and in no other rendered file nor the output.
+    function Assert-KeyCustody([hashtable]$Render, [string]$Key, [string]$Label) {
+        foreach ($name in $files) {
+            $text = [IO.File]::ReadAllText((Join-Path $Render.Dir $name))
+            $count = Get-KeyCount $text $Key
+            if ($carriers -ccontains [IO.Path]::GetFileNameWithoutExtension($name)) {
+                $m = $text | ConvertFrom-Json -AsHashtable
+                $secret = @($m.properties.configuration.secrets | Where-Object { $_.name -ceq 'encryption-key-g3' -and $_.value -ceq $Key })
+                $ref = @((Get-Container $m).env | Where-Object { $_.name -ceq 'VLITE_ENCRYPTION_KEY_HEX' -and $_.secretRef -ceq 'encryption-key-g3' })
+                Assert ($count -eq 1 -and $secret.Count -eq 1 -and $ref.Count -eq 1) "The $Label $name holds the key $count time(s), not once as its referenced secret."
+            } else {
+                Assert ($count -eq 0) "The $Label $name discloses the key $count time(s)."
+            }
+        }
+        $count = Get-KeyCount $Render.Output $Key
+        Assert ($count -eq 0) "The $Label render output discloses the key $count time(s)."
+    }
 
     # Default render: plaintext and unchanged; the writer reads no key and the driver mirrors none.
     $plain = Invoke-Prepare 'plain'
@@ -72,20 +111,12 @@ try {
     Assert ($null -eq (Get-VLiteHaWriterKeyReference $plainDriver @())) 'The plaintext writer reads a key.'
     $plan = Invoke-VLiteHaMaintenanceStep -Config $plainDriver -Step run -OperationId $op
     Assert (($plan -join ' ') -cmatch 'reads no encryption key') "The plaintext dry run differs: $($plan -join ' | ')"
-    # The render directory is private (owner only).
-    if ($IsWindows) {
-        $acl = Get-Acl -LiteralPath $plain.Dir
-        $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
-        $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
-        Assert ($acl.AreAccessRulesProtected -and $rules.Count -eq 1 -and $rules[0].IdentityReference -eq $sid) 'The render directory is not owner-only.'
-    } else {
-        Assert ([IO.File]::GetUnixFileMode($plain.Dir) -eq ([IO.UnixFileMode]::UserRead -bor [IO.UnixFileMode]::UserWrite -bor
-                [IO.UnixFileMode]::UserExecute)) 'The render directory is not owner-only.'
-    }
+    Assert-OwnerOnly $plain.Dir 'plaintext'
 
     # Encrypted render with a non-default generation: one key, three carriers, secretRef only.
     $encConfig = New-FixtureConfig 'enc' 3
     $enc = Invoke-Prepare 'enc' @{ Encrypted = $true; ConfigPath = $encConfig }
+    Assert-OwnerOnly $enc.Dir 'encrypted'
     $names = @(Get-ChildItem -LiteralPath $enc.Dir -File | Sort-Object Name | ForEach-Object Name)
     Assert (($names -join ',') -ceq ($files -join ',')) "The encrypted render wrote other files: $($names -join ',')"
     $keys = @{}
@@ -116,18 +147,10 @@ try {
     }
     $key = $keys['writer']
     Assert ($keys['reader'] -ceq $key -and $keys['boot-init'] -ceq $key) 'The writer, reader and boot-init Job do not share one key.'
-    foreach ($role in $carriers) {
-        $c = Get-Container $manifests[$role]
-        Assert (-not ((ConvertTo-Json @($c.args, $c.command, $c.env, $manifests[$role].properties.template.volumes) -Depth 10).Contains($key))) "$role exposes the key outside its secret."
-    }
-    foreach ($name in @('gateway.json', 'boot-route.json', 'fixture.json', 'driver.psd1')) {
-        $text = [IO.File]::ReadAllText((Join-Path $enc.Dir $name))
-        Assert (-not $text.Contains($key)) "$name discloses the key."
-    }
+    Assert-KeyCustody $enc $key 'encrypted'
     foreach ($role in @('gateway', 'boot-route')) {
         Assert (-not ((ConvertTo-Json $manifests[$role] -Depth 30) -match 'encryption')) "$role carries encryption key material."
     }
-    Assert (-not $enc.Output.Contains($key)) 'The render output discloses the key.'
     $summary = [IO.File]::ReadAllText((Join-Path $enc.Dir 'fixture.json')) | ConvertFrom-Json -AsHashtable
     Assert ($summary.encryption.secret -ceq 'encryption-key-g3' -and $summary.encryption.variable -ceq 'VLITE_ENCRYPTION_KEY_HEX' -and
         (@($summary.encryption.roles) -join ',') -ceq 'writer,reader,boot-init') 'The summary does not record the value-free key custody.'
@@ -139,12 +162,21 @@ try {
     $reference = Get-VLiteHaWriterKeyReference $encDriver @()
     Assert ($reference.Variable -ceq 'VLITE_ENCRYPTION_KEY_HEX' -and $reference.SecretRef -ceq 'encryption-key-g3') 'The driver does not read the rendered key reference.'
     $plan = Invoke-VLiteHaMaintenanceStep -Config $encDriver -Step run -OperationId $op
-    Assert (($plan -join ' ') -cmatch 'Job secret encryption-key-g3' -and -not ($plan -join ' ').Contains($key)) "The encrypted dry run differs: $($plan -join ' | ')"
+    # Disclosure first: the shape message below prints the plan.
+    $count = Get-KeyCount ($plan -join ' ') $key
+    Assert ($count -eq 0) "The encrypted dry run discloses the key $count time(s)."
+    Assert (($plan -join ' ') -cmatch 'Job secret encryption-key-g3') "The encrypted dry run differs: $($plan -join ' | ')"
 
-    # Every encrypted render draws a fresh key.
+    # Every encrypted render draws a fresh key, with the same custody and none of the earlier key.
     $again = Invoke-Prepare 'enc-again' @{ Encrypted = $true; ConfigPath = $encConfig }
+    Assert-OwnerOnly $again.Dir 'second encrypted'
     $secondKey = @((Read-Manifest $again.Dir 'writer').properties.configuration.secrets | Where-Object name -ceq 'encryption-key-g3')[0].value
     Assert ($secondKey -cmatch '\A[0-9a-f]{64}\z' -and $secondKey -cne $key) 'A second encrypted render reused the key.'
+    Assert-KeyCustody $again $secondKey 'second encrypted'
+    foreach ($name in $files) {
+        $count = Get-KeyCount ([IO.File]::ReadAllText((Join-Path $again.Dir $name))) $key
+        Assert ($count -eq 0) "The second encrypted $name holds the first render's key $count time(s)."
+    }
 
     # Config custody that disagrees with the mode is refused before anything is written.
     foreach ($case in @(
@@ -159,14 +191,19 @@ try {
     }
 
     # A render never reuses a directory, so modes and generations cannot mix.
-    $before = @(Get-ChildItem -LiteralPath $again.Dir -Force | ForEach-Object { $_.Name + ':' + $_.Length })
+    $before = Get-TreeState $again.Dir
     Assert-Throws { Invoke-Prepare 'enc-again' @{ ConfigPath = $encConfig } } 'use a new private directory'
-    $after = @(Get-ChildItem -LiteralPath $again.Dir -Force | ForEach-Object { $_.Name + ':' + $_.Length })
-    Assert (($before -join '|') -ceq ($after -join '|')) 'A refused render changed an existing render.'
+    Assert ((Get-TreeState $again.Dir) -ceq $before) 'A refused render changed an existing render.'
     $null = New-Item -ItemType Directory -Path (Join-Path $root 'existing-empty')
     Assert-Throws { Invoke-Prepare 'existing-empty' @{ Encrypted = $true; ConfigPath = $encConfig } } 'use a new private directory'
     Assert (-not @(Get-ChildItem -LiteralPath (Join-Path $root 'existing-empty') -Force).Count) 'A refused render wrote into an existing directory.'
 } finally {
-    Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+    # Remove exactly this run's directory and prove it is gone: a leftover would hold key material.
+    try { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction Stop } catch { $cleanupError = $_.Exception.Message }
+    if (Test-Path -LiteralPath $root) {
+        $cleanupError = "The test directory $root was not removed: $cleanupError"
+        [Console]::Error.WriteLine($cleanupError)
+    } else { $cleanupError = $null }
 }
+if ($cleanupError) { throw $cleanupError }
 Write-Output 'standalone-fixture prepare tests passed'
