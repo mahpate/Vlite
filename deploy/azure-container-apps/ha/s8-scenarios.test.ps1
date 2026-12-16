@@ -226,10 +226,12 @@ try {
     }
     # Ruling A: prepare_image reads the authority (a missing record is writer_authority_missing),
     # then checks the profile, the claim and the base. The gates before the read are w0's own
-    # configuration: the policy, budget and memory-binding gates, which body admission checks, and,
-    # since C2d part 1 (decision 24(d)), the capacity flag and file, its platform check and its ledger
-    # open. Readiness section 8's generator writes that file from phase 2's probe of this binary on
-    # the writers' volume spec, so on a fresh EmptyDir the platform matches and the ledger initializes:
+    # configuration: the policy, budget and memory-binding gates, which body admission checks; since
+    # keyed HA archive convergence (70557662), the encrypted-database gate, which S8-03's plaintext w0
+    # never reaches (derived below); and, since C2d part 1 (decision 24(d)), the capacity flag and
+    # file, its platform check and its ledger open. Readiness section 8's generator writes that file
+    # from phase 2's probe of this binary on the writers' volume spec, so on a fresh EmptyDir the
+    # platform matches and the ledger initializes:
     # w0's first refusal is still the read's once that wiring lands, and no live row runs before it.
     $prepare = Get-RustFunction 'src/server/writer_authority/disposable.rs' '    pub fn prepare_image('
     Assert (Test-SourceOrder $prepare @('let observed = self.store.read()', 'error => describe(error),', 'check_profile(record, Some(WriterProfile::DisposableV1))?;',
@@ -238,9 +240,76 @@ try {
     $prepareExits = Get-SourceExits $prepare 1 ((Get-SourceLines $prepare @('return Err(image::base_missing());'))[0] + 1)
     Assert (($prepareExits -join "`n") -ceq (@('return Err(base_refusal(', 'None => return Err(NEEDS_POLICY.into()),',
         'Some(policy) if policy.disposable_writer.is_none() => return Err(NEEDS_BUDGET.into()),', 'return Err(memory_bindings_unsupported());',
-        'None => return Err(NEEDS_CAPACITY.into()),', 'Some(path) => CapacityFile::load(path)?,',
+        'return Err(base_refusal(', 'None => return Err(NEEDS_CAPACITY.into()),', 'Some(path) => CapacityFile::load(path)?,',
         'let root = image::validate_root(root)?;', '})?;', '})?;', '})?;', 'check_profile(record, Some(WriterProfile::DisposableV1))?;', 'return Err(',
         'return Err(image::base_missing());') -join "`n")) "prepare_image's gates up to the base check changed: re-derive S8-03's refusals:`n$($prepareExits -join "`n")"
+    # 70557662: the second base_refusal is the encrypted-database gate, exactly: right after the
+    # memory-binding gate and before the capacity file, a disposable writer given a database key
+    # refuses writer_authority_base_unverified, because the restore permit's replay is keyless.
+    $gateAt = Get-SourceLines $prepare @('if self.memory_bindings {', 'let capacity = match &self.capacity_file {')
+    $gate = @(if ($gateAt[0] -ge 0 -and $gateAt[1] -gt $gateAt[0]) { $prepare[$gateAt[0]..($gateAt[1] - 1)] | Where-Object { -not $_.StartsWith('//') } })
+    Assert (($gate -join "`n") -ceq (@('if self.memory_bindings {', 'return Err(memory_bindings_unsupported());', '}',
+        'if self.encryption_key.is_some() {', 'return Err(base_refusal(', '"writer_authority_base_unverified",',
+        '"a disposable writer image cannot hold an encrypted database",', '));', '}') -join "`n")) "prepare_image no longer refuses a database key with writer_authority_base_unverified, alone, between the memory-binding gate and the capacity file: re-derive S8-03's refusals:`n$($gate -join "`n")"
+    $readAt = (Get-SourceLines $prepare @('let observed = self.store.read()'))[0]
+    Assert ($readAt -gt 0 -and ((Get-SourceCodes ($prepare[0..($readAt - 1)])) -join ',') -ceq 'writer_authority_base_unverified,writer_authority_conflict') "prepare_image's codes before the authority read are no longer the conflict's and the encrypted-database gate's: re-derive S8-03's refusals"
+    Assert ((Get-RustFunction 'src/server/writer_authority.rs' 'fn base_refusal(') -ccontains 'format!("{}: {}", error.code, error.message)') 'A base refusal no longer starts with its code'
+    # S8-03's w0 is plaintext, so that gate never fires there and its first refusal is still the
+    # read's. Its key is the binary's: startup hands prepare_image config's key alone, the only
+    # assignment of the authority's key, and config holds one only from --encryption-key-file,
+    # VLITE_ENCRYPTION_KEY or VLITE_ENCRYPTION_KEY_HEX (the production image sets neither variable).
+    Assert (Test-SourceOrder (Get-RustFunction 'src/bin/vlite-server.rs' 'async fn run() -> Result<i32, Box<dyn Error>> {') @('startup.set_encryption_key(config.encryption_key.clone());',
+        'Some(root) => Some(startup.prepare_image(root)?),')) 'Writer startup no longer hands prepare_image only the configured database key: re-derive S8-03''s plaintext w0'
+    Assert (((Get-RustFunction 'src/server/writer_authority.rs' '    pub fn set_encryption_key(') -join ' ') -ceq
+        'pub fn set_encryption_key(&mut self, key: Option<crate::EncryptionKey>) { self.encryption_key = key; }') 'set_encryption_key no longer only records the configured key'
+    $keyWrites = @(@(Get-Item -LiteralPath (Join-Path $repoRoot 'src/server/writer_authority.rs')) + @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'src/server/writer_authority') -Recurse -File -Filter '*.rs') |
+        Select-String -SimpleMatch -CaseSensitive 'self.encryption_key =')
+    Assert ($keyWrites.Count -eq 1) "The writer authority's key has $($keyWrites.Count) assignments, not set_encryption_key's alone: re-derive S8-03's plaintext w0"
+    $serverConfig = Get-RustFunction 'src/bin/vlite-server.rs' 'fn config() -> Result<Config, Box<dyn Error>> {'
+    Assert (Test-SourceOrder $serverConfig @('Some("--encryption-key-file") if encryption_key_file.is_none() => {', 'let env_key = std::env::var_os("VLITE_ENCRYPTION_KEY");',
+        'let env_hex = std::env::var_os("VLITE_ENCRYPTION_KEY_HEX");', 'let encryption_key = if let Some(path) = encryption_key_file {', '} else if let Some(hex) = env_hex {',
+        '} else if let Some(passphrase) = env_key {', 'let config = Config {', 'encryption_key,')) 'The server''s database key no longer comes only from --encryption-key-file, VLITE_ENCRYPTION_KEY or VLITE_ENCRYPTION_KEY_HEX: re-derive S8-03''s plaintext w0'
+    $passphraseAt = (Get-SourceLines $serverConfig @('} else if let Some(passphrase) = env_key {'))[0]
+    Assert ($passphraseAt -ge 0 -and (@($serverConfig[($passphraseAt + 4)..($passphraseAt + 6)]) -join ' ') -ceq '} else { None };') 'The server no longer has no database key without one of its three sources: re-derive S8-03''s plaintext w0'
+    Assert (-not [IO.File]::ReadAllText((Join-Path $repoRoot 'Dockerfile')).Contains('VLITE_ENCRYPTION_KEY')) 'The production image now names an encryption key variable: re-derive S8-03''s plaintext w0'
+    # Admission keeps all three off w0. Its args are exactly templates.ps1's disposable-v1 writer
+    # command line, compared ordinally, whose flags hold no key file.
+    $admission = 'deploy/azure-container-apps/ha/qualify-disposable-writer.ps1'
+    Assert ((Get-RustFunction $admission 'function Assert-VLiteS8Body(') -ccontains 'Assert-VLiteS8BodyShape $Role $Body $Context $label') 'Body admission no longer ends with the shape gate, which holds w0''s exact args'
+    $shape = Get-RustFunction $admission 'function Assert-VLiteS8BodyShape('
+    $argsAt = Get-SourceLines $shape @('if (-not $job) {', '$expectedArgs = @(''--writer-profile'', ', 'ConvertTo-VLiteS8Canonical $expectedArgs')
+    Assert ((Test-SourceOrder $shape @('if (-not $job) {', '$expectedArgs = @(''--writer-profile'', ', 'ConvertTo-VLiteS8Canonical $expectedArgs')) -and
+        $shape[$argsAt[1] - 1] -ceq 'if ([string]::Equals($Role, ''w0'', [StringComparison]::Ordinal)) {' -and
+        $shape[$argsAt[2]] -ceq 'if (-not [string]::Equals((ConvertTo-VLiteS8Canonical @($container.args)), (ConvertTo-VLiteS8Canonical $expectedArgs), [StringComparison]::Ordinal)) {') 'The shape gate no longer compares w0''s args ordinally with its exact list: re-derive S8-03''s plaintext w0'
+    $w0Flags = @($shape[$argsAt[1]..($argsAt[2] - 1)] | ForEach-Object { [regex]::Matches($_, "'(--[a-z][a-z0-9-]*)'") } | ForEach-Object { $_.Groups[1].Value })
+    Assert (($w0Flags -join ',') -ceq '--writer-profile,--writer-image-root,--writer-image-capacity-file,--serve-mode,--bind,--allow-remote,--gateway-trust-file,--token-file,--durability,--authority-target-file,--archive-policy-file') "w0's exact args are no longer templates.ps1's keyless flags: re-derive S8-03's plaintext w0: $($w0Flags -join ',')"
+    # And its env refuses either key variable, from a secret or as a value, after the four
+    # projection witnesses with this run's values: a body's env refusals come first, and this w0
+    # without a key passes them all.
+    $keylessIds = Get-VLiteS8RunIds $runId
+    $keylessContext = @{ ids = $keylessIds; imageReference = "vhas8$runId.azurecr.io/vlite-s8@sha256:$('ab' * 32)"; maxReplicas = 2; admitted = @{}; deploymentId = 'deployment-1' }
+    $witnesses = @(@{ name = 'VLITE_HA_PROJECTION_DEPLOYMENT_ID'; value = 'deployment-1' }, @{ name = 'VLITE_HA_PROJECTION_APP_NAME'; value = "vha-s8-$runId-w0" },
+        @{ name = 'VLITE_HA_PROJECTION_ROLE'; value = 'writer' }, @{ name = 'VLITE_HA_PROJECTION_GENERATION'; value = '1' })
+    function New-KeylessW0([object[]]$Entries) {
+        return @{ name = "vha-s8-$runId-w0"; location = $script:VLiteS8Location
+            identity = @{ type = 'UserAssigned'; userAssignedIdentities = @{ $keylessIds.identities.w0 = @{} } }
+            properties = @{ managedEnvironmentId = $script:VLiteS8EnvironmentId; configuration = @{ secrets = @() }
+                template = @{ scale = @{ maxReplicas = 1 }; containers = @(@{ name = 'vlite'; image = $keylessContext.imageReference
+                    command = @($script:VLiteS8ServerCommand); env = $Entries }) } } }
+    }
+    $envRefusals = @('bodies.w0 must not read a secret from env (secrets are files under /run/vlite)',
+        'bodies.w0 env may set only the four VLITE_HA_PROJECTION_* variables templates.ps1 generates for this role: no other variable is admitted, so no credential reaches a body, the plan or evidence (pre-go review F2)')
+    $keyless = ''
+    try { Assert-VLiteS8Body 'w0' (New-KeylessW0 $witnesses) $keylessContext } catch { $keyless = $_.Exception.Message }
+    Assert ($keyless.StartsWith('bodies.w0 ', [StringComparison]::Ordinal) -and $keyless -cnotmatch '\benv\b') "The keyless w0 did not pass env admission to a later refusal: '$keyless'"
+    foreach ($keyVariable in 'VLITE_ENCRYPTION_KEY', 'VLITE_ENCRYPTION_KEY_HEX') {
+        foreach ($keySource in @(@{ secretRef = 'encryption-key-g1' }, @{ value = 'x' })) {
+            $keyMessage = ''
+            try { Assert-VLiteS8Body 'w0' (New-KeylessW0 ($witnesses + @(@{ name = $keyVariable } + $keySource))) $keylessContext } catch { $keyMessage = $_.Exception.Message }
+            $keyRefusal = $envRefusals[[int]$keySource.Contains('value')]
+            Assert ([string]::Equals($keyMessage, $keyRefusal, [StringComparison]::Ordinal)) "w0's env with $keyVariable from $(@($keySource.Keys)[0]) was not refused as '$keyRefusal': '$keyMessage'"
+        }
+    }
     # C2d part 1: the three closures ending in })?; are, in order, the platform check, the capacity
     # ledger open and the authority read, so both capacity gates come before the read.
     Assert (Test-SourceOrder $prepare @('None => return Err(NEEDS_CAPACITY.into()),', 'Some(path) => CapacityFile::load(path)?,',
@@ -254,6 +323,9 @@ try {
     # Ruling B: set_readers' first gate for the seeded tenant, from the code order.
     # (1) The work verb without --authority-target-file is Command::Work, which runs work: a thin
     # wrapper that hands work_with no transfer authority (S5's transfer verbs, decision 23(a)).
+    # Since production preflight evidence (556355a4) the arm also takes the locked admin directory
+    # and builds its per-profile preflight proofs and production ARM adapter in work's arguments,
+    # none of which can exit.
     # The command line's verbs are run_to's arms (run is run_to writing to stdout; decision 41
     # amendment A), and work also hands work_with a fresh sink that only a transfer's work fills.
     # work_with sweeps cancelled releases, reading the published control state, then routes only
@@ -264,8 +336,9 @@ try {
     # no exit in between.
     $admin = 'src/server/tenant_provisioning/admin.rs'
     $verbs = Get-RustFunction $admin 'pub(super) fn run_to('
-    $workArm = (Get-SourceLines $verbs @('Command::Work {'))[0]
-    Assert ($workArm -ge 0 -and (@($verbs[$workArm..($workArm + 4)]) -join ' ') -ceq 'Command::Work { operation, attempt, client_id, } => work(') 'The work verb no longer runs work: re-derive S8-09-set-readers'
+    $workArm = Get-SourceLines $verbs @('Command::Work {', 'Command::TransferWork {')
+    Assert ($workArm[0] -ge 0 -and $workArm[1] -gt $workArm[0] -and (@($verbs[$workArm[0]..($workArm[0] + 5)]) -join ' ') -ceq 'Command::Work { operation, attempt, client_id, preflight, } => work(' -and
+        (Get-SourceExits $verbs $workArm[0] $workArm[1]).Count -eq 0) "The work verb no longer runs work: re-derive S8-09-set-readers:`n$((Get-SourceExits $verbs $workArm[0] $workArm[1]) -join "`n")"
     $wrapper = Get-RustFunction $admin 'pub(super) fn work('
     $delegation = (Get-SourceLines $wrapper @(') -> Result<Value, ApiError> {'))[0]
     Assert ($delegation -ge 0 -and (@($wrapper | Select-Object -Skip ($delegation + 1)) -join ' ') -ceq
@@ -296,9 +369,12 @@ try {
     Assert ($startable -ccontains 'let (snapshot, _) = objects.read().map_err(blocked)?;') 'startable no longer reads the published control state'
     Assert (((Get-SourceCodes $startable) -join ',') -ceq 'actuator_fence_unproven,operation_not_provisionable,profile_unsupported') "startable's gates changed: $((Get-SourceCodes $startable) -join ',')"
     # (3) run checks the tenant's archive binding right after startable, before reader_inputs::dispatch
-    # and aca::preflight.
+    # and aca::preflight, which run reaches through its proofs (556355a4) whether fixed or resolved
+    # per profile.
+    $proofsPreflight = Get-RustFunction 'src/server/tenant_provisioning/worker.rs' '    pub(super) fn preflight('
+    Assert ($proofsPreflight -ccontains 'None => aca::preflight(' -and @($proofsPreflight | Where-Object { $_.Contains('aca::preflight(') }).Count -eq 2) 'The proofs'' preflight is no longer aca::preflight, fixed or resolved per profile: re-derive S8-09-set-readers'
     $runAnchors = @('= startable(objects, ops, loaded, attempt)?;', 'let reader = archive_target::for_reader(ops, intent).map_err(blocked)?;',
-        'reader_inputs::dispatch(', 'aca::preflight(')
+        'reader_inputs::dispatch(', 'let preflighted = proofs.preflight(resolved.profile).map_err(blocked)?;')
     $runBody = Get-RustFunction 'src/server/tenant_provisioning/worker/readers.rs' 'pub(super) fn run('
     $runLines = Get-SourceLines $runBody $runAnchors
     Assert ((Test-SourceOrder $runBody $runAnchors) -and $runLines[1] -eq $runLines[0] + 1) 'readers::run no longer checks the archive binding right after startable, before dispatch and preflight: re-derive S8-09-set-readers'
