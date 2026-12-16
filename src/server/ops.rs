@@ -298,6 +298,21 @@ impl Ops {
         }
     }
 
+    /// The monitor retains the pre-router service. Use the runtime and handle
+    /// configured together on this generation, just as for the startup base.
+    pub(super) fn maintenance_baseline(
+        &self,
+    ) -> Result<(authority::Observed, (String, u64)), &'static str> {
+        let (runtime, handle) = {
+            let inner = self.inner.lock().map_err(|_| "archive worker failed")?;
+            if inner.stopped {
+                return Err("archive worker stopped");
+            }
+            inner.cloud.clone().ok_or("archive policy missing")?
+        };
+        runtime.maintenance_baseline(&handle).map_err(|e| e.code)
+    }
+
     /// Whether this generation serves a database file (not in-memory or the
     /// recovery placeholder).
     pub(super) fn file_backed(&self) -> bool {

@@ -2,23 +2,15 @@
 //! need normal worker permits, so drain afterwards and reject any late suffix.
 
 use super::{AuthorityError, Service, State};
-use crate::server::{MAX_IN_FLIGHT, authority::Planned, backup_policy::Handle};
+use crate::server::{MAX_IN_FLIGHT, authority::Planned};
 use std::time::Duration;
 
 impl Service {
     pub(super) async fn advance_planned_cut(&self, timeout: Duration) -> Result<(), String> {
-        let runtime = self
-            .admin
-            .cloud
-            .get()
-            .cloned()
-            .ok_or("archive policy missing")?;
-        let handle = Handle::new(self);
-        let (observed, image) = tokio::task::spawn_blocking(move || {
-            runtime.maintenance_baseline(&handle).map_err(|e| e.code)
-        })
-        .await
-        .map_err(|_| "maintenance baseline worker failed")??;
+        let ops = self.ops.clone();
+        let (observed, image) = tokio::task::spawn_blocking(move || ops.maintenance_baseline())
+            .await
+            .map_err(|_| "maintenance baseline worker failed")??;
         let permits = tokio::time::timeout(
             timeout,
             self.workers

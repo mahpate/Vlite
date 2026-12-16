@@ -1977,6 +1977,7 @@ fn planned_schedule_never_downgrades_on_retry_and_can_be_cancelled_before_sealin
 
 #[tokio::test]
 async fn planned_cut_freezes_only_the_drained_encrypted_database_and_blocks_both_writers() {
+    use crate::server::admin;
     use crate::server::backup_policy::{
         Handle,
         tests::{archiving, encrypted_ha},
@@ -1985,9 +1986,23 @@ async fn planned_cut_freezes_only_the_drained_encrypted_database_and_blocks_both
     let (env, store) = encrypted_ha(&key, archiving());
     let service = &env.service;
     let fence = &service.writer_fence;
-    assert!(service.admin.cloud.set(env.runtime.clone()).is_ok());
-    env.runtime.run_now(&Handle::new(service)).unwrap();
+    // The binary configures a router clone, then monitors the original service.
+    let router = |writer: &crate::server::Service| {
+        let options = admin::ServerOptions {
+            database_path: Some(env.root.join("live.vlite")),
+            ..Default::default()
+        };
+        let control = admin::load_control(&options).unwrap();
+        assert!(control.cloud.set(env.runtime.clone()).is_ok());
+        admin::configured_with_control(writer.clone(), options, Some(control)).unwrap()
+    };
+    env.runtime
+        .configure(archiving(), &Handle::new(service), admin::now_ms() as u64)
+        .unwrap();
+    let _router = router(service);
+    service.initialize_archive_base().await;
     let before = store.read().unwrap();
+    assert!(before.record.head.is_some());
     service
         .run_mutation(0, |db| Ok(db.put(99, &[0.5, 0.25, 1.0], b"last")?))
         .await
@@ -2047,6 +2062,7 @@ async fn planned_cut_freezes_only_the_drained_encrypted_database_and_blocks_both
     assert!(fence.verify_before_commit().is_err());
     job.freeze(1, &before.record.revision, Some(0)).unwrap();
     let db = env.root.join("live.vlite");
+    service.ops.shutdown();
     service
         .database
         .write()
@@ -2106,15 +2122,7 @@ async fn planned_cut_freezes_only_the_drained_encrypted_database_and_blocks_both
     .unwrap()
     .with_writer_fence(next_fence)
     .unwrap();
-    next.ops
-        .configure(
-            None,
-            Some(db.clone()),
-            None,
-            &crate::server::ops::Schedule::default(),
-        )
-        .unwrap();
-    assert!(next.admin.cloud.set(env.runtime.clone()).is_ok());
+    let _next_router = router(&next);
     next.advance_planned_cut(Duration::from_secs(5))
         .await
         .unwrap();
@@ -2122,6 +2130,7 @@ async fn planned_cut_freezes_only_the_drained_encrypted_database_and_blocks_both
     assert!(job.status().unwrap()["authority"].get("planned").is_none());
     next.writer_fence.verify_before_commit().unwrap();
     job.finalize(&db).unwrap();
+    next.ops.shutdown();
 }
 
 fn enc_step(e: &Encrypted) -> Value {

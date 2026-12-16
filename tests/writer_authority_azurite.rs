@@ -425,6 +425,13 @@ struct ArchiveWriter {
 
 impl ArchiveWriter {
     fn new() -> Self {
+        Self::with_options(vlite::CreateOptions {
+            format: Some(FormatVersion::V4),
+            ..Default::default()
+        })
+    }
+
+    fn with_options(options: vlite::CreateOptions) -> Self {
         let endpoint = std::env::var("VLITE_AZURITE_BLOB_ENDPOINT").expect("Azurite endpoint");
         let key_text =
             std::env::var("VLITE_AZURITE_ACCOUNT_KEY").unwrap_or_else(|_| DEVELOPMENT_KEY.into());
@@ -447,7 +454,7 @@ impl ArchiveWriter {
         }
         let directory = tempfile::tempdir().unwrap();
         let database = directory.path().join("writer.vlite");
-        let db = Database::create_with_format(&database, 2, FormatVersion::V4).unwrap();
+        let db = Database::create_with_options(&database, 2, options).unwrap();
         let lineage = format!("{:016x}", db.lineage().unwrap());
         db.close().unwrap();
         let target_value = json!({
@@ -616,6 +623,87 @@ fn startup_policy_publishes_initial_base_and_restart_uses_the_existing_runtime()
         2,
         "new epoch needs one scheduled base"
     );
+}
+
+#[test]
+#[ignore = "needs a local Azurite Blob endpoint in VLITE_AZURITE_BLOB_ENDPOINT"]
+fn planned_maintenance_monitors_the_configured_encrypted_archive_across_restart() {
+    let mut bytes = [0; 32];
+    getrandom::fill(&mut bytes).unwrap();
+    let env = ArchiveWriter::with_options(vlite::CreateOptions {
+        encryption: Some(vlite::EncryptionKey::from_bytes(bytes)),
+        ..Default::default()
+    });
+    let key_file = env.directory.path().join("database.key");
+    std::fs::write(&key_file, bytes).unwrap();
+    let start = || {
+        let mut command = env.start_command();
+        command.arg("--encryption-key-file").arg(&key_file);
+        Server::spawn(command)
+    };
+    let mut writer = start();
+    // Supersede enough versions to reclaim space even after compaction overhead.
+    for _ in 0..32 {
+        writer.write(1);
+    }
+    let before = operator(&["authority", "show"], &env.target, &env.key, &[]);
+    let op = "1234567890abcdef1234567890abcdef";
+    let maintenance = |verb: &str, args: &[&str]| {
+        let mut extra = vec!["--operation-id", op];
+        extra.extend_from_slice(args);
+        operator(&["maintenance", verb], &env.target, &env.key, &extra)
+    };
+    let frozen = maintenance(
+        "freeze",
+        &[
+            "--expected-epoch",
+            "1",
+            "--expected-revision",
+            before["revision"].as_str().unwrap(),
+            "--planned-cut",
+            "encrypted-v1",
+        ],
+    );
+    let seal = &frozen["authority"]["planned"];
+    assert_eq!(seal["state"], "sealed");
+    assert_eq!(seal["cut"]["operation_id"], op);
+    assert_eq!(seal["cut"]["head"], frozen["authority"]["base"]);
+    assert_ne!(seal["cut"]["head"], before["head"]);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while writer.child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "sealed writer did not stop");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let ready = maintenance(
+        "run",
+        &[
+            "--database",
+            env.database.to_str().unwrap(),
+            "--writer-stopped",
+            "confirmed",
+            "--encryption-key-file",
+            key_file.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(ready["journal"]["step"], "ready", "{ready}");
+    let successor = start();
+    let deadline = Instant::now() + Duration::from_secs(45);
+    loop {
+        let status = maintenance("status", &[]);
+        let authority = &status["authority"];
+        if authority.get("planned").is_none() {
+            assert_eq!(authority.get("maintenance"), Some(&Value::Null));
+            assert_eq!(authority["head"]["epoch"], 2);
+            assert_eq!(
+                authority["head"]["chain_sha256"],
+                ready["journal"]["candidate"]["sha256"]
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline, "seal was not retired");
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    successor.write(2);
 }
 
 /// A retained-admin writer (policy persisted through the admin API, not
