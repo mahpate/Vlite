@@ -24,7 +24,7 @@ vlite-server failover report|execute --target-file <json> [options] (run without
 vlite-server authority init|show|seed-publish --target-file <json> [options] (run without a verb for usage)\n\
 vlite-server writer-image-probe --writer-image-root <dir> (read-only; a database named writer-image-probe needs a ./ prefix)\n\
 vlite-server gateway-measure bootstrap --config <json> | mint --gateway-config <json> --token-file <path> --output <new-private-file> (disposable proposal evidence only; a database named gateway-measure needs a ./ prefix)\n\
-Writer authority: --authority-target-file <json> [--authority-shared-key-file <path>] [--authority-recheck-ms <500..60000>] (default 5000; explicit files only; requires --serve-mode writer, persistent durability and REST without --grpc-bind); [--archive-policy-file <json>] (enabled backup and archive policy; writer authority only, without VLITE_ADMIN_DIR; private state beside the database); [--writer-profile legacy|disposable-v1 | VLITE_WRITER_PROFILE] [--writer-image-root <dir>] [--writer-image-capacity-file <json>] (disposable-v1 only; it requires both: the capacity file is its measured capacity profile, vlite.writer-image-capacity/1, with no environment variable)";
+Writer authority: --authority-target-file <json> [--authority-shared-key-file <path>] [--authority-recheck-ms <500..60000>] (default 5000; explicit files only; requires --serve-mode writer, persistent durability and REST without --grpc-bind); [--authority-binding <32 lowercase hex>] (opt-in template binding, legacy writer profile only: the authority's binding must equal it exactly, and an unbound authority needs none); [--archive-policy-file <json>] (enabled backup and archive policy; writer authority only, without VLITE_ADMIN_DIR; private state beside the database); [--writer-profile legacy|disposable-v1 | VLITE_WRITER_PROFILE] [--writer-image-root <dir>] [--writer-image-capacity-file <json>] (disposable-v1 only; it requires both: the capacity file is its measured capacity profile, vlite.writer-image-capacity/1, with no environment variable)";
 
 /// Every option the server launch parser `config()` accepts, in parser order.
 /// `vlite-server --help` lists exactly these; `tests/server_cli.rs` checks
@@ -38,6 +38,7 @@ const SERVER_FLAGS: &[&str] = &[
     "--writer-profile",
     "--writer-image-root",
     "--writer-image-capacity-file",
+    "--authority-binding",
     "--reader-apply-file",
     "--tenant-deployments-file",
     "--gateway-trust-file",
@@ -109,6 +110,9 @@ struct Config {
     gateway_trust: Option<GatewayTrustConfig>,
     reader_apply: Option<ReaderApplyConfig>,
     authority_target_file: Option<PathBuf>,
+    /// `--authority-binding`: the opt-in template binding this writer
+    /// presents to its authority.
+    authority_binding: Option<String>,
     authority_shared_key_file: Option<PathBuf>,
     authority_recheck: Duration,
     archive_policy_file: Option<PathBuf>,
@@ -335,6 +339,7 @@ fn config() -> Result<Config, Box<dyn Error>> {
     let mut authority_target_file: Option<PathBuf> = None;
     let mut authority_shared_key_file: Option<PathBuf> = None;
     let mut authority_recheck_ms = None;
+    let mut authority_binding: Option<String> = None;
     let mut archive_policy_file: Option<PathBuf> = None;
     let mut writer_profile: Option<WriterProfile> = None;
     let mut writer_image_root: Option<PathBuf> = None;
@@ -346,6 +351,7 @@ fn config() -> Result<Config, Box<dyn Error>> {
                 name @ ("--authority-target-file"
                 | "--authority-shared-key-file"
                 | "--authority-recheck-ms"
+                | "--authority-binding"
                 | "--archive-policy-file"
                 | "--writer-profile"
                 | "--writer-image-root"
@@ -382,6 +388,19 @@ fn config() -> Result<Config, Box<dyn Error>> {
                                 "invalid_arguments: --authority-recheck-ms must be 500..60000",
                             )?;
                         authority_recheck_ms = Some(value);
+                    }
+                    "--authority-binding" if authority_binding.is_none() => {
+                        let value = value
+                            .into_string()
+                            .ok()
+                            .filter(|value| {
+                                value.len() == 32
+                                    && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                            })
+                            .ok_or(
+                                "invalid_arguments: --authority-binding must be 32 lowercase hexadecimal characters",
+                            )?;
+                        authority_binding = Some(value);
                     }
                     _ => return Err("invalid_arguments: duplicate authority option".into()),
                 }
@@ -542,6 +561,7 @@ fn config() -> Result<Config, Box<dyn Error>> {
     if authority_target_file.is_some()
         || authority_shared_key_file.is_some()
         || authority_recheck_ms.is_some()
+        || authority_binding.is_some()
         || archive_policy_file.is_some()
     {
         if authority_target_file.is_none() {
@@ -565,6 +585,12 @@ fn config() -> Result<Config, Box<dyn Error>> {
     // unarchived budget), an authority option, so the checks above also give
     // it --authority-target-file, --serve-mode writer, no --grpc-bind and
     // persistent durability.
+    if writer_profile == WriterProfile::DisposableV1 && authority_binding.is_some() {
+        return Err(
+            "invalid_arguments: --authority-binding is not supported with --writer-profile disposable-v1"
+                .into(),
+        );
+    }
     let path = match (writer_profile, path) {
         (WriterProfile::Legacy, _) if writer_image_root.is_some() => {
             return Err(
@@ -912,6 +938,7 @@ fn config() -> Result<Config, Box<dyn Error>> {
         gateway_trust,
         reader_apply,
         authority_target_file,
+        authority_binding,
         authority_shared_key_file,
         authority_recheck: Duration::from_millis(authority_recheck_ms.unwrap_or(5000)),
         archive_policy_file,
@@ -1134,6 +1161,7 @@ async fn run() -> Result<i32, Box<dyn Error>> {
             let policy = config.archive_policy_file.clone();
             let memory_bindings = config.memory_bindings_file.is_some();
             let capacity_file = config.writer_image_capacity_file.clone();
+            let binding = config.authority_binding.take();
             Some(
                 tokio::task::spawn_blocking(move || {
                     let mut authority = WriterAuthority::connect(&target, key.as_deref())?;
@@ -1142,6 +1170,7 @@ async fn run() -> Result<i32, Box<dyn Error>> {
                     }
                     authority.set_memory_bindings(memory_bindings);
                     authority.set_capacity_file(capacity_file);
+                    authority.set_binding(binding);
                     Ok::<_, String>(authority)
                 })
                 .await
@@ -1813,6 +1842,7 @@ async fn main() -> std::process::ExitCode {
                 "--authority-target-file"
                     | "--authority-shared-key-file"
                     | "--authority-recheck-ms"
+                    | "--authority-binding"
                     | "--archive-policy-file"
                     | "--writer-profile"
                     | "--writer-image-root"

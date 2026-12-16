@@ -8,6 +8,7 @@
 # GatewayMinReplicas, GatewayMaxReplicas,
 # GatewayHttpConcurrency, SafetyMarginMs, WriterAudience, plus runtime inputs.
 # Legacy requires ShareName/WriterStorageName/AllowUnqualifiedWriterStorage.
+# Optional WriterAuthorityBinding is a nonsecret marker for this legacy writer revision.
 # WriterProfile disposable-v1 instead requires WriterImageRoot, AuthorityTarget
 # (exactly ArchiveTarget), WriterMaxUnarchivedCommits/WriterMaxUnarchivedBytes,
 # and its writer's Secrets add writer-image-capacity-g<SecretGeneration>, the
@@ -117,7 +118,7 @@ function Assert-VLiteHaControlConfig {
 
 function New-VLiteHaGatewayConfig {
     [CmdletBinding()]
-    param([Parameter(Mandatory)][hashtable]$Config)
+    param([Parameter(Mandatory)][hashtable]$Config, [switch]$ReaderOnlyQualification)
 
     Assert-VLiteHaControlConfig $Config
     Assert-VLiteHaKeys $Config @('SigningKeyFile', 'ActiveKid')
@@ -134,7 +135,7 @@ function New-VLiteHaGatewayConfig {
     Assert-VLiteHaInteger $Config 'MaxRequestBytes' 1 8388608
     Assert-VLiteHaInteger $Config 'MaxInFlight' 1 65536
     Assert-VLiteHaInteger $Config 'MaxBuckets' 1 1000000
-    @{
+    $document = @{
         bind = '0.0.0.0:8080'
         allow_remote = $true
         control_state = @{ target_file = $Config.ControlTargetFile; object = $Config.ControlObject }
@@ -152,6 +153,8 @@ function New-VLiteHaGatewayConfig {
         upstream_timeout_ms = [long]$Config.UpstreamTimeoutMs
         max_buckets = [int]$Config.MaxBuckets
     }
+    if ($ReaderOnlyQualification) { $document.read_policy = 'reader_only_qualification' }
+    $document
 }
 
 function New-VLiteHaTrustConfig {
@@ -294,6 +297,10 @@ function Test-VLiteHaParameters {
 
     Assert-VLiteHaFlag $Config 'EnableHa' -Required
     $disposable = (Get-VLiteHaWriterProfile $Config) -ceq 'disposable-v1'
+    if ($Config.ContainsKey('WriterAuthorityBinding') -and ($disposable -or
+        $Config.WriterAuthorityBinding -isnot [string] -or $Config.WriterAuthorityBinding -cnotmatch '\A[0-9a-f]{32}\z')) {
+        throw 'Config.WriterAuthorityBinding requires a legacy writer and exactly 32 lowercase hexadecimal characters.'
+    }
     if ($disposable) { Assert-VLiteHaDisposableWriter $Config }
     else {
         Assert-VLiteHaFlag $Config 'AllowUnqualifiedWriterStorage' -Required
@@ -419,13 +426,17 @@ function Assert-VLiteHaConfigFields {
     param([hashtable]$Actual, [hashtable]$Expected, [string]$Label)
     if ($Actual.Count -ne $Expected.Count) { throw "$Label must contain exactly the generated runtime fields." }
     foreach ($key in $Expected.Keys) {
-        if (@($Actual.Keys) -cnotcontains $key) { throw "$Label is missing the exact runtime field $key." }
+        if (-not [Linq.Enumerable]::Contains([string[]]$Actual.Keys, [string]$key, [StringComparer]::Ordinal)) {
+            throw "$Label is missing the exact runtime field $key."
+        }
         $value = $Actual[$key]
         if ($Expected[$key] -is [hashtable]) {
             if ($value -isnot [hashtable]) { throw "$Label.$key must be an object." }
             Assert-VLiteHaConfigFields -Actual $value -Expected $Expected[$key] -Label "$Label.$key"
         } else {
-            $typeMatches = if ($Expected[$key] -is [string]) { $value -is [string] }
+            $typeMatches = if ($Expected[$key] -is [string]) {
+                    $value -is [string] -and $value.Equals($Expected[$key], [StringComparison]::Ordinal)
+                }
                 elseif ($Expected[$key] -is [bool]) { $value -is [bool] }
                 elseif ($Expected[$key] -is [ulong]) {
                     $value -is [long] -or $value -is [int] -or $value -is [ulong] -or $value -is [System.Numerics.BigInteger]
@@ -527,10 +538,13 @@ function New-VLiteHaAppTemplate {
     param(
         [hashtable]$Config, [string]$EnvironmentId, [hashtable]$Secrets,
         [string]$Revision, [ValidateSet('Gateway', 'Writer', 'Reader')][string]$Role,
-        [switch]$IsolatedReaderPins
+        [switch]$IsolatedReaderPins, [switch]$ReaderOnlyQualification
     )
     Test-VLiteHaParameters -Config $Config | Out-Null
     $disposable = (Get-VLiteHaWriterProfile $Config) -ceq 'disposable-v1'
+    if ($ReaderOnlyQualification -and ($Role -ne 'Gateway' -or -not $Config['EnableReaders'])) {
+        throw 'ReaderOnlyQualification requires a gateway with readers enabled.'
+    }
     if ($IsolatedReaderPins -and $Role -ne 'Reader') {
         throw 'IsolatedReaderPins is valid only for the Reader role.'
     }
@@ -564,6 +578,9 @@ function New-VLiteHaAppTemplate {
                 '--allow-remote', '--gateway-trust-file', '/run/vlite/trust.json', '--token-file', '/run/vlite-token/backend.token',
                 '--durability', 'full', '--authority-target-file', '/run/vlite/archive-target.json',
                 '--archive-policy-file', '/run/vlite/archive-policy.json')
+            if ($Config.ContainsKey('WriterAuthorityBinding')) {
+                $arguments += @('--authority-binding', $Config.WriterAuthorityBinding)
+            }
             if ($disposable) {
                 # Section 8: the disposable-v1 writer starts only with its measured capacity file, projected
                 # beside the archive policy; the S8 harness's w0 set (s8-secrets.ps1) is this set.
@@ -614,7 +631,7 @@ function New-VLiteHaAppTemplate {
     $generation = [int]$Config.SecretGeneration
     if ($Role -eq 'Gateway') {
         Assert-VLiteHaConfigDocument -Json $Secrets["gateway-config-g$generation"] `
-            -Expected (New-VLiteHaGatewayConfig -Config $Config) -Label 'Gateway configuration projection'
+            -Expected (New-VLiteHaGatewayConfig -Config $Config -ReaderOnlyQualification:$ReaderOnlyQualification) -Label 'Gateway configuration projection'
         if ([Text.Encoding]::UTF8.GetByteCount($Secrets["gw-seed-g$generation"]) -gt 1024) {
             throw 'Gateway signing seed exceeds the runtime 1024-byte seed-file limit.'
         }
@@ -750,9 +767,11 @@ function New-VLiteHaGatewayTemplate {
         [Parameter(Mandatory)][hashtable]$Config,
         [Parameter(Mandatory)][string]$EnvironmentId,
         [Parameter(Mandatory)][hashtable]$Secrets,
-        [Parameter(Mandatory)][string]$Revision
+        [Parameter(Mandatory)][string]$Revision,
+        [switch]$ReaderOnlyQualification
     )
-    New-VLiteHaAppTemplate -Config $Config -EnvironmentId $EnvironmentId -Secrets $Secrets -Revision $Revision -Role Gateway
+    New-VLiteHaAppTemplate -Config $Config -EnvironmentId $EnvironmentId -Secrets $Secrets -Revision $Revision -Role Gateway `
+        -ReaderOnlyQualification:$ReaderOnlyQualification
 }
 
 function New-VLiteHaWriterTemplate {

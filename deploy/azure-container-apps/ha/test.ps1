@@ -180,8 +180,10 @@ $trustConfig = $config.Clone(); $trustConfig.Audience = $config.WriterAudience
 $trust = New-VLiteHaTrustConfig $trustConfig
 # dashboard is the opt-in OD-004 sign-in block (default off, unqualified on
 # ACA); the HA template does not emit it.
-Assert-Keys $gatewayConfig @(Get-RustFields (Get-RustSource @('src', 'server', 'gateway_mode.rs')) 'GatewayFile' |
-    Where-Object { $_ -cne 'dashboard' }) 'Gateway Rust'
+$gatewayFields = @(Get-RustFields (Get-RustSource @('src', 'server', 'gateway_mode.rs')) 'GatewayFile' |
+    Where-Object { $_ -cne 'dashboard' })
+Assert-Keys $gatewayConfig @($gatewayFields | Where-Object { $_ -cne 'read_policy' }) 'Gateway Rust'
+Assert-Keys (New-VLiteHaGatewayConfig $config -ReaderOnlyQualification) $gatewayFields 'Qualification gateway Rust'
 # control_projection is the mutually exclusive tenant-projection alternative to
 # control_state (EPIC-003, default off); the HA template emits control_state.
 Assert-Keys $trust @(Get-RustFields (Get-RustSource @('src', 'server', 'gateway_trust.rs')) 'TrustFile' |
@@ -735,6 +737,17 @@ $badSecrets = New-TestSecrets 'Gateway'; $badSecrets['admin-token'] = 'TEST-ONLY
 Assert-Throws { New-VLiteHaGatewayTemplate $config $environmentId $badSecrets 'g7-test' } 'extra secrets'
 $disabled = $config.Clone(); $disabled.EnableReaders = $false
 Assert-Throws { New-VLiteHaReaderTemplate $disabled $environmentId (New-TestSecrets 'Reader') 'g7-test' } 'EnableReaders'
+$policySecrets = New-TestSecrets 'Gateway'
+Assert-Throws { New-VLiteHaGatewayTemplate $disabled $environmentId $policySecrets 'g7-test' -ReaderOnlyQualification } 'requires a gateway with readers'
+Assert-Throws { New-VLiteHaGatewayTemplate $config $environmentId $policySecrets 'g7-test' -ReaderOnlyQualification } 'exactly the generated runtime fields'
+$strictGateway = New-VLiteHaGatewayConfig $config -ReaderOnlyQualification
+$policySecrets['gateway-config-g7'] = $strictGateway | ConvertTo-Json -Depth 30
+Assert-Throws { New-VLiteHaGatewayTemplate $config $environmentId $policySecrets 'g7-test' } 'exactly the generated runtime fields'
+foreach ($policy in @('normal', $null, "reader_only_qualifica$([char]0x200d)tion")) {
+    $strictGateway.read_policy = $policy
+    $policySecrets['gateway-config-g7'] = $strictGateway | ConvertTo-Json -Depth 30
+    Assert-Throws { New-VLiteHaGatewayTemplate $config $environmentId $policySecrets 'g7-test' -ReaderOnlyQualification } 'read_policy must match'
+}
 $isolatedReaderSecrets = New-TestSecrets 'Reader' $config -IsolatedPins
 $isolatedReader = New-VLiteHaReaderTemplate $config $environmentId $isolatedReaderSecrets 'g7-isolated' -IsolatedReaderPins
 $isolatedProjection = ConvertFrom-Json -InputObject $isolatedReaderSecrets['reader-config-g7'] -AsHashtable

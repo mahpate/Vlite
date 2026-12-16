@@ -20,6 +20,7 @@
 # accepted only with -Encrypted and copied into driver.psd1 so freeze and the
 # scheduled Job run the encrypted-v1 planned cut; key custody is unchanged.
 # Absent or $false renders as before; any other value is refused before output.
+# -ReaderOnlyQualification: disable writer fallback on this synthetic gateway only.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Image,
@@ -34,6 +35,7 @@ param(
     [Parameter(Mandatory)][string]$NfsShareName,
     [Parameter(Mandatory)][string]$NfsStorageName,
     [switch]$Encrypted,
+    [switch]$ReaderOnlyQualification,
     [string]$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..\..')).Path,
     [string]$ConfigPath = (Join-Path $PSScriptRoot 'config.psd1')
 )
@@ -125,7 +127,7 @@ $secrets = @{
     "gw-seed-$g" = [IO.File]::ReadAllText($SigningKeyFile)
     "verify-$g" = [IO.File]::ReadAllText($PublicKeyBundleFile)
     "backend-token-$g" = New-VLiteHaBackendToken
-    "gateway-config-$g" = & $json (New-VLiteHaGatewayConfig -Config $config)
+    "gateway-config-$g" = & $json (New-VLiteHaGatewayConfig -Config $config -ReaderOnlyQualification:$ReaderOnlyQualification)
     "control-target-$g" = & $json $config.ControlTarget
 }
 foreach ($role in @('writer', 'reader')) {
@@ -189,7 +191,8 @@ foreach ($role in @('writer', 'reader', 'gateway')) {
             $roleSecrets["control-target-$g"] = $secrets["control-target-$g"]
             $roleSecrets["gw-seed-$g"] = $secrets["gw-seed-$g"]
             $roleSecrets["gateway-config-$g"] = $secrets["gateway-config-$g"]
-            $template = New-VLiteHaGatewayTemplate -Config $roleConfig -EnvironmentId $environmentId -Secrets $roleSecrets -Revision $revision
+            $template = New-VLiteHaGatewayTemplate -Config $roleConfig -EnvironmentId $environmentId -Secrets $roleSecrets -Revision $revision `
+                -ReaderOnlyQualification:$ReaderOnlyQualification
         }
     }
     $template.tags.vliteHaDeployment = $config.DeploymentId
@@ -250,6 +253,11 @@ foreach ($mode in @('init', 'route')) {
                     )
                 })
             }
+        }
+    }
+    if ($mode -eq 'init' -and $config.ContainsKey('WriterAuthorityBinding')) {
+        $job.properties.template.containers[0].env += @{
+            name = 'VLITE_FIXTURE_AUTHORITY_BINDING'; value = $config.WriterAuthorityBinding
         }
     }
     # Only init starts a server (it creates the database); route reads no data.

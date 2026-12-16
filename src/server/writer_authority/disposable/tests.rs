@@ -189,6 +189,7 @@ impl Fixture {
             policy: Some(self.policy(budget)),
             image: None,
             memory_bindings: false,
+            binding: None,
             capacity_file: Some(self.capacity.clone()),
             encryption_key: None,
         }

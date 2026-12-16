@@ -137,6 +137,7 @@ fn authority(memory: &Memory, epoch: u64, transferred: bool, writer: Option<&str
         base: transferred.then(|| head(epoch - 1)),
         head: None,
         claimed_unix_ms: writer.map(|_| CLAIMED),
+        binding: None,
         writer_profile: Some(WriterProfile::DisposableV1),
         maintenance: None,
         planned: None,

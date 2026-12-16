@@ -21,12 +21,14 @@ use super::{
     tenant_provisioning::guard::{Guards, Refusal},
 };
 
-const FAILOVER_USAGE: &str = "vlite-server failover report|execute --target-file <json> [--shared-key-file <path>] [--archive-status-file <json>] [--observed-sequence <n> --observed-unix-ms <ms>] [execute only, all required: --ack-report-id <id> --expected-epoch <n> --expected-revision <rev> --old-replicas <n>]; unqualified automatic failover (GATE-005 open, off by default): vlite-server failover auto --config <json> | failover policy show|enable|disable --target-file <json>";
+const FAILOVER_USAGE: &str = "vlite-server failover report|execute --target-file <json> [--shared-key-file <path>] [--archive-status-file <json>] [--observed-sequence <n> --observed-unix-ms <ms>] [execute only, all required: --ack-report-id <id> --expected-epoch <n> --expected-revision <rev> --old-replicas <n>] [execute only, required on a bound authority: --authority-binding <32 lowercase hex>]; unqualified automatic failover (GATE-005 open, off by default): vlite-server failover auto --config <json> | failover policy show|enable|disable --target-file <json>";
 
 struct Request {
     status: Option<ArchiveStatus>,
     observation: Option<WriterObservation>,
     ack: Option<FailoverAck>,
+    /// `--authority-binding`: the successor's fresh template binding.
+    binding: Option<String>,
 }
 
 fn number(name: &str, value: OsString) -> Result<u64, String> {
@@ -75,6 +77,7 @@ pub fn failover_command(args: &[OsString]) -> Result<Value, String> {
                 "--expected-epoch",
                 "--expected-revision",
                 "--old-replicas",
+                "--authority-binding",
             ]);
         }
         let mut values = flags(&args[1..], &allowed, FAILOVER_USAGE)?;
@@ -113,6 +116,18 @@ pub fn failover_command(args: &[OsString]) -> Result<Value, String> {
                 );
             }
         };
+        let binding = values
+            .remove("--authority-binding")
+            .map(|value| {
+                value
+                    .into_string()
+                    .ok()
+                    .filter(|binding| super::authority::valid_binding(binding))
+                    .ok_or_else(|| {
+                        usage("--authority-binding must be 32 lowercase hexadecimal characters")
+                    })
+            })
+            .transpose()?;
         let status = values
             .remove("--archive-status-file")
             .map(|path| -> Result<ArchiveStatus, String> {
@@ -147,6 +162,7 @@ pub fn failover_command(args: &[OsString]) -> Result<Value, String> {
                 status,
                 observation,
                 ack,
+                binding,
             },
         )
         .map_err(|error| {
@@ -197,7 +213,7 @@ fn run(
     let report = build_report(store, request.status.as_ref(), request.observation)?;
     let mut output = json!({"report": report, "text": report.render()});
     if let Some(ack) = request.ack {
-        let result = transfer(&admitted, &report, &ack)?;
+        let result = transfer_rebinding(&admitted, &report, &ack, request.binding.as_deref())?;
         output["result"] = json!({"record": result.record, "etag": result.etag});
     }
     Ok(output)
@@ -599,10 +615,24 @@ pub(super) fn execute(
 }
 
 /// The acknowledged transfer of an admitted target ([`admit_shortcut`]).
+/// Names no binding, so a bound authority (and so unqualified automatic
+/// failover of one) is refused `Invalid` before its CAS.
 pub(super) fn transfer(
     admitted: &Admitted<'_>,
     report: &LossReport,
     ack: &FailoverAck,
+) -> Result<Observed, FailoverError> {
+    transfer_rebinding(admitted, report, ack, None)
+}
+
+/// [`transfer`] that writes `binding` on the successor: required, and
+/// different from the current one, on a bound authority
+/// ([`AuthorityStore::prepare_transfer_rebinding`]).
+fn transfer_rebinding(
+    admitted: &Admitted<'_>,
+    report: &LossReport,
+    ack: &FailoverAck,
+    binding: Option<&str>,
 ) -> Result<Observed, FailoverError> {
     let store = admitted.store;
     (|| {
@@ -637,8 +667,12 @@ pub(super) fn transfer(
         Guards::of(store)
             .check_transfer()
             .map_err(FailoverError::Lifecycle)?;
-        let prepared =
-            store.prepare_transfer(&current, ack.expected_epoch, &ack.expected_revision)?;
+        let prepared = store.prepare_transfer_rebinding(
+            &current,
+            ack.expected_epoch,
+            &ack.expected_revision,
+            binding,
+        )?;
         super::log_stderr(
             "info",
             "failover",
@@ -1099,6 +1133,7 @@ mod tests {
             status: None,
             observation: Some(observation(15)),
             ack,
+            binding: None,
         }
     }
 
@@ -2289,5 +2324,91 @@ mod tests {
         ] {
             assert_eq!(error.code(), code);
         }
+    }
+
+    /// The opt-in template binding: an explicit transfer of a bound
+    /// authority must name a fresh replacement, refused before any write
+    /// when missing or reused, and the unqualified (automatic) transfer
+    /// path, which names none, refuses a bound authority too.
+    #[test]
+    fn a_bound_authority_moves_only_to_a_fresh_binding() {
+        const BOUND: &str = "00112233445566778899aabbccddeeff";
+        const REBOUND: &str = "ffeeddccbbaa99887766554433221100";
+        let memory = Arc::new(Memory::default());
+        let store = AuthorityStore::new(memory.clone(), "test/".into());
+        let prepared = store
+            .create_bound(
+                "installation",
+                "scope",
+                "0123456789abcdef",
+                None,
+                Some(BOUND),
+            )
+            .unwrap();
+        let (claim, claimed) = store.claim_bound(&prepared, Some(BOUND), 42).unwrap();
+        let served = store.advance_head(&claim, &claimed, head(1, 10)).unwrap();
+        let report = build_report(&store, None, Some(observation(15))).unwrap();
+        let with = |binding: Option<&str>| Request {
+            binding: binding.map(str::to_owned),
+            ..request(Some(ack(&report)))
+        };
+        for binding in [None, Some(BOUND)] {
+            assert_no_put(
+                &memory,
+                || run(&store, &AuthorityProfiles, with(binding)),
+                FailoverError::Invalid,
+            );
+        }
+        assert_no_put(
+            &memory,
+            || execute(&store, &report, &ack(&report)),
+            FailoverError::Invalid,
+        );
+        assert_eq!(store.read().unwrap(), served);
+        let output = run(&store, &AuthorityProfiles, with(Some(REBOUND))).unwrap();
+        assert_eq!(output["result"]["record"]["binding"], REBOUND);
+        let moved = store.read().unwrap().record;
+        assert_eq!(moved.epoch, 2);
+        assert_eq!(moved.binding.as_deref(), Some(REBOUND));
+
+        let execute_args = [
+            "execute",
+            "--target-file",
+            "missing-target.json",
+            "--ack-report-id",
+            "report",
+            "--expected-epoch",
+            "1",
+            "--expected-revision",
+            "revision",
+            "--old-replicas",
+            "0",
+            "--authority-binding",
+        ];
+        for bad in [
+            "",
+            "00112233",
+            &BOUND.to_uppercase(),
+            "do-not-echo-this-value",
+        ] {
+            let error = command(&[&execute_args[..], &[bad]].concat()).unwrap_err();
+            assert!(
+                error.starts_with("invalid_arguments: --authority-binding must be"),
+                "{error}"
+            );
+            assert!(!error.contains("do-not-echo-this-value"), "{error}");
+        }
+        let error = command(&[
+            "report",
+            "--target-file",
+            "missing-target.json",
+            "--authority-binding",
+            BOUND,
+        ])
+        .unwrap_err();
+        assert!(
+            error.contains("is not an option of this command"),
+            "{error}"
+        );
     }
 }

@@ -81,7 +81,20 @@ arguments, with loopback and Azurite substitutions. It then runs:
 The gateway sends reads to the reader only when the route has
 `read_routing: "readers"` plus a reader URL (`bootstrap.sh route <writer>
 <audience> <reader>`). Otherwise reads, and reader failures via fallback, are
-served by the writer.
+served by the writer in the default configuration.
+
+For a synthetic ACA run, pass `-ReaderOnlyQualification` to `prepare.ps1`
+to set `read_policy: "reader_only_qualification"` in the gateway's generated
+configuration. Authenticated backend reads (including read-classified POSTs)
+then require a distinct reader origin. A missing or ineligible reader, a
+writer-only route or an upstream failure cannot dispatch the read to the
+writer. Writes still go to the writer. A refreshed request must qualify again.
+Omitting the switch leaves the normal policy unchanged.
+
+Verify the pinned gateway image, mounted configuration, ingress and every
+serving revision and replica before attributing observations to that policy.
+This measures reader availability without fallback; it does not measure
+fallback frequency in normal mode. Bounded log tails are not fleet counters.
 
 - **`seed`, `churn`, `verify`: gateway continuity only.** Any backend may
   answer. Because reads go to a reader that tails the archive, each read

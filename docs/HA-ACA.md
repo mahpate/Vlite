@@ -120,7 +120,7 @@ backend has no admin path); files without a v4 lineage are refused.
 Stop that server before starting the authority-enabled writer.
 
 ```text
-vlite-server authority init|show|seed-publish --target-file <json> [--shared-key-file <path>] [init only, all required: --installation-id <id> --scope-id <id> --lineage <16 lowercase hex>] [init only: --writer-profile legacy|disposable-v1] [seed-publish only, all required: --installation-id <id> --scope-id <id> --archive-policy-file <json> --staging-dir <dir> --seed-id <32 lowercase hex> --dimensions <n>] [seed-publish only, optional pair: --tenant-id <32 lowercase hex> --approve-no-readers absent-v1]
+vlite-server authority init|show|seed-publish --target-file <json> [--shared-key-file <path>] [init only, all required: --installation-id <id> --scope-id <id> --lineage <16 lowercase hex>] [init only: --writer-profile legacy|disposable-v1] [init only: --authority-binding <32 lowercase hex>] [seed-publish only, all required: --installation-id <id> --scope-id <id> --archive-policy-file <json> --staging-dir <dir> --seed-id <32 lowercase hex> --dimensions <n>] [seed-publish only, optional pair: --tenant-id <32 lowercase hex> --approve-no-readers absent-v1]
 ```
 
 ```powershell
@@ -141,6 +141,17 @@ it. Both print schema, installation/scope IDs, lineage, epoch, revision,
 phase, `writer_present`, base and head as JSON, never the full writer ID,
 plus `etag`: the authority record's ETag as that read observed it (not part
 of the record).
+
+**Optional legacy writer binding.** Generate a new, nonsecret marker with
+`[Guid]::NewGuid().ToString('N')`. Pass the same 32 lowercase hex digits to
+`authority init --authority-binding` and the writer's `--authority-binding`
+argument (`WriterAuthorityBinding` in the ACA template). `authority show`
+prints `binding` only when set. Omit the option on both sides for an
+unbound target. A mismatch refuses startup with
+`writer_authority_binding_mismatch` before restore and is checked again
+at claim. Keep the same marker for restarts and planned maintenance,
+including recovery. This option is not supported for `disposable-v1`.
+
 `--writer-profile` (default `legacy`) records the writer profile the target
 is created for, permanently. A `disposable-v1` target also prints
 `"writer_profile": "disposable-v1"`, and a legacy writer refuses it with
@@ -400,7 +411,7 @@ lease as fencing. Never acknowledge zero based only on app scale settings.
 Exact usage:
 
 ```text
-vlite-server failover report|execute --target-file <json> [--shared-key-file <path>] [--archive-status-file <json>] [--observed-sequence <n> --observed-unix-ms <ms>] [execute only, all required: --ack-report-id <id> --expected-epoch <n> --expected-revision <rev> --old-replicas <n>]; unqualified automatic failover (GATE-005 open, off by default): vlite-server failover auto --config <json> | failover policy show|enable|disable --target-file <json>
+vlite-server failover report|execute --target-file <json> [--shared-key-file <path>] [--archive-status-file <json>] [--observed-sequence <n> --observed-unix-ms <ms>] [execute only, all required: --ack-report-id <id> --expected-epoch <n> --expected-revision <rev> --old-replicas <n>] [execute only, required on a bound authority: --authority-binding <32 lowercase hex>]; unqualified automatic failover (GATE-005 open, off by default): vlite-server failover auto --config <json> | failover policy show|enable|disable --target-file <json>
 ```
 
 After confirming the stop, obtain and privately retain the report:
@@ -476,11 +487,16 @@ This check does not qualify overlay-on-CIFS or other network filesystems.
 An existing superseded path refuses startup.
 Disposable ANN caches are removed so no stale cache is loaded.
 Only then does the writer claim the observed epoch, with no CAS retry.
-The compare-and-swap picks **one winner**, not a particular deployment.
-The authority record does not name the intended successor. A restarted
-predecessor that meets the same restore and claim checks could win instead.
-Keep previous writers excluded; a successful claim does not prove that
-another revision cannot write the shared file.
+The compare-and-swap picks **one winner** among eligible writers.
+On an unbound target, a restarted predecessor that meets the same restore
+and claim checks could win instead. To bind the next epoch, supply a fresh
+`--authority-binding` to `failover execute` and only to the intended
+replacement writer. Verify `result.record.binding` before starting it.
+On a bound target, omission and reuse of the current marker are refused.
+Never recycle earlier markers. Automatic and managed transfers cannot
+replace a binding and refuse bound records. A copy of the replacement
+template also has its marker: this check does not prove Azure revision
+identity or exclusive file access. Keep previous writers excluded.
 Commits after the verified base are not restored: they were never archived.
 The superseded file preserves them for forensics only, is never served, and
 operators may delete it after review. The next backup publishes a fresh HA
@@ -2253,6 +2269,15 @@ saw gateway 502s after the reader exhausted its 10-second freshness budget.
 Measure one-shot reads during the gap, verify the reader-only headers and
 check the fallback counter across the entire run. A running reader process
 or an eventual 200 from the writer is not enough.
+
+For synthetic runs only, `standalone-fixture\prepare.ps1
+-ReaderOnlyQualification` sets the gateway's `read_policy` to
+`reader_only_qualification`. Reads require an eligible reader distinct
+from the writer and cannot retry on the writer. Writes and local endpoints
+are unchanged. Before using this as evidence, verify the binary and policy
+on every gateway revision and replica receiving traffic, including all
+ingress paths. Bounded log tails alone cannot rule out fleet-wide fallback.
+Omitting the switch keeps normal routing and retry behavior.
 
 Gateway reads that follow a write may reach a reader that has not yet applied
 it. That reader lag is bounded by the reader staleness limit, so the fixture

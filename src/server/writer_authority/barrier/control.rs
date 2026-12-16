@@ -602,6 +602,7 @@ impl Shared {
             epoch: *expected_epoch,
             revision: expected_revision,
             etag: expected_etag,
+            binding: None,
         };
         let outcome = |result: &Result<Observed, AuthorityError>| match result {
             Ok(value) => json!({"ok":true,"observed":observation(value)}),

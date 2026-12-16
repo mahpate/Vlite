@@ -211,6 +211,7 @@ impl S2 {
             base: transferred.then(|| head(epoch - 1)),
             head: None,
             claimed_unix_ms: Some(CLAIMED),
+            binding: None,
             writer_profile: Some(WriterProfile::DisposableV1),
             maintenance: None,
             planned: None,

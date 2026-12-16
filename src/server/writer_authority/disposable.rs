@@ -283,6 +283,12 @@ impl WriterAuthority {
         if self.memory_bindings {
             return Err(memory_bindings_unsupported());
         }
+        if self.binding.is_some() {
+            return Err(base_refusal(
+                "writer_authority_binding_mismatch",
+                "a disposable writer does not support --authority-binding",
+            ));
+        }
         // The restore permit's replay is keyless: an encrypted database's
         // disposable image is not qualified.
         if self.encryption_key.is_some() {

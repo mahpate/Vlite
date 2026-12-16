@@ -822,6 +822,7 @@ mod tests {
                 chain_sha256: "d".repeat(64),
             }),
             claimed_unix_ms: Some(NOW),
+            binding: None,
             writer_profile: None,
             maintenance: None,
             planned: None,

@@ -425,13 +425,16 @@ struct ArchiveWriter {
 
 impl ArchiveWriter {
     fn new() -> Self {
-        Self::with_options(vlite::CreateOptions {
-            format: Some(FormatVersion::V4),
-            ..Default::default()
-        })
+        Self::with_options(
+            vlite::CreateOptions {
+                format: Some(FormatVersion::V4),
+                ..Default::default()
+            },
+            None,
+        )
     }
 
-    fn with_options(options: vlite::CreateOptions) -> Self {
+    fn with_options(options: vlite::CreateOptions, binding: Option<&str>) -> Self {
         let endpoint = std::env::var("VLITE_AZURITE_BLOB_ENDPOINT").expect("Azurite endpoint");
         let key_text =
             std::env::var("VLITE_AZURITE_ACCOUNT_KEY").unwrap_or_else(|_| DEVELOPMENT_KEY.into());
@@ -476,19 +479,18 @@ impl ArchiveWriter {
             .to_string(),
         )
         .unwrap();
-        operator(
-            &["authority", "init"],
-            &target,
-            &key,
-            &[
-                "--installation-id",
-                "0123456789abcdef",
-                "--scope-id",
-                "policy",
-                "--lineage",
-                &lineage,
-            ],
-        );
+        let mut init = vec![
+            "--installation-id",
+            "0123456789abcdef",
+            "--scope-id",
+            "policy",
+            "--lineage",
+            &lineage,
+        ];
+        if let Some(binding) = binding {
+            init.extend(["--authority-binding", binding]);
+        }
+        operator(&["authority", "init"], &target, &key, &init);
         Self {
             _containers: containers,
             directory,
@@ -628,25 +630,45 @@ fn startup_policy_publishes_initial_base_and_restart_uses_the_existing_runtime()
 #[test]
 #[ignore = "needs a local Azurite Blob endpoint in VLITE_AZURITE_BLOB_ENDPOINT"]
 fn planned_maintenance_monitors_the_configured_encrypted_archive_across_restart() {
+    planned_encrypted_maintenance_restart(None);
+}
+
+#[test]
+#[ignore = "needs a local Azurite Blob endpoint in VLITE_AZURITE_BLOB_ENDPOINT"]
+fn bound_planned_maintenance_requires_matching_writer_to_resume() {
+    planned_encrypted_maintenance_restart(Some("0123456789abcdef0123456789abcdef"));
+}
+
+fn planned_encrypted_maintenance_restart(binding: Option<&str>) {
     let mut bytes = [0; 32];
     getrandom::fill(&mut bytes).unwrap();
-    let env = ArchiveWriter::with_options(vlite::CreateOptions {
-        encryption: Some(vlite::EncryptionKey::from_bytes(bytes)),
-        ..Default::default()
-    });
+    let env = ArchiveWriter::with_options(
+        vlite::CreateOptions {
+            encryption: Some(vlite::EncryptionKey::from_bytes(bytes)),
+            ..Default::default()
+        },
+        binding,
+    );
     let key_file = env.directory.path().join("database.key");
     std::fs::write(&key_file, bytes).unwrap();
-    let start = || {
+    let start_command = |binding: Option<&str>| {
         let mut command = env.start_command();
-        command.arg("--encryption-key-file").arg(&key_file);
-        Server::spawn(command)
+        command
+            .args(["--writer-profile", "legacy"])
+            .arg("--encryption-key-file")
+            .arg(&key_file);
+        if let Some(binding) = binding {
+            command.args(["--authority-binding", binding]);
+        }
+        command
     };
-    let mut writer = start();
+    let mut writer = Server::spawn(start_command(binding));
     // Supersede enough versions to reclaim space even after compaction overhead.
     for _ in 0..32 {
         writer.write(1);
     }
     let before = operator(&["authority", "show"], &env.target, &env.key, &[]);
+    assert_eq!(before.get("binding").and_then(Value::as_str), binding);
     let op = "1234567890abcdef1234567890abcdef";
     let maintenance = |verb: &str, args: &[&str]| {
         let mut extra = vec!["--operation-id", op];
@@ -686,7 +708,52 @@ fn planned_maintenance_monitors_the_configured_encrypted_archive_across_restart(
         ],
     );
     assert_eq!(ready["journal"]["step"], "ready", "{ready}");
-    let successor = start();
+    if let Some(binding) = binding {
+        assert_eq!(ready["authority"]["binding"], binding);
+        assert_eq!(ready["authority"]["maintenance"]["state"], "ready");
+        let compacted = std::fs::read(&env.database).unwrap();
+        for (presented, message) in [
+            (None, "this writer has no --authority-binding"),
+            (
+                Some("fedcba9876543210fedcba9876543210"),
+                "bound to another template",
+            ),
+        ] {
+            let mut child = start_command(presented)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while child.try_wait().unwrap().is_none() {
+                if Instant::now() >= deadline {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                    panic!("writer with binding {presented:?} did not refuse startup");
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let output = child.wait_with_output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{stderr}");
+            assert!(output.stdout.is_empty(), "{output:?}");
+            let refusal: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
+            assert_eq!(
+                refusal["code"], "writer_authority_binding_mismatch",
+                "{stderr}"
+            );
+            assert!(
+                refusal["error"].as_str().unwrap().contains(message),
+                "{stderr}"
+            );
+            assert_eq!(maintenance("status", &[]), ready, "Ready handoff changed");
+            assert!(
+                std::fs::read(&env.database).unwrap() == compacted,
+                "compacted database changed"
+            );
+        }
+    }
+    let successor = Server::spawn(start_command(binding));
     let deadline = Instant::now() + Duration::from_secs(45);
     loop {
         let status = maintenance("status", &[]);
@@ -704,6 +771,8 @@ fn planned_maintenance_monitors_the_configured_encrypted_archive_across_restart(
         std::thread::sleep(Duration::from_millis(250));
     }
     successor.write(2);
+    let after = operator(&["authority", "show"], &env.target, &env.key, &[]);
+    assert_eq!(after.get("binding").and_then(Value::as_str), binding);
 }
 
 /// A retained-admin writer (policy persisted through the admin API, not

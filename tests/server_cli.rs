@@ -2417,6 +2417,7 @@ fn help_alone_prints_usage_and_server_flags_without_opening_or_creating_anything
         "--serve-mode",
         "--gateway-trust-file",
         "--authority-target-file",
+        "--authority-binding",
         "--archive-policy-file",
         "--reader-apply-file",
         "--writer-profile",
@@ -2591,6 +2592,7 @@ fn authority_usage_lists_exactly_the_flags_each_verb_accepts() {
     let mut expected = vec![
         "--approve-no-readers",
         "--archive-policy-file",
+        "--authority-binding",
         "--dimensions",
         "--installation-id",
         "--lineage",

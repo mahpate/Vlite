@@ -56,6 +56,11 @@ field() {
 }
 
 init() {
+  local binding=()
+  if [[ -v VLITE_FIXTURE_AUTHORITY_BINDING ]]; then
+    [[ $VLITE_FIXTURE_AUTHORITY_BINDING =~ ^[0-9a-f]{32}$ ]] || die "invalid writer authority binding"
+    binding=(--authority-binding "$VLITE_FIXTURE_AUTHORITY_BINDING")
+  fi
   [ -d "$DATA" ] && [ -w "$DATA" ] || die "$DATA is not a writable directory for uid $(id -u); chown the share root to 10001:10001"
   shopt -s nullglob dotglob
   local existing=("$DATA"/*)
@@ -101,7 +106,7 @@ init() {
   local installation
   installation=$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n')
   "$BIN" authority init --target-file "$ARCHIVE" "${KEY[@]}" --installation-id "$installation" \
-    --scope-id "$SCOPE" --lineage "$lineage"
+    --scope-id "$SCOPE" --lineage "$lineage" "${binding[@]}"
   printf '[]' > "$DATA/fixture/routes.json"
   "$BIN" control-state publish --target-file "$CONTROL" --object "$OBJECT" "${KEY[@]}" \
     --admin-dir "$ADMIN" --directory-file "$DATA/fixture/routes.json"

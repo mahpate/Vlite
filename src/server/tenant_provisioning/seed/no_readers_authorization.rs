@@ -653,6 +653,7 @@ pub(in crate::server::tenant_provisioning) fn approved_publish(
         base: None,
         head: None,
         claimed_unix_ms: None,
+        binding: None,
         writer_profile: Some(crate::server::authority::WriterProfile::DisposableV1),
         maintenance: None,
         planned: None,

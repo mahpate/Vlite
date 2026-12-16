@@ -5922,3 +5922,50 @@ Repeat both cutovers with prolonged writer absence and the unchanged reader
 bound. The local sampler checks coverage in wall and monotonic time, not
 guest suspension safety. Require separate live ACA evidence, scale and
 freshness qualification before production admission.
+
+### 2026-12-16: prolonged sealed cutovers (ITEM-010, local)
+
+The original writer service did not retain the router clone's archive policy.
+The planned monitor now obtains the configured runtime and handle together
+from shared Ops before doing archive I/O (`d7aff29a`). The earlier attempts
+that stalled before freeze are not cutover evidence.
+
+At `676d93fc`, manual and scheduled encrypted cuts passed with the unchanged
+10-second bound and the first restart held for at least 21 seconds. Every
+one-shot probe returned the expected reader data: 157 + 181 standalone,
+251 + 252 on an installed main restart, and 266 + 258 on installed replica
+replacement. Of 1,365 successful reads, 236 in the two installed runs
+completed after the bound and before the first restart attempt. No fallback
+was observed. Both installed runs used the 5-second authority recheck,
+preserved sequences 18 and 32, retired the seals, and reached 19 and 33
+after new writes. The installed evidence SHA-256 values were
+`0a0a0ae4648e76211cdb0c420e6a85c8d19d7a6c70f342ac84ad508c9cf89ef2`
+(main) and
+`1a075bbeb70d22ccde13d64128b6571afb284510cd79bcbd90f78a4190351c75`
+(replacement).
+
+These were local processes and containers, not a repeat of the failed ACA
+qualification or a dashboard-provisioned fleet. The synthetic gateway's
+optional `reader_only_qualification` policy is a separate experiment, not
+the policy used for those results. It keeps normal reader eligibility checks
+but forbids writer fallback for backend reads, including after reauthorization.
+It neither activates routing nor qualifies production storage or freshness.
+
+### 2026-12-16: sealed manual maintenance on ACA (ITEM-010, partial)
+
+The isolated encrypted `676d93fc` installation finalized operation
+`c0de4ba7913b4ee3baeb2a6423ee4780` at epoch 2, preserving sequence 18
+and reclaiming 1,231,853 bytes. The revision inventory confirmed zero
+writer replicas. In the 163.665 seconds from that observation until the
+activation request, 234 reader requests completed, including 219 that
+started after ten seconds. The successor retired the seal, accepted a
+write and the same reader served 27 checks at epoch 2, sequence 19.
+
+All 868 one-shot reads returned the expected reader data, but one request
+delayed the next start to 1.798 seconds on both clocks. This exceeds the
+one-second sampling limit. The four gateway log tails showed no fallback
+but cannot establish a fleet count. Preserve this as **incomplete**, not a
+pass. Neither the new reader-only policy nor the intended-writer marker
+was in that image. The separate bound-writer Azurite process exercise
+refused both missing and wrong markers without changing Ready or the
+database, then served with the matching marker.

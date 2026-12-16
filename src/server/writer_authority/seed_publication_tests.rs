@@ -340,6 +340,7 @@ impl Fake {
             policy: None,
             image: None,
             memory_bindings: false,
+            binding: None,
             capacity_file: None,
             encryption_key: None,
         }

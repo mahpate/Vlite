@@ -114,6 +114,23 @@ try {
     Assert (($plan -join ' ') -cmatch 'reads no encryption key') "The plaintext dry run differs: $($plan -join ' | ')"
     Assert-OwnerOnly $plain.Dir 'plaintext'
 
+    function Get-GatewayDocument($Manifest) {
+        $secret = @($Manifest.properties.configuration.secrets | Where-Object name -CEQ 'gateway-config-g1')
+        Assert ($secret.Count -eq 1) 'Expected a single generated gateway configuration.'
+        $secret[0].value | ConvertFrom-Json -AsHashtable
+    }
+    $normal = Get-GatewayDocument $plainManifests.gateway
+    Assert (-not $normal.ContainsKey('read_policy')) 'Normal fixture must use the runtime default.'
+    $strict = Invoke-Prepare 'reader-only' @{ ReaderOnlyQualification = $true; Encrypted = $true }
+    $strictGateway = Read-Manifest $strict.Dir 'gateway'
+    $strictDocument = Get-GatewayDocument $strictGateway
+    Assert ($strictDocument.read_policy -ceq 'reader_only_qualification') 'Synthetic gateway did not require reader responses.'
+    $strictDocument.Remove('read_policy')
+    Assert-VLiteHaConfigDocument -Json ($strictDocument | ConvertTo-Json -Depth 10) -Expected $normal -Label 'Other gateway fields'
+    foreach ($role in 'boot-init', 'boot-route', 'writer', 'reader') {
+        Assert (-not [IO.File]::ReadAllText((Join-Path $strict.Dir "$role.json")).Contains('reader_only_qualification')) "Policy leaked to $role."
+    }
+
     # Encrypted render with a non-default generation: one key, three carriers, secretRef only.
     $encConfig = New-FixtureConfig 'enc' 3
     $enc = Invoke-Prepare 'enc' @{ Encrypted = $true; ConfigPath = $encConfig }
@@ -177,6 +194,21 @@ try {
     foreach ($name in $files) {
         $count = Get-KeyCount ([IO.File]::ReadAllText((Join-Path $again.Dir $name))) $key
         Assert ($count -eq 0) "The second encrypted $name holds the first render's key $count time(s)."
+    }
+
+    $binding = '0123456789abcdeffedcba9876543210'
+    $bound = Invoke-Prepare 'bound' @{ Encrypted = $true; ConfigPath = (New-FixtureConfig 'bound' 3 "WriterAuthorityBinding = '$binding'") }
+    foreach ($role in $roles) {
+        $app = Read-Manifest $bound.Dir $role
+        $process = Get-Container $app
+        $envBinding = @($process.env | Where-Object name -CEQ 'VLITE_FIXTURE_AUTHORITY_BINDING')
+        if ($role -ceq 'boot-init') {
+            Assert ($envBinding.Count -eq 1 -and $envBinding[0].value -ceq $binding) 'Authority init is not bound to this writer.'
+        } elseif ($role -ceq 'writer') {
+            Assert ($envBinding.Count -eq 0 -and ($process.args[-2..-1] -join ' ') -ceq "--authority-binding $binding") 'The writer must use the same binding in its revision arguments.'
+        } else {
+            Assert (-not (ConvertTo-Json $app -Depth 30).Contains($binding)) "Unexpected binding on $role."
+        }
     }
 
     # Planned encrypted compaction opt-in: Config.PlannedMaintenanceCut = $true with -Encrypted reaches

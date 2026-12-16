@@ -272,6 +272,7 @@ impl World {
                 chain_sha256: "e".repeat(64),
             }),
             claimed_unix_ms: Some(42),
+            binding: None,
             writer_profile: None,
             maintenance: None,
             planned: None,

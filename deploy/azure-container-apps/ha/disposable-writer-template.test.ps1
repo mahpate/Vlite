@@ -105,6 +105,18 @@ $preContainer.args = @($preContainer.args[0..($tokenAt - 1)]) + @($preContainer.
 Assert ((Get-TestSha256 (ConvertTo-TestJson $preToken)) -ceq '717f14ad5152b2ca4a0d5d090ba3dc4b8c0d92ab9e28ebf36ce2636a69140e8f') 'The legacy rendering changed beyond the startup token (W-AUTH).'
 $explicitLegacy = $config.Clone(); $explicitLegacy.WriterProfile = 'legacy'
 Assert ((ConvertTo-TestJson (New-TestWriter $explicitLegacy)) -ceq $legacyJson) 'Explicit legacy changed output.'
+$bound = $config.Clone(); $bound.WriterAuthorityBinding = '0123456789abcdef0123456789abcdef'
+$boundWriter = New-TestWriter $bound
+$boundArgs = $boundWriter.properties.template.containers[0].args
+Assert (($boundArgs -join '|') -ceq (($legacy.properties.template.containers[0].args -join '|') +
+    '|--authority-binding|' + $bound.WriterAuthorityBinding)) 'The bound writer needs exactly the requested immutable argument.'
+Assert ((ConvertTo-TestJson $boundWriter.properties.configuration) -ceq (ConvertTo-TestJson $legacy.properties.configuration)) 'The binding must not change app-level secrets or configuration.'
+foreach ($invalid in @($null, '', ('a' * 31), ('a' * 33), ('A' * 32), ('a' * 32 + "`n"), ('a' * 32 + [char]0x200d), $true, 123)) {
+    $bad = $bound.Clone(); $bad.WriterAuthorityBinding = $invalid
+    Assert-Throws { New-TestWriter $bad } 'WriterAuthorityBinding'
+}
+$bad = $bound.Clone(); $bad.WriterAuthorityBinding = @($bound.WriterAuthorityBinding)
+Assert-Throws { New-TestWriter $bad } 'WriterAuthorityBinding'
 $legacyInit = $config.Clone(); $legacyInit.InitializeTenant = $true; $legacyInit.Dimensions = 8; $legacyInit.CreateFormat = 4
 Assert ((New-TestWriter $legacyInit).properties.template.containers[0].args -contains '--create-if-missing') 'Legacy initialization changed.'
 $noAck = $config.Clone(); $noAck.Remove('AllowUnqualifiedWriterStorage')
@@ -117,6 +129,8 @@ $clean.WriterImageRoot = '/data/writer-images'
 $clean.AuthorityTarget = $clean.ArchiveTarget.Clone()
 $clean.WriterMaxUnarchivedCommits = 10
 $clean.WriterMaxUnarchivedBytes = 1048576
+$bad = $clean.Clone(); $bad.WriterAuthorityBinding = $bound.WriterAuthorityBinding
+Assert-Throws { New-TestWriter $bad } 'WriterAuthorityBinding'
 $writer = New-TestWriter $clean
 $json = ConvertTo-TestJson $writer
 $container = $writer.properties.template.containers[0]

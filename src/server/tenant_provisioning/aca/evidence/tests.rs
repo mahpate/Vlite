@@ -197,6 +197,7 @@ pub(in crate::server::tenant_provisioning) fn serving(app: &str, revision: &str)
                 chain_sha256: "d".repeat(64),
             }),
             claimed_unix_ms: Some(1_000),
+            binding: None,
             writer_profile: None,
             maintenance: None,
             planned: None,
