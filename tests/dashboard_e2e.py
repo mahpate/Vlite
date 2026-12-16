@@ -703,7 +703,9 @@ def exercise_operations(page, base, token, read_token):
     # The reload ends the console's sign-in: only the sign-in screen remains, with the reason shown.
     expect_signed_out(page)
     expect(page.locator("#gate-message")).to_contain_text("Sign in again with a current token")
-    assert page.request.get(base + "/api/v1/database", headers=headers).status == 200
+    # Reloading an unchanged file must not resurrect a revoked credential.
+    assert page.request.get(base + "/api/v1/database", headers=headers).status == 401
+    assert page.request.get(base + "/api/v1/database", headers={"Authorization": "Bearer " + token}).status == 200
 
 
 VLK_TOKEN = re.compile(r"vlk_[A-Za-z0-9]+_[A-Za-z0-9_-]{20,}")
