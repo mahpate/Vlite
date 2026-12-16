@@ -57,6 +57,24 @@
 //! administrators. The digest of an attested result uses its own domain
 //! (`vlite.isolation/2-attested`) and binds the attester and the sorted
 //! principals; without an attestation the digest is unchanged from v1.
+//!
+//! **Relaxed built-in actuator role (opt-in).** A subscription at its
+//! custom role definition limit cannot hold the narrow actuator role. An
+//! operator may instead name built-in roles from the fixed [`RELAXABLE`]
+//! allowlist (today only Container Apps Contributor) in
+//! `Boundary::relaxed`. The actuator may then hold such a role in place of
+//! the exact-literal grants, but only when ARM reports the definition as a
+//! `BuiltInRole`, it carries no privileged action, the holder is the
+//! actuator as a service principal, and the grant's scope is the
+//! provisioning group or a resource in it; a grant at the group itself is
+//! the actuator's create right. The same role anywhere else (a sibling
+//! group, a host's group, the subscription, a management group, `/` or no
+//! scope), held by any other principal, or an unlisted or custom role
+//! refuses as before. The relaxed actuator may also delete, restart, exec
+//! into and list the secrets of any app in the provisioning group, and
+//! manage classic alert rules there: a stated, accepted widening. The
+//! digest uses its own domain (`vlite.isolation/3-relaxed`) and binds the
+//! sorted role GUIDs; strict and attested digests are unchanged.
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -80,6 +98,11 @@ const PRIVILEGED: &[&str] = &[
 /// The only privileged actions the actuator itself may hold, each granted
 /// by its exact literal.
 const ACTUATOR_MAY: &[&str] = &[APP_WRITE, ENVIRONMENT_JOIN];
+/// Built-in role definition GUIDs an operator may name in
+/// [`Boundary::relaxed`]: Container Apps Contributor.
+const RELAXABLE: &[&str] = &["358470bc-b998-42bd-ab17-a7e34c199c0f"];
+/// The only rights a relaxed role may carry: no privileged action.
+const RELAXED_MAY: &[&str] = &[APP_CONTROL, APP_WRITE, ENVIRONMENT_JOIN];
 
 /// The operator-declared boundary (object IDs, lowercase GUIDs).
 #[derive(Clone, Debug)]
@@ -92,6 +115,35 @@ pub(in super::super) struct Boundary {
     /// Principals the operator attests may hold privileged grants inherited
     /// from above every resource group.
     pub(in super::super) inherited: Option<Attestation>,
+    /// Built-in role GUIDs from [`RELAXABLE`] the actuator may hold at the
+    /// provisioning group in place of the exact-literal grants. Empty is
+    /// strict mode.
+    pub(in super::super) relaxed: BTreeSet<String>,
+}
+
+/// A well-formed relaxed set: at least one distinct GUID, each in
+/// [`RELAXABLE`]. GUIDs are lowercased.
+pub(in super::super) fn relaxed_roles(roles: &[String]) -> Option<BTreeSet<String>> {
+    let set = roles
+        .iter()
+        .map(|role| guid(role))
+        .collect::<Option<BTreeSet<_>>>()?;
+    (!set.is_empty()
+        && set.len() == roles.len()
+        && set.iter().all(|role| RELAXABLE.contains(&role.as_str())))
+    .then_some(set)
+}
+
+/// `Some(true)` when `scope` is exactly `group` (lowercase), `Some(false)`
+/// when it is a resource in it, else `None`.
+fn within(scope: &str, group: &str) -> Option<bool> {
+    let lower = scope.to_ascii_lowercase();
+    let rest = lower.strip_prefix(group)?;
+    if rest.is_empty() {
+        Some(true)
+    } else {
+        rest.starts_with("/providers/").then_some(false)
+    }
 }
 
 /// The operator's attestation that `principals` (object IDs) may hold
@@ -284,6 +336,9 @@ struct Definition {
 #[derive(Deserialize)]
 struct DefinitionProperties {
     permissions: Vec<Permission>,
+    /// `BuiltInRole` or `CustomRole`, as ARM reports it.
+    #[serde(default, rename = "type")]
+    role_type: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -544,7 +599,15 @@ pub(in super::super) fn evaluate(
             )
         }
     };
-    let mut digest = if attested.is_some() {
+    let relaxed = if boundary.relaxed.is_empty() {
+        BTreeSet::new()
+    } else {
+        let roles: Vec<String> = boundary.relaxed.iter().cloned().collect();
+        relaxed_roles(&roles).ok_or_else(|| unproven("the relaxed actuator roles are invalid"))?
+    };
+    let mut digest = if !relaxed.is_empty() {
+        b"vlite.isolation/3-relaxed\0".to_vec()
+    } else if attested.is_some() {
         b"vlite.isolation/2-attested\0".to_vec()
     } else {
         b"vlite.isolation/1\0".to_vec()
@@ -569,6 +632,10 @@ pub(in super::super) fn evaluate(
             digest.extend_from_slice(principal.as_bytes());
         }
     }
+    for role in &relaxed {
+        digest.push(4);
+        digest.extend_from_slice(role.as_bytes());
+    }
     let mut actuator_creates = false;
     for surface in surfaces {
         if !scope(surface.scope) {
@@ -588,7 +655,8 @@ pub(in super::super) fn evaluate(
             let key = definition_key(&definition.id)
                 .ok_or_else(|| unproven("a role definition ID is invalid"))?;
             let rights = granted(&definition);
-            if definitions.insert(key, rights).is_some() {
+            let built_in = definition.properties.role_type.as_deref() == Some("BuiltInRole");
+            if definitions.insert(key, (rights, built_in)).is_some() {
                 return Err(unproven("a role definition is listed twice"));
             }
         }
@@ -598,8 +666,10 @@ pub(in super::super) fn evaluate(
             let p = grant.properties;
             let principal =
                 guid(&p.principal_id).ok_or_else(|| unproven("a principal ID is invalid"))?;
-            let rights = definition_key(&p.role_definition_id)
-                .and_then(|key| definitions.get(&key))
+            let key = definition_key(&p.role_definition_id);
+            let (rights, built_in) = key
+                .as_ref()
+                .and_then(|key| definitions.get(key))
                 .ok_or_else(|| unproven("an assignment's role definition was not read"))?;
             if rights.is_empty() || trusted.contains(&principal) {
                 continue;
@@ -616,9 +686,23 @@ pub(in super::super) fn evaluate(
                     "an untrusted principal can create apps, act as the actuator or change grants",
                 ));
             }
-            if p.principal_type.as_deref() != Some("ServicePrincipal")
-                || rights.iter().any(|r| !ACTUATOR_MAY.contains(r))
+            let service_principal = p.principal_type.as_deref() == Some("ServicePrincipal");
+            if *built_in
+                && service_principal
+                && key.as_ref().is_some_and(|key| relaxed.contains(key))
+                && rights.iter().all(|r| RELAXED_MAY.contains(r))
             {
+                let at_group = p
+                    .scope
+                    .as_deref()
+                    .and_then(|s| within(s, &group))
+                    .ok_or_else(|| {
+                        unproven("the actuator holds a relaxed role outside the provisioning group")
+                    })?;
+                actuator_creates |= at_group;
+                continue;
+            }
+            if !service_principal || rights.iter().any(|r| !ACTUATOR_MAY.contains(r)) {
                 return Err(unproven(
                     "the actuator holds more than container app write and environment join, or is not a service principal",
                 ));
@@ -690,6 +774,7 @@ mod tests {
             trusted_admins: [ADMIN.to_owned()].into(),
             hosts: vec![HOST.into()],
             inherited: None,
+            relaxed: BTreeSet::new(),
         }
     }
 
@@ -782,7 +867,15 @@ mod tests {
         assignments: &[u8],
         eligible: &[u8],
     ) -> Result<Isolated, ApiError> {
-        let defs = definitions(&[]);
+        judge_with(boundary, assignments, eligible, &definitions(&[]))
+    }
+
+    fn judge_with(
+        boundary: &Boundary,
+        assignments: &[u8],
+        eligible: &[u8],
+        defs: &[u8],
+    ) -> Result<Isolated, ApiError> {
         let none = scoped(&[]);
         evaluate(
             boundary,
@@ -791,16 +884,261 @@ mod tests {
                     scope: RG,
                     assignments,
                     eligibilities: eligible,
-                    definitions: &defs,
+                    definitions: defs,
                 },
                 Surface {
                     scope: HOST,
                     assignments: &none,
                     eligibilities: &none,
-                    definitions: &defs,
+                    definitions: defs,
                 },
             ],
         )
+    }
+
+    /// Container Apps Contributor, as ARM serves it.
+    const CAC: &str = "358470bc-b998-42bd-ab17-a7e34c199c0f";
+    const CAC_ACTIONS: &[&str] = &[
+        "Microsoft.Authorization/*/read",
+        "Microsoft.Insights/alertRules/*",
+        "Microsoft.App/containerApps/*/read",
+        "Microsoft.App/containerApps/*/write",
+        "Microsoft.App/containerApps/*/delete",
+        "Microsoft.App/containerApps/*/action",
+        "Microsoft.App/managedEnvironments/read",
+        "Microsoft.App/managedEnvironments/*/read",
+        "Microsoft.App/managedEnvironments/join/action",
+        "Microsoft.App/managedEnvironments/checknameavailability/action",
+        "Microsoft.App/connectedEnvironments/read",
+        "Microsoft.App/connectedEnvironments/*/read",
+        "Microsoft.App/connectedEnvironments/join/action",
+        "Microsoft.App/connectedEnvironments/checknameavailability/action",
+    ];
+    /// A built-in role with the same actions that is not on the allowlist.
+    const UNLISTED: &str = "aaaaaaaa-0000-0000-0000-000000000004";
+
+    /// The base definitions, `CAC` with `role_type` and `extra` actions, and
+    /// `UNLISTED` as a built-in role.
+    fn relaxed_defs(role_type: Option<&str>, extra: &[&str]) -> Vec<u8> {
+        let base: serde_json::Value = serde_json::from_slice(&definitions(&[])).unwrap();
+        let mut value = base["value"].as_array().unwrap().clone();
+        let mut actions = CAC_ACTIONS.to_vec();
+        actions.extend_from_slice(extra);
+        let mut properties = json!({"permissions": [{"actions": actions, "notActions": []}]});
+        if let Some(role_type) = role_type {
+            properties["type"] = json!(role_type);
+        }
+        value.push(json!({"id": def_id(CAC), "properties": properties}));
+        value.push(
+            json!({"id": def_id(UNLISTED), "properties": {"type": "BuiltInRole",
+            "permissions": [{"actions": CAC_ACTIONS, "notActions": []}]}}),
+        );
+        serde_json::to_vec(&json!({ "value": value })).unwrap()
+    }
+
+    fn relaxed(roles: &[&str]) -> Boundary {
+        Boundary {
+            relaxed: roles.iter().map(|r| r.to_string()).collect(),
+            ..boundary()
+        }
+    }
+
+    /// The actuator's relaxed grant at the group, a trusted Owner and a reader.
+    fn relaxed_grants(extra: &[(&str, &str, &str, Option<&str>)]) -> Vec<u8> {
+        let mut all = vec![
+            (MI, "ServicePrincipal", CAC, Some(RG)),
+            (ADMIN, "User", OWNER, Some(RG)),
+            (OTHER, "User", READER, Some(RG)),
+        ];
+        all.extend_from_slice(extra);
+        scoped(&all)
+    }
+
+    #[test]
+    fn a_relaxed_built_in_role_at_the_group_is_the_actuators_create_right() {
+        let none = scoped(&[]);
+        let defs = relaxed_defs(Some("BuiltInRole"), &[]);
+        let proved = judge_with(&relaxed(&[CAC]), &relaxed_grants(&[]), &none, &defs).unwrap();
+        assert_eq!(proved.actuator_object_id, MI);
+        assert_eq!(proved.resource_group, RG.to_ascii_lowercase());
+        // GUID and scope case do not matter; a further grant on a resource in
+        // the group is also accepted.
+        let app = format!("{RG}/providers/Microsoft.App/containerApps/writer-1");
+        let upper = RG.to_uppercase();
+        let a = scoped(&[
+            (MI, "ServicePrincipal", CAC, Some(upper.as_str())),
+            (MI, "ServicePrincipal", CAC, Some(app.as_str())),
+        ]);
+        judge_with(&relaxed(&[&CAC.to_uppercase()]), &a, &none, &defs).unwrap();
+        // The relaxed set still accepts the strict exact-literal grants.
+        judge_with(&relaxed(&[CAC]), &with_base(&[]), &none, &defs).unwrap();
+        // Only on a resource in the group, the role is not a create right.
+        let a = scoped(&[(MI, "ServicePrincipal", CAC, Some(app.as_str()))]);
+        assert_eq!(
+            judge_with(&relaxed(&[CAC]), &a, &none, &defs)
+                .unwrap_err()
+                .message,
+            "the actuator holds no container app write in the boundary"
+        );
+        // Strict mode refuses the same grants.
+        assert_eq!(
+            judge_with(&boundary(), &relaxed_grants(&[]), &none, &defs)
+                .unwrap_err()
+                .code,
+            "isolation_unproven"
+        );
+    }
+
+    #[test]
+    fn a_relaxed_role_refuses_outside_the_group_for_anyone_else_or_when_widened() {
+        let none = scoped(&[]);
+        let defs = relaxed_defs(Some("BuiltInRole"), &[]);
+        let sibling = format!("{SUBSCRIPTION}/resourceGroups/elsewhere");
+        let prefixed = format!("{RG}2");
+        let prefixed_app = format!("{RG}-x/providers/Microsoft.App/containerApps/a");
+        for scope in [
+            Some(SUBSCRIPTION),
+            Some(GROUP_OF_GROUPS),
+            Some("/"),
+            Some(sibling.as_str()),
+            Some(prefixed.as_str()),
+            Some(prefixed_app.as_str()),
+            Some(HOST),
+            Some(ENV),
+            Some(""),
+            None,
+        ] {
+            let a = relaxed_grants(&[(MI, "ServicePrincipal", CAC, scope)]);
+            assert_eq!(
+                judge_with(&relaxed(&[CAC]), &a, &none, &defs)
+                    .unwrap_err()
+                    .code,
+                "isolation_unproven",
+                "{scope:?}"
+            );
+            // An eligibility is judged the same way.
+            let e = scoped(&[(MI, "ServicePrincipal", CAC, scope)]);
+            assert!(
+                judge_with(&relaxed(&[CAC]), &relaxed_grants(&[]), &e, &defs).is_err(),
+                "{scope:?}"
+            );
+        }
+        for (boundary, grants, defs, why) in [
+            (
+                relaxed(&[CAC]),
+                relaxed_grants(&[(OTHER, "ServicePrincipal", CAC, Some(RG))]),
+                defs.clone(),
+                "another principal",
+            ),
+            (
+                relaxed(&[CAC]),
+                scoped(&[(MI, "User", CAC, Some(RG))]),
+                defs.clone(),
+                "not a service principal",
+            ),
+            (
+                relaxed(&[CAC]),
+                scoped(&[(MI, "ServicePrincipal", UNLISTED, Some(RG))]),
+                defs.clone(),
+                "an unlisted role",
+            ),
+            (
+                relaxed(&[CAC]),
+                relaxed_grants(&[]),
+                relaxed_defs(None, &[]),
+                "no definition type",
+            ),
+            (
+                relaxed(&[CAC]),
+                relaxed_grants(&[]),
+                relaxed_defs(Some("CustomRole"), &[]),
+                "a custom role",
+            ),
+            (
+                relaxed(&[CAC]),
+                relaxed_grants(&[]),
+                relaxed_defs(
+                    Some("BuiltInRole"),
+                    &["Microsoft.Authorization/roleAssignments/write"],
+                ),
+                "a privileged action",
+            ),
+            (
+                relaxed(&[CAC]),
+                relaxed_grants(&[]),
+                relaxed_defs(
+                    Some("BuiltInRole"),
+                    &["Microsoft.ManagedIdentity/userAssignedIdentities/*"],
+                ),
+                "identity control",
+            ),
+        ] {
+            assert_eq!(
+                judge_with(&boundary, &grants, &none, &defs)
+                    .unwrap_err()
+                    .code,
+                "isolation_unproven",
+                "{why}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_malformed_relaxed_set_refuses() {
+        let owned = |roles: &[&str]| roles.iter().map(|r| r.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            relaxed_roles(&owned(&[&CAC.to_uppercase()])),
+            Some([CAC.to_owned()].into())
+        );
+        for bad in [
+            owned(&[]),
+            owned(&[CAC, &CAC.to_uppercase()]),
+            owned(&["not-a-guid"]),
+            owned(&[UNLISTED]),
+            owned(&[CAC, UNLISTED]),
+            owned(&[WRITER]),
+        ] {
+            assert_eq!(relaxed_roles(&bad), None, "{bad:?}");
+        }
+        let none = scoped(&[]);
+        let defs = relaxed_defs(Some("BuiltInRole"), &[]);
+        for bad in [relaxed(&[UNLISTED]), relaxed(&["not-a-guid"])] {
+            assert_eq!(
+                judge_with(&bad, &relaxed_grants(&[]), &none, &defs)
+                    .unwrap_err()
+                    .message,
+                "the relaxed actuator roles are invalid"
+            );
+        }
+    }
+
+    #[test]
+    fn the_relaxed_set_is_bound_into_a_distinct_digest() {
+        let none = scoped(&[]);
+        let a = with_base(&[]);
+        let strict = judge(&boundary(), &a, &none).unwrap().digest;
+        let attest = judge(&attested(&[INHERITED]), &a, &none).unwrap().digest;
+        let relax = judge(&relaxed(&[CAC]), &a, &none).unwrap().digest;
+        let both = Boundary {
+            relaxed: [CAC.to_owned()].into(),
+            ..attested(&[INHERITED])
+        };
+        let both = judge(&both, &a, &none).unwrap().digest;
+        assert_ne!(relax, strict);
+        assert_ne!(relax, attest);
+        assert_ne!(both, relax);
+        assert_ne!(both, attest);
+        // The relaxed format is pinned, domain tag included.
+        assert_eq!(
+            relax,
+            "54c79dde0ada14a0c6ac2d68a137d1adaa162c80002fd8f0f04961354b4d800b"
+        );
+        assert_eq!(
+            judge(&relaxed(&[&CAC.to_uppercase()]), &a, &none)
+                .unwrap()
+                .digest,
+            relax
+        );
     }
 
     #[test]

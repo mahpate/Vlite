@@ -5402,3 +5402,86 @@ remain:
 - the intent-only dashboard.
 
 OD-002 and the production evidence providers are unchanged.
+
+### Relaxed built-in actuator role (offline, 2026-12-15; owner-approved relaxation, agent implementation decisions)
+
+**Why.** With option B in place, the live preflight still cannot start in the
+shared test subscription. Creating the narrow custom actuator role (exact
+`containerApps/write` and `managedEnvironments/join/action`) fails with
+`RoleDefinitionLimitExceeded`, because the subscription already holds 102 custom
+role definitions. Reusing an existing identity does not help, because the limit
+applies to role definitions, not identities. The owner approved relaxing the
+actuator's rights ("it's ohk to relax a bit on access permissions"; "I am giving
+this approval"). The relaxation lets the actuator hold the built-in Container
+Apps Contributor role (`358470bc-b998-42bd-ab17-a7e34c199c0f`), which needs no
+new custom role definition.
+
+**What changed** (`src/server/tenant_provisioning/aca/isolation.rs`,
+`src/server/tenant_provisioning/aca/preflight_evidence.rs`):
+- `Boundary` has `relaxed: BTreeSet<String>`. An empty set is strict mode.
+  `isolation::relaxed_roles()` builds the set only when:
+  - the list is non-empty;
+  - every entry is a GUID (lowercased) and none repeats, including case-only repeats;
+  - every entry is in the fixed allowlist `RELAXABLE`, which today holds only
+    Container Apps Contributor.
+- The evaluator accepts a grant of a relaxed role in place of the exact-literal
+  actuator grants only when all of these hold:
+  - ARM reports the definition's `type` as `BuiltInRole`, so a custom role that
+    reuses the GUID or a definition with no type refuses;
+  - the holder is the actuator and its `principalType` is `ServicePrincipal`;
+  - the definition GUID is in the declared relaxed set;
+  - every privileged right the definition grants is one of
+    `containerApps/*` control, `containerApps/write` or
+    `managedEnvironments/join/action`. Any role, identity, network, key or
+    storage write refuses, as before;
+  - the grant's scope is the provisioning group or a resource inside it
+    (`within()`). Only a grant at exactly the group counts as the create right.
+
+  The same role anywhere else refuses: a sibling or prefix-named group, a
+  host's group, the subscription, a management group, `/`, an empty scope or a
+  missing scope. Held by any other principal, or as an eligibility outside the
+  group, it also refuses. Every other rule is unchanged, including the trusted
+  administrator and attestation rules and the exact-literal strict path, which
+  still passes when a relaxed set is declared.
+- Without a relaxed set, the strict and attested digests are byte-identical
+  to before; both pins still pass. With a relaxed set, the digest uses its own
+  domain, `vlite.isolation/3-relaxed`, and binds each sorted role GUID as a
+  `(4, guid)` part after any attested parts. The relaxed digest is pinned by a test.
+- The preflight record's `isolation` section accepts an optional
+  `relaxed_actuator_roles: ["<role definition guid>", ...]`, still under
+  `deny_unknown_fields`. The rules for this field:
+  - It may be absent (strict); `null`, an empty list, a duplicate, a non-GUID,
+    a non-string or an unlisted GUID is invalid.
+  - A malformed list makes the whole record `preflight_record_invalid`, and no
+    Azure read happens.
+  - A well-formed list is only a claim: the assignments, eligibilities and
+    definitions are still read live, and an unreadable boundary still refuses
+    `isolation_unproven`.
+
+**Accepted residual risk (stated).** Inside the provisioning group, a relaxed
+actuator can also delete, restart, exec into (`getAuthToken`) and list the
+secrets of any container app, and can manage classic `Microsoft.Insights/alertRules`.
+It still cannot write role assignments, identities, federated credentials, Key
+Vault, storage or network resources, and it holds nothing outside the group.
+This is a deliberate widening against the strict design, approved by the owner,
+and it applies only when the operator declares it in the record.
+
+**Live verification pending.** Whether ARM's `Microsoft.App/containerApps/*/write`
+permits the top-level create PUT for a new container app is verified only by the
+live rerun in the test subscription. Until that rerun records a successful
+create, relaxed mode is offline-proven only.
+
+Regressions:
+- `server::tenant_provisioning::aca::isolation::tests::a_relaxed_built_in_role_at_the_group_is_the_actuators_create_right`
+- `server::tenant_provisioning::aca::isolation::tests::a_relaxed_role_refuses_outside_the_group_for_anyone_else_or_when_widened`
+- `server::tenant_provisioning::aca::isolation::tests::a_malformed_relaxed_set_refuses`
+- `server::tenant_provisioning::aca::isolation::tests::the_relaxed_set_is_bound_into_a_distinct_digest`
+- `server::tenant_provisioning::aca::preflight_evidence::tests::relaxed_actuator_roles_are_parsed_strictly_and_still_proven_live`
+
+**Unchanged.** Relaxed mode removes only the `RoleDefinitionLimitExceeded`
+blocker for the actuator's role. These remain:
+- `serving_freshness_unproven`;
+- `pin_scope_unproven`;
+- the update, stop and delete fences (`update_fence_unproven`);
+- the intent-only dashboard;
+- OD-002 and the production evidence providers.

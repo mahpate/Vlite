@@ -65,12 +65,17 @@ struct IsolationRecord {
     /// Absent means none; `null` is invalid.
     #[serde(default, deserialize_with = "present")]
     inherited_attestation: Option<InheritedAttestation>,
+    /// Built-in role definition GUIDs the actuator may hold in place of the
+    /// exact-literal grants ([`super::isolation::relaxed_roles`]). Absent
+    /// means strict; `null` or an empty list is invalid.
+    #[serde(default, deserialize_with = "present")]
+    relaxed_actuator_roles: Option<Vec<String>>,
 }
 
-fn present<'de, D: serde::Deserializer<'de>>(
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,
-) -> Result<Option<InheritedAttestation>, D::Error> {
-    InheritedAttestation::deserialize(deserializer).map(Some)
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Deserialize)]
@@ -155,7 +160,10 @@ impl Record {
             ) && i.inherited_attestation.as_ref().is_none_or(|a| {
                 super::isolation::attestation(&a.attested_by, &a.principals, &i.actuator_object_id)
                     .is_some()
-            })
+            }) && i
+                .relaxed_actuator_roles
+                .as_ref()
+                .is_none_or(|r| super::isolation::relaxed_roles(r).is_some())
         });
         if record.schema != SCHEMA
             || environment != Some(resource_id::Type::ManagedEnvironment)
@@ -271,12 +279,17 @@ impl Source {
                 .ok_or_else(record_invalid)?,
             ),
         };
+        let relaxed = match &declared.relaxed_actuator_roles {
+            None => Default::default(),
+            Some(roles) => super::isolation::relaxed_roles(roles).ok_or_else(record_invalid)?,
+        };
         let boundary = super::isolation::Boundary {
             resource_group: declared.resource_group,
             actuator_object_id: declared.actuator_object_id,
             trusted_admins: declared.trusted_admins.into_iter().collect(),
             hosts: declared.actuator_hosts,
             inherited,
+            relaxed,
         };
         let reader = (self.rbac)()?;
         super::isolation::prove(&*reader, &boundary, &declared.actuator_identity).map(Some)
@@ -889,9 +902,13 @@ mod tests {
         identity: String,
         host: String,
         environment: String,
+        /// Serve the actuator's only grant as Container Apps Contributor at
+        /// the group instead, with no inherited Owner.
+        relaxed: bool,
     }
     const INHERITED_OID: &str = "33333333-3333-3333-3333-333333333333";
     const ACTUATOR_OID: &str = "11111111-1111-1111-1111-111111111111";
+    const CONTAINER_APPS_CONTRIBUTOR: &str = "358470bc-b998-42bd-ab17-a7e34c199c0f";
     impl super::super::isolation::Rbac for Inherited {
         fn authorization(&self, path: &str, _api: &str) -> Result<Vec<u8>, String> {
             let owner = format!(
@@ -900,6 +917,25 @@ mod tests {
             let writer = format!(
                 "/subscriptions/{SUB}/providers/Microsoft.Authorization/roleDefinitions/aaaaaaaa-0000-0000-0000-000000000001"
             );
+            let contributor = format!(
+                "/subscriptions/{SUB}/providers/Microsoft.Authorization/roleDefinitions/{CONTAINER_APPS_CONTRIBUTOR}"
+            );
+            if path == contributor {
+                return Ok(serde_json::to_vec(&json!({"id": path, "properties": {
+                    "type": "BuiltInRole", "permissions": [{"actions": [
+                        "Microsoft.Authorization/*/read",
+                        "Microsoft.Insights/alertRules/*",
+                        "Microsoft.App/containerApps/*/read",
+                        "Microsoft.App/containerApps/*/write",
+                        "Microsoft.App/containerApps/*/delete",
+                        "Microsoft.App/containerApps/*/action",
+                        "Microsoft.App/managedEnvironments/read",
+                        "Microsoft.App/managedEnvironments/*/read",
+                        "Microsoft.App/managedEnvironments/join/action",
+                        "Microsoft.App/managedEnvironments/checknameavailability/action"
+                    ], "notActions": []}]}}))
+                .unwrap());
+            }
             if path == owner || path == writer {
                 let actions = if path == owner {
                     json!(["*"])
@@ -914,18 +950,23 @@ mod tests {
                 .unwrap());
             }
             let value = if path
-                == format!(
+                != format!(
                     "{}/providers/Microsoft.Authorization/roleAssignments",
                     self.group
                 ) {
+                json!([])
+            } else if self.relaxed {
+                json!([
+                    {"properties": {"roleDefinitionId": contributor, "principalId": ACTUATOR_OID,
+                        "principalType": "ServicePrincipal", "scope": self.group}}
+                ])
+            } else {
                 json!([
                     {"properties": {"roleDefinitionId": writer, "principalId": ACTUATOR_OID,
                         "principalType": "ServicePrincipal", "scope": self.group}},
                     {"properties": {"roleDefinitionId": owner, "principalId": INHERITED_OID,
                         "principalType": "Group", "scope": format!("/subscriptions/{SUB}")}}
                 ])
-            } else {
-                json!([])
             };
             Ok(serde_json::to_vec(&json!({ "value": value })).unwrap())
         }
@@ -965,6 +1006,17 @@ mod tests {
         live: bool,
     ) -> (Result<Option<String>, String>, usize) {
         let (declared, rg, identity, host) = attested_record(attestation);
+        live_outcome(declared, rg, identity, host, live, false)
+    }
+
+    fn live_outcome(
+        declared: Value,
+        rg: String,
+        identity: String,
+        host: String,
+        live: bool,
+        relaxed: bool,
+    ) -> (Result<Option<String>, String>, usize) {
         let w = world(Some(&bytes(&declared)), Ok(cores(0.0, 10.0)));
         let reads = std::rc::Rc::new(std::cell::Cell::new(0));
         let counter = reads.clone();
@@ -981,6 +1033,7 @@ mod tests {
                         identity: identity.clone(),
                         host: host.clone(),
                         environment: environment.clone(),
+                        relaxed,
                     })
                 } else {
                     Box::new(Denied(counter.clone()))
@@ -1050,6 +1103,78 @@ mod tests {
             assert_eq!(
                 outcome(
                     Some(attested_record(Some(bad.clone())).0),
+                    Ok(cores(1.0, 3.0)),
+                    profile()
+                ),
+                "preflight_record_invalid",
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn relaxed_actuator_roles_are_parsed_strictly_and_still_proven_live() {
+        let relaxed = |roles: Option<Value>| {
+            let (mut declared, rg, identity, host) = attested_record(None);
+            if let Some(roles) = roles {
+                declared["isolation"]["relaxed_actuator_roles"] = roles;
+            }
+            (declared, rg, identity, host)
+        };
+        let run = |roles: Option<Value>, live: bool, relaxed_grant: bool| {
+            let (declared, rg, identity, host) = relaxed(roles);
+            live_outcome(declared, rg, identity, host, live, relaxed_grant)
+        };
+        let good = json!([CONTAINER_APPS_CONTRIBUTOR.to_uppercase()]);
+        // Undeclared, the built-in role is not the exact create literal.
+        let (result, reads) = run(None, true, true);
+        assert_eq!(result, Err("isolation_unproven".into()));
+        assert!(reads >= 1);
+        // Declared, the same live boundary is proven.
+        assert_eq!(
+            run(Some(good.clone()), true, true).0,
+            Ok(Some(ACTUATOR_OID.into()))
+        );
+        // Declaring it changes nothing for a strict actuator that also
+        // faces the unattested inherited Owner.
+        assert_eq!(
+            run(Some(good.clone()), true, false).0,
+            Err("isolation_unproven".into())
+        );
+        // A well-formed list leaves the other proofs untouched.
+        assert_eq!(
+            outcome(
+                Some(relaxed(Some(good.clone())).0),
+                Ok(cores(1.0, 3.0)),
+                profile()
+            ),
+            "ok"
+        );
+        // The list is only a claim: an unreadable boundary refuses.
+        let (result, reads) = run(Some(good.clone()), false, true);
+        assert_eq!(result, Err("isolation_unproven".into()));
+        assert!(reads >= 1);
+        // A malformed list is an invalid record, read nowhere.
+        for bad in [
+            json!(null),
+            json!([]),
+            json!(CONTAINER_APPS_CONTRIBUTOR),
+            json!([
+                CONTAINER_APPS_CONTRIBUTOR,
+                CONTAINER_APPS_CONTRIBUTOR.to_uppercase()
+            ]),
+            json!(["b24988ac-6180-42a0-ab88-20f7382dd24c"]),
+            json!(["not-a-guid"]),
+            json!([1]),
+        ] {
+            assert_eq!(
+                run(Some(bad.clone()), true, true),
+                (Err("preflight_record_invalid".into()), 0),
+                "{bad}"
+            );
+            assert_eq!(
+                outcome(
+                    Some(relaxed(Some(bad.clone())).0),
                     Ok(cores(1.0, 3.0)),
                     profile()
                 ),
