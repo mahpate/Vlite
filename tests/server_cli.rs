@@ -2009,9 +2009,9 @@ fn gateway_commands_validate_configuration_and_keep_keys_out_of_output() {
     }
     // design-tenant-provisioning ITEM-006: deciding from the tenant's control
     // projection is opt-in by `control_projection`, exclusive with
-    // `control_state`. No approved clock-proof source exists (OD-005), so
-    // such a backend is refused at startup; its loopback store, on a port
-    // nothing listens on, is never read.
+    // `control_state`. Even without a clock proof, startup reads the
+    // projection to check for a pending validation admission. An unreachable
+    // store must refuse before creating the database or opening a listener.
     let projection_target = root.join("projection-target.json");
     std::fs::write(
         &projection_target,
@@ -2031,7 +2031,7 @@ fn gateway_commands_validate_configuration_and_keep_keys_out_of_output() {
     std::fs::write(&trust, projection.to_string()).unwrap();
     let (ok, stdout, stderr) = backend(&[], false);
     assert!(!ok && !stdout.contains("LISTENING"), "{stderr}");
-    assert!(stderr.contains("projection_freshness_unproven"), "{stderr}");
+    assert!(stderr.contains("projection_unavailable"), "{stderr}");
     for change in [
         &(|v: &mut Value| v["control_state"] = trust_base["control_state"].clone())
             as &dyn Fn(&mut Value),
