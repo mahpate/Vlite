@@ -16,6 +16,10 @@
 # secret encryption-key-g<SecretGeneration>, read through a secretRef
 # VLITE_ENCRYPTION_KEY_HEX (never argv, a literal value or a file), and
 # Config.WriterEncrypted = $true in driver.psd1. No other file or output holds it.
+# Config.PlannedMaintenanceCut (opt-in, encrypted only): an actual [bool] $true is
+# accepted only with -Encrypted and copied into driver.psd1 so freeze and the
+# scheduled Job run the encrypted-v1 planned cut; key custody is unchanged.
+# Absent or $false renders as before; any other value is refused before output.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Image,
@@ -67,6 +71,16 @@ if ($fixture.ContainsKey('WriterEncrypted') -and
     ($fixture.WriterEncrypted -isnot [bool] -or $fixture.WriterEncrypted -ne $Encrypted)) {
     throw 'Config.WriterEncrypted must be omitted or equal the render mode ($true only with -Encrypted).'
 }
+# Planned encrypted compaction is opt-in: an actual [bool] $true only with
+# -Encrypted; absent or $false renders as before.
+$plannedCut = $false
+if ($fixture.ContainsKey('PlannedMaintenanceCut')) {
+    if ($fixture.PlannedMaintenanceCut -isnot [bool]) { throw 'Config.PlannedMaintenanceCut must be omitted, $true or $false.' }
+    if ($fixture.PlannedMaintenanceCut -and -not $Encrypted) {
+        throw 'Config.PlannedMaintenanceCut = $true requires -Encrypted (the encrypted-v1 cut).'
+    }
+    $plannedCut = $fixture.PlannedMaintenanceCut
+}
 $fixtureKeys = @('BootstrapJobName', 'IdentityName', 'IdentityClientId', 'BlobAccount', 'ArchiveContainer',
     'ArchiveCoordinationContainer', 'ArchivePrefix', 'ControlContainer', 'ControlCoordinationContainer', 'ControlPrefix')
 $config = $fixture.Clone()
@@ -102,6 +116,7 @@ $config.ArchiveTarget = @{
 if ($fixture.ArchivePrefix -ceq $fixture.ControlPrefix -or -not $fixture.ArchivePrefix.StartsWith('ha/standalone/') -or
     -not $fixture.ControlPrefix.StartsWith('ha/standalone/')) { throw 'Archive and control prefixes must differ and stay under ha/standalone/.' }
 Test-VLiteHaParameters -Config $config | Out-Null
+if ((Test-VLiteHaPlannedMaintenanceCut $config) -ne $plannedCut) { throw 'Config.PlannedMaintenanceCut does not match the render mode.' }
 
 $environmentId = "/subscriptions/$($config.SubscriptionId)/resourceGroups/$($config.ResourceGroup)/providers/Microsoft.App/managedEnvironments/$($config.Environment)"
 $g = "g$($config.SecretGeneration)"
@@ -263,6 +278,10 @@ $reloaded = Import-PowerShellDataFile -LiteralPath (Join-Path $OutDir 'driver.ps
 Test-VLiteHaParameters -Config $reloaded | Out-Null
 if (($reloaded.ContainsKey('WriterEncrypted') -and $reloaded.WriterEncrypted -is [bool] -and $reloaded.WriterEncrypted) -ne $Encrypted) {
     throw 'driver.psd1 WriterEncrypted does not match the rendered writer key custody.'
+}
+if ($reloaded.ContainsKey('PlannedMaintenanceCut') -ne $fixture.ContainsKey('PlannedMaintenanceCut') -or
+    (Test-VLiteHaPlannedMaintenanceCut $reloaded) -ne $plannedCut) {
+    throw 'driver.psd1 PlannedMaintenanceCut does not match the rendered planned-cut opt-in.'
 }
 
 $summary = [ordered]@{
