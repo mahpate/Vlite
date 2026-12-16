@@ -2331,6 +2331,11 @@ impl Sets {
         space: work::Space<'_>,
         db_key: Option<&EncryptionKey>,
     ) -> Result<Fetched, ApiError> {
+        let record = self.pinned_record(id, pin_id)?;
+        self.fetch_published_with_key(record, dir, capacity_bytes, space, db_key)
+    }
+
+    fn pinned_record(&self, id: &str, pin_id: &str) -> Result<Record, ApiError> {
         let key = self.record_key(id);
         let blob = match self.meta.get(&key, META_MAX) {
             Err(StoreError::NotFound) => {
@@ -2354,6 +2359,18 @@ impl Sets {
                 "the backup set is not pinned for this download",
             ));
         }
+        Ok(record)
+    }
+
+    fn fetch_published_with_key(
+        &self,
+        record: Record,
+        dir: &FilePath,
+        capacity_bytes: u64,
+        space: work::Space<'_>,
+        db_key: Option<&EncryptionKey>,
+    ) -> Result<Fetched, ApiError> {
+        let id = record.set_id.as_str();
         let missing = |e: StoreError| match e {
             StoreError::NotFound => corrupt("a published set object is missing"),
             StoreError::TooLarge => {
