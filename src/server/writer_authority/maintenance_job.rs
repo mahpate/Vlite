@@ -1241,17 +1241,21 @@ impl Job {
         }
         let lineage = observed.record.lineage.clone();
         let original = suffixed(database, &format!(".pre-maintenance-{}", self.op));
-        // Both names on the original's inode: an interrupted NFS link move
-        // (either preserving it or reinstalling it); keep the database name.
-        complete_file_move(&original, database).map_err(io("finish reinstalling the original"))?;
+        // Authenticate before even completing an interrupted link move. A
+        // digest alone cannot prove that abort has the right database key.
         if present(&original)? {
-            let at_original = sha(&original)?;
-            if journal.source.as_ref().map(|s| &s.sha256) != at_original.as_ref() {
+            let at = facts(&original, &lineage, self.key.as_ref())?;
+            if journal.source.as_ref() != Some(&at) {
                 return Err(fail(
                     "maintenance_state_conflict",
                     "the preserved original does not match the journal",
                 ));
             }
+        }
+        // Both names on the original's inode: an interrupted NFS link move
+        // (either preserving it or reinstalling it); keep the database name.
+        complete_file_move(&original, database).map_err(io("finish reinstalling the original"))?;
+        if present(&original)? {
             if let Some(at_db) = sha(database)? {
                 if journal.candidate.as_ref().map(|c| &c.sha256) != Some(&at_db) {
                     return Err(fail(
@@ -1269,8 +1273,9 @@ impl Job {
             sync_directory(parent).map_err(io("sync the database directory"))?;
         }
         let work = suffixed(database, &format!(".maintenance-{}", self.op));
+        let report = self.hand_off_original(database, &mut journal, &etag, &lineage, "aborted")?;
         let _ = reset_work(&work, &self.op, false);
-        self.hand_off_original(database, &mut journal, &etag, &lineage, "aborted")
+        Ok(report)
     }
 
     fn discard(&self) -> Result<Value, String> {

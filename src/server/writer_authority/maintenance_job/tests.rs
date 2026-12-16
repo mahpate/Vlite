@@ -1299,6 +1299,30 @@ fn an_encrypted_database_compacts_with_its_key_and_keeps_its_encryption() {
 }
 
 #[test]
+fn abort_authenticates_the_preserved_original_before_removing_an_encrypted_candidate() {
+    let e = encrypted_writer();
+    enc_freeze(&e);
+    enc_run(&e, hex_env(&KEY), &[]).unwrap();
+    let saved = original(&e.database);
+    let source = sha(&saved).unwrap().unwrap();
+    let candidate = sha(&e.database).unwrap().unwrap();
+    let status = || enc_cmd(&e, "status", &[], KeyEnv::default()).unwrap();
+    let ready = status();
+    let args = ["--database", db_arg(&e.database)];
+    for key in [KeyEnv::default(), hex_env(&[8; 32])] {
+        let error = enc_cmd(&e, "abort", &args, key).unwrap_err();
+        assert_eq!(code(&error), "maintenance_database_invalid", "{error}");
+        assert_eq!(sha(&e.database).unwrap().as_ref(), Some(&candidate));
+        assert_eq!(sha(&saved).unwrap().as_ref(), Some(&source));
+        assert_eq!(status(), ready);
+    }
+    let report = enc_cmd(&e, "abort", &args, hex_env(&KEY)).unwrap();
+    assert_eq!(report["journal"]["outcome"], "original");
+    assert_eq!(sha(&e.database).unwrap(), Some(source));
+    assert!(!saved.exists());
+}
+
+#[test]
 fn abort_reads_an_encrypted_source_only_with_its_key() {
     let e = encrypted_writer();
     let source = std::fs::read(&e.database).unwrap();
