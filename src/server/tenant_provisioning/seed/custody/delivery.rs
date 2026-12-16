@@ -35,6 +35,40 @@ pub(in crate::server::tenant_provisioning) const BASE: &str = "https://managemen
 pub(in crate::server::tenant_provisioning) const API_VERSION: &str = "2026-07-01";
 const INTENT: &str = "writer-key-delivery.json";
 const SCHEMA: &str = "vlite.writer-key-delivery/3";
+/// The journal action of a key-only writer create (one per operation).
+const CREATE_WRITER: &str = "writer-key-delivery";
+/// The observation a settled key-only create step records.
+const NAMES_PRESENT: &str = "writer key names present";
+
+/// The fenced journal step a key-only create is recorded as before its
+/// intent exists, binding the exact value-free intent `record`. A
+/// generated installer's create is recorded as its install instead
+/// ([`seed::install::authorize`]).
+fn create_action(operation_id: &str, record: &[u8]) -> Action {
+    Action {
+        resource: CREATE_WRITER.to_owned(),
+        operation: CREATE_WRITER.to_owned(),
+        request_digest: sha256_hex(
+            format!(
+                "vlite.writer-key-delivery/1\0{operation_id}\0{}",
+                sha256_hex(record)
+            )
+            .as_bytes(),
+        ),
+        destructive: false,
+    }
+}
+
+/// Whether a writer key delivery intent of `operation_id` exists: once it
+/// may, the writer may have been created, and no action of the operation
+/// can delete it (EPIC-004 ITEM-011), so the operation never seals
+/// `Cancelled`. Read by the sealing journal CAS.
+pub(in crate::server::tenant_provisioning) fn recorded(
+    ops: &Operations,
+    operation_id: &str,
+) -> Result<bool, ApiError> {
+    Ok(ops.get(&ops.name(operation_id, INTENT))?.is_some())
+}
 
 /// Seals [`Transport`]: only the bound production adapter and test
 /// recordings implement it.
@@ -202,7 +236,9 @@ fn bound(
 /// open operation (the claim that seeded it) before anything is recorded,
 /// written or sent; a generated installer's install is first recorded
 /// as a fenced journal step ([`seed::install::authorize`]) and settled to
-/// the delivered bundle only on the writer's bound readback.
+/// the delivered bundle only on the writer's bound readback. A key-only
+/// create is likewise a fenced step, recorded once the target reads absent
+/// and before its intent exists, and settled only on that readback.
 pub(in crate::server::tenant_provisioning) fn deliver(
     ops: &Operations,
     deployment: &str,
@@ -331,6 +367,9 @@ pub(in crate::server::tenant_provisioning) fn deliver(
     }))
     .map_err(|_| mismatch())?;
     let key = ops.name(&intent.operation_id, INTENT);
+    let created = bundle_name
+        .is_none()
+        .then(|| create_action(&intent.operation_id, &record));
     // Once an intent may exist, only read the app back; never resend.
     let reconcile = || {
         if ops.get(&key)?.ok_or_else(unconfirmed)?.0 != record {
@@ -356,6 +395,24 @@ pub(in crate::server::tenant_provisioning) fn deliver(
                         &seed::install::observed(bundle),
                     )?;
                 }
+                // A key-only create's own recorded step settles; an intent
+                // an earlier binary recorded without one is only read back:
+                // no step is recorded for it now.
+                if let Some(action) = &created {
+                    let journal = ops.journal(&intent.operation_id)?;
+                    if let Some(step) = journal
+                        .steps
+                        .iter()
+                        .find(|s| s.action == *action && s.outcome == StepOutcome::Uncertain {})
+                    {
+                        ops.settle_fenced(
+                            &intent.operation_id,
+                            fence,
+                            step.sequence,
+                            NAMES_PRESENT,
+                        )?;
+                    }
+                }
                 Ok(Delivery::NamesPresent)
             }
             Some(_) => Err(target()),
@@ -367,6 +424,19 @@ pub(in crate::server::tenant_provisioning) fn deliver(
     }
     if observe(arm, &url).ok_or_else(target)?.is_some() {
         return Err(target());
+    }
+    // A key-only create is a fenced journal step before its intent exists,
+    // as an installer's install is, so the sealing journal CAS orders the
+    // two: a seal that closed the journal first ends this delivery
+    // (`operation_terminal`) before any intent or request, and one after
+    // finds the step unresolved. An unresolved step without an intent sent
+    // nothing (the create follows only a created intent); a settled one
+    // without it is not ours to repeat.
+    if let Some(action) = &created {
+        match ops.record_fenced(&intent.operation_id, fence, action)? {
+            Decision::Dispatch(_) | Decision::Reconcile(_) => {}
+            Decision::Settled(_) => return Err(unconfirmed()),
+        }
     }
     if !ops.create(&key, &record)? {
         return reconcile();

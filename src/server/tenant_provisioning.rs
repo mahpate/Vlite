@@ -1626,6 +1626,20 @@ impl Operations {
                     "a recorded side effect is unresolved; reconcile it before ending the operation",
                 ));
             }
+            // EPIC-004 ITEM-011: a cancel ends only once every app the
+            // operation created is deleted. A writer key delivery's create
+            // (key-only or a generated installer's), once its intent may
+            // exist, may have created a live writer no action of this
+            // operation can delete: never `Cancelled`, whatever its step
+            // settled to (or an earlier binary's intent without one).
+            if outcome == TerminalOutcome::Cancelled
+                && seed::custody::delivery::recorded(self, &intent.operation_id)?
+            {
+                return Err(conflict(
+                    "cleanup_pending",
+                    "a writer key delivery may have created a live writer this operation has no authority to delete; it is never cancelled",
+                ));
+            }
             aca::terminal_ready(journal, &intent.payload, &outcome)?;
             if journal.closed {
                 return Ok((None, ()));

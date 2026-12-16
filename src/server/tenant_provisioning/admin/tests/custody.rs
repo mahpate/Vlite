@@ -961,7 +961,7 @@ mod linux {
             }
         }
 
-        fn run(d: &Deployments, arm: &Arm) -> Result<Delivery, ApiError> {
+        fn run(d: &Deployments, arm: &dyn Transport) -> Result<Delivery, ApiError> {
             deliver(
                 &d.ops,
                 "contoso",
@@ -2619,6 +2619,277 @@ mod linux {
                 assert!(arm.sent.borrow().is_empty());
                 assert_eq!(memory.names(), before);
             }
+        }
+
+        /// [`Arm`], running `race` once just before request `at` is sent.
+        struct Racing<'a> {
+            arm: Arm,
+            at: usize,
+            race: RefCell<Option<Box<dyn FnOnce() + 'a>>>,
+        }
+
+        impl Recording for Racing<'_> {}
+
+        impl Transport for Racing<'_> {
+            fn send(&self, request: reqwest::blocking::Request) -> Result<Reply, ApiError> {
+                let race = (self.arm.sent.borrow().len() == self.at)
+                    .then(|| self.race.borrow_mut().take())
+                    .flatten();
+                if let Some(race) = race {
+                    race();
+                }
+                self.arm.send(request)
+            }
+        }
+
+        /// The CLI `cancel` verb: requested unless a terminal is sealed, then
+        /// released (a sealed terminal replays).
+        fn cancel(d: &Deployments, id: &str) -> Result<TerminalOutcome, ApiError> {
+            let intent = d.ops.load(id)?.intent;
+            if d.ops.terminal(id)?.is_none() {
+                crate::server::tenant_provisioning::request_cancel(
+                    &d.ops, &d.objects, &intent, NOW,
+                )?;
+            }
+            Ok(d.ops.release(&d.objects, &intent, NOW)?.outcome().clone())
+        }
+
+        fn slot(d: &Deployments, id: &str) -> Slot {
+            let tenant = d.ops.load(id).unwrap().intent.tenant_id;
+            let (snapshot, _) = d.objects.read().unwrap();
+            snapshot.lifecycle(&tenant).unwrap().slot.clone()
+        }
+
+        /// A cancel refused `cleanup_pending`: nothing sealed, the journal
+        /// open and the reservation still held, its cancellation requested.
+        fn pending(d: &Deployments, id: &str, error: ApiError) {
+            assert_eq!(error.code, "cleanup_pending", "{}", error.message);
+            assert!(d.ops.terminal(id).unwrap().is_none());
+            assert!(!d.ops.journal(id).unwrap().closed);
+            assert!(matches!(
+                slot(d, id),
+                Slot::Reserved { operation_id, cancellation_requested: true, .. }
+                    if operation_id == id
+            ));
+        }
+
+        /// Sealed `Cancelled`, the journal closed and the slot released.
+        fn released(d: &Deployments, id: &str) {
+            assert_eq!(
+                d.ops.terminal(id).unwrap().map(|t| t.outcome),
+                Some(TerminalOutcome::Cancelled)
+            );
+            assert!(d.ops.journal(id).unwrap().closed);
+            assert!(matches!(
+                slot(d, id),
+                Slot::Released { operation_id, .. } if operation_id == id
+            ));
+        }
+
+        fn unresolved(d: &Deployments, id: &str) -> usize {
+            d.ops
+                .journal(id)
+                .unwrap()
+                .steps
+                .iter()
+                .filter(|s| s.outcome == StepOutcome::Uncertain {})
+                .count()
+        }
+
+        /// EPIC-004 ITEM-011: a key-only delivery may have created a live
+        /// writer no action of this operation can delete, so a cancel never
+        /// seals `Cancelled` over it nor releases its reservation: neither
+        /// once the create is sent nor once a bound readback settles it.
+        #[test]
+        fn a_delivered_key_only_writer_keeps_a_cancel_cleanup_pending() {
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let id = Operations::operation_id(CLI_ACTOR, "contoso");
+            let sent = delivered(&d);
+            pending(&d, &id, cancel(&d, &id).unwrap_err());
+            let readback = arm([found(&live(&sent))]);
+            assert_eq!(run(&d, &readback).unwrap(), Delivery::NamesPresent);
+            assert_eq!(methods(&readback), ["GET"]);
+            assert_eq!(unresolved(&d, &id), 0);
+            pending(&d, &id, cancel(&d, &id).unwrap_err());
+        }
+
+        /// The same for a generated installer's create: its install step,
+        /// settled to the bundle by the bound readback, resolves only the
+        /// install, never the delivered writer.
+        #[test]
+        fn a_delivered_installer_writer_keeps_a_cancel_cleanup_pending_once_settled() {
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let op = Operations::operation_id(CLI_ACTOR, "contoso");
+            reserved_with(&d, "contoso", |p| seed_tests::create::installer_for(p, &op));
+            seed_writer(&d, None, CLI_ACTOR, "contoso", None).unwrap();
+            let first = arm([status(404), status(201)]);
+            assert_eq!(run(&d, &first).unwrap(), Delivery::Dispatched);
+            let body: Value =
+                serde_json::from_slice(first.sent.borrow()[1].3.as_ref().unwrap()).unwrap();
+            pending(&d, &op, cancel(&d, &op).unwrap_err());
+            let readback = arm([found(&live(&body))]);
+            assert_eq!(run(&d, &readback).unwrap(), Delivery::NamesPresent);
+            assert_eq!(methods(&readback), ["GET"]);
+            assert_eq!(unresolved(&d, &op), 0);
+            pending(&d, &op, cancel(&d, &op).unwrap_err());
+        }
+
+        /// A create whose answer was lost may have landed: reading the
+        /// writer absent later proves nothing (ARM may still be creating
+        /// it), so the cancel stays pending and nothing is resent.
+        #[test]
+        fn a_lost_writer_create_keeps_a_cancel_cleanup_pending_even_when_read_absent() {
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let id = staged(&d).intent.operation_id;
+            let first = arm([status(404), Err(conflict("lost", "lost"))]);
+            assert_eq!(
+                run(&d, &first).unwrap_err().code,
+                "writer_key_delivery_unconfirmed"
+            );
+            pending(&d, &id, cancel(&d, &id).unwrap_err());
+            let absent = arm([status(404)]);
+            assert_eq!(
+                run(&d, &absent).unwrap_err().code,
+                "writer_key_delivery_unconfirmed"
+            );
+            assert_eq!(methods(&absent), ["GET"]);
+            pending(&d, &id, cancel(&d, &id).unwrap_err());
+        }
+
+        /// An intent recorded before its create was a journal step (an
+        /// earlier binary's) still holds a cancel. Its readback is read-only:
+        /// no step is recorded or settled for it, and nothing is sent.
+        #[test]
+        fn a_legacy_delivery_intent_without_its_step_keeps_a_cancel_cleanup_pending() {
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let id = Operations::operation_id(CLI_ACTOR, "contoso");
+            let sent = delivered(&d);
+            let name = d.ops.name(&id, "journal.json");
+            let mut journal: Value = serde_json::from_slice(&memory.raw(&name).unwrap()).unwrap();
+            journal["steps"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|s| s["action"]["operation"] != "writer-key-delivery");
+            memory.set_raw(&name, &serde_json::to_vec(&journal).unwrap());
+            let legacy = d.ops.journal(&id).unwrap();
+            assert_eq!(unresolved(&d, &id), 0);
+            assert!(memory.raw(&d.ops.name(&id, DELIVERY)).is_some());
+
+            let readback = arm([found(&live(&sent))]);
+            assert_eq!(run(&d, &readback).unwrap(), Delivery::NamesPresent);
+            assert_eq!(methods(&readback), ["GET"]);
+            assert_eq!(d.ops.journal(&id).unwrap(), legacy);
+            pending(&d, &id, cancel(&d, &id).unwrap_err());
+        }
+
+        /// A cancel sealed while a first delivery is in flight, before its
+        /// create is recorded, ends it: nothing is recorded or sent after
+        /// the seal, and the sealed cancel replays.
+        #[test]
+        fn a_cancel_sealed_before_the_create_is_recorded_stops_the_delivery() {
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let id = staged(&d).intent.operation_id;
+            let cancelled = RefCell::new(None);
+            let racing = Racing {
+                arm: arm([status(404), status(201)]),
+                at: 0,
+                race: RefCell::new(Some(Box::new(|| {
+                    *cancelled.borrow_mut() = Some(cancel(&d, &id));
+                }))),
+            };
+            let result = run(&d, &racing);
+            assert_eq!(
+                cancelled.borrow_mut().take().unwrap().unwrap(),
+                TerminalOutcome::Cancelled
+            );
+            released(&d, &id);
+            assert_eq!(methods(&racing.arm), ["GET"]);
+            assert_eq!(result.unwrap_err().code, "operation_terminal");
+            assert!(memory.raw(&d.ops.name(&id, DELIVERY)).is_none());
+            assert_eq!(cancel(&d, &id).unwrap(), TerminalOutcome::Cancelled);
+            released(&d, &id);
+        }
+
+        /// The create's step and the cancel's closing journal CAS are one
+        /// order, not a pre-read: a seal committing between the step's read
+        /// and its write wins, and the retried record finds the journal
+        /// closed. No intent is created and the key is never sent.
+        #[test]
+        fn a_cancel_seal_winning_the_journal_cas_over_the_create_step_stops_the_delivery() {
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let id = staged(&d).intent.operation_id;
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (shared, op) = (memory.clone(), id.clone());
+            memory.hook(Op::Put, "journal.json", move || {
+                let other = Deployments::new(shared, CONTROL, PREFIX);
+                tx.send(cancel(&other, &op).map_err(|e| e.code)).unwrap();
+            });
+            let arm = arm([status(404), status(201)]);
+            let result = run(&d, &arm);
+            assert_eq!(
+                rx.try_recv().expect("no seal raced the create's step"),
+                Ok(TerminalOutcome::Cancelled)
+            );
+            released(&d, &id);
+            assert_eq!(methods(&arm), ["GET"]);
+            assert_eq!(result.unwrap_err().code, "operation_terminal");
+            assert!(memory.raw(&d.ops.name(&id, DELIVERY)).is_none());
+        }
+
+        /// A cancel racing a recorded create (its step landed first) sees
+        /// that step and stays pending while the create is sent.
+        #[test]
+        fn a_cancel_racing_a_recorded_writer_create_stays_cleanup_pending() {
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let id = staged(&d).intent.operation_id;
+            let cancelled = RefCell::new(None);
+            let racing = Racing {
+                arm: arm([status(404), status(201)]),
+                at: 1,
+                race: RefCell::new(Some(Box::new(|| {
+                    *cancelled.borrow_mut() = Some(cancel(&d, &id));
+                }))),
+            };
+            assert_eq!(run(&d, &racing).unwrap(), Delivery::Dispatched);
+            assert_eq!(methods(&racing.arm), ["GET", "PUT"]);
+            pending(&d, &id, cancelled.borrow_mut().take().unwrap().unwrap_err());
+        }
+
+        /// Only a possible delivery holds a cancel: a seeded create whose
+        /// delivery recorded nothing (a found target refuses before any
+        /// record) still seals `Cancelled` and releases, and that sealed
+        /// terminal replays whatever is written later.
+        #[test]
+        fn a_seeded_create_without_a_delivery_still_cancels_and_replays() {
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let id = staged(&d).intent.operation_id;
+            let occupied = arm([found(&json!({"properties": {}}))]);
+            assert_eq!(
+                run(&d, &occupied).unwrap_err().code,
+                "writer_key_delivery_target_unproven"
+            );
+            assert_eq!(methods(&occupied), ["GET"]);
+            assert_eq!(cancel(&d, &id).unwrap(), TerminalOutcome::Cancelled);
+            released(&d, &id);
+            memory.set_raw(&d.ops.name(&id, DELIVERY), b"{}");
+            assert_eq!(cancel(&d, &id).unwrap(), TerminalOutcome::Cancelled);
+            released(&d, &id);
         }
     }
 }
