@@ -67,12 +67,8 @@ function Assert-VLiteHaMaintenanceTarget([hashtable]$Config) {
 }
 
 function Assert-VLiteHaWriterStopped([hashtable]$Config) {
-    $revisions = Get-VLiteHaArray @('containerapp', 'revision', 'list', '--name', $Config.WriterName,
-        '--subscription', $Config.SubscriptionId, '--resource-group', $Config.ResourceGroup)
+    $revisions = Get-VLiteHaRevisions $Config $Config.WriterName
     foreach ($revision in $revisions) {
-        if (-not $revision.name -or $revision.properties.active -isnot [bool]) {
-            throw 'Malformed revision inventory; refusing to infer a stopped writer.'
-        }
         if ($revision.properties.active) { throw 'A writer revision is active; run stop-writer first. The job was not started.' }
         $replicas = Get-VLiteHaArray @('containerapp', 'replica', 'list', '--name', $Config.WriterName,
             '--subscription', $Config.SubscriptionId, '--resource-group', $Config.ResourceGroup,
@@ -160,22 +156,16 @@ function Get-VLiteHaWriterKeyValue([hashtable]$Config, [string[]]$Scope, [hashta
 function Get-VLiteHaAppEvidence([hashtable]$Config, [string[]]$Scope, [string]$Name, [string]$Role) {
     $app = Invoke-VLiteAz (@('containerapp', 'show', '--name', $Name) + $Scope)
     Assert-VLiteHaOwned $app $Config $Role
-    $revisions = Get-VLiteHaArray (@('containerapp', 'revision', 'list', '--name', $Name) + $Scope)
+    $revisions = Get-VLiteHaRevisions $Config $Name
     $revisionEvidence = foreach ($revision in $revisions) {
-        if (-not $revision.name -or $revision.properties.active -isnot [bool]) {
-            throw 'Malformed revision inventory; no evidence was recorded.'
-        }
-        $replicas = @()
-        if ($revision.properties.active) {
-            $replicas = foreach ($replica in (Get-VLiteHaArray (@('containerapp', 'replica', 'list', '--name', $Name,
-                    '--revision', $revision.name) + $Scope))) {
-                $container = @($replica.properties.containers | Where-Object { $_.name -ceq 'vlite' })
-                if ($container.Count -ne 1) { throw 'Malformed replica inventory; no evidence was recorded.' }
-                [ordered]@{
-                    name = [string]$replica.name; created = [string]$replica.properties.createdTime
-                    restartCount = $container[0].restartCount; ready = $container[0].ready
-                    started = $container[0].started; runningState = [string]$container[0].runningState
-                }
+        $replicas = foreach ($replica in (Get-VLiteHaArray (@('containerapp', 'replica', 'list', '--name', $Name,
+                '--revision', $revision.name) + $Scope))) {
+            $container = @($replica.properties.containers | Where-Object { $_.name -ceq 'vlite' })
+            if ($container.Count -ne 1) { throw 'Malformed replica inventory; no evidence was recorded.' }
+            [ordered]@{
+                name = [string]$replica.name; created = [string]$replica.properties.createdTime
+                restartCount = $container[0].restartCount; ready = $container[0].ready
+                started = $container[0].started; runningState = [string]$container[0].runningState
             }
         }
         [ordered]@{

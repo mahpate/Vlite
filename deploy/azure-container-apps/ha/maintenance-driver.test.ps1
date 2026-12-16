@@ -79,7 +79,10 @@ function Invoke-VLiteAz([string[]]$Arguments, [switch]$EmptyDelete) {
         '^containerapp replica list --name test-reader ' {
             return ,@(@{ name = 'test-reader--r1-0'; properties = @{ createdTime = '2026-12-11T00:00:00Z'; containers = @(@{ name = 'vlite'; ready = $true; started = $true; restartCount = 0; runningState = 'Running' }) } })
         }
-        '^containerapp revision list ' { return ,@(@{ name = 'test-writer--r1'; properties = @{ active = $w.Active } }) }
+        '^containerapp revision list ' {
+            if ($w.NoRevisions -or (-not $w.Active -and '--all' -cnotin $Arguments)) { return ,@() }
+            return ,@(@{ name = 'test-writer--r1'; properties = @{ active = $w.Active } })
+        }
         '^containerapp revision deactivate ' { $w.Active = $false; $w.Replicas = 0; return }
         '^containerapp revision activate ' { $w.Active = $true; $w.Replicas = 1; return ,@{} }
         '^containerapp replica list ' {
@@ -155,8 +158,22 @@ Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $config -Step run -Operati
 New-World; $script:world.Active = $true; $script:world.Replicas = 1
 Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $config -Step run -OperationId $op -Execute } 'stop-writer first'
 Assert (-not ($script:calls -match '^containerapp job')) 'The Job was touched while the writer was active.'
+# A fresh invocation cannot rely on the preceding stop's in-memory revision names.
+foreach ($s in @('run', 'abort')) {
+    New-World; $script:world.Replicas = 1
+    Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $config -Step $s -OperationId $op -Execute } 'still running'
+    Assert (-not ($script:calls -match '^containerapp job')) "$s touched the Job during an inactive revision's drain."
+}
+New-World; $script:world.NoRevisions = $true
+Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $config -Step run -OperationId $op -Execute } 'empty revision inventory'
+Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $config -Step stop-writer -Execute } 'empty revision inventory'
 New-World; $script:world.Replicas = 1
-Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $config -Step abort -OperationId $op -Execute } 'still running'
+$evidence = Invoke-VLiteHaMaintenanceStep -Config $config -Step observe -Execute | ConvertFrom-Json -AsHashtable
+Assert ($evidence.writer.revisions.Count -eq 1 -and -not $evidence.writer.revisions[0].active -and
+    $evidence.writer.revisions[0].replicas[0].name -ceq 'test-writer--r1-0') 'observe omitted an inactive writer still draining.'
+$script:world.Replicas = 0
+$evidence = Invoke-VLiteHaMaintenanceStep -Config $config -Step observe -Execute | ConvertFrom-Json -AsHashtable
+Assert ($evidence.writer.revisions[0].replicas -is [array] -and $evidence.writer.revisions[0].replicas.Count -eq 0) 'Drained writer must show an empty replica array.'
 
 # Full happy path: status, freeze, stop, run, start, finalize.
 New-World; $script:world.Active = $true; $script:world.Replicas = 1

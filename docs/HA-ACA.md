@@ -1904,8 +1904,11 @@ pwsh $d -ConfigPath C:\private\ha-test.psd1 -Step finalize -OperationId $op -Exe
 
 1. `freeze` moves the authority to E+1 in state `Frozen` only if it still
    matches the observed epoch and revision; the serving writer is fenced.
-2. `stop-writer` stops every writer revision and confirms zero replicas.
-   `run` and `abort` refuse while any writer revision is active.
+2. `stop-writer` lists revisions with `--all`, deactivates active revisions
+   and confirms zero replicas, including on inactive revisions that may
+   still be draining. `run` and `abort` repeat the inventory check and
+   refuse an empty revision list, any active revision or any remaining
+   replica. This is a point-in-time check, not a platform fence.
 3. `run` keeps the frozen file as `<db>.pre-maintenance-<op>`, compacts it
    with the identity-preserving primitive, verifies the candidate, installs
    it, journals the intended handoff (`publishing`) and marks the
@@ -2057,8 +2060,9 @@ back out a frozen scheduled operation.
 
 **Acceptance evidence:** `-Step observe -Execute` is read-only. It prints one
 JSON record: the writer's latest and latest-ready revisions, each revision's
-active/running/health state, each active replica's `restartCount`, `ready`,
-`started` and `runningState`, and the five latest executions (name, status,
+active/running/health state, each replica's `restartCount`, `ready`,
+`started` and `runningState` (including replicas on inactive revisions),
+and the five latest executions (name, status,
 start, end) of both the manual and `-sched` Jobs. Run it before `freeze` or
 `schedule`, while frozen (the writer's `restartCount` rises as fenced
 restarts refuse), and after the claim (one ready replica, the execution

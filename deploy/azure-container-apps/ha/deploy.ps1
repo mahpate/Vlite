@@ -401,6 +401,20 @@ function Assert-VLiteHaQualification([hashtable]$Config) {
         'The writer archive policy is mounted from app secrets; live qualification is still pending.')
 }
 
+function Get-VLiteHaRevisions([hashtable]$Config, [string]$Name) {
+    # The CLI hides inactive revisions by default, even while replicas drain.
+    $revisions = Get-VLiteHaArray @('containerapp', 'revision', 'list', '--name', $Name,
+        '--subscription', $Config.SubscriptionId, '--resource-group', $Config.ResourceGroup, '--all')
+    if ($revisions.Count -eq 0) { throw 'Empty revision inventory for an existing HA app.' }
+    foreach ($revision in $revisions) {
+        if ($revision.name -isnot [string] -or [string]::IsNullOrWhiteSpace($revision.name) -or
+            $revision.properties.active -isnot [bool]) {
+            throw 'Malformed revision inventory; refusing to infer a stopped writer.'
+        }
+    }
+    return ,$revisions
+}
+
 function Stop-VLiteRevisions([hashtable]$Config) {
     $name = if ($Config.WriterName) { $Config.WriterName } else { $Config.AppName }
     if (-not $name -or $name -in @('vlite-app', 'vlite-env', 'vlite-data') -or
@@ -411,12 +425,8 @@ function Stop-VLiteRevisions([hashtable]$Config) {
     $known = @{}
     $deadline = [DateTime]::UtcNow.AddSeconds($Config.TimeoutSeconds)
     do {
-        $revisions = Get-VLiteHaArray @('containerapp', 'revision', 'list', '--name', $name,
-            '--subscription', $Config.SubscriptionId, '--resource-group', $Config.ResourceGroup)
+        $revisions = Get-VLiteHaRevisions $Config $name
         foreach ($revision in $revisions) {
-            if (-not $revision.name -or $revision.properties.active -isnot [bool]) {
-                throw 'Malformed revision inventory; refusing to infer a stopped writer.'
-            }
             $known[$revision.name] = $true
             if ($revision.properties.active) {
                 Invoke-VLiteAz @('containerapp', 'revision', 'deactivate', '--name', $name,
@@ -433,13 +443,9 @@ function Stop-VLiteRevisions([hashtable]$Config) {
         }
         if ($remaining -eq 0) {
             # Re-enumerate to catch revisions introduced during the drain.
-            $confirmed = Get-VLiteHaArray @('containerapp', 'revision', 'list', '--name', $name,
-                '--subscription', $Config.SubscriptionId, '--resource-group', $Config.ResourceGroup)
+            $confirmed = Get-VLiteHaRevisions $Config $name
             $stable = $true
             foreach ($revision in $confirmed) {
-                if (-not $revision.name -or $revision.properties.active -isnot [bool]) {
-                    throw 'Malformed confirmation inventory; refusing to infer a stopped writer.'
-                }
                 if (-not $known.ContainsKey($revision.name) -or $revision.properties.active) { $stable = $false }
             }
             if ($stable) { return }

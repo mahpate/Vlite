@@ -1194,7 +1194,7 @@ function Reset-Mock([switch]$FreshWriter) {
             }
         }
     }
-    Add-Az @('containerapp', 'revision', 'list', '--name', 'test-writer', '--subscription', 'test-sub', '--resource-group', 'test-rg') {
+    Add-Az @('containerapp', 'revision', 'list', '--name', 'test-writer', '--subscription', 'test-sub', '--resource-group', 'test-rg', '--all') {
         ,@($script:writerRevisions | ForEach-Object {
             @{ name = $_; properties = @{ active = $script:active[$_] } }
         })
