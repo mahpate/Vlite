@@ -5693,3 +5693,61 @@ The test reused the fixture identity without new grants. The disposable
 group was absent and the ten retained resource IDs unchanged at 05:20 UTC.
 This does not qualify NFS, replica replacement, same-owner exclusion, live
 signed writer observation, automatic provisioning or production HA.
+
+### 2026-12-16: Installed encrypted writer on ACA NFS (ITEM-010, isolated)
+
+Revision `ha-seednfs-46b476d--15n4vhz` used the same `aa558f78` image
+as the EmptyDir experiment, a fresh synthetic seed and a separate
+`RootSquash` NFS share and mapping. The key was a secret reference in
+both containers. Only `seed-install` mounted the bundle. ACA added
+`ephemeralStorage: 1Gi` to both 0.25 CPU, 0.5Gi resource blocks.
+The main witness checked the NFSv4 source, UID/GID 10001, private
+single-link files and completion digest. It ran a real encrypted writer
+on loopback with full durability, checked the authenticated collections
+report against the completion and lineage, and wrote and read vector 17.
+
+The same replica (`jv7ts`) reopened the evolved file after one main
+restart and no init restart. After the app reported Stopped with zero
+replicas, a new replica (`qz7vk`) on the same revision reached Running
+with init Terminated and zero main restarts. Both opens verified the
+same committed database, claim and completion hashes and vector value.
+This is evidence from resulting files and the serving process, not an
+installer stdout trace. After a second confirmed stop at zero replicas,
+the disposable group, mapping and share were removed. At 05:41 UTC the
+original ten resource IDs and retained NFS profile matched the baseline.
+No new grants. This proves sequential persistence in one test, not
+cross-client exclusion, power-loss durability, archived writer authority
+or automatic provisioning.
+
+### 2026-12-16: Installed cutover controls (ITEM-010, local)
+
+Linux/Azurite controls at `38e3cfad` used an optimized server, an explicit
+500 ms authority recheck and a pre-created successor container. The reader
+bound stayed 10,000 ms. Each manual and scheduled journal finalized with
+sequences 18 and 32 respectively, preserving the installation markers.
+
+| Restart model | Manual / scheduled one-shot reads | Reads strictly inside serving-writer gaps | Gap duration (seconds) |
+|---|---|---|---|
+| Main only `3a53ece1` | 112 / 127 | 13 / 32 | 2.77 / 6.57 |
+| Init before each launch `a125f036` | 145 / 145 | 33 / 26 | 6.98 / 5.60 |
+
+All sampled gateway replies had the expected vector, lineage and reader
+position, direct readiness was 200 and there were no fallbacks. A
+scheduled main-only launch refused while maintenance was still frozen;
+the next launch consumed Ready. In the replica control the manual reader
+rollover was observed about 9.53 seconds after observing Frozen. There is
+little margin. These runs changed multiple timing factors together and
+precede the interlock repair. They do not prove default-settings
+availability or rule out the earlier contention failures.
+
+### 2026-12-16: Writer delivery and cancellation (EPIC-004, ITEM-011)
+
+`85cf6303` orders a key-only create against cancellation by recording
+its fenced journal action before the independent delivery intent and PUT.
+The installer already records `seed-install`. If the closing journal CAS
+wins, no new create can dispatch. If the create wins, an uncertain action
+blocks sealing; after settlement the durable intent still blocks it.
+Older intents without a step permit readback only. A later absent read
+does not rule out a delayed create. No encrypted writer deletion authority
+was added. A seed without delivery can still cancel, and existing sealed
+records replay. Covered by integrated Linux custody and legacy API tests.

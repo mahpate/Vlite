@@ -1761,7 +1761,11 @@ using tokens from the latest status. Results:
   unactivated reservation. It does not delete apps. A 409 `cleanup_pending`
   can leave the cancellation recorded but unsealed (`cancelling`): reconcile
   uncertain effects, outstanding app cleanup and lifecycle guards before
-  retrying. This differs from `observed.release_pending` after a seal. It answers
+  retrying. A recorded `deliver-writer-key` intent (key-only or installer)
+  keeps an unsealed cancellation `cleanup_pending` even with zero uncertain
+  steps: the operation cannot establish deletion of the writer. Neither
+  `names_present` nor a later 404 releases that reservation. This differs
+  from `observed.release_pending` after a seal. `cancel` answers
   409 `retirement_required` once activated and `operation_terminal` once
   ended, with one exception. If the release after the seal failed, the
   operation reads `cancelled` with `observed.reserved` true. A cancel with a

@@ -781,12 +781,14 @@ for readiness and authorized reads. A permanently failed follower fails
 readiness with 503 `reader_apply_failed`; inspect private logs for the
 reason. A newer baseline or broken continuity requires restart/re-enrollment,
 not automatic reseeding.
-For an HA reader that keeps running, a frozen base is not a freshness
-confirmation, so age keeps growing during a prepared transfer and the reader
-turns `reader_stale` at its bound. Enrollment always confirms freshness, so a
-reader that restarts or re-enrolls during the transfer appears fresh again on
-the frozen base. Keep replacement and re-enrolled readers out of routing
-until the transfer completes. A transient authority read failure is retried without advancing; a
+A frozen base is not a freshness confirmation. A running HA reader keeps
+its previous confirmation and becomes stale **beyond** the configured
+bound. A non-strict reader enrolling or restarting on the frozen base keeps
+its verified sequence and epoch but has no confirmation (`age_ms: null`).
+Readiness and authorized reads return 503 `reader_stale` until it verifies
+a serving head. Repeated enrollment cannot reset the clock. Strict
+enrollment does not use a frozen base. A transient authority read failure
+is retried without advancing; a
 removed authority fails the follower with `writer_authority_missing`, and a
 replaced or regressed head fails it until re-enrollment.
 
@@ -1155,6 +1157,17 @@ reservation held. Escalate for reconciliation and cleanup; only retry the
 same request once the blockers are resolved. This differs from `cancelled`
 with a failed release, which can be retried as described above. A cancelled
 create keeps its non-routable tenant metadata.
+
+**Encrypted writer exception.** Once `deliver-writer-key` records a
+delivery intent, cancellation stays `cleanup_pending`, even after a
+`names_present` readback or a later 404. This applies to both key-only
+delivery and the generated installer, including older intents without a
+matching journal step. The operation has no action that can prove and
+finish deletion of that writer. Keep the reservation and escalate; neither
+retrying `cancel` nor the release sweep can clear it. Seeding alone is not
+delivery. A cancellation that seals before the create is recorded prevents
+dispatch.
+
 Cancelling an accepted, unreserved reader change or retirement **withdraws**
 it atomically with its reservation and seals it `cancelled`. It can never
 reserve afterwards, and the slot and route are left as they were. If its
@@ -1236,8 +1249,15 @@ restart count rose to one; the init restart count stayed at zero. Do not
 depend on init running again on every writer restart. This was an `EmptyDir`
 probe, not a serving writer or persistent storage qualification. The generated
 installer uses create-only sealed placement, not the generic `O_TMPFILE`
-installer. Neither this probe nor single-client NFS tests establish mount
-exclusion, recovery after node loss or production provisioning authority.
+installer.
+
+In a separate no-ingress test on a dedicated NFS share, a loopback-only
+encrypted writer verified the opened installation, wrote a vector, and
+read it back after both a main restart and a replica replacement. Stop
+and confirm zero replicas before starting a replacement. This test used
+one writer at a time, not archived HA maintenance. It does not establish
+mount exclusion, recovery after node loss or production provisioning
+authority. Keep the `storage_unqualified` refusal.
 
 **Local fault suites.** These run without Azure:
 
