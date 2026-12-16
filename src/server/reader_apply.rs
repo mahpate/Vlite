@@ -3202,6 +3202,188 @@ pub(in crate::server) mod tests {
     }
 
     #[test]
+    fn encrypted_follower_reselects_a_later_seal_without_observing_serving() {
+        use serde_json::json;
+
+        use crate::server::{
+            authority::{AuthorityStore, Phase, Planned},
+            backup_policy::{
+                Handle,
+                tests::{ENCRYPTED_MARKER, archiving, encrypted_ha},
+            },
+            writer_fence::{State, WriterFence},
+        };
+        const AUTHORITY: &str = "vlite/prod/authority.json";
+        const OP_A: &str = "1234567890abcdef1234567890abcdef";
+        const OP_B: &str = "abcdef1234567890abcdef1234567890";
+        let key = crate::EncryptionKey::from_bytes([7; 32]);
+        let (mut env, store) = encrypted_ha(&key, archiving());
+        env.runtime.run_now(&Handle::new(&env.service)).unwrap();
+        let sets = cloud::Sets::new(
+            env.meta.clone(),
+            env.data.clone(),
+            false,
+            "vlite/prod/".into(),
+        );
+        let root = tempfile::tempdir().unwrap();
+        let followers = root.path().join("followers");
+        let apply = ReaderApply::enroll_clocked(
+            sets.clone(),
+            ReaderApplyConfig {
+                target_file: root.path().join("target.json"),
+                shared_key_file: None,
+                follower_dir: followers.clone(),
+                capacity_bytes: cloud::MAX_DATABASE_BYTES,
+                staleness_bound_ms: 10_000,
+                poll_interval_ms: 100,
+                isolated_pins: true,
+                enrollment_target: None,
+                encryption_key: Some(key.clone()),
+            },
+            "replica",
+            1_000,
+            Progress::manual_clock(1_000),
+        )
+        .unwrap();
+        let slot_a = followers.join("reader-a").join("database.vlite");
+        let service = Service::try_new_with_encryption_key(
+            Database::open_read_only_encrypted(&slot_a, &key).unwrap(),
+            key.clone(),
+        )
+        .unwrap()
+        .with_serve_mode(ServeMode::Reader)
+        .unwrap()
+        .with_reader_apply(&apply);
+        let progress = apply.progress();
+        let poll = |at| {
+            progress.set_clock_ms(at);
+            apply.step(&service, at)
+        };
+        let seal = |env: &crate::server::backup_policy::tests::Env, op| {
+            let current = store.read().unwrap();
+            assert_eq!(current.record.phase, Phase::Serving);
+            store.request_cut(&current, op).unwrap();
+            let (published, (digest, bytes)) = env
+                .runtime
+                .maintenance_baseline(&Handle::new(&env.service))
+                .unwrap();
+            let (_, claim) = env.service.writer_fence.authority().unwrap();
+            let sequence = published.record.head.as_ref().unwrap().sequence;
+            store
+                .seal_cut(&published, claim, op, &digest, bytes, sequence)
+                .unwrap()
+        };
+        let first = seal(&env, OP_A);
+        let a = &first.record.sealed_cut().unwrap().head;
+        assert_eq!(poll(2_000), Step::Swapped);
+        assert_eq!(poll(3_000), Step::Confirmed);
+        assert_eq!(progress.applied(), (a.sequence, 3_000));
+        let a_pins = sets.reader_pins().unwrap();
+        assert_eq!(a_pins.len(), 1);
+        assert_eq!(a_pins[0].0, a.set_id);
+
+        let mut changed = first.record.clone();
+        let Some(Planned::Sealed { cut, .. }) = changed.planned.as_deref_mut() else {
+            unreachable!();
+        };
+        cut.revision = OP_B.into();
+        changed.validate().unwrap();
+        env.meta
+            .set_raw(AUTHORITY, &serde_json::to_vec(&changed).unwrap());
+        assert_eq!(poll(14_000), Step::Retry);
+        assert_eq!(progress.applied(), (a.sequence, 3_000));
+        assert!(service.reader_stale(14_000));
+        env.meta
+            .set_raw(AUTHORITY, &serde_json::to_vec(&first.record).unwrap());
+
+        let discarded = store
+            .maintenance_discard(&store.read().unwrap(), OP_A)
+            .unwrap();
+        let (successor, _) = store.claim(&discarded, 15_000).unwrap();
+        let target = env.service.writer_fence.authority_target().unwrap().clone();
+        let fence = WriterFence::new(
+            AuthorityStore::new(env.meta.clone(), "vlite/prod/".into()),
+            successor,
+        )
+        .with_target(target);
+        fence.transition(State::Recovering).unwrap();
+        fence.transition(State::Serving).unwrap();
+        env.service.writer_fence = fence;
+        env.runtime.run_now(&Handle::new(&env.service)).unwrap();
+        env.service
+            .database
+            .write()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .put(500, &[1.0, 0.0, 0.0], ENCRYPTED_MARKER)
+            .unwrap();
+        let second = seal(&env, OP_B);
+        let b = &second.record.sealed_cut().unwrap().head;
+        assert_ne!(b.set_id, a.set_id);
+        assert!(b.epoch > a.epoch && b.sequence > a.sequence);
+
+        let original = serde_json::to_vec(&second.record).unwrap();
+        for (field, value) in [
+            ("sequence", json!(a.sequence - 1)),
+            ("lineage", json!("0000000000000000")),
+            (
+                "bytes",
+                json!(second.record.sealed_cut().unwrap().bytes + 1),
+            ),
+        ] {
+            let mut changed = serde_json::to_value(&second.record).unwrap();
+            match field {
+                "sequence" => {
+                    changed["base"]["sequence"] = value.clone();
+                    changed["planned"]["cut"]["head"]["sequence"] = value;
+                }
+                "lineage" => {
+                    changed["lineage"] = value.clone();
+                    changed["planned"]["cut"]["lineage"] = value;
+                }
+                _ => changed["planned"]["cut"]["bytes"] = value,
+            }
+            env.meta
+                .set_raw(AUTHORITY, &serde_json::to_vec(&changed).unwrap());
+            store.read().unwrap();
+            assert_eq!(poll(16_000), Step::Retry, "{field}");
+            assert_eq!(progress.applied(), (a.sequence, 3_000));
+            assert_eq!(sets.reader_pins().unwrap(), a_pins);
+        }
+        env.meta.set_raw(AUTHORITY, &original);
+        let meta = env.meta.clone();
+        env.data.hook(Op::Get, "manifest.json", move || {
+            // Same record, different ETag, after the initial authority read.
+            meta.set_raw(AUTHORITY, &original);
+        });
+        assert_eq!(poll(17_000), Step::Retry);
+        assert_eq!(progress.applied(), (a.sequence, 3_000));
+        assert_eq!(sets.reader_pins().unwrap(), a_pins);
+        assert!(service.reader_stale(17_000));
+
+        assert_eq!(poll(18_000), Step::Swapped);
+        assert_eq!(progress.applied(), (b.sequence, 18_000));
+        assert_eq!(progress.epoch(), Some(b.epoch));
+        let pins = sets.reader_pins().unwrap();
+        assert_eq!(pins.len(), 1);
+        assert_eq!(pins[0].0, b.set_id);
+        assert!(
+            service
+                .database
+                .read()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .get(500)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(poll(19_000), Step::Confirmed);
+        assert_eq!(progress.applied(), (b.sequence, 19_000));
+    }
+
+    #[test]
     fn encrypted_ha_reader_follows_and_rolls_over_only_with_its_key() {
         use crate::server::backup_policy::{
             Handle,

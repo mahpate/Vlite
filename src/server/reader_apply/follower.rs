@@ -731,7 +731,15 @@ impl Follower {
             return self.rollover(service, state, authority, anchor, now);
         };
         let head = &cut.head;
-        if selected.as_ref() != cut || state.record.set_id != head.set_id {
+        if selected.as_ref() != cut {
+            // A poll can miss the intervening Serving phase. Only a later
+            // writer epoch can select a different seal; it must restore anew.
+            if head.epoch <= selected.head.epoch {
+                return Ok(Step::Retry);
+            }
+            return self.rollover(service, state, authority, anchor, now);
+        }
+        if state.record.set_id != head.set_id {
             return Ok(Step::Retry);
         }
         let archive = self.sets.open_archive_ha_at(head)?;
