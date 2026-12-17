@@ -247,6 +247,14 @@ Assert-Refused 'duplicate config keys' {
 }
 Assert-Refused 'wrong expected FQDN' { param($a) $a.ExpectedFqdn = 'other.example.invalid' }
 Assert-Refused 'wrong environment' { param($a) $a.App.properties.managedEnvironmentId += 'x' }
+Assert-Refused 'partial fixture tags' { param($a) $a.App.tags.vliteHaFixture = 'standalone-aca' }
+Assert-Refused 'contradictory fixture qualification' {
+    param($a)
+    foreach ($tags in $a.Render.tags, $a.App.tags) {
+        $tags.vliteHaFixture = 'standalone-aca'
+        $tags.vliteHaQualification = 'other'
+    }
+}
 Assert-Refused 'unknown pagination' { param($a) $a.Revisions.nextLink = 'next' }
 Assert-Refused 'malformed bool' { param($a) $a.Revisions.value[0].properties.active = 'true' }
 Assert-Refused 'malformed replica list' { param($a) $a.ReplicaInventories[0].inventory.value = 'not-an-array' }

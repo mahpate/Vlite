@@ -111,6 +111,9 @@ print('{"event":"server_shutdown"}', file=sys.stderr)
         with self.assertRaises(ValueError):
             observer.reconcile(receipts, identity, roster)
         report = observer.reconcile(receipts, identity, roster, ledger=ledger, snapshots=[{replica: 1}, {replica: 2}])
+        # Gateway snapshots may list every running replica at once.
+        self.assertEqual(report, observer.reconcile(receipts, identity, roster, ledger=ledger,
+                                                    snapshots=[{replica: 1, replica + "-brief": 1}, roster]))
         self.assertEqual(0, report["fallbacks"])
         self.assertFalse(report["qualified"])
         path = next(receipts.iterdir())
@@ -721,6 +724,46 @@ signal.pause()
             reconcile()
         receipt.write_bytes(saved)
         self.assertFalse(reconcile()["qualified"])
+
+    def test_writer_snapshots_only_bound_a_causal_ledger_gated_writer_from_below(self):
+        pins, rosters, proof, reports, live = self.retained_run()
+        expected, roster, receipts = pins["writer"], rosters["writer"], self.root / "writer"
+        main, replacement = roster
+        # Two starts on one replica (initial and restart), then one replacement start.
+        self.assertEqual({main: 2, replacement: 1}, roster)
+        ledger = observer.LaunchLedger.replay(self.root / "starts-writer", expected, proof["grants"]["writer"],
+                                              causal=True)
+        witness = observer.WriterWitness.replay(proof["published"], proof["observed"])
+
+        def reconcile(snapshots, roster=roster, **evidence):
+            return observer.reconcile(receipts, expected, roster, snapshots=snapshots,
+                                      **{"ledger": ledger, "witness": witness, **evidence})
+
+        # Chronological ARM maps of the one active ready writer: 1 + restartCount each.
+        # Partial coverage is accepted: snapshots bound the closed roster, they are not one.
+        for snapshots in ([{main: 1}, {main: 2}, {replacement: 1}], ({main: 1}, {main: 1}, {main: 2}),
+                          [{main: 2}], [{replacement: 1}], [{main: 1}]):
+            with self.subTest(snapshots=snapshots):
+                self.assertEqual(reports["writer"], reconcile(snapshots))
+        self.assertEqual(reports["writer"], reconcile([{main: 1}, {main: 2}, {replacement: 1}], witness=live))
+        self.assertEqual(reports["writer"], reconcile(None))
+        self.assertFalse(reconcile([{main: 2}, {replacement: 1}])["qualified"])
+        with patch.object(observer.os, "scandir", side_effect=AssertionError("refused snapshots were scanned")):
+            for snapshots in ([], (), {}, {main: 1}, "x", [{}], [None], [[(main, 1)]], [{main: 1}, {}],
+                              [{main: 1, replacement: 1}], [{main: 1}, {main: 2, replacement: 1}],
+                              [{main: 2}, {main: 1}], [{main: 2}, {replacement: 1}, {main: 1}],
+                              [{main: 3}], [{replacement: 2}], [{main: 0}], [{main + "-c": 1}],
+                              [{"ha-si-w-test--g2-a": 1}], [{replacement: 1}, {main + "-c": 1}],
+                              [{main: True}], [{main: 1}, {main: True}], [{main: 1.0}], [{main: "1"}],
+                              [{main: None}]):
+                with self.subTest(snapshots=snapshots), self.assertRaises(ValueError):
+                    reconcile(snapshots)
+            for evidence in (dict(ledger=None), dict(witness=None), dict(ledger=None, witness=None)):
+                with self.subTest(evidence=evidence), self.assertRaises(ValueError):
+                    reconcile([{main: 1}, {main: 2}], **evidence)
+            # The highest snapshot counts never substitute for the independent roster.
+            with self.assertRaises(ValueError):
+                reconcile([{main: 1}, {main: 2}], roster={main: 2})
 
     def test_termination_is_forwarded_and_parent_waits_for_child(self):
         child = """

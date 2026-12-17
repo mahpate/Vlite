@@ -127,6 +127,12 @@ function Assert-VLiteGatewayInventoryCore {
     # Assert-VLiteHaConfigDocument, including the non-default read policy.
     $generated = New-VLiteHaGatewayTemplate -Config $Config -EnvironmentId $Render.properties.managedEnvironmentId `
         -Secrets $secrets -Revision $suffix -ReaderOnlyQualification
+    # Accept the base template and prepare.ps1's tagged fixture, never a mixture.
+    if ($Render.tags.Contains('vliteHaFixture') -or $Render.tags.Contains('vliteHaQualification') -or
+        $App.tags.Contains('vliteHaFixture') -or $App.tags.Contains('vliteHaQualification')) {
+        Set-VLiteStandaloneFixtureTags $generated
+        if (-not (Test-VLiteGatewayInventoryEqual $App.tags $generated.tags)) { throw 'fixture tags' }
+    }
     if ($null -ne $ObservationStorageName) {
         Assert-VLiteObservationStorage $Config $ObservationStorageName
         Add-VLiteProcessObservation $generated.properties.template $ObservationStorageName $LaunchLedgerStorageName
@@ -176,8 +182,24 @@ function Assert-VLiteGatewayInventoryCore {
     foreach ($s in $generated.properties.configuration.secrets) {
         if (-not $names.Contains($s.name)) { throw 'secret names' }
     }
+    $minimumLaunches = Assert-VLiteStandaloneReplicas $App $Revisions $ReplicaInventories $generated `
+        $ExpectedImage $ExpectedRevision $ObservationStorageName
+    $result = [ordered]@{
+        status = $(if ($ConfigurationAttested) { 'InventoryValidatedConfigurationAttested' } else { 'PartialConfigurationUnverified' })
+        configurationAttestedByCaller = $ConfigurationAttested
+        fleetFallbackCounterProven = $false
+        qualified = $false
+    }
+    if ($null -ne $ObservationStorageName) { $result.minimumLaunches = $minimumLaunches }
+    return $result
+}
+
+function Assert-VLiteStandaloneReplicas {
+    param($App, $Revisions, $ReplicaInventories, $Generated, $ExpectedImage, $ExpectedRevision, $ObservationStorageName)
+    $prefix = "$($Generated.name)--"
     $list = Get-VLiteGatewayInventoryList $Revisions
-    if ($list.Count -eq 0 -or $ReplicaInventories.Count -ne $list.Count) { throw 'revision inventory' }
+    if ($list.Count -eq 0 -or $ReplicaInventories -isnot [Collections.IList] -or
+        $ReplicaInventories.Count -ne $list.Count) { throw 'revision inventory' }
     $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $activeCount = 0
     $minimumLaunches = [ordered]@{}
@@ -193,13 +215,13 @@ function Assert-VLiteGatewayInventoryCore {
         $rp = $revision.properties
         if ($rp.active) { $activeCount++ }
         if ($revision.name.Equals($ExpectedRevision, [StringComparison]::Ordinal)) {
-            $scale = $generated.properties.template.scale
+            $scale = $Generated.properties.template.scale
             $atMax = (Test-VLiteGatewayInventoryEqual $rp.runningState 'RunningAtMaxScale') -and $rp.replicas -eq $scale.maxReplicas
             if (-not $rp.active -or $rp.replicas -lt $scale.minReplicas -or $rp.replicas -gt $scale.maxReplicas -or
                 -not (Test-VLiteGatewayInventoryEqual $rp.healthState 'Healthy') -or
                 (-not $atMax -and -not (Test-VLiteGatewayInventoryEqual $rp.runningState 'Running')) -or
                 -not (Test-VLiteGatewayInventoryEqual $rp.provisioningState 'Provisioned')) { throw 'revision readiness' }
-            Assert-VLiteGatewayInventoryTemplate $rp.template $generated.properties.template $ExpectedImage
+            Assert-VLiteGatewayInventoryTemplate $rp.template $Generated.properties.template $ExpectedImage
         } elseif ($rp.active -or $rp.replicas -ne 0) { throw 'other revision' }
         $inventories = @($ReplicaInventories | Where-Object {
             $_ -is [Collections.IDictionary] -and (Test-VLiteGatewayInventoryEqual $_.revisionName $revision.name)
@@ -233,14 +255,7 @@ function Assert-VLiteGatewayInventoryCore {
         }
     }
     if ($activeCount -ne 1 -or -not $seen.Contains($ExpectedRevision)) { throw 'active revisions' }
-    $result = [ordered]@{
-        status = $(if ($ConfigurationAttested) { 'InventoryValidatedConfigurationAttested' } else { 'PartialConfigurationUnverified' })
-        configurationAttestedByCaller = $ConfigurationAttested
-        fleetFallbackCounterProven = $false
-        qualified = $false
-    }
-    if ($null -ne $ObservationStorageName) { $result.minimumLaunches = $minimumLaunches }
-    return $result
+    return $minimumLaunches
 }
 
 function Test-VLiteHaStandaloneGatewayInventory {

@@ -405,21 +405,27 @@ class WriterWitness:
         return bounds
 
 
-def check_gateway_snapshots(roster, snapshots):
+def check_launch_snapshots(roster, snapshots, width):
+    """Chronological ARM maps of 1 + restartCount per running replica: lower bounds, never a roster."""
     if not isinstance(snapshots, (list, tuple)) or not snapshots:
-        raise ValueError("missing gateway snapshots")
+        raise ValueError("missing launch snapshots")
     highest = {}
     for snapshot in snapshots:
-        if not isinstance(snapshot, dict) or not snapshot or len(snapshot) > len(roster):
-            raise ValueError("invalid gateway snapshot")
+        if not isinstance(snapshot, dict) or not snapshot or len(snapshot) > width:
+            raise ValueError("invalid launch snapshot")
         for replica, count in snapshot.items():
+            # Keep each replica's highest count, even across snapshots that omit it.
             if type(count) is not int or not highest.get(replica, 1) <= count <= roster.get(replica, 0):
-                raise ValueError("inconsistent gateway launch coverage")
+                raise ValueError("inconsistent launch coverage")
             highest[replica] = count
 
 
 def reconcile(directory, expected, roster, *, witness=None, snapshots=None, ledger=None):
-    """Check one closed role directory against independently supplied starts per replica."""
+    """Check one closed role directory against independently supplied starts per replica.
+
+    Optional snapshots: gateway maps of any running replicas, or writer maps
+    of the one active ready writer, which then needs both a ledger and witness.
+    """
     check_expected(expected)
     gateway = expected.get("role") == "gateway"
     if ((witness is not None and (gateway or not witness.valid))
@@ -430,9 +436,9 @@ def reconcile(directory, expected, roster, *, witness=None, snapshots=None, ledg
                                or ledger.roster != roster or ledger.causal != (witness is not None)):
         raise ValueError("launch ledger mismatch")
     if snapshots is not None:
-        if not gateway:
-            raise ValueError("gateway snapshots require gateway receipts")
-        check_gateway_snapshots(roster, snapshots)
+        if not gateway and (ledger is None or witness is None):
+            raise ValueError("writer snapshots require a causal launch ledger and witness")
+        check_launch_snapshots(roster, snapshots, len(roster) if gateway else 1)
     expected_count = sum(roster.values())
     counts = Counter()
     processes = []

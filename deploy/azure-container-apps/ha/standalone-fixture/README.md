@@ -122,6 +122,20 @@ This checks one inventory, not
 membership between samples. `-ConfigurationAttested` is a caller assertion,
 not independent evidence of mounted bytes or a qualification result.
 
+For the standalone encrypted writer, collect the same snapshot with
+`-GatewayName $config.WriterName` (the collector only issues app GETs).
+Dot-source `writer-inventory.ps1` and pass `@snapshot` to
+`Test-VLiteHaStandaloneWriterInventory` with the private `writer.json`
+as `-Render`, the imported `driver.psd1` as `-Config`, and independently
+pinned `-ExpectedImage`, `-ExpectedRevision`, `-ObservationStorageName`
+and `-LaunchLedgerStorageName`. Use `-Encrypted -ReaderOnlyQualification
+-CausalWriter` and both mappings at render time. The check requires the
+configured writer identity, registry, encryption secret reference and
+one ready writer replica. Inactive revisions must have empty replica
+lists. Its `minimumLaunches` includes observed restarts. This checks
+the standalone template, not an installer init container or the mounted
+secret values. `completeInventoryProven` and `qualified` remain false.
+
 - **`seed`, `churn`, `verify`: gateway continuity only.** Any backend may
   answer. Because reads go to a reader that tails the archive, each read
   retries until it matches, for up to `-ConsistencySeconds` (default 60, longer
@@ -179,15 +193,18 @@ The writer and gateway run `/usr/bin/python3 -I -B
 The reader and bootstrap Jobs do not mount the receipt store.
 
 For an instrumented snapshot, `minimumLaunches` maps each currently
-running gateway replica to one plus its ARM `restartCount`. Missing or
+running replica to one plus its ARM `restartCount`. Missing or
 invalid counts fail the snapshot. Keep the highest count per replica
 across snapshots, including replicas that later disappear. A closed
 roster must cover these lower bounds; do not use them as the roster.
 They count container starts, not successful native child launches, and
 can miss entire replicas between snapshots.
-Pass the chronological list of validated `minimumLaunches` maps as
-`snapshots=` to gateway `reconcile` below. It rejects regressing counters
-and missing starts, even for replicas that subsequently disappeared.
+Pass each role's chronological list of validated `minimumLaunches` maps
+as `snapshots=` to `reconcile` below. It rejects regressing counters and
+missing starts, even for replicas that subsequently disappeared. Each
+writer snapshot must name just one ready replica; supply both its closed
+causal ledger and its witness. Keep the original snapshots separately:
+the report does not assert they were supplied.
 
 Collect `/measurement/cutover/<role>/*.jsonl` after **all** processes have
 stopped. The parent syncs a registration before spawning, times the launch
@@ -295,7 +312,7 @@ witness `published` and `observed` maps as JSON, outside the mount. Load
 that JSON with `object_pairs_hook=unique`, then pass
 `LaunchLedger.replay(permit_root / role, expected, grants, causal=...)` and
 `WriterWitness.replay(published, observed)` to `reconcile` with
-independently supplied pins, starts per replica and gateway snapshots. Do
+independently supplied pins, starts per replica and role snapshots. Do
 not reuse the collector's pins, rosters or reports. Ledger replay rejects
 any grant over 8192 bytes before parsing, rechecks each grant as `collect`
 did, then closes over the real permit directory. A

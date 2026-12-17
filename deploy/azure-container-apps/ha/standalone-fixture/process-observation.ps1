@@ -1,3 +1,8 @@
+function Set-VLiteStandaloneFixtureTags($Generated) {
+    $Generated.tags.vliteHaQualification = 'nonproduction-unqualified-writer-storage'
+    $Generated.tags.vliteHaFixture = 'standalone-aca'
+}
+
 # Test-only: the mapping must point to a separate, empty receipt share.
 function Assert-VLiteObservationStorage($Config, $Name) {
     if ($Name -isnot [string] -or $Name -cnotmatch '\A[a-z0-9](?:[a-z0-9]|-(?!-)){0,26}-obs\z' -or

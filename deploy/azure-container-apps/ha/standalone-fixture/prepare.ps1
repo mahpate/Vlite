@@ -213,8 +213,7 @@ foreach ($role in @('writer', 'reader', 'gateway')) {
     }
     $template.tags.vliteHaDeployment = $config.DeploymentId
     $template.tags.vliteHaRole = $role
-    $template.tags.vliteHaQualification = 'nonproduction-unqualified-writer-storage'
-    $template.tags.vliteHaFixture = 'standalone-aca'
+    Set-VLiteStandaloneFixtureTags $template
     if ($Encrypted -and $role -ne 'gateway') { Add-FixtureEncryptionKey $template }
     if ($ObservationStorageName -and $role -in 'writer', 'gateway') {
         Add-VLiteProcessObservation $template.properties.template $ObservationStorageName $LaunchLedgerStorageName

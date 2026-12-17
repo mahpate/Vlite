@@ -6337,3 +6337,40 @@ measurement image. Gateway launch and exit records have no independent
 witness digest. Neither replay nor a matching registration authenticates
 the export, establishes fleet completeness or proves clock continuity.
 Both reports remain unqualified.
+
+### 2026-12-17: concurrent ACA permit transport (ITEM-010, test only)
+
+`ha-lp-46b476k-collect-m2djnd3` and `ha-lp-46b476k-check-waru7sl`
+each succeeded once, with 114 seconds of provider execution overlap.
+The non-root Jobs used separate RootSquash receipt and permit exports.
+The permit mount reported writable to the collector and read-only to
+the checker. Both saw the same three launch IDs and receipt-set SHA-256
+`054ee8654c3fcb4fb2b0dbca6eae774d8f22d043aa34a95aaa3501f91656d018`.
+The collector published 885 challenges with a maximum loop gap of
+247.838308 ms. Permission wait plus spawn took 28.923199014,
+28.913971616 and 30.088161711 seconds on the consumer; this is neither
+a direct measurement of grant visibility nor credit for writer absence.
+The children were one-second Python processes, **not** encrypted VLite.
+
+The guard removed both Jobs and three mappings and soft-deleted both
+disposable shares. Independent readback confirmed the ten protected
+resources and only the retained mapping and export active. The 35-entry
+manifest SHA-256 is
+`d02ff2f528e791bfc52c2edadd6a270dfd15ee632140d369d796dda854320bee`.
+
+### 2026-12-17: encrypted standalone snapshots (ITEM-010, offline)
+
+The standalone writer checker rebuilds the expected encrypted render
+and verifies its observed identity, registry, secret references, causal
+command and data/receipt/permit volumes. It shares the gateway checks for
+unpaginated revision and replica inventories, including empty inactive
+revisions. Only one ready writer replica is accepted; its minimum launch
+count is one plus the observed restart count. Writer replay compares
+these chronological lower bounds against a closed causal ledger and
+witness, including when the writer replica changes. Missing a replica
+between samples cannot remove it from the independent roster. The gateway checker now
+also handles the two fixed tags that `prepare.ps1` adds to the base
+template. Windows and Linux exercised both roles from one real fixture
+render against synthetic ARM recordings. This does not attest secret
+contents, establish absence between samples or qualify an installed
+writer, automatic promotion or production storage.
