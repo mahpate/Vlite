@@ -7013,3 +7013,27 @@ Private SHA-256 (operator, collector gzip, retirement manifest):
 - `d1473f1751b21f3870f198dfb54136da421709677ca9fa3570a312c60e7402a6`
 - `922e640b39d2715cfcf8273e855562ed51d1f71e9752e08f5a359c7a534b84f5`
 - `7a7274ee01ab07dc8a5e8bc11a7dcaeb868f33b948ad23d11b13a2bb350ba0db`
+
+### 2026-12-17: Rechecking the recorded ACA resource and scale settings (ITEM-010)
+
+The inventory checks now compare the main container's resources and the
+complete scale settings against the render, independently for the app and
+its active revision. In all eight records above the app reported the
+expected 1 GiB ephemeral storage default and the revision omitted it.
+The installed writer's main and init defaults must still agree as a pair.
+The gateway's HTTP rule and concurrency threshold matched the render.
+The fixed-size writer rendered `rules: []`; ACA returned `rules: null`.
+Only an explicit null can substitute for an empty rule list, not a missing
+field or an additional rule.
+
+Offline replay with `625ae82b` rehashed the 198 sealed files and reproduced
+the original launch lower bounds (one writer throughout the four snapshots;
+4, 2, 4 and 4 gateways). It rejected 64 separate in-memory changes: in
+each app and revision, altered memory, a surplus scale field, missing rules
+and a changed threshold or unexpected writer rule. Separate PowerShell
+tests reject `Resources` in place of `resources` on installed writers and
+unsupported collections before the pipeline can turn one item into a
+scalar or null. The original recordings and resource lifecycles did not
+change. Gateway configuration remains `PartialConfigurationUnverified`;
+no mounted-byte attestation, continuous fleet coverage or production
+capacity follows from template correspondence. ITEM-010 remains open.
