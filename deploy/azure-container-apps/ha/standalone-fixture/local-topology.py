@@ -817,6 +817,8 @@ class Topology:
         before = self.operator("authority", "show")
         operation = secrets.token_hex(16)
         runs = len(self.writer_runs)
+        if self.planned_cut:
+            self.result["manual_expected_revision"] = before["revision"]
         frozen = self.operator("maintenance", "freeze", "--operation-id", operation, "--expected-epoch",
                                str(before["epoch"]), "--expected-revision", before["revision"])
         target = before["epoch"] + 1
@@ -842,6 +844,9 @@ class Topology:
         wait_for(f"head epoch {target}", successor_ready, 240)
         report = self.operator("maintenance", "finalize", "--operation-id", operation, "--database", self.database)
         self.check("manual: finalized the requested operation", report.get("operation_id") == operation)
+        if self.planned_cut:
+            self.check("manual: finalized the requested revision",
+                       (report.get("journal") or {}).get("cut_revision") == before["revision"])
         self.step("manual finalize", step=(report.get("journal") or {}).get("step"))
         self.result["manual_report"] = report
         return self.journal_checks("manual", report, before["epoch"])

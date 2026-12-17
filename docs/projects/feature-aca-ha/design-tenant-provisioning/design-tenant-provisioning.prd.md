@@ -6637,3 +6637,51 @@ Exact witness times keep a 20 s hold from being rounded below the
 threshold. Replaying the four `09cc53fc` windows with these corrections
 preserved all 260 late reads and the original hold bounds. No new live
 exercise or change to production admission is implied.
+
+### 2026-12-17: one collector clock for launch and reader evidence (ITEM-010)
+
+Built the observed app, independent collector and ordinary API from a
+clean checkout of published `f8900ed5`. All ran as UID 10001 and matched
+the native digest above. The collector's four Python files matched the
+checkout. It refused to run without its separately mounted controller.
+The local image IDs (not registry manifest digests) were:
+
+- Collector `43e7d7ff296878cbc3a0cfa58eb1eda94b31a887d9458f53f0aa841dd60cd346`
+- Observed app `3a69314820489982b487fb2398c2e8c8de17fc16d968823bc38216336241b804`
+- API `1240ca012bcb714417856cdb1de173a7d2276e07d67410b776e3e331ca5ebf67`
+
+Two installed encrypted Docker rehearsals each ran a separate collector
+container with a read-only controller, isolated output and independent
+four-lane sampler. The same process published writer challenges, observed
+receipts and granted starts. Each collector began sampling before the
+operator's manual and scheduled actions and stopped after convergence.
+Both closed after all observed processes exited. The independent replay
+used the Docker start history and planned identity of each role, not a
+roster inferred from the receipts.
+
+| Run | Cycle | Collector reads (all correct) | Complete sealed reads after 10 s | Causal hold (ns) |
+|---|---|---:|---:|---:|
+| `f13844b9` main restart | Manual | 253 | 61 | 22231256212 |
+| `f13844b9` main restart | Scheduled | 243 | 60 | 21894373325 |
+| `f9613707` replacement | Manual | 262 | 73 | 24444377213 |
+| `f9613707` replacement | Scheduled | 270 | 69 | 23899639201 |
+
+All 1,028 collector reads passed, including 263 late reads. The parent's
+1,026 overlapping and 980 serial probes are separate. Four journals
+finalized, six writer starts and two complete gateway lifetimes reconciled,
+and neither gateway recorded fallback. Both owned container sets were
+absent after cleanup. Result and collector SHA-256, respectively:
+
+- `f13844b9`: `dfb198d4b861c3a294a13285fe8229289059eeeb22d4fb9f58caaa13cd24e3dc`,
+  `cd0eaf294919e9890d034bc09700ab9639d9fb0ef153aab90170dd3b6d73b227`.
+- `f9613707`: `7d73e91b0597389252d39de5de9c3be234ae38f1204e9cce6509340f00068c8a`,
+  `e45fd9bc0d6c070936d828a9ce8e070cdd5cfa267e6007a444789588ec82ea0f`.
+
+`collector_replay.py` recomputes the reports from the closed grants,
+permits, receipts, witness and independent snapshot floors and compares
+the retained JSON including scalar types. The manual runner now also
+retains the revision supplied to freeze and checks the finalized journal
+against it. That additional comparison was not recorded at `f8900ed5`;
+the scheduled command selects its own revision. These were local
+loopback reads, process-pipe coordination, Linux bind mounts and Azurite,
+not ACA HTTPS, NFS isolation, an unplanned loss drill or a production gate.

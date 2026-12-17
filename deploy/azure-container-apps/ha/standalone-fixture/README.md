@@ -389,6 +389,31 @@ completeness or provenance of the retained files or rosters. It also does
 not establish a shared clock domain. Gateway launch and exit lines have no
 retained digest.
 
+`collector_replay.py` reconstructs **both** reports together from a closed
+export. Give it independent role pins and the chronological snapshot maps,
+not values copied from the export. Each local root has `writer` and `gateway`
+directories containing the original `.jsonl` files. Load the export with
+duplicate-key rejection and preserve challenge publication order.
+
+```python
+from collector_replay import replay_collector
+from observe_process import unique
+import json
+
+reports = replay_collector(
+    receipt_root=receipt_root, permit_root=permit_root,
+    expected=planned_pins, snapshots=validated_snapshots,
+    evidence=json.loads(export_bytes, object_pairs_hook=unique))
+writer, gateway = reports["writer"], reports["gateway"]
+```
+
+`pins`, `rosters`, `grants` and `reports` in the export are maps keyed
+by those two roles. `published` and `observed` are the writer witness
+maps. Replay derives each roster from the independent grants and checks
+the retained pins, rosters and reports including scalar types. Reject
+`ValueError`. A match is not a cutover verdict: verify zero fallbacks,
+the collector clock and each operation's window separately.
+
 **Overlapping read replay.** Retain the actual `CutoverSampler.samples`
 after joining all lanes. The bounded topology summary alone is insufficient.
 On the witness host use the same monotonic clock for all four GET lanes
@@ -408,7 +433,11 @@ verdict = evaluate_causal_window(
 
 Use the independently recorded operation and preceding reader round,
 not values inferred from a candidate. The finalized journal must carry
-the planned `cut_revision` (32 lowercase hex digits). Reject `ValueError` or a false
+the planned `cut_revision` (32 lowercase hex digits). Check it against
+the requested revision where independently known. The planned manual
+runner records `manual_expected_revision` before freeze and checks this
+match; `scheduled` selects its own revision inside the native job.
+Reject `ValueError` or a false
 `passed`. The hold ends at the **first** possible restart, even if
 refused. `past_bound_valid_samples` counts only complete reads strictly
 inside that hold after 10 seconds, allowing for float conversion. Every

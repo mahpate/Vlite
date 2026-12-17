@@ -915,6 +915,7 @@ class PlannedTopology(unittest.TestCase):
 
     def test_manual_waits_for_successor_without_either_handoff(self):
         topo = self.topo
+        revision = "c" * 32
         pending = [
             {"head": {"epoch": 1}, "maintenance": None},
             {"head": {"epoch": 2}},
@@ -927,7 +928,7 @@ class PlannedTopology(unittest.TestCase):
         def operator(group, verb, *_args):
             if verb == "show":
                 self.assertFalse(topo.writer_runs)
-                return {"epoch": 1, "revision": "original"}
+                return {"epoch": 1, "revision": revision}
             if verb == "status":
                 self.assertEqual(("--operation-id", topo.writer_runs[0]["operation"]), _args)
                 return {"authority": pending.pop(0)}
@@ -941,7 +942,8 @@ class PlannedTopology(unittest.TestCase):
                 return {"journal": {"step": "ready"}}
             self.assertEqual("finalize", verb)
             self.assertEqual([], pending)
-            return {"operation_id": topo.writer_runs[0]["operation"], "journal": {"step": "finalized"}}
+            return {"operation_id": topo.writer_runs[0]["operation"],
+                    "journal": {"step": "finalized", "cut_revision": revision}}
 
         def wait(_what, check, _seconds):
             while True:
@@ -953,6 +955,20 @@ class PlannedTopology(unittest.TestCase):
                 mock.patch.object(topo, "journal_checks", return_value=2), \
                 mock.patch.object(fixture, "wait_for", side_effect=wait), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(2, topo.manual_cycle())
+            self.assertEqual(revision, topo.result["manual_expected_revision"])
+
+    def test_manual_finalization_must_match_the_requested_revision(self):
+        operation = "c" * 32
+        pending = {"epoch": 2, "maintenance": {"state": "frozen", "operation_id": operation},
+                   "planned": {"state": "sealed", "cut": {"operation_id": operation}}}
+        replies = [{"epoch": 1, "revision": "d" * 32}, {"authority": pending},
+                   {"journal": {"step": "ready"}},
+                   {"operation_id": operation, "journal": {"step": "finalized", "cut_revision": "e" * 32}}]
+        with mock.patch.object(fixture.secrets, "token_hex", return_value=operation), \
+                mock.patch.object(fixture, "wait_for"), mock.patch.object(self.topo, "operator", side_effect=replies), \
+                mock.patch.object(self.topo, "journal_checks", return_value=2), contextlib.redirect_stdout(io.StringIO()), \
+                self.assertRaisesRegex(SystemExit, "requested revision"):
+            self.topo.manual_cycle()
 
     def test_manual_refuses_pending_request_instead_of_running_compaction(self):
         topo = self.topo
