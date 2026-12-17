@@ -856,7 +856,7 @@ class PlannedTopology(unittest.TestCase):
                 return {"journal": {"step": "ready"}}
             self.assertEqual("finalize", verb)
             self.assertEqual([], pending)
-            return {"journal": {"step": "finalized"}}
+            return {"operation_id": topo.writer_runs[0]["operation"], "journal": {"step": "finalized"}}
 
         def wait(_what, check, _seconds):
             while True:
@@ -877,6 +877,25 @@ class PlannedTopology(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(SystemExit, "encrypted seal"):
             topo.manual_cycle()
         self.assertEqual(2, operator.call_count)
+
+    def test_only_the_matching_compacted_journal_proves_reclaimed_bytes(self):
+        operation = "d" * 32
+        journal = {"schema": "vlite.maintenance-journal/1", "operation_id": operation,
+                   "step": "finalized", "outcome": "compacted", "frozen_epoch": 3,
+                   "source": {"sequence": 18, "bytes": 120000},
+                   "candidate": {"sequence": 18, "bytes": 20000}, "reclaimed_bytes": 100000}
+        after = {"epoch": 3, "head": {"epoch": 3}, "maintenance": None}
+        report = {"operation_id": operation, "authority": after, "journal": journal,
+                  "previous": {"reclaimed_bytes": 800000}}
+        with mock.patch.object(self.topo, "operator", return_value=after), \
+                mock.patch.object(self.topo, "route_epoch", return_value=1), contextlib.redirect_stdout(io.StringIO()):
+            for change in ({"reclaimed_bytes": 0}, {"reclaimed_bytes": 100000.5}, {"reclaimed_bytes": 99999},
+                           {"outcome": "original"}, {"operation_id": "a" * 32}, {"frozen_epoch": 2},
+                           {"candidate": {"sequence": 19, "bytes": 20000}}, {"source": None}):
+                with self.subTest(change=change), self.assertRaises(SystemExit):
+                    self.topo.journal_checks("scheduled", dict(report, journal={**journal, **change}), 2)
+            self.assertEqual(3, self.topo.journal_checks("scheduled", report, 2))
+            self.assertEqual(100000, self.topo.result["scheduled"]["reclaimed_bytes"])
 
     def test_finalized_report_requires_explicit_handoff_retirement(self):
         after = {"epoch": 3, "head": {"epoch": 3}}

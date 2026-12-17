@@ -466,8 +466,11 @@ Offline refusals verified:
    - `finalize`.
    Omit `-Execute` to print each command first. The abort path is `abort`,
    which resumes the original source after an aborted stop. Save the
-   `finalize` output: its journal must be `finalized` with positive
-   `reclaimed_bytes`.
+   `finalize` output: its `finalized` journal must name the requested
+   operation and successor epoch. For both cycles, the local runner checks
+   the `compacted` outcome, unchanged sequence and exact source minus
+   candidate byte count (at least 64 KiB reclaimed). Other records in the
+   report cannot supply the journal's `reclaimed_bytes`.
 7. **Verify.** Run `assert.ps1 -Phase verify -Round 1`, then `-Phase reader -Round 2 -MinReaderEpoch <new epoch>`.
    Also record:
    - reader `restartCount` unchanged;

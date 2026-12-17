@@ -6180,6 +6180,14 @@ in order:
 - `ba5dd0aef7d7f02c13bfa9da15395c68bfcbe1280b144d0f74b9448b3611924b`
 - `589de383785dd8368a94c5707982e3c4f2887e21ae72cea566f1f3a5d2d140c2`
 
+The manual and scheduled journal IDs, respectively, were:
+
+| Exercise | Manual | Scheduled |
+|---|---|---|
+| Standalone | `99c4c07a02873709b3f40f6047397f6a` | `4b60aee6f8e938307192f55e50e58362` |
+| Installed main | `e2aff0a2a6354d81ca41c1d802553255` | `143866e55df766118b2166672cce6fae` |
+| Installed replacement | `e687a1c1a0b0a2080daf093879aef86a` | `785adb02cff419b394d73419f818ee73` |
+
 These results do not supersede the incomplete ACA runs. The test environment
 had no configured diagnostic settings or Log Analytics destination on
 readback. Live log streams, minute-level restart metrics and before/after

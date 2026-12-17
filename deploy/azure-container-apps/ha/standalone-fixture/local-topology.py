@@ -772,12 +772,8 @@ class Topology:
         return json.load(open(os.path.join(self.data, "fixture", "routes.json")))[0]["epoch"]
 
     def journal_checks(self, label, report, epoch_before):
-        text = json.dumps(report)
-        journal = report.get("journal") or {}
-        reclaimed = [int(m) for m in re.findall(r'"reclaimed_bytes": (\d+)', text)]
-        self.check(f"{label}: journal step finalized", journal.get("step") == "finalized", f"step {journal.get('step')}")
-        self.check(f"{label}: reclaimed bytes >= {MIN_RECLAIMED}", bool(reclaimed) and max(reclaimed) >= MIN_RECLAIMED,
-                   f"reclaimed {reclaimed}")
+        journal = report.get("journal")
+        self.check(f"{label}: journal step finalized", isinstance(journal, dict) and journal.get("step") == "finalized")
         shown = self.operator("authority", "show")
         self.check(f"{label}: epoch advanced", shown["epoch"] > epoch_before and shown["head"]["epoch"] == shown["epoch"],
                    f"{epoch_before} -> {shown['epoch']} head {shown['head']['epoch']}")
@@ -786,8 +782,22 @@ class Topology:
         self.check(f"{label}: no handoff left", "maintenance" in authority and authority["maintenance"] is None)
         if self.planned_cut:
             self.check(f"{label}: no planned cut left", "planned" not in authority and "planned" not in shown)
+        operation = report.get("operation_id")
+        self.check(f"{label}: compacted journal matches operation and successor",
+                   journal.get("schema") == "vlite.maintenance-journal/1" and journal.get("outcome") == "compacted"
+                   and isinstance(operation, str) and re.fullmatch(r"[0-9a-f]{32}", operation)
+                   and journal.get("operation_id") == operation
+                   and all(type(epoch) is int and epoch == epoch_before + 1 for epoch in
+                           (journal.get("frozen_epoch"), authority.get("epoch"), shown["epoch"])))
+        source, candidate = journal.get("source"), journal.get("candidate")
+        reclaimed = journal.get("reclaimed_bytes")
+        self.check(f"{label}: compaction preserved sequence and reclaimed >= {MIN_RECLAIMED} bytes",
+                   all(isinstance(facts, dict) and all(type(facts.get(k)) is int and 0 < facts[k] < 2**64
+                                                      for k in ("sequence", "bytes")) for facts in (source, candidate))
+                   and source["sequence"] == candidate["sequence"] and type(reclaimed) is int
+                   and source["bytes"] - candidate["bytes"] == reclaimed >= MIN_RECLAIMED)
         self.check(f"{label}: route still at epoch 1 (G9 floor)", self.route_epoch() == 1)
-        self.result[label] = {"journal": journal, "reclaimed_bytes": max(reclaimed), "epoch_before": epoch_before,
+        self.result[label] = {"journal": journal, "reclaimed_bytes": reclaimed, "epoch_before": epoch_before,
                               "epoch_after": shown["epoch"], "head_set": shown["head"].get("set_id")}
         return shown["epoch"]
 
@@ -820,6 +830,7 @@ class Topology:
 
         wait_for(f"head epoch {target}", successor_ready, 240)
         report = self.operator("maintenance", "finalize", "--operation-id", operation, "--database", self.database)
+        self.check("manual: finalized the requested operation", report.get("operation_id") == operation)
         self.step("manual finalize", step=(report.get("journal") or {}).get("step"))
         self.result["manual_report"] = report
         return self.journal_checks("manual", report, before["epoch"])
