@@ -367,6 +367,33 @@ completeness or provenance of the retained files or rosters. It also does
 not establish a shared clock domain. Gateway launch and exit lines have no
 retained digest.
 
+**Overlapping read replay.** Retain the actual `CutoverSampler.samples`
+after joining all lanes. The bounded topology summary alone is insufficient.
+On the witness host use the same monotonic clock for all four GET lanes
+and the witness. After replaying both roles, check each operation:
+
+```python
+from causal_window import evaluate_causal_window
+
+sampler = cycle["sampler"]  # cutover_reads.manual or cutover_reads.scheduled
+verdict = evaluate_causal_window(
+    writer_report=writer, gateway_report=gateway, operation_id=expected_operation,
+    journal=finalized_journal, high_water=(prior_epoch, prior_sequence),
+    samples=overlap_samples, lanes=sampler["lanes"], **sampler["window"],
+    thread_alive=sampler["alive_at_stop"], thread_stopped=sampler["stopped"],
+    thread_error=sampler["error"])
+```
+
+Use the independently recorded operation and preceding reader round,
+not values inferred from a candidate. Reject `ValueError` or a false
+`passed`. The hold ends at the **first** possible restart, even if
+refused. `past_bound_valid_samples` counts only complete reads strictly
+inside that hold after 10 seconds, allowing for float conversion. Use
+the top-level count and `hold_ns`, not the nested float diagnostics.
+An in-flight GET may complete after the stop request. This check cannot
+attest provenance, lifetime coverage or clock continuity; even success
+returns `qualified: false`.
+
 ### Continuous read criteria
 
 The retrying phases above can't show whether reads stayed reader-served

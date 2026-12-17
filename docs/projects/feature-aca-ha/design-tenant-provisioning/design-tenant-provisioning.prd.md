@@ -6528,3 +6528,82 @@ every commit or establish a worst case. The last sampled sequence was
 This is a shared-host synthetic observation, not archive-stage timing,
 a fleet distribution, production qualification or a proposed SLO.
 Result SHA-256 `f118d7842fdbd197e150ddd1e71104550f2f747c7d2cc6b2fc4cc31946339837`.
+
+### 2026-12-17: writer continuity and exact cutover replay (ITEM-010/033, local)
+
+`Popen.poll()` can return `None` while another thread has reaped the
+writer but has not published its exit status. A real Linux child paused
+at that boundary reproduced this during the final matching GET. Driver
+`09cc53fc` also checks non-reaping kernel child status before every
+request and before accepting a visibility result. It rejects both an
+exited child and one the waiter has already reaped.
+
+In encrypted run `df9e99a1`, manual and scheduled maintenance preserved
+sequences 18 and 32. All 141 and 182 overlapping reads respectively
+passed with zero gateway fallbacks. The subsequent write became visible
+at sequence 34 after 55.249-55.466 s, despite an 81 ms confirmation age.
+All five cleanup checks passed. Result SHA-256
+`e887cecf94f572baa2c52258a6f691f4a64347e87c0b5be0d07f1c9f5a21a442`.
+
+The earlier installed runs retained the serial probe window, not the
+exact start and stop of overlapping sampling. Do not reconstruct that
+window from rounded offsets. Two fresh installations used the same
+`4e0b7ac6` image and retained exporter with the `09cc53fc` driver. It
+records the sampler origin, cycle start and dual-clock stop request.
+Independent replay matched the two closed gateway and six writer
+lifetimes against Docker start counts, registration grants, actual
+permits, receipt bytes and 16,723 challenges. `causal_window.py` then
+matched the separately observed authority operation, prior reader round
+and finalized journal to each strict read stream.
+
+| Run / cycle | Strict reads | Serial probes | Causal hold (s) | Strict reads after 10 s inside hold |
+|---|---:|---:|---:|---:|
+| `c50fb112` main restart, manual | 249/249 | 237/237 | 21.847252229 | 59 |
+| `c50fb112` main restart, scheduled | 271/271 | 259/259 | 21.784864380 | 59 |
+| `4a68bd10` replacement, manual | 259/259 | 246/246 | 24.241240208 | 71 |
+| `4a68bd10` replacement, scheduled | 272/272 | 260/260 | 24.233926299 | 71 |
+
+All four windows passed with no gateway fallbacks. The hold runs from
+the upper bound on exit to the lower bound on the **first** subsequent
+launch, not the eventual serving successor. Only completed reads strictly
+inside that interval after the bound count, with clock rounding charged
+against the observation. The longest reported start interval was 0.203 s.
+All 70 owned containers were removed. These overlapping Docker/Azurite
+exercises are not ACA coverage, proof of fencing or production qualification.
+
+Result and collector SHA-256, respectively:
+
+- Main: `61a4d1870a31353cd26e4cb273ed94cec3903c12c82fbc04cbc4e193a361de69`,
+  `ffb165f444b29d9354085930f67dc580df9835538b9db1b891687fb42c287096`.
+- Replacement: `192244f7009f81b373910983e260682b05b3824f2480f6b92409bc90f7bdce26`,
+  `604cd5a186fc102d68f2e5897e9a5cb204590278330acf103f5e575bee6606fc`.
+
+### 2026-12-17: separating publication from serving (MEAS-002, local)
+
+Run `1bcb35ea` used the same encrypted native server, `09cc53fc`
+fixture, 60 s archive policy, 100 ms reader polling and strict gateway.
+It acknowledged all 2,400 writes at 20/s for 120 s, including 24 sentinel
+writes, with no role replacements or gateway fallbacks. On the same
+Linux BOOTTIME clock, 554 `authority show` observations (maximum start
+gap 235.158 ms) captured two head transitions: 18 to 1,131 and 1,131
+to 2,331. Each matched 12 sentinels' last absent and first present
+reader sequences. The last 87 writes are not proven visible by this run.
+
+Bound publication by the start of the last old-head query and the end
+of the first new-head query. Anchor each sentinel at its helper's first
+clock read, not at worker submission. Subtract the latest possible start
+event from the earliest possible end event for the lower bound (floor at
+zero) and vice versa for the upper bound. Sort endpoints independently.
+
+| Interval | Nearest-rank p95 (s) | Maximum (s) |
+|---|---:|---:|
+| Commit to published head | 55.527-55.789 | 55.659-55.907 |
+| Published head to reader visibility | 0.030-0.466 | 0.037-0.473 |
+| Commit to reader visibility | 55.648-55.864 | 55.654-55.887 |
+
+Most of the delay preceded the head change. These are overlapping
+observation bounds, not additive durations. The head is not a timestamp
+for the upload itself, and serving includes discovery, restore, apply
+and 200 ms sentinel polling. Two publications on one host do not establish
+a production bound. The workload did not change policy or qualify a gate.
+Result SHA-256 `4703eaf4bd4832f73761fa22ed161ba14f2343943e076b737f136288e309da2a`.
