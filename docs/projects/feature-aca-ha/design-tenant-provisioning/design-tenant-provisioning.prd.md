@@ -6143,3 +6143,45 @@ the confirmation budget and failed under a shared file lock. Sealed
 rollover now reuses the keyed fetch's verification, reopens the published
 manifest and checks the read-only handle's lineage, sequence, ciphertext
 and length against the cut. Indexed and ordinary follow paths are unchanged.
+
+### 2026-12-17: encrypted cutovers with closed process receipts (ITEM-010, local only)
+
+At `d64af9d4`, all six Linux/Azurite cuts finalized. Each pair advanced
+epoch 1 to 2 at sequence 18 and then to 3 at sequence 32, reclaiming
+1,231,853 and 1,253,563 bytes respectively. The two installed cases used
+the same non-root `cutover-measure` image, ID
+`sha256:a3ee9aa397aea6220d9984c64ade2617578b57e4a97c67c565222c0fa752a6d5`.
+The main restart kept one writer replica identity; replacement ran the
+installer again on each of three distinct replicas against the same
+encrypted database and installation markers.
+
+| Exercise | Manual / scheduled strict reads | Maximum confirmation age (ms) | Conservative hold (s, rounded down) | Reads after 10 s |
+|---|---|---|---|---|
+| Standalone | 183 / 189 | 7,061 / 5,522 | 21.20 / 21.15 | 56 / 56 |
+| Installed main `bef07fe5` | 233 / 253 | 263 / 266 | 21.77 / 21.73 | 59 / 59 |
+| Installed replacement `8b28c758` | 250 / 254 | 177 / 345 | 23.75 / 23.57 | 68 / 68 |
+
+All 1,362 one-attempt reads returned the expected reader data. Neither
+clock recorded a start interval above 203 ms. No positions regressed in
+start or completion order. Each closed roster matched three serving writer
+launches and one complete gateway lifetime with zero fallbacks. The hold
+runs from the parent's post-exit mark to the first pre-spawn mark. The
+last column counts only reads started more than ten seconds into that hold
+and completed before the first attempt. Local boot and time-namespace
+checks justified a shared monotonic clock; do not assume this across ACA hosts.
+
+Separately, 684 standalone readiness probes, 947 serial installed reads
+with readiness checks and 162 explicit installed round reads passed.
+Both installed runs removed their private work directories and all 73
+containers. The standalone, main and replacement result SHA-256 values are,
+in order:
+
+- `bbc2d935c4af83a9ccf05dd98eea153e1107a14b0fe80c9393d7e618fb1d268e`
+- `ba5dd0aef7d7f02c13bfa9da15395c68bfcbe1280b144d0f74b9448b3611924b`
+- `589de383785dd8368a94c5707982e3c4f2887e21ae72cea566f1f3a5d2d140c2`
+
+These results do not supersede the incomplete ACA runs. The test environment
+had no configured diagnostic settings or Log Analytics destination on
+readback. Live log streams, minute-level restart metrics and before/after
+ARM snapshots cannot establish a closed roster of short-lived replicas.
+No production storage, freshness or activation decision follows from these runs.
