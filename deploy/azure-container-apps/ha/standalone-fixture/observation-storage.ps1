@@ -38,6 +38,7 @@ function Test-VLiteHaObservationStorage {
     separate ReadWrite alias of the launch ledger as -CollectorMapping.
     The summary is not evidence of collection, effective mounts, or qualification.
     #>
+    [CmdletBinding()]
     param($EnvironmentId, $DeploymentId, $StorageAccount, $WriterStorageName,
         $WriterShareName, $ObservationShareName, $LedgerShareName, $Mappings, $CollectorMapping)
 

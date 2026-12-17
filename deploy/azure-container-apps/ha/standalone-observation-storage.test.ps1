@@ -162,4 +162,10 @@ $recording.Mappings[1] = New-Mapping $recording.WriterStorageName $recording.Wri
 $recording.CollectorMapping = New-Mapping 'synthetic-ha-collector' $recording.LedgerShareName 'ReadWrite'
 $paired = Test-VLiteHaObservationStorage @recording
 Assert ((ConvertTo-Json -Compress -InputObject $paired) -ceq '{"status":"ObservationStorageMappingsValidated","mappingCount":4,"qualified":false}') 'The collector must have its own writable alias of the read-only export.'
+$recording.CollectorMappng = $recording.CollectorMapping
+$recording.Remove('CollectorMapping')
+$rejected = $false
+try { Test-VLiteHaObservationStorage @recording | Out-Null }
+catch [System.Management.Automation.ParameterBindingException] { $rejected = $true }
+Assert $rejected 'A mistyped collector argument must not silently downgrade the check to three mappings.'
 'Standalone observation storage tests passed.'
