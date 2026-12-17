@@ -22,6 +22,7 @@
 # Absent or $false renders as before; any other value is refused before output.
 # -ReaderOnlyQualification: disable writer fallback on this synthetic gateway only.
 # -ObservationStorageName: use the cutover-measure image with a separate receipt share.
+# -CausalWriter: read sampler challenges from that share around the writer lifetime.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Image,
@@ -38,6 +39,7 @@ param(
     [switch]$Encrypted,
     [switch]$ReaderOnlyQualification,
     [string]$ObservationStorageName,
+    [switch]$CausalWriter,
     [string]$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..\..')).Path,
     [string]$ConfigPath = (Join-Path $PSScriptRoot 'config.psd1')
 )
@@ -95,6 +97,7 @@ $config.Location = $Location
 $config.SubnetId = $SubnetId
 $config.ShareName = $NfsShareName
 $config.WriterStorageName = $NfsStorageName
+if ($CausalWriter -and -not $ObservationStorageName) { throw 'Causal writer observation requires -ObservationStorageName.' }
 if ($fixtureArgs.ContainsKey('ObservationStorageName')) {
     if (-not $ReaderOnlyQualification) { throw 'Process observation requires -ReaderOnlyQualification.' }
     Assert-VLiteObservationStorage $config $ObservationStorageName
@@ -209,6 +212,7 @@ foreach ($role in @('writer', 'reader', 'gateway')) {
     if ($Encrypted -and $role -ne 'gateway') { Add-FixtureEncryptionKey $template }
     if ($ObservationStorageName -and $role -in 'writer', 'gateway') {
         Add-VLiteProcessObservation $template.properties.template $ObservationStorageName
+        if ($CausalWriter -and $role -eq 'writer') { $template.properties.template.containers[0].command += '--causal-writer' }
     }
     $manifests[$role] = $template
     Write-VLiteHaPrivateJson (Join-Path $OutDir "$role.json") $template
@@ -317,6 +321,7 @@ $summary = [ordered]@{
 }
 # Value-free key custody only; the key itself stays in the three manifests.
 if ($ObservationStorageName) { $summary.observationStorageName = $ObservationStorageName }
+if ($CausalWriter) { $summary.causalWriter = $true }
 if ($Encrypted) {
     $summary.encryption = [ordered]@{ secret = $keySecret; variable = 'VLITE_ENCRYPTION_KEY_HEX'; roles = @('writer', 'reader', 'boot-init') }
 }
