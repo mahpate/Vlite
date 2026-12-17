@@ -61,6 +61,7 @@ use super::resource_id::{self, Type};
 use super::{digest, invalid, is_hex, text};
 use crate::server::ApiError;
 use crate::server::cloud_backup::azure::{self, IdentitySource, ManagementCredential};
+use crate::server::freshness_clock;
 use crate::server::unique_json::UniqueJson;
 use reqwest::Url;
 use reqwest::blocking::Client;
@@ -68,7 +69,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The public-cloud management endpoint.
 const BASE: &str = "https://management.azure.com";
@@ -621,10 +622,13 @@ impl ArmClient {
             .clock
             .now()
             .ok_or_else(|| refused("clock_unavailable"))?;
+        let deadline = started
+            .checked_add(POLL_BUDGET_MS)
+            .ok_or_else(|| refused("handle_invalid"))?;
         let seal = |handle: &Handle| {
             let envelope = Envelope {
                 api: API_VERSION.into(),
-                deadline: started.checked_add(POLL_BUDGET_MS)?,
+                deadline,
                 op: handle.persisted(),
                 owner: call.owner.clone(),
                 started,
@@ -641,6 +645,15 @@ impl ArmClient {
             if !oid.is_some_and(|oid| oid.eq_ignore_ascii_case(actuator)) {
                 return Err(refused("actuator_identity_mismatch"));
             }
+        }
+        // A slow identity lookup can leave even the first readback out of time.
+        // Only refuse before dispatch; expiry after sending cannot undo a PUT.
+        let now = self
+            .clock
+            .now()
+            .ok_or_else(|| refused("clock_unavailable"))?;
+        if now >= deadline {
+            return Err(refused("observation_expired"));
         }
         let sent = self
             .http
@@ -1168,11 +1181,11 @@ impl Observation<'_> {
     }
 }
 
-type ClockSource = dyn Fn() -> Option<(u64, Instant)> + Send + Sync;
+type ClockSource = dyn Fn() -> Option<(u64, Duration)> + Send + Sync;
 
 struct Clock {
     source: Box<ClockSource>,
-    last: Mutex<Option<(u64, Duration, Instant)>>,
+    last: Mutex<Option<(u64, Duration, Duration)>>,
 }
 
 impl Default for Clock {
@@ -1183,7 +1196,7 @@ impl Default for Clock {
                     .duration_since(UNIX_EPOCH)
                     .ok()?
                     .as_millis();
-                Some((u64::try_from(millis).ok()?, Instant::now()))
+                Some((u64::try_from(millis).ok()?, freshness_clock::now()?))
             }),
             last: Mutex::new(None),
         }
@@ -1192,15 +1205,15 @@ impl Default for Clock {
 
 impl Clock {
     fn now(&self) -> Option<u64> {
-        let (wall, instant) = (self.source)()?;
         let mut last = self.last.lock().ok()?;
+        let (wall, instant) = (self.source)()?;
         let wall_time = Duration::from_millis(wall);
         let effective = match *last {
             Some((prior, effective, at)) => {
                 if wall < prior {
                     return None;
                 }
-                let elapsed = instant.checked_duration_since(at)?;
+                let elapsed = instant.checked_sub(at)?;
                 wall_time.max(effective.checked_add(elapsed)?)
             }
             None => wall_time,
@@ -2120,9 +2133,8 @@ mod tests {
         let bodies = bodies.into_iter().collect();
         let mut arm =
             ArmClient::for_test(base, bodies, identity, client_id.map(str::to_owned)).unwrap();
-        let instant = Instant::now();
         arm.clock = Clock {
-            source: Box::new(move || Some((START, instant))),
+            source: Box::new(|| Some((START, Duration::ZERO))),
             last: Mutex::new(None),
         };
         arm
@@ -2165,13 +2177,13 @@ mod tests {
 
     #[derive(Clone)]
     struct TestClock {
-        sample: std::sync::Arc<Mutex<Option<(u64, Instant)>>>,
+        sample: std::sync::Arc<Mutex<Option<(u64, Duration)>>>,
     }
 
     impl TestClock {
         fn install(arm: &mut ArmClient, now: u64) -> Self {
             let clock = Self {
-                sample: std::sync::Arc::new(Mutex::new(Some((now, Instant::now())))),
+                sample: std::sync::Arc::new(Mutex::new(Some((now, Duration::ZERO)))),
             };
             let source = clock.clone();
             arm.clock = Clock {
@@ -2798,6 +2810,30 @@ mod tests {
         clock.sample.lock().unwrap().as_mut().unwrap().1 += Duration::from_millis(POLL_BUDGET_MS);
         assert_eq!(monotonic.poll(&handle), Err(ArmError::Unknown));
         assert!(fake.finish().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn arm_observation_counts_kernel_suspend_even_with_utc_held_fixed() {
+        use freshness_clock::fake;
+
+        let (listener, base) = bind();
+        let server = serve(listener, vec![]);
+        let id = app("app-1");
+        let mut arm = adapter(&base, mapped(&id), None);
+        fake::boot();
+        arm.clock.source = Box::new(|| Some((START, fake::now()?)));
+        let handle = v1(format!("stop-failed:{id}@Conflict"));
+        assert_eq!(arm.poll(&handle), Ok(Poll::Failed("Conflict".into())));
+        fake::suspend(POLL_BUDGET_MS - 1);
+        assert_eq!(arm.poll(&handle), Ok(Poll::Failed("Conflict".into())));
+        fake::suspend(1);
+        assert_eq!(arm.poll(&handle), Err(ArmError::Unknown));
+        fake::boot();
+        assert_eq!(arm.poll(&handle), Err(ArmError::Unknown));
+        fake::break_clock();
+        assert_eq!(arm.poll(&handle), Err(ArmError::Unknown));
+        assert!(server.finish().is_empty());
     }
 
     #[test]
@@ -6747,6 +6783,38 @@ mod tests {
             serde_json::from_slice::<Value>(&body).unwrap(),
             json!({"value": []})
         );
+        assert_eq!(fake.finish().len(), 2);
+    }
+
+    #[test]
+    fn a_bound_create_needs_observation_time_left_after_identity_lookup() {
+        let id = bound_app();
+        for (now, code) in [
+            (DEADLINE, "observation_expired"),
+            (START - 1, "clock_unavailable"),
+        ] {
+            let (listener, base) = bind();
+            let mut arm = bound_adapter(&base, &id);
+            let clock = TestClock::install(&mut arm, START);
+            let fake = serve(listener, vec![clock.during(jwt_token(), now)]);
+            let result = arm.begin(&call(&id, create()));
+            assert_eq!(fake.finish().len(), 1);
+            assert_eq!(result, Err(refused(code)));
+        }
+
+        let (listener, base) = bind();
+        let mut arm = bound_adapter(&base, &id);
+        let clock = TestClock::install(&mut arm, START);
+        let fake = serve(
+            listener,
+            vec![
+                clock.during(jwt_token(), DEADLINE - 1),
+                clock.during(on(line("PUT", &id), status(202)), DEADLINE),
+            ],
+        );
+        let handle = arm.begin(&call(&id, create())).unwrap();
+        assert_eq!(handle, v1(format!("resource:{id}")));
+        assert_eq!(arm.poll(&handle), Err(ArmError::Unknown));
         assert_eq!(fake.finish().len(), 2);
     }
 

@@ -823,6 +823,11 @@ confirmation and returns `reader_stale`. A control-state poll fails with
 collectors charge permission, platform and serving reads from before I/O.
 An unreadable or backwards sample or reaching the lease limit invalidates
 the evidence. This does not supply an authenticated production lease.
+The ARM adapter also charges this elapsed time against the original
+30-minute observation deadline, even if UTC stalls. If the deadline has
+already passed after identity lookup, a bound create refuses before its
+PUT (`observation_expired`). After dispatch, expiry leaves polling
+unresolved, never permission to retry. This is not an actuator fence.
 Other platforms use the
 process monotonic clock, which may not count sleep. A VM pause or migration
 the guest kernel does not report is not covered. This is not clock proof.
