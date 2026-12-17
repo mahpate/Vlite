@@ -6110,3 +6110,19 @@ All 167 manual and 186 scheduled samples qualified, with maximum ages of
 after ten seconds of enforced writer absence. Both start intervals stayed
 within 201 ms on both clocks and the single gateway logged no fallback.
 This local process exercise does not supply the missing ACA fleet evidence.
+
+### 2026-12-17: encrypted restore during the Ready handoff (ITEM-010, partial)
+
+A later supervised manual cut returned 147 valid reader results and 13
+`reader_ineligible` responses during 21 seconds without a writer. Successful
+ages reached 9,954 ms. The reader recovered before the successor launched.
+The failed exercise remains nonqualifying; it had no reader-side trace
+to attribute each refusal.
+
+A deterministic storage hook moved a genuine sealed handoff to `Ready`
+during the manifest GET. The reader reported `reader_apply_authority_moved`
+and discarded its verified copy. Rollover now accepts that one transition
+after rechecking the pin and the exact new authority. A changed writer
+binding or a new ETag on an otherwise identical record still causes retry.
+The original confirmation start, 10-second limit, opened-file verification
+and ordinary enrollment requirements are unchanged.

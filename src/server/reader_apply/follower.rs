@@ -13,7 +13,7 @@ use serde_json::json;
 
 use super::{ApiError, Clock, Database, Progress, Service, log_stderr};
 use crate::server::{
-    authority::{Observed, Phase, SealedCut},
+    authority::{MaintenanceState, Observed, Phase, SealedCut},
     cloud_backup::{
         self as cloud, HaIdentity, Manifest, PinKind, Record, SetState, Sets, archive::Follow,
     },
@@ -929,7 +929,16 @@ impl Follower {
                 target.validate(&self.config.target_file)?;
             }
             let current = self.sets.read_authority()?.ok_or_else(refused)?;
-            if current.etag != authority.etag || current.record != authority.record {
+            if &current != authority
+                && !(cut.is_some()
+                    && sealed_handoff_became_ready(authority, &current)
+                    && self
+                        .sets
+                        .pinned_record(&head.set_id, &pin.id)?
+                        .manifest_sha256
+                        == head.manifest_sha256
+                    && self.sets.read_authority()?.as_ref() == Some(&current))
+            {
                 return Err(error(
                     "reader_apply_authority_moved",
                     "authority moved during rollover preparation",
@@ -1328,6 +1337,27 @@ impl Follower {
             }
         }
     }
+}
+
+// A job can install the successor while we restore the sealed predecessor.
+// Only the handoff and its revision may change; a rewrite alone is not Ready.
+fn sealed_handoff_became_ready(before: &Observed, after: &Observed) -> bool {
+    let (Some(frozen), Some(ready)) = (&before.record.maintenance, &after.record.maintenance)
+    else {
+        return false;
+    };
+    if frozen.state != MaintenanceState::Frozen
+        || ready.state != MaintenanceState::Ready
+        || frozen.operation_id != ready.operation_id
+        || before.etag == after.etag
+        || before.record.revision == after.record.revision
+    {
+        return false;
+    }
+    let mut expected = before.record.clone();
+    expected.revision.clone_from(&after.record.revision);
+    expected.maintenance = Some(ready.clone());
+    expected == after.record
 }
 
 fn matches_cut(db: &Database, cut: &SealedCut) -> bool {

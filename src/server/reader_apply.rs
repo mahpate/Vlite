@@ -3155,8 +3155,49 @@ pub(in crate::server) mod tests {
         progress.set_clock_ms(1_500);
         assert_eq!(apply.step(&service, 1_500), Step::Retry);
         assert_eq!(progress.applied().1, 1_000);
+        // The job can finish during restore. Only an unchanged sealed
+        // predecessor and binding survive that transition.
+        let finish_during_restore = |change_binding| {
+            let meta = env.meta.clone();
+            let job =
+                crate::server::authority::AuthorityStore::new(meta.clone(), "vlite/prod/".into());
+            let handoff = job.read().unwrap();
+            env.data
+                .hook(cloud::fake::Op::Get, "manifest.json", move || {
+                    let cut = handoff.record.sealed_cut().unwrap();
+                    let mut ready = job
+                        .maintenance_ready(
+                            &handoff,
+                            OP,
+                            cut.head.sequence,
+                            &"d".repeat(64),
+                            crate::server::authority::MaintenanceOutcome::Compacted,
+                        )
+                        .unwrap();
+                    if change_binding {
+                        ready.record.binding = Some("b".repeat(32));
+                        ready.record.validate().unwrap();
+                        meta.set_raw(
+                            "vlite/prod/authority.json",
+                            &serde_json::to_vec(&ready.record).unwrap(),
+                        );
+                    }
+                });
+        };
+        finish_during_restore(true);
+        progress.set_clock_ms(1_750);
+        assert_eq!(apply.step(&service, 1_750), Step::Retry);
+        assert_eq!(progress.applied().1, 1_000);
+        env.meta.set_raw(
+            "vlite/prod/authority.json",
+            &serde_json::to_vec(&frozen.record).unwrap(),
+        );
+        finish_during_restore(false);
         progress.set_clock_ms(2_000);
         assert_eq!(apply.step(&service, 2_000), Step::Swapped);
+        let ready = store.read().unwrap();
+        assert_ne!(ready.etag, frozen.etag);
+        assert_eq!(ready.record.sealed_cut(), frozen.record.sealed_cut());
         let pin = env
             .meta
             .names()
@@ -3189,7 +3230,7 @@ pub(in crate::server) mod tests {
         progress.set_clock_ms(41_000);
         assert_eq!(apply.step(&service, 41_000), Step::Retry);
         assert!(service.reader_stale(41_000));
-        store.maintenance_discard(&frozen, OP).unwrap();
+        store.maintenance_discard(&ready, OP).unwrap();
         progress.set_clock_ms(45_000);
         let _ = apply.step(&service, 45_000);
         assert_eq!(progress.applied().1, 30_000);
