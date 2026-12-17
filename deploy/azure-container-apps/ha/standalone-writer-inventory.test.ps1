@@ -476,6 +476,8 @@ try {
         'main resources null' = { param($t) $t.containers[0].resources = $null }
         'main resources empty' = { param($t) $t.containers[0].resources = @{} }
         'main resources ephemeral only' = { param($t) $t.containers[0].resources = @{ ephemeralStorage = '1Gi' }; $t.initContainers[0].resources.ephemeralStorage = '1Gi' }
+        'main resources key case' = { param($t) $c = $t.containers[0]; $r = $c.resources; $c.Remove('resources'); $c['Resources'] = $r }
+        'main resources key case with pair' = { param($t) Set-Ephemeral $t '1Gi' '1Gi'; $c = $t.containers[0]; $r = $c.resources; $c.Remove('resources'); $c['Resources'] = $r }
         'unrelated main default' = { param($t) $t.containers[0].resources.gpu = 0 }
         'unrelated main default with pair' = { param($t) Set-Ephemeral $t '1Gi' '1Gi'; $t.containers[0].resources.gpu = 0 }
         'unrelated init default with pair' = { param($t) Set-Ephemeral $t '1Gi' '1Gi'; $t.initContainers[0].resources.gpu = 0 }
@@ -617,6 +619,49 @@ try {
         Set-Ephemeral $a.App.properties.template '1Gi' '1Gi'
         foreach ($t in $a.App.properties.template, $a.Revisions.value[0].properties.template) { $t.scale.rules = $null }
     } $installed 'InstalledWriterSnapshotMatchesRender'
+    # Direct PowerShell inputs, with no JSON round trip after the change: an enumerable other than
+    # a string, dictionary, PSCustomObject or list is refused, not unrolled, so a one-item or empty
+    # Queue cannot stand in for its item or for the explicit null rules. Supported shapes still bind.
+    $enumerableDrifts = [ordered]@{
+        'null rules queue' = { param($t) $q = [Collections.Generic.Queue[object]]::new(); $q.Enqueue($null); $t.scale.rules = $q }
+        'empty rules queue' = { param($t) $t.scale.rules = [Collections.Generic.Queue[object]]::new() }
+        'null rules stack' = { param($t) $s = [Collections.Generic.Stack[object]]::new(); $s.Push($null); $t.scale.rules = $s }
+        'memory queue' = { param($t) $q = [Collections.Generic.Queue[string]]::new(); $q.Enqueue('0.5Gi'); $t.containers[0].resources.memory = $q }
+        'memory set' = { param($t) $t.containers[0].resources.memory = [Collections.Generic.HashSet[string]]::new([string[]]@('0.5Gi')) }
+        'cpu queue' = { param($t) $q = [Collections.Generic.Queue[object]]::new(); $q.Enqueue(0.25); $t.containers[0].resources.cpu = $q }
+        'resources queue' = { param($t) $q = [Collections.Generic.Queue[object]]::new(); $q.Enqueue($t.containers[0].resources); $t.containers[0].resources = $q }
+        'scale queue' = { param($t) $q = [Collections.Generic.Queue[object]]::new(); $q.Enqueue($t.scale); $t.scale = $q }
+    }
+    $supportedShapes = [ordered]@{
+        'empty rules list' = { param($t) $t.scale.rules = [Collections.Generic.List[object]]::new() }
+        'empty rules array list' = { param($t) $t.scale.rules = [Collections.ArrayList]::new() }
+        'resources object' = { param($t) $r = $t.containers[0].resources; $t.containers[0].resources = [pscustomobject]@{ cpu = $r.cpu; memory = $r.memory } }
+        'resources dictionary' = {
+            param($t) $d = [Collections.Generic.Dictionary[string, object]]::new()
+            foreach ($k in 'cpu', 'memory') { $d[$k] = $t.containers[0].resources[$k] }
+            $t.containers[0].resources = $d
+        }
+    }
+    foreach ($mode in $writerModes) {
+        $name, $source, $status = $mode
+        foreach ($where in $writerTemplates.Keys) {
+            $select = $writerTemplates[$where]
+            foreach ($label in $enumerableDrifts.Keys) {
+                $drift = $enumerableDrifts[$label]
+                Assert-Refused "direct $label ($name, $where)" { param($a) foreach ($t in & $select $a) { & $drift $t } } $source
+            }
+            foreach ($label in $supportedShapes.Keys) {
+                $drift = $supportedShapes[$label]
+                Assert-WriterAccepted "direct $label ($name, $where)" { param($a) foreach ($t in & $select $a) { & $drift $t } } $source $status
+            }
+        }
+    }
+    foreach ($where in $writerTemplates.Keys) {
+        $select = $writerTemplates[$where]
+        Assert-Refused "direct init memory queue ($where)" {
+            param($a) foreach ($t in & $select $a) { $q = [Collections.Generic.Queue[string]]::new(); $q.Enqueue('0.5Gi'); $t.initContainers[0].resources.memory = $q }
+        } $installed
+    }
 
     # A live ACA app readback added username and passwordSecretRef, both exactly empty strings, to
     # the one generated managed-identity registry. Only that pair, in the app alone, is admitted.

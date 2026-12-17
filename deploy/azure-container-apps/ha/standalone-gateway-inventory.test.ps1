@@ -481,5 +481,39 @@ foreach ($shadow in $shadows.PSBase.Keys) {
         }
     }
 }
+# Direct PowerShell inputs, with no JSON round trip after the change: an enumerable other than a
+# string, dictionary, PSCustomObject or list is refused, not unrolled, so a one-item Queue or
+# HashSet cannot stand in for its item. Supported shapes still bind.
+$gatewayEnumerableDrifts = [ordered]@{
+    'memory queue' = { param($t) $q = [Collections.Generic.Queue[string]]::new(); $q.Enqueue('0.5Gi'); $t.containers[0].resources.memory = $q }
+    'memory set' = { param($t) $t.containers[0].resources.memory = [Collections.Generic.HashSet[string]]::new([string[]]@('0.5Gi')) }
+    'cpu queue' = { param($t) $q = [Collections.Generic.Queue[object]]::new(); $q.Enqueue(0.25); $t.containers[0].resources.cpu = $q }
+    'resources queue' = { param($t) $q = [Collections.Generic.Queue[object]]::new(); $q.Enqueue($t.containers[0].resources); $t.containers[0].resources = $q }
+    'threshold queue' = { param($t) $q = [Collections.Generic.Queue[string]]::new(); $q.Enqueue('5'); $t.scale.rules[0].http.metadata.concurrentRequests = $q }
+    'rules queue' = { param($t) $t.scale.rules = [Collections.Generic.Queue[object]]::new([object[]]$t.scale.rules) }
+    'null rules queue' = { param($t) $q = [Collections.Generic.Queue[object]]::new(); $q.Enqueue($null); $t.scale.rules = $q }
+    'scale queue' = { param($t) $q = [Collections.Generic.Queue[object]]::new(); $q.Enqueue($t.scale); $t.scale = $q }
+}
+$gatewaySupportedShapes = [ordered]@{
+    'rules list' = { param($t) $t.scale.rules = [Collections.Generic.List[object]]::new([object[]]$t.scale.rules) }
+    'rule metadata object' = { param($t) $t.scale.rules[0].http.metadata = [pscustomobject]@{ concurrentRequests = '5' } }
+    'resources object' = { param($t) $r = $t.containers[0].resources; $t.containers[0].resources = [pscustomobject]@{ cpu = $r.cpu; memory = $r.memory } }
+    'resources dictionary' = {
+        param($t) $d = [Collections.Generic.Dictionary[string, object]]::new()
+        foreach ($k in 'cpu', 'memory') { $d[$k] = $t.containers[0].resources[$k] }
+        $t.containers[0].resources = $d
+    }
+}
+foreach ($where in $gatewayTemplates.Keys) {
+    $select = $gatewayTemplates[$where]
+    foreach ($label in $gatewayEnumerableDrifts.Keys) {
+        $drift = $gatewayEnumerableDrifts[$label]
+        Assert-Refused "direct $label ($where)" { param($a) foreach ($t in & $select $a) { & $drift $t } } $recording
+    }
+    foreach ($label in $gatewaySupportedShapes.Keys) {
+        $drift = $gatewaySupportedShapes[$label]
+        Assert-Accepted "direct $label ($where)" { param($a) foreach ($t in & $select $a) { & $drift $t } } $recording
+    }
+}
 
 'standalone gateway inventory: synthetic offline tests passed'

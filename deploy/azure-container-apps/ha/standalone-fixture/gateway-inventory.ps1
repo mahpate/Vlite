@@ -30,6 +30,9 @@ function ConvertTo-VLiteGatewayInventoryObject($Value) {
         foreach ($item in $Value) { $items.Add((ConvertTo-VLiteGatewayInventoryObject $item)) }
         return , $items.ToArray()
     }
+    # Any other enumerable (Queue, Stack, HashSet, ...) is not an inventory shape, and
+    # returning it would let the pipeline unroll it into its items: refuse it instead.
+    if ($Value -is [Collections.IEnumerable] -and $Value -isnot [string]) { throw 'unsupported shape' }
     return $Value
 }
 
@@ -106,6 +109,9 @@ function Assert-VLiteGatewayInventoryTemplate($Actual, $Expected, [string]$Image
         $Actual.containers.Count -ne 1 -or $Actual.containers[0] -isnot [Collections.IDictionary]) {
         throw 'container shape'
     }
+    # In every mode the main resources key is matched ordinally, so a differently
+    # cased key cannot stand in for it through case-insensitive lookup.
+    if ([Array]::IndexOf(@($Actual.containers[0].PSBase.Keys), 'resources') -lt 0) { throw 'resource binding' }
     if ($InstalledSeedInit) {
         if ($Expected.initContainers -isnot [Collections.IList] -or $Expected.initContainers.Count -ne 1 -or
             $Actual.initContainers -isnot [Collections.IList] -or $Actual.initContainers.Count -ne 1) { throw 'init binding' }
@@ -132,12 +138,11 @@ function Assert-VLiteGatewayInventoryTemplate($Actual, $Expected, [string]$Image
         # Without an init container the main resources bind alone: exactly as rendered,
         # or with only ACA's documented ephemeralStorage default for the rendered cpu
         # added, in each template independently (live readback adds it on the app, not
-        # on the active revision). The key itself is matched ordinally.
+        # on the active revision).
         $main = $Actual.containers[0]
         $resources = $Expected.containers[0].resources
-        if ([Array]::IndexOf(@($main.PSBase.Keys), 'resources') -lt 0 -or
-            (-not (Test-VLiteGatewayInventoryEqual $main.resources $resources) -and
-             -not (Test-VLiteGatewayInventoryEqual $main.resources (Add-VLiteEphemeralDefault $resources)))) {
+        if (-not (Test-VLiteGatewayInventoryEqual $main.resources $resources) -and
+            -not (Test-VLiteGatewayInventoryEqual $main.resources (Add-VLiteEphemeralDefault $resources))) {
             throw 'resource binding'
         }
     }

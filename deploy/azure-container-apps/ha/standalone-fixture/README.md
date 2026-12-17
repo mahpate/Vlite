@@ -143,7 +143,9 @@ at its documented default for the rendered CPU: `1Gi` for the fixture's
 Any other size, CPU or memory drift, or extra field fails. Scale must equal
 the render exactly in both: the replica limits and the one `gateway-http`
 rule with its rendered `concurrentRequests` threshold. Extra, renamed or
-missing rules, metadata or scale fields fail.
+missing rules, metadata or scale fields fail. Pass inventory values as
+dictionaries, objects, lists, strings or scalars; any other collection,
+such as a `Queue` or `HashSet`, fails rather than standing in for its items.
 The active revision must be healthy and running within the rendered replica
 limits; `RunningAtMaxScale` requires exactly the configured maximum.
 This checks one inventory, not
@@ -217,8 +219,10 @@ The installed writer's main and init resources must match the independent
 render in both the app and its active revision. For the fixture's 0.25 vCPU
 and `0.5Gi` memory, ACA can add `ephemeralStorage: 1Gi` to **both**
 containers in a template that omitted it. One-sided additions, CPU or
-memory drift and unrelated defaults fail. Keys such as `Count` and `Keys`
-are data, not substitutes for the dictionary's size or entries.
+memory drift and unrelated defaults fail. As in every mode, the main
+container's `resources` key must match exactly; `Resources` fails. Keys
+such as `Count` and `Keys` are data, not substitutes for the dictionary's
+size or entries.
 
 Pass the same `-ExpectedSessionId` to the gateway checker when using a
 session-tagged gateway. Both roles require the exact fixture tags and
