@@ -7075,3 +7075,34 @@ advice for `projection_source_changed`, `projection_conflict` and
 `projection_indeterminate`. The connected tour in `4f9e29c6` was captured
 from that clean source. The button test covers the refusal paths; the
 connected captures document the UI, not an Azure deployment.
+
+### 2026-12-17: Pending HTTP response lifetime (ITEM-006)
+
+`59196c8d` and `58ea7253` recheck the original Pending admission when a
+signed HTTP read or `/ready` finishes with 2xx, 304 or 404. A consecutive
+renewal with the same source generation, digest, tenant record and
+admission keeps the request valid only within its own budget. A skipped
+revision, changed binding or observed withdrawal breaks continuity.
+An overlapping GET of the same bytes can shorten the original deadline
+even after a renewal: in the regression the GET starting at 100 ms returns
+after acceptance at 3,100 ms and renewal at 3,200 ms. With a 10,000 ms
+budget the original response is refused at 10,100 ms. The delayed poll
+still reports `projection_regressed` and cannot lower the accepted revision.
+Polls drop expired or unused renewal references.
+
+This is local admission through handler completion. It neither detects an
+unobserved withdrawal immediately nor covers wire delivery, gRPC, mutations
+or Active source freshness. OD-005 remains open.
+
+### 2026-12-17: Refuse incompatible restores before reservation (ITEM-010)
+
+In the DD-009 decision 24(e) regression a keyless `disposable-v1` startup
+on a real encrypted HA base used to leave a quarantined attempt and the
+fixture's 4 GiB, 64-inode reservation. `59774a4a` checks the encryption
+profile in the already-open metadata before attempt admission. The same
+409 `writer_authority_base_mismatch` now leaves an empty reservation list,
+no member or attempt, and unchanged authority. The generic sizing path
+still works on encrypted metadata. A compatible profile is not proof of
+key correctness; payload authentication and the permit recheck remain
+independent. This does not enable encrypted disposable writers or release
+older attempts.

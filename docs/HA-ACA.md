@@ -178,9 +178,14 @@ installation/scope, lineage, epoch, index/chain or sequence) returns HTTP 409
 `writer_authority_base_mismatch` without replacing the local file.
 Unsupported recovery configurations return HTTP 409
 `writer_authority_base_unverified` before downloading: nonpersistent
-durability, a managed-compaction selected candidate, recovery mode, or an
-encrypted database on a `disposable-v1` writer image.
-An encrypted writer restores with its own database key (`--encryption-key-file`,
+durability, a managed-compaction selected candidate, recovery mode, or a
+configured database key on a `disposable-v1` writer image.
+If a keyless `disposable-v1` start instead finds an encrypted base, it
+returns 409 `writer_authority_base_mismatch` at metadata planning, before
+registering an attempt, reserving capacity, pinning or downloading payloads.
+This does not release any existing reservation or quarantine.
+
+An encrypted `legacy` writer restores with its own database key (`--encryption-key-file`,
 `VLITE_ENCRYPTION_KEY` or `VLITE_ENCRYPTION_KEY_HEX`): the archived base must carry
 the encrypted HA profile (`vlite.cloud-backup-ha-encrypted-manifest/1`) for that
 key, and every checkpoint is authenticated while it is replayed. A missing or
@@ -1447,6 +1452,12 @@ projection version. It cannot create or restore a withdrawn witness. Watch
 `tenant_pending_refresh_failed` and `tenant_writer_auto_seed_failed`;
 successful automatic dispatch is audited as `worker:installer`. Slow reads
 or too many pending operations can still exhaust the ten-second budget.
+An in-flight validator read or `/ready` can return 503 `projection_stale`
+even when a new probe succeeds: renewal does not extend a request's
+original deadline. Check the reservation, current projection and refresh
+failures before retrying. A clock regression (`projection_clock_regressed`)
+requires a backend restart after the clock is trustworthy again; a later
+successful poll cannot clear it. Do not repeat key delivery.
 Pending is for signed validation only, never customer traffic. Active
 admission still requires a qualified serving clock.
 

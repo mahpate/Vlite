@@ -1280,6 +1280,21 @@ and `operation_id`; it does not indicate customer readiness. A routed
 projection still refuses startup with `projection_freshness_unproven`:
 no trust-file field can supply the required clock proof.
 
+For Pending validation, the backend checks the original admission again
+when the HTTP handler returns a 2xx, 304 or 404 for a signed read or
+`/ready`. The budget is the projection's advertised duration, measured
+from the earliest local GET start observed for those bytes. The GET and
+the wait to reacquire the lock count. At or past that deadline the
+result becomes 503 `projection_stale`, even if a newer
+revision now admits fresh requests. Only consecutive renewals of the
+same source, tenant record and validation admission preserve an in-flight
+request. A skipped revision or changed binding invalidates it. An observed
+withdrawal gives 503 `projection_freshness_unproven` while it is current;
+restoring the same admission cannot revive the old request. An unreadable or regressed clock
+gives 503 `projection_clock_unavailable` or `projection_clock_regressed`.
+This check covers handler completion, not streaming or network delivery,
+gRPC or mutation acknowledgements.
+
 ### Gateway configuration
 
 For synthetic runs, `vlite-server gateway --config <json> --require-reader-only-qualification`
