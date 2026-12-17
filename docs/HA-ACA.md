@@ -2194,7 +2194,9 @@ without fetching its value. Omitting the setting keeps the ordinary handoff.
 3. Follow the stopped-writer procedure. Only a non-strict encrypted follower
    that restored and pinned the exact sealed generation can renew freshness
    during recovery. It rechecks the manifest, pin, authority, open generation
-   and ciphertext. If the Job moves the same operation from `Frozen` to
+   and ciphertext. For a sealed full image it reuses the authenticated
+   download verification and opens the standby read-only, without replaying
+   an empty checkpoint list. If the Job moves the same operation from `Frozen` to
    `Ready` during restore, the reader can keep the verified copy only if
    the revision and ETag both changed, every field except revision and
    handoff is unchanged, the pin still matches, and another authority read

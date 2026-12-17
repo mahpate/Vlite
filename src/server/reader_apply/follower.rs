@@ -876,20 +876,34 @@ impl Follower {
             {
                 return Err(refused());
             }
-            let followed = self.sets.follow_archive_ha_with_key(
-                &fetched.record,
-                &fetched.manifest,
-                &fetched.database,
-                head,
-                key,
-            )?;
-            let sequence = match followed {
-                Follow::Applied { sequence, .. } | Follow::Current { sequence } => sequence,
-                Follow::Reseed(reason) => {
-                    return Err(error("reader_apply_reseed_required", reason));
+            let (sequence, verification) = if cut.is_some() {
+                // A seal names a full image. The keyed fetch verified it; do not
+                // open a writable follower to replay an empty checkpoint list.
+                // matches_cut below hashes the actual read-only handle.
+                let archive = self.sets.open_archive_ha_at(head)?;
+                if head.index_sha256.is_some()
+                    || archive.manifest.manifest != fetched.manifest
+                    || &archive.manifest.authority != ha
+                {
+                    return Err(refused());
                 }
+                (head.sequence, fetched.verification.clone())
+            } else {
+                let followed = self.sets.follow_archive_ha_with_key(
+                    &fetched.record,
+                    &fetched.manifest,
+                    &fetched.database,
+                    head,
+                    key,
+                )?;
+                let sequence = match followed {
+                    Follow::Applied { sequence, .. } | Follow::Current { sequence } => sequence,
+                    Follow::Reseed(reason) => {
+                        return Err(error("reader_apply_reseed_required", reason));
+                    }
+                };
+                (sequence, verify_copy(&fetched.database, key)?)
             };
-            let verification = verify_copy(&fetched.database, key)?;
             if sequence != head.sequence
                 || verification.inspection.commits != sequence
                 || verification.inspection.incomplete_tail_bytes != 0

@@ -6126,3 +6126,20 @@ after rechecking the pin and the exact new authority. A changed writer
 binding or a new ETag on an otherwise identical record still causes retry.
 The original confirmation start, 10-second limit, opened-file verification
 and ordinary enrollment requirements are unchanged.
+
+The supervised Linux/Azurite rerun at `095d5698` finalized both cuts with
+159/159 manual and 188/188 scheduled reader responses. Maximum ages were
+7,580 and 6,080 ms. The observer bounded the first restart at least 21
+seconds after exit in both cycles. Respectively 55 and 56 complete reads
+fell after the ordinary ten-second limit and before that first restart.
+The single gateway reported no fallback. Each cycle still discarded one
+ordinary pre-seal restore when authority changed. This is local evidence,
+not a demonstration of ACA storage, fleet coverage or production clock
+continuity.
+
+The full sealed image needs no checkpoint replay. Reopening it for an
+exclusive follow and then verifying the same snapshot again spent part of
+the confirmation budget and failed under a shared file lock. Sealed
+rollover now reuses the keyed fetch's verification, reopens the published
+manifest and checks the read-only handle's lineage, sequence, ciphertext
+and length against the cut. Indexed and ordinary follow paths are unchanged.

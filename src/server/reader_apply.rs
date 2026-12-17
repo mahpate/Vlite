@@ -3399,7 +3399,33 @@ pub(in crate::server) mod tests {
         assert_eq!(sets.reader_pins().unwrap(), a_pins);
         assert!(service.reader_stale(17_000));
 
+        // The second manifest read checks the downloaded full image. Keep
+        // a shared reader on that file: there are no segments to append.
+        let (send, held) = std::sync::mpsc::channel();
+        let data = env.data.clone();
+        let clock = progress.clone();
+        let job = AuthorityStore::new(env.meta.clone(), "vlite/prod/".into());
+        env.data.hook(Op::Get, "manifest.json", move || {
+            data.hook(Op::Get, "manifest.json", move || {
+                let file = std::fs::File::open(slot_a).unwrap();
+                file.try_lock_shared().unwrap();
+                send.send(file).unwrap();
+                let frozen = job.read().unwrap();
+                let cut = frozen.record.sealed_cut().unwrap();
+                job.maintenance_ready(
+                    &frozen,
+                    OP_B,
+                    cut.head.sequence,
+                    &cut.head.chain_sha256,
+                    crate::server::authority::MaintenanceOutcome::Original,
+                )
+                .unwrap();
+                clock.set_clock_ms(18_750);
+            });
+        });
         assert_eq!(poll(18_000), Step::Swapped);
+        drop(held.try_recv().unwrap());
+        assert_eq!(progress.freshness(progress.observation()).age_ms, Some(750));
         assert_eq!(progress.applied(), (b.sequence, 18_000));
         assert_eq!(progress.epoch(), Some(b.epoch));
         let pins = sets.reader_pins().unwrap();
