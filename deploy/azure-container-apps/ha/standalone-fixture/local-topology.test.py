@@ -657,8 +657,10 @@ class TopologyCompatibility(unittest.TestCase):
         args = fixture.parse_args(base + ["--reader-only-qualification", "--measure-reader-visibility"])
         self.assertTrue(args.measure_reader_visibility)
 
-    def test_visibility_write_is_unique_and_bounded_by_absent_and_present_reads(self):
+    def visibility_topology(self, client):
         topo = topology(self.work, reader_only_qualification=True)
+        topo.procs["writer"] = mock.Mock()
+        topo.procs["writer"].poll.return_value = None
         topo.cutover_token = lambda: TOKEN
         topo.lineage = LINEAGE
         topo.gateway_port = 12345
@@ -667,17 +669,21 @@ class TopologyCompatibility(unittest.TestCase):
                      (204, None, {"x-vlite-epoch": "3"}),
                      (200, {"id": "901", "vector": [0.25, -0.5], "payload_base64": "", "metadata": {},
                             "revision": "1"}, headers(3, 33))]
+        replies = []
+        for status, doc, stamp in responses:
+            reply = mock.MagicMock()
+            reply.__enter__.return_value = reply
+            reply.status = status
+            reply.getheaders.return_value = list(stamp.items())
+            reply.read.return_value = b"" if doc is None else json.dumps(doc).encode()
+            replies.append(reply)
+        client.getresponse.side_effect = replies
+        return topo
+
+    def test_visibility_write_is_unique_and_bounded_by_absent_and_present_reads(self):
         with mock.patch.object(fixture, "HTTPConnection") as connection:
             client = connection.return_value
-            replies = []
-            for status, doc, stamp in responses:
-                reply = mock.MagicMock()
-                reply.__enter__.return_value = reply
-                reply.status = status
-                reply.getheaders.return_value = list(stamp.items())
-                reply.read.return_value = b"" if doc is None else json.dumps(doc).encode()
-                replies.append(reply)
-            client.getresponse.side_effect = replies
+            topo = self.visibility_topology(client)
             topo.measure_visibility(3)
         calls = client.request.call_args_list
         self.assertEqual(["GET", "PUT", "GET"], [c.args[0] for c in calls])
@@ -687,6 +693,25 @@ class TopologyCompatibility(unittest.TestCase):
         self.assertEqual({"vector": [0.25, -0.5]}, json.loads(calls[1].kwargs["body"]))
         self.assertFalse(topo.result["reader_visibility"]["qualified"])
         self.assertNotIn(TOKEN, json.dumps(topo.result))
+
+    def test_visibility_rejects_writer_replacement_even_in_the_same_epoch(self):
+        from reader_visibility import VisibilityError
+
+        with mock.patch.object(fixture, "HTTPConnection") as conn:
+            client = conn.return_value
+            topo = self.visibility_topology(client)
+            client.close.side_effect = lambda: topo.procs.update(writer=mock.Mock(pid=topo.procs["writer"].pid))
+            with self.assertRaisesRegex(VisibilityError, "PUT transport failed"):
+                topo.measure_visibility(3)
+            self.assertEqual(["GET"], [c.args[0] for c in client.request.call_args_list])
+            self.assertNotIn("reader_visibility", topo.result)
+
+        with mock.patch.object(fixture, "HTTPConnection") as conn:
+            topo = self.visibility_topology(conn.return_value)
+            topo.procs["writer"].poll.side_effect = [None, None, None, 0]
+            with self.assertRaisesRegex(ValueError, "same live writer"):
+                topo.measure_visibility(3)
+            self.assertNotIn("reader_visibility", topo.result)
 
     def test_adapter_namespace_without_opt_in_runs_plain_cycle(self):
         for opt_in in (None, False):

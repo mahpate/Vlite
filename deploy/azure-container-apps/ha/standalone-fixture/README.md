@@ -106,7 +106,9 @@ valid confirmation age within 10 seconds. A later retry cannot erase it.
 it checks that vector `docs/901` is absent at or above the previous
 reader position, sends **one** PUT through the loopback gateway, then
 polls for the exact record every 200 ms with a 240-second total budget.
-Never retry an ambiguous PUT. The ID is reserved only in this run's fresh
+The same local writer process must be alive before every request and
+when accepting the result, even if the epoch is unchanged. Never retry
+an ambiguous PUT. The ID is reserved only in this run's fresh
 synthetic collection. The extra write does not change either journal.
 
 `reader_visibility` records monotonic offsets in nanoseconds. Commit falls

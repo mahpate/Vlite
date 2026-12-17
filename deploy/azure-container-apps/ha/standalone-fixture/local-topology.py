@@ -946,8 +946,14 @@ class Topology:
         if not self.reader_only or epoch != self.reader_high_water[0]:
             raise ValueError("visibility needs a strict reader round at the current epoch")
         token = self.cutover_token()
+        writer = self.procs["writer"]
+
+        def require_writer():
+            if writer.poll() is not None or self.procs["writer"] is not writer:
+                raise ValueError("visibility requires the same live writer")
 
         def request(method, path, body, remaining_ns):
+            require_writer()
             connection = HTTPConnection("127.0.0.1", self.gateway_port,
                                         timeout=min(CUTOVER_TIMEOUT, remaining_ns / 1e9))
             try:
@@ -966,6 +972,7 @@ class Topology:
             collection="docs", sentinel_id=901, vector=[0.25, -0.5], lineage=self.lineage, epoch=epoch,
             max_age_ms=READER_STALENESS_MS, timeout_ns=CUTOVER_CONVERGE_SECONDS * 1_000_000_000,
             poll_interval_ns=int(CUTOVER_INTERVAL * 1e9), min_sequence=self.reader_high_water[1])
+        require_writer()
         self.result["reader_visibility"] = observation
 
     def run_all(self):

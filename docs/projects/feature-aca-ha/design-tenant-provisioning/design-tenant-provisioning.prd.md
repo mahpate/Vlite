@@ -6424,3 +6424,34 @@ exited 2 on a trailing carriage return in its exit argument. Independent
 replay verified the retained digests, both journals, timing bounds and
 removal of the run directory and emulator. This is one local observation,
 not a write-load distribution, an archive upload time or ACA qualification.
+
+Follow-up: the local visibility driver now pins the writer process before
+the first GET. It checks the process before every request and after the
+final GET. An unchanged epoch alone did not exclude a process replacement.
+Tests reproduced both replacement before dispatch and exit during the
+last GET. The original run predates this check.
+
+### 2026-12-17: directory-based ACA permit discovery (ITEM-010, test only)
+
+`ha-lp-46b476n-collect-ybri70w` and `ha-lp-46b476n-check-w3yqxv4`
+succeeded with 34 seconds of provider overlap. Relative to `m`, the
+probe changed only the deployment identity and how it found a new
+permission file: list the directory rather than testing the unpublished
+name. With the same mount request, consumer wait plus spawn fell from
+28.92-30.05 seconds to **141.000, 271.454 and 85.622 ms**. The collector
+observed each grant after 257.233, 400.033 and 241.202 ms respectively,
+then the launch after a further 128.642, 119.051 and 120.102 ms. The
+maximum loop gap was 235.100 ms over 746 challenges.
+
+These clocks are independent. The results support avoiding negative
+lookups, not a particular kernel cache setting: neither Job listed the
+cache options. Both non-root Python probes agreed on receipt-set SHA-256
+`560860d419843cd71e1a54d950d22a5f8ab6ee0bb2882715f13090f7d4d65041`.
+The 60-second permission deadline and registration checks are unchanged.
+No native VLite writer, failover or writer-absence interval was measured.
+
+Guarded cleanup removed both Jobs and three mappings. Independent
+readback verified the ten protected resources, original storage
+fingerprint and both disposable shares soft-deleted. The 35-entry
+manifest SHA-256 is
+`47b70688d893edcd98e9c2d51d7eb2fd56a3cc3142f73ac2dcd70dda5c78bafd`.
