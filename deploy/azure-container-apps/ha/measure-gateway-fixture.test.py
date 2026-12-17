@@ -408,19 +408,28 @@ class FixturePreparationTests(unittest.TestCase):
 
 
 class PackagingTests(unittest.TestCase):
-    def test_gateway_measure_image_installs_python_and_entrypoint_only_there(self):
+    def test_python_helpers_are_isolated_in_their_measurement_stages(self):
         text = (HERE.parents[2] / "Dockerfile").read_text(encoding="utf-8").replace("\r\n", "\n")
-        stage = text.split("FROM debian:bookworm-slim AS gateway-measure\n")[1].split("\nFROM ")[0]
-        self.assertIn("apt-get install -y --no-install-recommends python3", stage)
-        self.assertIn("COPY deploy/azure-container-apps/ha/measure-gateway-entrypoint.py "
-                      "/usr/local/bin/measure-gateway-entrypoint.py", stage)
-        api = text.split("FROM debian:bookworm-slim AS runtime\n")[1].split(
-            "FROM source AS gateway-measure-build\n")[0]
-        self.assertNotIn("python3", api)
-        self.assertNotIn("measure-gateway-entrypoint", api)
+
+        def stage(declaration):
+            header = f"FROM {declaration}\n"
+            self.assertEqual(text.count(header), 1)
+            return text.split(header)[1].split("\nFROM ")[0]
+
+        for production in (stage("debian:bookworm-slim AS runtime"), stage("runtime AS api")):
+            self.assertNotIn("python3", production)
+            self.assertNotIn("measure-gateway-entrypoint", production)
+            self.assertNotIn("observe_process", production)
         ignores = (HERE.parents[2] / ".dockerignore").read_text(encoding="utf-8").splitlines()
-        self.assertTrue({"!deploy/", "!deploy/**"} <= set(ignores)
-                        or "!deploy/azure-container-apps/ha/measure-gateway-entrypoint.py" in ignores)
+        for declaration, helper, excluded in (
+                ("debian:bookworm-slim AS gateway-measure", "measure-gateway-entrypoint.py", "observe_process"),
+                ("api AS cutover-measure", "standalone-fixture/observe_process.py", "measure-gateway-entrypoint")):
+            body = stage(declaration)
+            source = f"deploy/azure-container-apps/ha/{helper}"
+            self.assertIn("apt-get install -y --no-install-recommends python3", body)
+            self.assertIn(f"COPY {source} /usr/local/bin/{Path(helper).name}", body)
+            self.assertNotIn(excluded, body)
+            self.assertTrue({"!deploy/", "!deploy/**"} <= set(ignores) or f"!{source}" in ignores)
 
 
 if __name__ == "__main__":
