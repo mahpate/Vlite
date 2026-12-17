@@ -928,6 +928,10 @@ class Topology:
                 evidence["transport_mode"] = "persistent; no retries or redirects"
             if overlap:
                 evidence["sampler"]["lanes"] = len(gets)
+                evidence["sampler"]["window"] = {
+                    "origin": sampler.origin, "cycle_start": cycle_start,
+                    "observed_end": observed_end, "wall_end": wall_end,
+                }
             reads[label] = evidence
         self.step(f"{label} strict cutover reads", samples=evidence.get("samples"),
                   valid=evidence.get("valid_samples"), statuses=evidence.get("status_counts"),
@@ -949,6 +953,15 @@ class Topology:
         writer = self.procs["writer"]
 
         def require_writer():
+            # The restart thread can reap a child before Popen.poll() sees its
+            # return code. Check the kernel without consuming the wait status.
+            if sys.platform.startswith("linux"):
+                try:
+                    status = os.waitid(os.P_PID, writer.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                except ChildProcessError:
+                    raise ValueError("visibility requires the same live writer") from None
+                if status is not None:
+                    raise ValueError("visibility requires the same live writer")
             if writer.poll() is not None or self.procs["writer"] is not writer:
                 raise ValueError("visibility requires the same live writer")
 

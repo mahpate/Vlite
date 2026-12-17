@@ -107,7 +107,9 @@ it checks that vector `docs/901` is absent at or above the previous
 reader position, sends **one** PUT through the loopback gateway, then
 polls for the exact record every 200 ms with a 240-second total budget.
 The same local writer process must be alive before every request and
-when accepting the result, even if the epoch is unchanged. Never retry
+when accepting the result, even if the epoch is unchanged. On Linux the
+driver also checks the kernel child status without reaping it: the restart
+thread may still be publishing an exit. Never retry
 an ambiguous PUT. The ID is reserved only in this run's fresh
 synthetic collection. The extra write does not change either journal.
 
@@ -203,6 +205,10 @@ a failed lane or an unjoined request fails the cycle. The sampler retains
 both start and completion order. Positions must not regress in either;
 overlapping responses that disagree on ordering cannot qualify. Coverage
 still uses actual start times on both clocks, not scheduled times.
+`cutover_reads.<cycle>.sampler.window` retains the unrounded monotonic
+`origin`, `cycle_start` and `observed_end` plus the stop request's wall
+time `wall_end` in seconds. The stop request precedes thread joins;
+do not substitute the last completion or a separate serial probe window.
 
 For scheduled ACA runs, `restart_observations.evaluate_restart` checks a
 chronological sequence of observations of the same writer revision and

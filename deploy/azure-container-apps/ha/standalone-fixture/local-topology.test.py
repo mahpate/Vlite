@@ -659,8 +659,11 @@ class TopologyCompatibility(unittest.TestCase):
 
     def visibility_topology(self, client):
         topo = topology(self.work, reader_only_qualification=True)
-        topo.procs["writer"] = mock.Mock()
+        topo.procs["writer"] = mock.Mock(pid=42)
         topo.procs["writer"].poll.return_value = None
+        waitid = mock.patch.object(fixture.os, "waitid", return_value=None, create=True)
+        self.waitid = waitid.start()
+        self.addCleanup(waitid.stop)
         topo.cutover_token = lambda: TOKEN
         topo.lineage = LINEAGE
         topo.gateway_port = 12345
@@ -712,6 +715,17 @@ class TopologyCompatibility(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "same live writer"):
                 topo.measure_visibility(3)
             self.assertNotIn("reader_visibility", topo.result)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux child status")
+    def test_visibility_rejects_exit_before_waiter_publishes_returncode(self):
+        for status in (ChildProcessError(), mock.Mock(si_pid=42)):
+            with self.subTest(status=status), mock.patch.object(fixture, "HTTPConnection") as conn:
+                topo = self.visibility_topology(conn.return_value)
+                # poll() can still report None while the restart thread owns waitpid.
+                self.waitid.side_effect = [None, None, None, status]
+                with self.assertRaisesRegex(ValueError, "same live writer"):
+                    topo.measure_visibility(3)
+                self.assertNotIn("reader_visibility", topo.result)
 
     def test_adapter_namespace_without_opt_in_runs_plain_cycle(self):
         for opt_in in (None, False):
@@ -1056,6 +1070,12 @@ class CutoverCycle(unittest.TestCase):
         self.assertEqual(4, evidence["sampler"]["lanes"])
         self.assertEqual(evidence["samples"], len(self.gateway.auth))
         self.assertFalse(any(t.is_alive() for t in self.topo.cutover_samplers[0].threads))
+        sampler = self.topo.cutover_samplers[0]
+        window = evidence["sampler"]["window"]
+        self.assertEqual(sampler.origin, window["origin"])
+        self.assertLess(sampler.first["t1"], window["cycle_start"])
+        self.assertLessEqual(sampler.samples[-1]["t0"], window["observed_end"])
+        self.assertLessEqual(sampler.samples[-1]["wall_start"], window["wall_end"])
 
     def test_502_during_gap_fails(self):
         value, error, evidence = self.run_cycle(gap="down")
