@@ -139,6 +139,100 @@ impl Fixture {
         Self::over(env, store)
     }
 
+    /// A disposable target whose published HA base is a genuine encrypted
+    /// baseline under `key` (`vlite.cloud-backup-ha-encrypted-manifest/1`,
+    /// as a keyed writer publishes it), transferred to E=2.
+    fn encrypted(key: &crate::EncryptionKey) -> Self {
+        use crate::server::{
+            cloud_backup::{
+                HA_ENCRYPTED_MANIFEST_SCHEMA, HaIdentity, HaManifest, Manifest, ROLE_BUNDLE,
+                ROLE_DATABASE, Upload, encrypted_header_sha256, fake, new_set_id,
+            },
+            cloud_recovery::tests::setup,
+            recovery_bundle,
+        };
+        const INSTALL: &str = "0123456789abcdef";
+        let mut env = setup();
+        let dir = env.dir.path();
+        let source = dir.join("encrypted.vlite");
+        let options = crate::CreateOptions {
+            encryption: Some(key.clone()),
+            ..Default::default()
+        };
+        let mut database = crate::Database::create_with_options(&source, 3, options).unwrap();
+        database.put(1, &[1.0, 0.0, 0.0], b"one").unwrap();
+        database.close().unwrap();
+        let snapshot = dir.join("encrypted-snapshot.vlite");
+        crate::maintenance::backup_with_key(&source, &snapshot, key).unwrap();
+        let verification = crate::maintenance::verify_with_key(&snapshot, key).unwrap();
+        let detail = crate::maintenance::inspect_detail_with_key(&snapshot, key).unwrap();
+        let database = Upload::file(ROLE_DATABASE, snapshot.clone()).unwrap();
+        let config = serde_json::from_value(json!({
+            "tenants": [], "accounts": [], "credentials": [],
+            "webhook_subscriptions": 0, "secret_references": [],
+            "excluded": recovery_bundle::EXCLUDED,
+        }))
+        .unwrap();
+        let bundle = recovery_bundle::bundle(
+            config,
+            INSTALL,
+            detail.lineage,
+            &database.sha256,
+            fake::policy_capture(),
+            None,
+            now(),
+        );
+        let uploads = [
+            database,
+            Upload::bytes(ROLE_BUNDLE, serde_json::to_vec(&bundle).unwrap()),
+        ];
+        let mut manifest = Manifest::new(
+            &new_set_id(now()).unwrap(),
+            INSTALL,
+            now(),
+            &verification,
+            &detail,
+            &uploads,
+            fake::policy_capture(),
+        );
+        manifest.encrypted = true;
+        manifest.database.header_sha256 = Some(encrypted_header_sha256(&snapshot, key).unwrap());
+        let lineage = manifest.source_lineage.clone().unwrap();
+        let (objects, prefix) = env.sets.coordination();
+        let store = AuthorityStore::new(objects, prefix);
+        let created = store
+            .create_profiled(INSTALL, "scope", &lineage, DISPOSABLE)
+            .unwrap();
+        let (claim, _) = store.claim(&created, now()).unwrap();
+        let manifest = HaManifest {
+            schema: HA_ENCRYPTED_MANIFEST_SCHEMA.into(),
+            authority: HaIdentity {
+                writer_id: claim.writer_id.clone(),
+                epoch: claim.epoch,
+                scope_id: created.record.scope_id,
+                lineage,
+            },
+            manifest,
+        };
+        env.sets
+            .publish_ha_with_key(
+                &store,
+                &claim,
+                &manifest,
+                &uploads,
+                now(),
+                &fake::open,
+                Some(key),
+            )
+            .unwrap();
+        env.set_id = manifest.manifest.set_id;
+        let observed = store.read().unwrap();
+        store
+            .prepare_transfer(&observed, 1, &observed.record.revision)
+            .unwrap();
+        Self::over(env, store)
+    }
+
     fn over(env: Env, store: AuthorityStore) -> Self {
         let counted = Arc::new(Counted {
             memory: env.meta.clone(),
@@ -714,6 +808,69 @@ fn a_restore_plan_reads_only_the_bases_metadata() {
         assert_eq!(error.code, "cloud_set_corrupt");
         refused(&restore_error(error), "writer_authority_base_mismatch");
     }
+}
+
+/// Faults every payload object of `fixture`'s base: a start that reads
+/// one fails with a store error instead of its capacity refusal.
+fn refuse_payload(fixture: &Fixture) {
+    let base = fixture.record().base.unwrap();
+    let sets = format!("{PREFIX}sets/{}", base.set_id);
+    let manifest: Value = serde_json::from_slice(
+        &fixture
+            .env
+            .data
+            .raw(&format!("{sets}/manifest.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    for entry in manifest["manifest"]["objects"].as_array().unwrap() {
+        let key = format!("{sets}/objects/{}", entry["sha256"].as_str().unwrap());
+        fixture
+            .env
+            .data
+            .fault(Op::Get, &key, Fault::Refuse, 0, usize::MAX);
+    }
+}
+
+/// Decision 24(e): a keyless restore's plan checks the base's encryption
+/// profile from the same authenticated metadata its download checks: an
+/// encrypted HA base is refused as a base mismatch, with no pin and no
+/// payload read, while a keyed plan sizes it as the generic plan does.
+#[test]
+fn a_keyless_plan_refuses_an_encrypted_base_from_its_metadata() {
+    let key = crate::EncryptionKey::from_bytes([7; 32]);
+    let fixture = Fixture::encrypted(&key);
+    refuse_payload(&fixture);
+    let (env, base) = (&fixture.env, fixture.record().base.unwrap());
+    let plan = env.sets.restore_plan(&base).unwrap();
+    assert_eq!(
+        env.sets.restore_plan_with_key(&base, Some(&key)).unwrap(),
+        plan
+    );
+    let error = env.sets.restore_plan_with_key(&base, None).unwrap_err();
+    assert_eq!(error.code, "cloud_set_corrupt");
+    assert_eq!(
+        restore_error(error),
+        "writer_authority_base_mismatch: the encrypted archive requires a database key"
+    );
+    assert_eq!(env.pins(), 0);
+
+    // An unencrypted base: keyless plans as the generic plan; a key is
+    // refused, as its download would refuse it.
+    let fixture = Fixture::transferred(DISPOSABLE, true);
+    refuse_payload(&fixture);
+    let (env, base) = (&fixture.env, fixture.record().base.unwrap());
+    assert_eq!(
+        env.sets.restore_plan_with_key(&base, None).unwrap(),
+        env.sets.restore_plan(&base).unwrap()
+    );
+    let error = env
+        .sets
+        .restore_plan_with_key(&base, Some(&key))
+        .unwrap_err();
+    assert_eq!(error.code, "cloud_set_corrupt");
+    refused(&restore_error(error), "writer_authority_base_mismatch");
+    assert_eq!(env.pins(), 0);
 }
 
 /// Decision 26 I-2: an epoch's attempt objects are named under the
@@ -1305,28 +1462,6 @@ mod flow {
         assert!(fixture.record().writer_id.is_none());
     }
 
-    /// Faults every payload object of `fixture`'s base: a start that reads
-    /// one fails with a store error instead of its capacity refusal.
-    fn refuse_payload(fixture: &Fixture) {
-        let base = fixture.record().base.unwrap();
-        let sets = format!("{PREFIX}sets/{}", base.set_id);
-        let manifest: Value = serde_json::from_slice(
-            &fixture
-                .env
-                .data
-                .raw(&format!("{sets}/manifest.json"))
-                .unwrap(),
-        )
-        .unwrap();
-        for entry in manifest["manifest"]["objects"].as_array().unwrap() {
-            let key = format!("{sets}/objects/{}", entry["sha256"].as_str().unwrap());
-            fixture
-                .env
-                .data
-                .fault(Op::Get, &key, Fault::Refuse, 0, usize::MAX);
-        }
-    }
-
     /// Decision 24(d) and slice C's approved order: once the root validates,
     /// the capacity file must be the approved profile of this binary, OS and
     /// architecture and of the root's filesystem. Any drift, or a filesystem
@@ -1448,6 +1583,36 @@ mod flow {
         let mut authority = fixture.authority(BUDGET);
         authority.prepare_image(&fixture.root).unwrap();
         enroll(authority).unwrap();
+    }
+
+    /// Decision 24(e): a keyless start whose managed base is an encrypted HA
+    /// archive is refused at its metadata-only restore plan, as the
+    /// permit's keyless download would refuse it:
+    /// `writer_authority_base_mismatch` (409) from the one observation,
+    /// before any nonce, announcement, member, reservation, history,
+    /// allocation, pin, payload read or authority write.
+    #[test]
+    fn a_keyless_start_refuses_an_encrypted_base_at_its_plan_before_any_effect() {
+        let fixture = Fixture::encrypted(&crate::EncryptionKey::from_bytes([7; 32]));
+        let members = membership(&fixture);
+        let before = fixture.env.meta.raw(AUTHORITY);
+        refuse_payload(&fixture);
+        let mut authority = fixture.authority(BUDGET);
+        let error = authority.prepare_image(&fixture.root).unwrap_err();
+        assert_eq!(
+            error,
+            "writer_authority_base_mismatch: the encrypted archive requires a database key"
+        );
+        assert_eq!(WriterAuthority::refusal_line(&error)["status"], 409);
+        assert_eq!(tree(&fixture.root), LEDGER, "ledger: {}", fixture.ledger());
+        assert_eq!(fixture.ledger()["reservations"], json!([]));
+        assert_eq!(fixture.env.meta.raw(&members.head_name()), None);
+        assert_eq!(fixture.env.meta.raw(AUTHORITY), before);
+        assert_eq!(
+            (fixture.gets(), fixture.puts(), fixture.env.pins()),
+            (1, 0, 0)
+        );
+        assert!(authority.image_paths().is_none());
     }
 
     /// Decisions 24(d) and (e): after the announcement and before the attempt

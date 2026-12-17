@@ -334,6 +334,21 @@ impl RestorePlan {
 }
 
 impl HaArchive {
+    /// What restoring exactly this opened head needs, from its authenticated
+    /// metadata only (DD-009 S2, decision 24).
+    fn restore_plan(&self) -> Result<RestorePlan, ApiError> {
+        let manifest = &self.manifest;
+        let (database, bundle) =
+            manifest.entries(&self.set_id, &manifest.manifest.installation_id)?;
+        Ok(RestorePlan {
+            database: database.bytes,
+            bundle: bundle.bytes,
+            segments: self.checkpoints().iter().fold(0, |bytes, c| {
+                bytes.saturating_add(c.checkpoint.segment_bytes)
+            }),
+        })
+    }
+
     // The parsed manifest and head are accessible to callers. An append must
     // still use the pair verified at open, including its encryption profile.
     fn binding(head: &HeadRef, manifest: &HaManifest) -> Result<String, ApiError> {
@@ -598,17 +613,22 @@ impl Sets {
     /// its authenticated metadata only (record, manifest and HA index), with
     /// no pin and no payload read.
     pub(in crate::server) fn restore_plan(&self, head: &HeadRef) -> Result<RestorePlan, ApiError> {
+        self.open_archive_ha_at(head)?.restore_plan()
+    }
+
+    /// [`Self::restore_plan`] for a restore that holds `key` (`None`:
+    /// keyless). The same opened manifest first refuses an encryption
+    /// profile the restore's download would refuse (`require_key`), so the
+    /// refusal comes before any capacity, pin or payload effect (decision
+    /// 24(e)).
+    pub(in crate::server) fn restore_plan_with_key(
+        &self,
+        head: &HeadRef,
+        key: Option<&EncryptionKey>,
+    ) -> Result<RestorePlan, ApiError> {
         let archive = self.open_archive_ha_at(head)?;
-        let manifest = &archive.manifest;
-        let (database, bundle) =
-            manifest.entries(&archive.set_id, &manifest.manifest.installation_id)?;
-        Ok(RestorePlan {
-            database: database.bytes,
-            bundle: bundle.bytes,
-            segments: archive.checkpoints().iter().fold(0, |bytes, c| {
-                bytes.saturating_add(c.checkpoint.segment_bytes)
-            }),
-        })
+        archive.manifest.manifest.require_key(key)?;
+        archive.restore_plan()
     }
 
     /// Independently restores the current encrypted full baseline for maintenance.
@@ -2206,7 +2226,20 @@ mod tests {
         db.close().unwrap();
         append_suffix(&frozen, &segment, Some(&key)).unwrap();
         let latest = env.authority.read().unwrap().record.head.unwrap();
-        assert!(env.sets.restore_plan(&latest).unwrap().segments > 0);
+        let plan = env.sets.restore_plan(&latest).unwrap();
+        assert!(plan.segments > 0);
+        // Decision 24(e): the key-aware plan agrees with the download's
+        // profile check from the same metadata.
+        assert_eq!(
+            env.sets.restore_plan_with_key(&latest, Some(&key)).unwrap(),
+            plan
+        );
+        let keyless = env.sets.restore_plan_with_key(&latest, None).unwrap_err();
+        assert_eq!(keyless.code, "cloud_set_corrupt");
+        assert_eq!(
+            keyless.message,
+            "the encrypted archive requires a database key"
+        );
 
         let before = hash_file(&fetched.database).unwrap();
         for key in [None, Some(&wrong)] {

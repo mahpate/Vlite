@@ -341,7 +341,14 @@ impl WriterAuthority {
         // exact base's metadata (no pin, no payload) and the same
         // observation. Slice C: the plan must lie inside the capacity file's
         // measured restore envelope, whose constant peak is reserved below.
-        let plan = self.sets.restore_plan(&base).map_err(restore_error)?;
+        // Decision 24(e): the plan is keyless, as the permit's download and
+        // replay are, so an encrypted base is refused here, from the same
+        // authenticated metadata, before the nonce, announcement, member,
+        // reservation, history, allocation, pin or payload.
+        let plan = self
+            .sets
+            .restore_plan_with_key(&base, None)
+            .map_err(restore_error)?;
         let peak = capacity.restore_peak(&plan).map_err(|_| {
             let error = image::space_error(format!(
                 "the restore plan of base {} (database {} bytes, bundle {} bytes, archived segments {} bytes) exceeds the capacity file's measured restore envelope",
