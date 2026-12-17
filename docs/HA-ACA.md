@@ -1400,8 +1400,11 @@ custody and journal identity after the GET, then settles the original step.
 Readback alone does not prove installation.
 
 `refresh_pending_installers` also reconciles existing deliveries without
-fresh-create approval. It rotates through one candidate per one-second
-tick and joins on shutdown. Renewal requires the same existing Pending
+fresh-create approval. The worker waits one second between batches and
+rotates through up to eight distinct candidates serially. It advances
+past failed or ineligible candidates and stops starting new work in a
+batch after one second. An in-flight operation can take longer; shutdown
+joins the worker. Renewal requires the same existing Pending
 admission, an unchanged source and a conditional write against the observed
 projection version. It cannot create or restore a withdrawn witness. Watch
 `tenant_pending_refresh_failed` and `tenant_writer_auto_seed_failed`;

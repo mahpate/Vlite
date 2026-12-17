@@ -26,6 +26,8 @@ use std::path::PathBuf;
 use std::sync::{Mutex, Weak};
 
 type SeedLocks = Mutex<BTreeMap<String, Weak<Mutex<()>>>>;
+const PENDING_BATCH: usize = 8;
+const PENDING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 pub(super) struct ApprovedInstaller {
     pub(super) fence: Fence,
@@ -264,39 +266,58 @@ impl Deployments {
         };
         let deployments = Arc::downgrade(self);
         let mut after = String::new();
-        worker.start(
-            "tenant-pending-refresh",
-            std::time::Duration::from_secs(1),
-            move || {
-                if let Some(d) = deployments.upgrade()
-                    && let Err(error) = d.refresh_next(&mut after, &refresh)
-                {
-                    log_stderr(
-                        "warn",
-                        "tenant_provisioning",
-                        json!({"event":"tenant_pending_refresh_failed","code":error.code})
-                            .to_string(),
-                    );
-                }
-            },
-        )
+        worker.start("tenant-pending-refresh", PENDING_INTERVAL, move || {
+            if let Some(d) = deployments.upgrade()
+                && let Err(error) = d.refresh_next(&mut after, &refresh)
+            {
+                Self::log_refresh_failure(&error);
+            }
+        })
     }
 
-    /// One candidate per tick. Advance before loading its objects so a
-    /// broken or withdrawn installation cannot monopolize the worker.
+    fn log_refresh_failure(error: &ApiError) {
+        log_stderr(
+            "warn",
+            "tenant_provisioning",
+            json!({"event":"tenant_pending_refresh_failed","code":error.code}).to_string(),
+        );
+    }
+
+    /// The snapshot is a scheduling hint, never dispatch or renewal authority.
+    /// Bound serial work between shutdown checks without racing ARM requests.
     fn refresh_next(
         &self,
         after: &mut String,
-        refresh: impl FnOnce(&Self, &Intent) -> Result<(), ApiError>,
+        mut refresh: impl FnMut(&Self, &Intent) -> Result<(), ApiError>,
     ) -> Result<(), ApiError> {
         let (snapshot, _) = self.objects.read()?;
-        let Some(op) = snapshot
-            .pending_candidates()
-            .min_by_key(|op| (*op <= after.as_str(), *op))
-        else {
-            return Ok(());
-        };
-        op.clone_into(after);
+        let mut candidates: Vec<_> = snapshot.pending_candidates().collect();
+        candidates.sort_unstable();
+        candidates.dedup();
+        let (wrapped, next) =
+            candidates.split_at(candidates.partition_point(|op| *op <= after.as_str()));
+        let started = std::time::Instant::now();
+        let mut failure = None;
+        for &op in next.iter().chain(wrapped).take(PENDING_BATCH) {
+            op.clone_into(after);
+            if let Err(error) = self.refresh_candidate(&snapshot, op, &mut refresh)
+                && let Some(previous) = failure.replace(error)
+            {
+                Self::log_refresh_failure(&previous);
+            }
+            if started.elapsed() >= PENDING_INTERVAL {
+                break;
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    fn refresh_candidate(
+        &self,
+        snapshot: &Snapshot,
+        op: &str,
+        refresh: impl FnOnce(&Self, &Intent) -> Result<(), ApiError>,
+    ) -> Result<(), ApiError> {
         if !self
             .ops
             .delivery(op)?
@@ -307,7 +328,7 @@ impl Deployments {
             return Ok(());
         }
         let loaded = self.ops.load(op)?;
-        if !pending_create(&snapshot, &loaded.intent) {
+        if !pending_create(snapshot, &loaded.intent) {
             return Err(state_invalid());
         }
         if aca::Profile::resolve(&loaded)?.installer_body(op).is_some() {

@@ -2609,25 +2609,17 @@ mod linux {
                 0,
                 1,
             );
-            assert!(
-                d.refresh_next(&mut cursor, |_, _| panic!("failed read"))
-                    .is_err()
-            );
-            assert_eq!(cursor, other);
             let mut calls = 0;
-            for _ in 0..2 {
-                d.refresh_next(&mut cursor, |_, selected| {
+            for attempt in 0..2 {
+                let result = d.refresh_next(&mut cursor, |_, selected| {
                     assert_eq!(selected, &intent);
                     calls += 1;
                     Ok(())
-                })
-                .unwrap();
+                });
+                assert_eq!(result.is_err(), attempt == 0);
                 assert_eq!(cursor, op);
-                d.refresh_next(&mut cursor, |_, _| panic!("no installer intent"))
-                    .unwrap();
-                assert_eq!(cursor, other);
+                assert_eq!(calls, attempt + 1);
             }
-            assert_eq!(calls, 2);
         }
 
         fn staged_other(d: &Deployments) -> String {
@@ -2640,6 +2632,45 @@ mod linux {
                 .acknowledge_delivery(&id, delivery.generation, &delivery.credential_id)
                 .unwrap();
             id
+        }
+
+        #[test]
+        fn pending_batches_rotate_without_repeating_or_skipping_installers() {
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let mut d = open(&memory, dir.path());
+            for index in 0..=PENDING_BATCH {
+                let key = format!("tenant-{index}");
+                let op = Operations::operation_id(CLI_ACTOR, &key);
+                let intent = reserved_with(&d, &key, |p| bound_installer(p, &op)).intent;
+                seed_reserved_installer(&d, None, CLI_ACTOR, &intent).unwrap();
+                issue_validator(&d, &intent);
+                let delivery = d.ops.delivery(&op).unwrap().unwrap();
+                d.ops
+                    .acknowledge_delivery(&op, delivery.generation, &delivery.credential_id)
+                    .unwrap();
+                d.installer_delivery_approvals
+                    .insert(op, intent.request_digest);
+            }
+            let mut cursor = String::new();
+            let mut selected = Vec::new();
+            for tick in 1..=2 {
+                d.refresh_next(&mut cursor, |_, next| {
+                    selected.push(next.operation_id.clone());
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(selected.len(), tick * PENDING_BATCH);
+                assert_eq!(selected.last(), Some(&cursor));
+            }
+            let expected: Vec<_> = d
+                .installer_delivery_approvals
+                .keys()
+                .cycle()
+                .take(selected.len())
+                .cloned()
+                .collect();
+            assert_eq!(selected, expected);
         }
 
         #[test]
