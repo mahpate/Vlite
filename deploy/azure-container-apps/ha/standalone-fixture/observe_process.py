@@ -84,7 +84,18 @@ def drain(stream, gateway):
     return counts
 
 
-def observe(directory, identity, command):
+def challenge(directory):
+    with (directory.parent / "writer-challenge").open("rb") as stream:
+        token = stream.read(33)
+    if not re.fullmatch(rb"[0-9a-f]{32}", token):
+        raise ValueError("invalid writer challenge")
+    return token.decode("ascii")
+
+
+def observe(directory, identity, command, *, causal=False):
+    if causal and identity["role"] != "writer":
+        raise ValueError("only the writer uses sampler challenges")
+    registration = {"challenge": challenge(directory)} if causal else {}
     launch = secrets.token_hex(16)
     child = None
     pending = None
@@ -100,7 +111,7 @@ def observe(directory, identity, command):
     try:
         with (directory / (launch + ".jsonl")).open("x", encoding="ascii") as stream:
             record(stream, "registered", schema="vlite.cutover-process/1", launch=launch,
-                   **identity, at=stamp())
+                   **identity, **registration, at=stamp())
             # A lost directory entry would hide a short-lived replica.
             fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
             try:
@@ -119,6 +130,8 @@ def observe(directory, identity, command):
                 record(stream, "launched", before=before, after=after, pid=child.pid)
                 counts = drain(child.stderr, identity["role"] == "gateway")
             code = child.wait()
+            if causal:
+                counts["challenge"] = challenge(directory)
             record(stream, "exited", after=stamp(), returncode=code, **counts)
             return code if code >= 0 else 128 - code
     finally:
@@ -133,16 +146,106 @@ def observe(directory, identity, command):
             signal.signal(sig, handler)
 
 
-def reconcile(directory, expected, roster):
+def receipt_bytes(path):
+    if path.is_symlink() or not path.is_file() or not re.fullmatch(r"[0-9a-f]{32}\.jsonl", path.name):
+        raise ValueError("unexpected receipt entry")
+    with path.open("rb") as stream:
+        data = stream.read(8193)
+    if len(data) > 8192:
+        raise ValueError("oversized process receipt")
+    return data
+
+
+class WriterWitness:
+    """Single sampler thread; retain this ledger outside the shared mount."""
+
+    def __init__(self, root):
+        self.root = root
+        self.published = {}
+        self.observed = {}
+        self.last_ns = 0
+
+    def _now(self):
+        now = time.monotonic_ns()
+        if now <= 0 or now < self.last_ns:
+            raise ValueError("invalid sampler clock")
+        self.last_ns = now
+        return now
+
+    def publish(self):
+        # The writer reads the latest available nonce once, never waiting
+        # for the sampler. A stale read can only widen the uncertainty.
+        token = secrets.token_hex(16)
+        if token in self.published:
+            raise ValueError("duplicate writer challenge")
+        temporary = self.root / ("challenge-" + token)
+        self.published[token] = self._now()
+        with temporary.open("xb") as stream:
+            stream.write(token.encode("ascii"))
+        temporary.replace(self.root / "writer-challenge")
+
+    def collect(self):
+        with os.scandir(self.root / "writer") as entries:
+            for entry in entries:
+                path = Path(entry.path)
+                if path.stem not in self.observed and len(self.observed) >= MAX_LAUNCHES:
+                    raise ValueError("too many writer receipts")
+                seen = self.observed.setdefault(path.stem, {})
+                data = receipt_bytes(path)
+                now = self._now()
+                # An in-progress line is not an observation of that event.
+                lines = data.split(b"\n")
+                for n, event in ((2, "launch"), (3, "exit")):
+                    if len(lines) <= n:
+                        if event in seen:
+                            raise ValueError("writer receipt truncated")
+                        break
+                    digest = hashlib.sha256(b"\n".join(lines[:n]) + b"\n").hexdigest()
+                    if seen.setdefault(event, (digest, now))[0] != digest:
+                        raise ValueError("writer receipt changed")
+
+    def bounds(self, name, data, registration, exit_row):
+        seen = self.observed.get(name, {})
+        bounds = {}
+        prefix = b"".join(data.splitlines(keepends=True)[:2])
+        for event, row, content in (("launch", registration, prefix), ("exit", exit_row, data)):
+            token = row.pop("challenge", None)
+            if (not isinstance(token, str) or token not in self.published or event not in seen
+                    or seen[event][0] != hashlib.sha256(content).hexdigest()):
+                raise ValueError("missing or inconsistent writer observation")
+            lower = "launch_lower_ns" if event == "launch" else "post_wait_lower_ns"
+            bounds[lower] = self.published[token]
+            bounds[event + "_upper_ns"] = seen[event][1]
+        return bounds
+
+
+def check_gateway_snapshots(roster, snapshots):
+    if not isinstance(snapshots, (list, tuple)) or not snapshots:
+        raise ValueError("missing gateway snapshots")
+    highest = {}
+    for snapshot in snapshots:
+        if not isinstance(snapshot, dict) or not snapshot or len(snapshot) > len(roster):
+            raise ValueError("invalid gateway snapshot")
+        for replica, count in snapshot.items():
+            if type(count) is not int or not highest.get(replica, 1) <= count <= roster.get(replica, 0):
+                raise ValueError("inconsistent gateway launch coverage")
+            highest[replica] = count
+
+
+def reconcile(directory, expected, roster, *, witness=None, snapshots=None):
     """Check one closed role directory against independently supplied starts per replica."""
     gateway = expected.get("role") == "gateway"
     if (set(expected) != {"deployment", "app", "role", "revision", "generation", "server_sha256"}
-            or expected["role"] not in ("gateway", "writer")
+            or expected["role"] not in ("gateway", "writer") or (gateway and witness is not None)
             or type(expected["generation"]) is not int or expected["generation"] <= 0
             or not re.fullmatch(r"[0-9a-f]{64}", expected["server_sha256"])
             or not roster or len(roster) > MAX_LAUNCHES or any(type(n) is not int or n < 1 for n in roster.values())
             or sum(roster.values()) > MAX_LAUNCHES):
         raise ValueError("invalid expected process inventory")
+    if snapshots is not None:
+        if not gateway:
+            raise ValueError("gateway snapshots require gateway receipts")
+        check_gateway_snapshots(roster, snapshots)
     expected_count = sum(roster.values())
     counts = Counter()
     processes = []
@@ -154,16 +257,16 @@ def reconcile(directory, expected, roster):
             if len(paths) >= expected_count:
                 raise ValueError("process inventory mismatch")
             paths.append(Path(entry.path))
+    if witness is not None and set(witness.observed) != {path.stem for path in paths}:
+        raise ValueError("writer witness inventory mismatch")
     for path in sorted(paths):
-        if (path.is_symlink() or not path.is_file() or not re.fullmatch(r"[0-9a-f]{32}\.jsonl", path.name)):
-            raise ValueError("unexpected receipt entry")
-        with path.open("rb") as stream:
-            data = stream.read(8193)
-        if len(data) > 8192 or not data.endswith(b"\n") or data.count(b"\n") != 3:
+        data = receipt_bytes(path)
+        if not data.endswith(b"\n") or data.count(b"\n") != 3:
             raise ValueError("incomplete process receipt")
         registration, launch, exit_row = [json.loads(line, object_pairs_hook=unique) for line in data.splitlines()]
         if not all(isinstance(row, dict) for row in (registration, launch, exit_row)):
             raise ValueError("invalid process record")
+        bounds = {} if witness is None else witness.bounds(path.stem, data, registration, exit_row)
         replica = registration.get("replica")
         if (not isinstance(replica, str) or replica not in roster
                 or not re.fullmatch(re.escape(expected["revision"]) + r"-[a-z0-9-]{1,120}", replica)
@@ -194,11 +297,20 @@ def reconcile(directory, expected, roster):
                 or any(a[k] > b[k] for a, b in zip(times, times[1:]) for k in clocks)):
             raise ValueError("invalid process clock samples")
         processes.append(dict(launch=path.stem, replica=replica, before_launch=launch["before"],
-                              after_launch=launch["after"], exit=exit_row))
+                              after_launch=launch["after"], exit=exit_row, **bounds))
     if counts != roster:
         raise ValueError("process inventory mismatch")
     return dict(qualified=False, role=expected["role"], processes=processes,
                 fallbacks=fallbacks if gateway else None)
+
+
+def _writer_processes(report, operation_id, start_ns, end_ns):
+    processes = report["processes"]
+    if (report["role"] != "writer" or not re.fullmatch(r"[0-9a-f]{32}", operation_id)
+            or type(start_ns) is not int or type(end_ns) is not int or not 0 < start_ns < end_ns
+            or len({p["launch"] for p in processes}) != len(processes)):
+        raise ValueError("invalid writer operation or clock coverage")
+    return processes
 
 
 def writer_gap(report, operation_id, start_ns, end_ns, offsets):
@@ -208,12 +320,10 @@ def writer_gap(report, operation_id, start_ns, end_ns, offsets):
     into that domain, covering each launch's entire lifetime. No inference
     from host names, wall times or receipt order.
     """
-    processes = report["processes"]
-    if (report["role"] != "writer" or not re.fullmatch(r"[0-9a-f]{32}", operation_id)
-            or type(start_ns) is not int or type(end_ns) is not int or not 0 < start_ns < end_ns
-            or set(offsets) != {p["launch"] for p in processes} or len(offsets) != len(processes)):
+    processes = _writer_processes(report, operation_id, start_ns, end_ns)
+    if set(offsets) != {p["launch"] for p in processes}:
         raise ValueError("invalid writer operation or clock coverage")
-    window = []
+    intervals = []
     for process in processes:
         launch = process["launch"]
         lo, hi = offsets[launch]
@@ -224,11 +334,32 @@ def writer_gap(report, operation_id, start_ns, end_ns, offsets):
         row = process["exit"]
         earliest_exit = row["after"]["monotonic_ns"] + lo
         latest_exit = row["after"]["monotonic_ns"] + hi
-        if latest_exit < start_ns or before > end_ns:
+        intervals.append((before, after, earliest_exit, latest_exit, launch))
+    return _writer_interval(processes, intervals, operation_id, start_ns, end_ns)
+
+
+def causal_writer_gap(report, operation_id, start_ns, end_ns):
+    """Use only sampler observations of the pre-spawn and post-wait records."""
+    processes = _writer_processes(report, operation_id, start_ns, end_ns)
+    intervals = []
+    for process in processes:
+        bounds = tuple(process.get(k) for k in ("launch_lower_ns", "launch_upper_ns", "post_wait_lower_ns", "exit_upper_ns"))
+        if (any(type(t) is not int or t <= 0 for t in bounds)
+                or not bounds[0] <= bounds[1] <= bounds[3] or not bounds[0] <= bounds[2] <= bounds[3]):
+            raise ValueError("invalid causal bounds")
+        intervals.append((*bounds, process["launch"]))
+    return _writer_interval(processes, intervals, operation_id, start_ns, end_ns)
+
+
+def _writer_interval(processes, intervals, operation_id, start_ns, end_ns):
+    window = []
+    for process, interval in zip(processes, intervals, strict=True):
+        if interval[3] < start_ns or interval[0] > end_ns:
             continue
+        row = process["exit"]
         if row["unparsed"] or row["started"] != row["shutdown"]:
             raise ValueError("incomplete writer lifecycle")
-        window.append((before, after, earliest_exit, latest_exit, launch))
+        window.append(interval)
     window.sort()
     if (len(window) < 2 or any(left[3] >= right[0] for left, right in zip(window, window[1:]))
             or not window[0][1] < start_ns < window[0][2]
@@ -247,13 +378,17 @@ def main():
     try:
         if os.geteuid() != 10001 or not directory.is_mount():
             raise ValueError("expected non-root fixture with a separate receipt mount")
-        identity = binding(sys.argv[1:], os.environ)
+        args = sys.argv[1:]
+        causal = args[:1] == ["--causal-writer"]
+        if causal:
+            args = args[1:]
+        identity = binding(args, os.environ)
         directory = directory / identity["role"]
         if directory.is_symlink() or not directory.is_dir():
             raise ValueError("missing role directory")
         with binary.open("rb") as stream:
             identity["server_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
-        return observe(directory, identity, [str(binary), *sys.argv[1:]])
+        return observe(directory, identity, [str(binary), *args], causal=causal)
     except (KeyError, OSError, ValueError):
         print("cutover_process_observation_failed", file=sys.stderr)
         return 1

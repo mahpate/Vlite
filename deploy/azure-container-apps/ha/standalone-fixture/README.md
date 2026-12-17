@@ -185,6 +185,9 @@ across snapshots, including replicas that later disappear. A closed
 roster must cover these lower bounds; do not use them as the roster.
 They count container starts, not successful native child launches, and
 can miss entire replicas between snapshots.
+Pass the chronological list of validated `minimumLaunches` maps as
+`snapshots=` to gateway `reconcile` below. It rejects regressing counters
+and missing starts, even for replicas that subsequently disappeared.
 
 Collect `/measurement/cutover/<role>/*.jsonl` after **all** processes have
 stopped. The parent syncs a registration before spawning, times the launch
@@ -211,6 +214,30 @@ but is not a serving successor. Confirm service separately with the actual
 authority and reader data. Shared files cannot independently prove fleet
 membership, clock correspondence or authenticity. A consistent report
 still says `qualified: false`.
+
+**Different clock domains.** With `-CausalWriter` on the instrumented
+render, the writer parent reads `writer-challenge` before registration
+and again after waiting for the child. It never waits for an acknowledgement
+or adds a restart delay. This adds two file reads, so report the mode.
+On the sampler host, create `witness = WriterWitness(receipt_root)` on
+the same mount. Call `witness.publish()` **before** creating the writer.
+Keep calling `collect()` and `publish()` serially on that witness during
+the run, independently of GET dispatch. Collect the initial launch before
+each window, publish after the window ends and before stopping the successor,
+and collect again after shutdown. Discard the run on any observation error.
+Retain `published` and `observed` with the sampler evidence off the mount.
+
+Pass `witness=witness` to writer `reconcile`, then use
+`causal_writer_gap(report, operation_id, start_ns, end_ns)` instead of
+supplying offsets. The sampler timestamps each random challenge before
+publication and hashes each complete launch/exit record prefix on first
+read. The first observed exit is an upper bound on child exit; the challenge
+read before the next spawn gives a lower bound on that spawn. Stale reads
+shrink the provable gap or make it ambiguous. The post-wait challenge bounds
+the **receipt**, not when the process was last alive. Check service and
+journal correspondence separately. This needs a continuous sampler clock,
+trusted instrumentation and independent roster coverage; it does not
+authenticate shared storage or qualify production clocks.
 
 ### Continuous read criteria
 

@@ -103,6 +103,11 @@ Assert (-not $observed.qualified -and -not $observed.fleetFallbackCounterProven)
 Assert ($observed.minimumLaunches.Count -eq 2 -and $observed.minimumLaunches["$revisionName-replica1"] -eq 1 -and
     $observed.minimumLaunches["$revisionName-replica2"] -eq 3) 'Count the initial start and every observed restart per replica.'
 Assert (-not $partial.Contains('minimumLaunches')) 'Do not infer launch counts for the ordinary render.'
+$atLimit = Copy-Recording $instrumented
+$atLimit.ReplicaInventories[0].inventory.value[0].properties.containers[0].restartCount = [long]4092
+$bounded = Test-VLiteHaStandaloneGatewayInventory @atLimit
+Assert ($bounded.minimumLaunches["$revisionName-replica1"] -eq 4093 -and
+    $bounded.minimumLaunches["$revisionName-replica2"] -eq 3) 'Accept exactly 4096 observed launches.'
 Assert-Refused 'missing restart counter' { param($a) $a.ReplicaInventories[0].inventory.value[0].properties.containers[0].Remove('restartCount') } $instrumented
 foreach ($badCount in @($null, -1, '2', $true, 1.25, 4096, [long]::MaxValue, @(1))) {
     Assert-Refused 'invalid restart counter' { param($a) $a.ReplicaInventories[0].inventory.value[1].properties.containers[0].restartCount = $badCount } $instrumented

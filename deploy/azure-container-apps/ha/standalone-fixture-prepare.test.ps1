@@ -151,6 +151,18 @@ try {
         }
     }
     Assert-Throws { Invoke-Prepare 'no-strict' @{ ObservationStorageName = 'ha-sa-46b476-obs' } } 'requires.*ReaderOnlyQualification'
+    Assert-Throws { Invoke-Prepare 'no-witness-store' @{ CausalWriter = $true; ReaderOnlyQualification = $true } } 'requires.*ObservationStorageName'
+    $causal = Invoke-Prepare 'causal' @{ ReaderOnlyQualification = $true; Encrypted = $true
+        ObservationStorageName = 'ha-sa-46b476-obs'; CausalWriter = $true }
+    Assert ((Read-Manifest $causal.Dir 'fixture').causalWriter -eq $true) 'Missing causal writer summary.'
+    foreach ($role in $roles) {
+        $container = Get-Container (Read-Manifest $causal.Dir $role)
+        $ordinary = Get-Container (Read-Manifest $observed.Dir $role)
+        $expected = @($ordinary.command)
+        if ($role -eq 'writer') { $expected += '--causal-writer' }
+        Assert (($container.command -join ' ') -ceq ($expected -join ' ')) "Unexpected causal command for $role."
+        Assert (($container.args -join ' ') -ceq ($ordinary.args -join ' ')) "Causal observation changed $role arguments."
+    }
     foreach ($invalid in @('ha-sa-test-nfs', 'maintenance-nfs', '', 'ha-sa-foreign-obs')) {
         Assert-Throws { Invoke-Prepare 'foreign' @{ ReaderOnlyQualification = $true; ObservationStorageName = $invalid } } 'observation storage'
         Assert (-not (Test-Path -LiteralPath (Join-Path $root 'foreign'))) 'Invalid observer mapping wrote private files.'

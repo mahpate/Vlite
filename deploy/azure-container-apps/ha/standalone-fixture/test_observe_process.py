@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -143,6 +144,12 @@ print('{"event":"server_shutdown"}', file=sys.stderr)
         self.assertEqual(2, len(report["processes"]))
         self.assertEqual(0, report["fallbacks"])
         self.assertFalse(report["qualified"])
+        baseline = dict.fromkeys(expected, 1)
+        self.assertEqual(report, observer.reconcile(self.root, identity, expected, snapshots=[baseline, expected, expected]))
+        for observations in ([], [{}], [expected, baseline], [dict.fromkeys(expected, True)],
+                             [dict.fromkeys(expected, 3)], [{identity["revision"] + "-gone": 1}, expected]):
+            with self.subTest(observations=observations), self.assertRaises(ValueError):
+                observer.reconcile(self.root, identity, expected, snapshots=observations)
         for wrong in ({}, {**expected, "extra": 1}, dict.fromkeys(expected, 1),
                       dict.fromkeys(expected, 3), dict.fromkeys(expected, True)):
             with self.assertRaises(ValueError):
@@ -202,6 +209,128 @@ print('{"event":"server_shutdown"}', file=sys.stderr)
                 gap()
         with patch.dict(refused["exit"], started=1, shutdown=1), self.assertRaises(ValueError):
             gap()
+
+    def test_sampler_bounds_without_comparing_remote_clocks(self):
+        writer = self.root / "writer"
+        writer.mkdir()
+        identity = dict(deployment="ha-si-test", app="ha-si-w-test", role="writer", generation=1,
+                        revision="ha-si-w-test--g1", server_sha256="c" * 64)
+        replica = identity["revision"] + "-a-b"
+        program = ('import sys; print(\'{"event":"server_start"}\',file=sys.stderr);'
+                   'print(\'{"event":"server_shutdown"}\',file=sys.stderr)')
+
+        def run(source, launched=None, closing=None):
+            drain = observer.drain
+
+            def collect_then_drain(stream, gateway):
+                with patch.object(observer.time, "monotonic_ns", return_value=launched):
+                    witness.collect()
+                with patch.object(observer.time, "monotonic_ns", return_value=closing):
+                    witness.publish()
+                return drain(stream, gateway)
+
+            with patch.object(observer, "drain", collect_then_drain):
+                return observer.observe(writer, dict(identity, replica=replica), [sys.executable, "-c", source],
+                                        causal=True)
+
+        with patch.object(subprocess, "Popen") as spawn, self.assertRaises(OSError):
+            run(program)
+        spawn.assert_not_called()
+        witness = observer.WriterWitness(self.root)
+        with patch.object(observer.time, "monotonic_ns", return_value=10):
+            witness.publish()
+        self.assertEqual(0, run(program, 15, 25))
+        with patch.object(observer.time, "monotonic_ns", return_value=30):
+            witness.collect()
+        with patch.object(observer.time, "monotonic_ns", return_value=55):
+            witness.publish()
+        self.assertEqual(1, run("raise SystemExit(1)", 58, 60))
+        with patch.object(observer.time, "monotonic_ns", return_value=70):
+            witness.collect()
+        with patch.object(observer.time, "monotonic_ns", return_value=80):
+            witness.publish()
+        self.assertEqual(0, run(program, 85, 110))
+        with patch.object(observer.time, "monotonic_ns", return_value=120):
+            witness.collect()
+        roster = {replica: 3}
+        report = observer.reconcile(writer, identity, roster, witness=witness)
+        self.assertFalse(report["qualified"])
+        launches = sorted(report["processes"], key=lambda p: p["launch_lower_ns"])
+        op = "e" * 32
+        gap = observer.causal_writer_gap(report, op, 20, 100)
+        self.assertEqual(dict(operation_id=op, predecessor=launches[0]["launch"], successor=launches[2]["launch"],
+                              exit_upper_ns=30, restart_lower_ns=55, successor_lower_ns=80), gap)
+        with self.assertRaises(ValueError):
+            observer.reconcile(writer, identity, roster)
+        for field, value in (("launch_lower_ns", 30), ("exit_upper_ns", 81), ("launch_lower_ns", True)):
+            with patch.dict(launches[1], {field: value}), self.assertRaises(ValueError):
+                observer.causal_writer_gap(report, op, 20, 100)
+        with patch.dict(launches[1]["exit"], started=1, shutdown=1), self.assertRaises(ValueError):
+            observer.causal_writer_gap(report, op, 20, 100)
+        with self.assertRaises(ValueError):
+            observer.causal_writer_gap(report, op, 30, 100)
+        for start, end in ((15, 100), (25, 100), (20, 85), (20, 110)):
+            with self.subTest(start=start, end=end), self.assertRaises(ValueError):
+                observer.causal_writer_gap(report, op, start, end)
+        with self.assertRaises(ValueError):
+            observer.reconcile(writer, identity, roster, witness=observer.WriterWitness(self.root))
+        with patch.object(observer.time, "monotonic_ns", return_value=130):
+            witness.collect()
+        self.assertEqual(report, observer.reconcile(writer, identity, roster, witness=witness))
+        first = writer / (launches[0]["launch"] + ".jsonl")
+        first.write_bytes(first.read_bytes().replace(b'"returncode":0', b'"returncode":1'))
+        with self.assertRaises(ValueError):
+            observer.reconcile(writer, identity, roster, witness=witness)
+
+    def test_witness_observes_live_child_and_retains_first_complete_records(self):
+        writer = self.root / "writer"
+        writer.mkdir()
+        witness = observer.WriterWitness(self.root)
+        witness.publish()
+        identity = dict(deployment="ha-si-test", app="ha-si-w-test", role="writer", generation=1,
+                        revision="ha-si-w-test--g1", server_sha256="d" * 64)
+        replica = identity["revision"] + "-abc"
+        child = """
+import signal, sys
+def stop(*_):
+    print('{"event":"server_shutdown"}', file=sys.stderr)
+    raise SystemExit(0)
+signal.signal(signal.SIGTERM, stop)
+signal.alarm(10)
+print('{"event":"server_start"}', file=sys.stderr)
+print("ready", flush=True)
+signal.pause()
+"""
+        parent = ("import observe_process as o,sys; from pathlib import Path; "
+                  f"sys.exit(o.observe(Path({str(writer)!r}), {dict(identity, replica=replica)!r}, "
+                  f"[sys.executable, '-c', {child!r}], causal=True))")
+        with subprocess.Popen([sys.executable, "-B", "-c", parent], cwd=Path(__file__).parent,
+                              stdout=subprocess.PIPE) as proc:
+            try:
+                self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
+                self.assertEqual(b"ready\n", proc.stdout.readline())
+                deadline = time.monotonic() + 5
+                while not any("launch" in row for row in witness.observed.values()):
+                    self.assertLess(time.monotonic(), deadline)
+                    witness.collect()
+                    time.sleep(.01)
+                witness.publish()
+                proc.terminate()
+                self.assertEqual(0, proc.wait(timeout=5))
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+        with self.assertRaises(ValueError):
+            observer.reconcile(writer, identity, {replica: 1}, witness=witness)
+        witness.collect()
+        result = observer.reconcile(writer, identity, {replica: 1}, witness=witness)["processes"][0]
+        self.assertLess(result["launch_upper_ns"], result["post_wait_lower_ns"])
+        self.assertLessEqual(result["launch_lower_ns"], result["before_launch"]["monotonic_ns"])
+        self.assertLessEqual(result["exit"]["after"]["monotonic_ns"], result["exit_upper_ns"])
+        receipt = writer / (result["launch"] + ".jsonl")
+        receipt.write_bytes(receipt.read_bytes()[:-1])
+        with self.assertRaises(ValueError):
+            witness.collect()
 
     def test_termination_is_forwarded_and_parent_waits_for_child(self):
         child = """
