@@ -6,11 +6,11 @@
   "capabilities": {
     "version": "0.7.13"
   },
-  "source_git_sha": "3bda0be7a5776c5b7b1720f048ce4b83853617af",
+  "source_git_sha": "93b0e71b0e087d3e5edd9770eedfc3cfadf62858",
   "source_git_dirty": false,
   "format_version": 5,
   "source_assets": {
-    "admin-tools.js": "2679a4afa460f9eed324335e026dc2541065b4a55291f21c946631fcffbfa88d",
+    "admin-tools.js": "87f2ab1382bf2066fb0c811ca38561f02117ce2eb5af0324c4e823b9116aa196",
     "ambience.js": "678612f0fe51412d5b8bce773f49333e3423154be61562a905908f7e41510087",
     "app.js": "e82c97799668106b90ce5275ab91dbcf2f21b97a80c8d81ff72db3f42d66a8c9",
     "console-tools.js": "fab5e78d415a784f8976a2bf34e18eabca70fe1c725b164bfc17c925c8773b22",
@@ -78,12 +78,12 @@
     {
       "file": "current-search.png",
       "workspace": "Search",
-      "sha256": "4d969a0ea32a130146b16e9d97340fe006ba6e738b5194004be5445e98c9aca5"
+      "sha256": "bac04afa342e6957488465d942613d95b40bfc4416fa8cd2aaa14697d4397591"
     },
     {
       "file": "current-hybrid.png",
       "workspace": "Search",
-      "sha256": "d47a4f665b835686dc5fdc5c1b7ca48257548c5106efcff4dc8c8f186fdae6d7"
+      "sha256": "6f9fd41272b2be7c6599ef84e9afdc34c1729a96c2b1ad9b1eacd25ad5c958f2"
     },
     {
       "file": "current-retrieval.png",
@@ -123,17 +123,17 @@
     {
       "file": "current-observability.png",
       "workspace": "Observability",
-      "sha256": "edfd4e0b1d10112c7e803d2bcc8c40c8b050203aed6c415b437ba5547a1fe2a5"
+      "sha256": "241fa8a676c2fbb05be5527eb5ff5c4f71f02d4ca757587126601324da894aad"
     },
     {
       "file": "current-feed.png",
       "workspace": "Observability",
-      "sha256": "ab67ff35eba0fd96bf57ebc4025661c441b5378a634ef12cc033914ac5778abf"
+      "sha256": "760e33d37e433ecda39cf6169802093ccce864257b93dbcb3d208e4e5deda7e1"
     },
     {
       "file": "current-administration.png",
       "workspace": "Administration",
-      "sha256": "ace4909e15b2f9f6b4247a0a4596429ce1f70a320b0636fa98c1cb2c97d07b15"
+      "sha256": "25035882619f61ade0b50a6233fbec7107d24d54913fc2f160c060e439a5bea4"
     },
     {
       "file": "current-users.png",
@@ -143,7 +143,7 @@
     {
       "file": "current-backups.png",
       "workspace": "Administration",
-      "sha256": "c11036f7ddc510e385c475dbb5565723c0b438cba469b768f3a13940d873469b"
+      "sha256": "001d2a7871c0ae18eff52028e89caf20846d9207449ee9d6c307bb7cbfcca241"
     },
     {
       "file": "current-compaction.png",
@@ -153,12 +153,12 @@
     {
       "file": "current-credentials.png",
       "workspace": "Administration",
-      "sha256": "e1452a9da09e514994382d9496f3a366e037e8aae34184c6b02c5606839a13de"
+      "sha256": "f313d485d2632537135742aef5c3d0bfd287cb300f0be7d974fe7ab1bc5fe1f0"
     },
     {
       "file": "current-tenants.png",
       "workspace": "Administration",
-      "sha256": "954d1fc9b6cad5f127e6d96d77027d6727ce4e0846a13d069dba9af3a0a26d55"
+      "sha256": "55c2f96e5b5a536f3754db21054c814b6c11738b56dbaaaefb323c3305f7ef8a"
     },
     {
       "file": "current-automation.png",
@@ -178,12 +178,12 @@
     {
       "file": "current-replication.png",
       "workspace": "Administration",
-      "sha256": "0124c483b5f9bd1cde09a6b90782a02254c3c5a2aa61dca50ef804ea5d0b596a"
+      "sha256": "781f67482e814b3c98ee68c1523a89bd01bba26fba94ed53617773704fb1fc5a"
     },
     {
       "file": "current-developer.png",
       "workspace": "Developer Console",
-      "sha256": "a20aeac60fc6673db0ecd6a4e22f3a9c4913185b74b4a396e9c0f920fbd29e56"
+      "sha256": "8f619485023a67bd048c5b40e91d45d795b59aa107a4701a97fc7f20ca39de31"
     },
     {
       "file": "current-overview-dark.png",
