@@ -2694,15 +2694,44 @@ fn help_server_flags_match_the_launch_parser_exactly() {
     // parser: an unknown option fails with the bare usage text, while a listed
     // flag, alone or with a value, gets past the parser's unknown-option arm.
     let usage = stdout.split("\nserver flags: ").next().unwrap();
-    assert!(usage.contains("gateway --config <json> [--require-reader-only-qualification]"));
+    let strict_gateway = "gateway --config <json> [--require-reader-only-qualification]";
+    assert!(usage.contains(strict_gateway));
+    // ITEM-010: the synthetic configuration pin is explained once, only as a
+    // trailing addition to the strict form, and matches the gateway parser's
+    // own usage; neither gateway flag is a server launch flag.
+    assert!(
+        usage.contains(&format!(
+            "{strict_gateway} (synthetic launch-ledger-observed runs only: --require-gateway-config-pin directly after it requires VLITE_GATEWAY_CONFIG_SHA256, the lowercase hex SHA-256 of the exact configuration file bytes, which the gateway refuses without that flag)"
+        )),
+        "{usage}"
+    );
+    for gateway_only in [
+        "--require-gateway-config-pin",
+        "VLITE_GATEWAY_CONFIG_SHA256",
+    ] {
+        assert_eq!(usage.matches(gateway_only).count(), 1, "{gateway_only}");
+    }
+    let gateway = Command::new(env!("CARGO_BIN_EXE_vlite-server"))
+        .args(["gateway", "--require-gateway-config-pin"])
+        .output()
+        .unwrap();
+    assert!(!gateway.status.success() && gateway.stdout.is_empty());
+    assert!(
+        String::from_utf8(gateway.stderr).unwrap().contains(
+            "invalid_arguments: usage: vlite-server gateway --config <json> [--require-reader-only-qualification [--require-gateway-config-pin]]"
+        )
+    );
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("missing.vlite");
     let bare_usage = |stderr: &str| stderr.contains("usage: vlite-server <database-path>");
     assert!(bare_usage(&fails(&path, &["--not-a-server-flag"])));
-    assert!(bare_usage(&fails(
-        &path,
-        &["--require-reader-only-qualification"]
-    )));
+    for gateway_only in [
+        "--require-reader-only-qualification",
+        "--require-gateway-config-pin",
+    ] {
+        assert!(!listed.iter().any(|flag| flag == gateway_only));
+        assert!(bare_usage(&fails(&path, &[gateway_only])), "{gateway_only}");
+    }
     for flag in &listed {
         // A whole token: not a prefix of a longer flag such as
         // --group-commit-requests, nor the tail of another word.

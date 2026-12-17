@@ -18,6 +18,9 @@ MAX_CHALLENGES = 100_000
 # exits: 5 s below the earliest kill that three 30 s liveness failures allow.
 # Not a timing guarantee: the platform may still stop or restart earlier.
 HOLD_SECONDS = 55
+STRICT_GATEWAY = ["gateway", "--config", "/run/vlite/gateway.json", "--require-reader-only-qualification"]
+# ITEM-010: the native gateway's own pin flag, only directly after the strict one.
+GATEWAY_CONFIG_PIN = "--require-gateway-config-pin"
 
 
 def binding(args, env):
@@ -27,9 +30,7 @@ def binding(args, env):
     deployment = env["VLITE_HA_PROJECTION_DEPLOYMENT_ID"]
     role = env["VLITE_HA_PROJECTION_ROLE"]
     generation = env["VLITE_HA_PROJECTION_GENERATION"]
-    strict = ["gateway", "--config", "/run/vlite/gateway.json", "--require-reader-only-qualification"]
-    # ITEM-010: the native gateway's own pin flag, only directly after the strict one.
-    gateway = args in (strict, [*strict, "--require-gateway-config-pin"])
+    gateway = args in (STRICT_GATEWAY, [*STRICT_GATEWAY, GATEWAY_CONFIG_PIN])
     writer = args[:3] == ["/data/vectors.vlite", "--serve-mode", "writer"]
     if not ((role == "gateway" and gateway) or (role == "writer" and writer)):
         raise ValueError("unexpected fixture command")
@@ -600,6 +601,10 @@ def main():
         if os.geteuid() != 10001 or not directory.is_mount():
             raise ValueError("expected non-root fixture with a separate receipt mount")
         args = sys.argv[1:]
+        # ITEM-010: a pinned gateway only as the exact ledger-gated strict
+        # command, so no ungated or writer launch carries the pin flag.
+        if GATEWAY_CONFIG_PIN in args and args != ["--require-launch-ledger", *STRICT_GATEWAY, GATEWAY_CONFIG_PIN]:
+            raise ValueError("unexpected gateway configuration pin")
         gated = args[:1] == ["--require-launch-ledger"]
         if gated:
             args = args[1:]

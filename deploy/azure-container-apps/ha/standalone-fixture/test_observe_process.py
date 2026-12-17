@@ -1131,6 +1131,54 @@ signal.pause()
                 self.assertEqual((1, "cutover_process_observation_failed\n"), (code, err))
                 observe.assert_not_called()
 
+    def test_main_forwards_the_gateway_config_pin_only_in_the_exact_ledger_gated_strict_command(self):
+        cutover = self.root / "measurement" / "cutover"
+        for role in ("gateway", "writer"):
+            (cutover / role).mkdir(parents=True)
+        binary = self.root / "usr" / "local" / "bin" / "vlite-server"
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b"synthetic")
+        ledger, pin = "--require-launch-ledger", "--require-gateway-config-pin"
+        pinned = [*self.args, pin]
+
+        def run(argv, env):
+            err = io.StringIO()
+            with patch.object(observer, "Path", lambda p: self.root / p.lstrip("/")), \
+                    patch.object(Path, "is_mount", return_value=True), \
+                    patch.object(observer.os, "geteuid", return_value=10001), \
+                    patch.dict(observer.os.environ, env), \
+                    patch.object(observer, "permit_directory", return_value="permits") as permits, \
+                    patch.object(observer, "observe", return_value=0) as observe, \
+                    patch.object(sys, "argv", ["observe_process.py", *argv]), patch.object(sys, "stderr", err):
+                return observer.main(), observe, permits, err.getvalue()
+
+        # The pinned form is forwarded unchanged behind the launch ledger; the
+        # legacy unpinned strict gateway keeps its gated and ungated forms.
+        for argv, command, gated in (([ledger, *pinned], pinned, True), ([ledger, *self.args], self.args, True),
+                                     (self.args, self.args, False)):
+            with self.subTest(argv=argv):
+                code, observe, _, err = run(argv, self.env)
+                self.assertEqual((0, ""), (code, err))
+                observe.assert_called_once_with(cutover / "gateway", ANY, [str(binary), *command], causal=False,
+                                                permits="permits" if gated else None, hold=False)
+                self.assertEqual("gateway", observe.call_args.args[1]["role"])
+        # Refused before any permit lookup or observation: without the ledger,
+        # with writer-only wrapper flags, out of order, repeated, or on a writer.
+        for argv, env in (
+                (pinned, self.env), (["--causal-writer", *pinned], self.env),
+                ([ledger, "--causal-writer", *pinned], self.env),
+                ([ledger, "--causal-writer", "--hold-after-writer-exit", *pinned], self.env),
+                ([pin, ledger, *self.args], self.env), ([ledger, pin, *self.args], self.env),
+                ([ledger, ledger, *pinned], self.env), ([ledger, *pinned, pin], self.env),
+                ([ledger, *self.args[:-1], pin], self.env), ([ledger, *pinned, ledger], self.env),
+                ([ledger, "--causal-writer", *WRITER_ARGS, pin], self.writer_env()),
+                ([ledger, *pinned], self.writer_env())):
+            with self.subTest(argv=argv, role=env["VLITE_HA_PROJECTION_ROLE"]):
+                code, observe, permits, err = run(argv, env)
+                self.assertEqual((1, "cutover_process_observation_failed\n"), (code, err))
+                permits.assert_not_called()
+                observe.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
