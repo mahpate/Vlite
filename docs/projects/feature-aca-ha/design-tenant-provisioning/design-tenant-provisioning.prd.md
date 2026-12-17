@@ -6914,3 +6914,102 @@ and inventory tests. Those tests did not run on Azure. The hold does not guarant
 timing, since ACA may still stop or restart the replica earlier, and it
 does not prove planned maintenance or qualification. Production is
 unchanged.
+
+### 2026-12-17: encrypted reader continuity with an induced writer gap (ITEM-010, still open)
+
+The local Docker/Azurite rehearsals used the opt-in observer above, not
+the default restart policy. The supervisor verified the reaped child and
+closed writer listener while the observer was still running. It requested
+restart on observer exit without adding the usual local 21 s delay.
+The independent HTTPS collector measured the gap from the upper bound on
+native exit to the lower bound on the **first** restart attempt. A late
+read starts more than 10 s after that exit bound and finishes before the
+restart bound.
+
+| Run / topology | Cut | Correct / sampled | Complete gap reads | Late reads | Gap (s) |
+|---|---|---|---|---|---|
+| `a52b1df0` / same replica | Manual | 392/392 | 279 | 229 | 55.743717453 |
+| `a52b1df0` / same replica | Scheduled | 407/407 | 278 | 228 | 55.728871306 |
+| `84ed8305` / replacement replica | Manual | 402/402 | 287 | 237 | 57.418325541 |
+| `84ed8305` / replacement replica | Scheduled | 433/433 | 288 | 238 | 57.573944801 |
+
+Independent replay passed all four windows with 18,854 challenges, six
+writer starts, two gateway lifetimes, no fallback and four finalized
+encrypted journals. The separate parent measurements (1,584 serial
+responses, 1,641 overlapping responses and 162 reader-round observations)
+are not included in the 1,634 collector reads. Cleanup removed 108 owned
+containers. All verdicts retain `qualified=false`.
+
+Private result / collector gzip SHA-256, same replica then replacement:
+
+- `e81d50d309f75f23b06e8df814ac78810d6a1e768e102d9d9a831cef948a87b4` /
+  `f5f606b5d589e9f3108d19c3f67e2d9209880d48689ad07833f385ff5f1254aa`
+- `8c31c62daebdf08965084a3b0a7053d6908b2daa09565737be5c2b4d91202c41` /
+  `6871eed853cf4670cba880b0fe45ce0bb9c933a900aae6df9b07011ee743f56d`
+
+Source `e5ef3682b94a9e20f4cb1958602a03f0d1d0ac7f`. The verified registry
+indices matched the local images. SHA-256 of index / Linux AMD64 manifest:
+
+- Measurement: `d08fa8cf77df23e8cf267701c0e1926381c1a00bfbc34b7946e91824c266001b` /
+  `7f51fb7a157166f8aa14fae5e17e3c04bf97608812dec075cf478aa8489cd998`
+- Collector: `6ef644431e928167f3016440b55e171ba08bb724e2c93b5bfa4b1966be555645` /
+  `ecf6458bfde113543805fcb58cce2cd995d91b6a136b93ff6db12f534f058d95`
+
+### 2026-12-17: encrypted ACA maintenance with the outgoing observer hold (ITEM-010, still open)
+
+**Both strict windows passed with the opt-in hold.** This is a separate
+experiment from the earlier failed default-timing run. The 55 s observer
+delay was deliberately requested on the outgoing writer, not added to
+the recorded native lifetime. The results measure sampled reads during
+planned maintenance, not default restart timing or unplanned failover.
+
+Run `f7f25849df034d71ba072a066e8c3e35` used the two verified images above
+on a fresh installation. The encrypted writer opened at epoch/sequence
+1/0. Manual maintenance bound the freeze to the independently observed
+revision at 1/18, stopped the writer, confirmed zero replicas, compacted
+and restarted. The journal finalized at 2/18 (1,254,183 to 22,330 bytes;
+1,231,853 reclaimed). A write reached 2/19. After further churn, the
+single ACA cron execution `ha-si-96564599cf3d-maint-sched-29959020`
+ran without manual dispatch. It compacted 2/32 to 3/32 (1,275,938 to
+22,375 bytes; 1,253,563 reclaimed). A separate status check after schedule
+removal confirmed the finalized journal. A write reached 3/33. Separate
+reader rounds at 1/18, 2/19, 2/32 and 3/33 returned 26, 27, 27 and 28
+matching reads, respectively.
+
+| Cut | Correct / sampled | Complete gap reads | Late reads | First-attempt gap (s) | Max confirmation age (ms) | Max start interval (ms, rounded) |
+|---|---|---|---|---|---|---|
+| Manual | 2,743/2,743 | 1,311 | 1,261 | 262.400790147 | 674 | 203 |
+| Cron | 3,444/3,444 | 327 | 277 | 65.451148791 | 743 | 201 |
+
+Independent replay matched the original plan, 24,927 challenges, three
+writer lifetimes, six gateway lifetimes and both distinct journal cuts.
+There were no refused starts, writer-served successes, position or
+completion regressions, or gateway fallbacks. All 6,187 responses matched
+the reader, vector, lineage and position checks. Of these, 1,538 started
+more than 10 s after the conservative exit bound and finished before
+the first attempted restart. Collector elapsed BOOTTIME was 2,713.618 s;
+the longest clock-sampling interval was 601,200,224 ns. Separately, 39
+ARM samples showed the same cron writer replica progress from ready to
+Waiting, one restart (0 to 1), and ready again.
+
+The four writer snapshots matched the installed render. The gateway
+snapshots showed 4, 2, 4 and 4 replicas. They remain
+`PartialConfigurationUnverified`: reconciling process counters does not
+attest the mounted configuration. Both roles used 0.25 vCPU and 0.5 GiB
+memory per main container. These small cuts do not size a near-limit
+recovery. Five encrypted archive headers across epochs 1-3 and the
+generation-3 dedicated route digest matched; this was not a full restore.
+
+After gateway and writer drain the independent collector exported 967,276
+compressed bytes. Cleanup reconciled 12 workload lifecycles, removed five
+mappings and four disposable shares, confirmed four empty Blob prefixes
+and rechecked the protected baseline and retained NFS storage. All 198
+manifest entries were rehashed. Both verdicts retain `qualified=false`:
+no storage durability, ongoing writer exclusion, complete fleet proof or
+production activation follows from this drill.
+
+Private SHA-256 (operator, collector gzip, retirement manifest):
+
+- `d1473f1751b21f3870f198dfb54136da421709677ca9fa3570a312c60e7402a6`
+- `922e640b39d2715cfcf8273e855562ed51d1f71e9752e08f5a359c7a534b84f5`
+- `7a7274ee01ab07dc8a5e8bc11a7dcaeb868f33b948ad23d11b13a2bb350ba0db`

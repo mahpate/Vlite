@@ -454,6 +454,57 @@ Private measurement receipt SHA-256 (small, large):
 `84a678cfb14d65ff86b53f9a4b995f7bde54f08eac67118ce24f56cf030c9a97`,
 `9a636a8fc409c92f2a27d406db5cd130f9046b957a20bac404a9d271bd3eb40d`.
 
+**Encrypted archive recovery with one acknowledged write lost (2026-12-17;
+MEAS-003/007, local evidence only).** Unlike ordinary restore above, the
+replacement served the **same lineage and exact archived ciphertext**.
+`cloud_backup::check_database_size` refuses databases above 1,073,741,824
+bytes (`cloud_database_too_large`), including the larger startup-only file
+above. This is an archive limit, not a supported writer size or a memory
+budget. The near-limit replacement already reached 3,002,992 KiB of process
+high-water memory by readiness.
+
+Each size ran once, sequentially on WSL Linux against its own loopback
+Azurite 3.38.0. The non-root installer created the encrypted seed. A keyed
+Rust client populated it, synced and closed it. The release server
+extracted from the measurement image at `e5ef3682` ran
+directly on the host with full durability, file authentication, a legacy
+writer authority and a 60 s archive interval. After the initial baseline
+of N records, the harness waited for the published head at N+1, recorded
+the file digest, acknowledged and read back N+2, then killed and reaped
+the only writer. The head was still at N+1. `failover report` reported
+one lost commit. `failover execute` used that exact report ID, observation,
+epoch, revision, zero old replicas and a fresh binding. The epoch-2
+authority had the original base, no head and no writer before recovery.
+
+| N / payload bytes | Restored bytes | Launch to restore event / authenticated ready (s) | Kill request to ready (s) | `VmHWM` at ready (KiB) | Max sampled replacement directory (bytes) |
+|---|---|---|---|---|---|
+| 65,536 / 1,960 | 134,482,020 | 4.057 / 10.380 | 10.462 | 476,316 | 268,992,512 |
+| 131,072 / 7,970 | 1,056,710,622 | 29.144 / 83.081 | 83.238 | 3,002,992 | 2,113,445,888 |
+
+The restore event precedes database open (647 and 4,437 ms respectively).
+The legacy writer awaits initial archive work before serving; the DD-009
+disposable writer starts a post-bind worker instead. These timings do not
+isolate the cost of that archive work. The replacement started in an empty directory.
+At readiness the harness checked size, SHA-256, encryption, record count,
+first/middle/last original vectors and the archived addition (including
+payload, revision and ETag), then HTTP 404 for the lost record. It verified
+the epoch-2 serving head at N+1 and wrote and read back a different record
+at sequence N+2. A separate 100-record control rejected both missing and
+incorrect keys with `writer_authority_base_mismatch`, leaving no destination
+and unchanged authority. Those attempts are not in the two timings above.
+
+Directory samples sum allocated blocks approximately every 50 ms (211 and
+1,678 samples); they can miss transient files and exclude the old writer
+and emulator. Neither these samples nor process memory at readiness bound
+resource needs. This is controlled manual recovery, not the DD-009 disposable
+writer lifecycle, infrastructure fencing, a power-loss trial or a production
+loss/recovery objective. GATE-002 and GATE-005 remain open.
+
+Private receipt SHA-256 (regular, near limit, key control):
+`55ff694544a42d766d1ab0a966cba62f56d35d051f9c7c456a2deffd55b5892e`,
+`7097ed79b041cca103a655b086d8c093f1a0e3cb5659e778ecbb312c9847b415`,
+`cdcda49628db340626c74ed63a7af6de1d873e1da0f6121993f2c0ca48779cd9`.
+
 **MEAS-006 in-memory reference (2026-11-19; development evidence, NOT ACA qualification).** `src/server/writer_fence_bench.rs` (pool T29, plan `d87d5968`) has two ignored tests, `writer_fence_gate_measurements` and `writer_fence_detection_measurements`. With `VLITE_MEAS006=1` and no storage target, `cargo test --locked --features server --lib writer_fence_bench -- --ignored --nocapture` runs both against a fake authority store without network I/O. Three settings tune it: `VLITE_MEAS006_SAMPLES` (1–100,000 in memory, default 2,000), `VLITE_MEAS006_REPETITIONS` (1–100, default 20) and `VLITE_MEAS006_INTERVAL_MS` (5–5,000, default 50). Out-of-range values fail. Each in-memory result is a `MEAS006 {json}` line labelled `local-fake`.
 
 | Metric (p50 / p95 / max) | Windows pool worker | WSL, Linux |
