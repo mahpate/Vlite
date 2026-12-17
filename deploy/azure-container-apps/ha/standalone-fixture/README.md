@@ -96,6 +96,33 @@ writer-only route or an upstream failure cannot dispatch the read to the
 writer. Writes still go to the writer. A refreshed request must qualify again.
 Omitting the switch leaves the normal policy unchanged.
 
+**Pin the startup configuration (opt in).** For synthetic runs, add
+`-PinGatewayConfig` to `prepare.ps1` with `-ReaderOnlyQualification`,
+`-ObservationStorageName <DeploymentId>-obs` and
+`-LaunchLedgerStorageName <DeploymentId>-starts`. Use a measurement
+image supporting both the pinned command and its ledger guard. The
+observer requires `--require-launch-ledger` before this native command:
+
+```text
+gateway --config /run/vlite/gateway.json --require-reader-only-qualification --require-gateway-config-pin
+```
+
+The template sets `VLITE_GATEWAY_CONFIG_SHA256` from the intended
+gateway-config secret string encoded as UTF-8 without a BOM. Do not
+reserialize the JSON or change line endings. The gateway checks the
+same bytes it parses; even an added newline changes the digest. The
+digest is a plain environment value visible to ARM readers. Use this
+only for the fixture configuration, never for a file containing keys.
+
+Keep the original private render. Select `-PinGatewayConfig` explicitly
+on `New-VLiteHaInstalledRender` if installing and on
+`Test-VLiteHaStandaloneGatewayInventory` with both storage names. Do not
+choose the mode from ARM. The checker compares the intended launch to the
+app and active revision; the receipts alone do not identify pin mode.
+Neither the pin nor a matching snapshot attests referenced key, bundle
+or target bytes, proves execution, or sets `-ConfigurationAttested`.
+Leave the switch off for historical unpinned runs.
+
 For the same gateway policy locally, pass `--reader-only-qualification` to
 `local-topology.py`. It sets both the configuration and launch guard, records
 `gateway_read_policy` and enables strict continuous reads. The `reader`

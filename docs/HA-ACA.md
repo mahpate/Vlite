@@ -2468,6 +2468,13 @@ policy locally, use `local-topology.py --reader-only-qualification`. The
 continuous probes and explicit reader rounds reject missing, ambiguous or
 out-of-bound confirmation ages on reader results.
 
+To bind that synthetic gateway's startup to the exact `gateway.json`
+bytes, use `-PinGatewayConfig` with strict mode, observation storage and
+the launch ledger. Select the same option independently for installed
+rendering and inventory. Keep the intended render private and separate
+from ARM readback. See the [fixture procedure](../deploy/azure-container-apps/ha/standalone-fixture/README.md#gateway-continuity-vs-reader-backed-evidence).
+This does not attest key files, prove execution or qualify a fleet.
+
 For direct process timing and whole-stream fallback counts, use the
 [synthetic process receipt procedure](../deploy/azure-container-apps/ha/standalone-fixture/README.md#synthetic-process-receipts)
 with the `cutover-measure` image and a separate observation share. Check

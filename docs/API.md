@@ -1302,6 +1302,15 @@ requires the parsed `read_policy` to be `"reader_only_qualification"` before
 contacting the control store or listening. The flag checks the policy; it
 does not change it. Omitting `read_policy` selects normal routing.
 
+For synthetic launch-ledger runs, append `--require-gateway-config-pin`
+immediately after `--require-reader-only-qualification` and set
+`VLITE_GATEWAY_CONFIG_SHA256` to the 64 lowercase hex digits of the intended
+file's SHA-256. The gateway hashes the same bounded buffer it parses,
+including whitespace. A missing, invalid or mismatched pin, or setting the
+variable without the flag, stops startup with `gateway_config_invalid`
+before store access or listening. The pin covers `gateway.json` only, not
+the referenced files. Public readiness does not report this digest.
+
 `vlite-server gateway --config <json>` validates the whole file and both key
 files, reads the control state once, prints `LISTENING http://<address>` and
 logs JSON events to stderr (`gateway_started`, which also states that gateway

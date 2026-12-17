@@ -7106,3 +7106,20 @@ still works on encrypted metadata. A compatible profile is not proof of
 key correctness; payload authentication and the permit recheck remain
 independent. This does not enable encrypted disposable writers or release
 older attempts.
+
+### 2026-12-17: Synthetic gateway startup configuration (ITEM-010)
+
+`527825cc` binds the exact `gateway.json` buffer to an independently
+intended template digest. `a4dc2966` requires the launch ledger for the
+pinned observer command. The pin is opt-in; the observer receipt format
+and historical verdicts are unchanged. In an encrypted Linux loopback
+rehearsal with Azurite, appending one newline caused startup refusal
+before listening or emitting `gateway_started`. Restoring the intended
+bytes allowed readiness, the seed phase and an independent reader GET.
+The native gateway logged one start, one shutdown and no fallback.
+
+This exercised the native process, not ACA secret projection or a live
+ledger. The Windows and Linux fixture tests check the template and
+inventory paths separately. Neither this rehearsal nor a template match
+establishes the loaded signing material, a complete serving fleet or
+GATE-003. The earlier ACA snapshots remain `PartialConfigurationUnverified`.
