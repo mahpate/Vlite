@@ -213,6 +213,16 @@ other writable paths to that share; template names alone prove none of
 this. Check the deployed image digest, command, revision and configuration
 on every traffic-bearing revision before using these receipts.
 
+For the offline mapping check, dot-source `observation-storage.ps1` in
+PowerShell 7.4 or later. Pass the three unmodified ARM storage child GET
+results in any order as `-Mappings` to `Test-VLiteHaObservationStorage`.
+Supply `-EnvironmentId`, `-DeploymentId`, `-StorageAccount`,
+`-WriterStorageName`, `-WriterShareName`, `-ObservationShareName` and
+`-LedgerShareName` from the independent deployment plan, **not** from the
+responses. The writer and receipt shares must be ReadWrite and the launch
+share ReadOnly. A match returns `qualified=false`: it cannot establish the
+effective mounts, rule out other mappings or prove collector isolation.
+
 The parent requires a read-only mount with `--require-launch-ledger`.
 It writes a new registration per attempt and checks for the exact same
 bytes under the same filename on the permit mount every 50 ms. It refuses
