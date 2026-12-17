@@ -36,12 +36,21 @@ function Test-VLiteHaObservationStorage {
     Mappings is an array of exactly the explicitly requested writer, observation,
     and launch-ledger storage children, in any order. Pass the collector's
     separate ReadWrite alias of the launch ledger as -CollectorMapping.
-    The summary is not evidence of collection, effective mounts, or qualification.
+    With -CollectorMapping, -EvidenceMapping and -EvidenceShareName together
+    check the collector's own ReadWrite child of a distinct fourth export.
+    The summary is not evidence of collection, effective mounts, isolation,
+    or qualification.
     #>
     [CmdletBinding()]
     param($EnvironmentId, $DeploymentId, $StorageAccount, $WriterStorageName,
-        $WriterShareName, $ObservationShareName, $LedgerShareName, $Mappings, $CollectorMapping)
+        $WriterShareName, $ObservationShareName, $LedgerShareName, $Mappings, $CollectorMapping,
+        $EvidenceMapping, $EvidenceShareName)
 
+    $evidenceMode = $PSBoundParameters.ContainsKey('EvidenceMapping')
+    if ($evidenceMode -ne $PSBoundParameters.ContainsKey('EvidenceShareName') -or
+        ($evidenceMode -and -not $PSBoundParameters.ContainsKey('CollectorMapping'))) {
+        Stop-VLiteHaObservationStorage
+    }
     $subscription = '[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}'
     if ($EnvironmentId -isnot [string] -or
         $EnvironmentId -cnotmatch "\A/subscriptions/$subscription/resourceGroups/[a-zA-Z0-9_.()-]{1,90}/providers/Microsoft\.App/managedEnvironments/[a-z0-9-]{2,60}\z" -or
@@ -53,8 +62,10 @@ function Test-VLiteHaObservationStorage {
         Stop-VLiteHaObservationStorage
     }
 
+    $shareNames = @($WriterShareName, $ObservationShareName, $LedgerShareName)
+    if ($evidenceMode) { $shareNames += , $EvidenceShareName }
     $shares = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-    foreach ($share in $WriterShareName, $ObservationShareName, $LedgerShareName) {
+    foreach ($share in $shareNames) {
         if ($share -isnot [string] -or $share -cnotmatch '\A[a-z0-9](?:[a-z0-9]|-(?!-)){1,61}[a-z0-9]\z' -or
             $share -ceq 'maintenance-qualification' -or -not $shares.Add($share)) {
             Stop-VLiteHaObservationStorage
@@ -87,6 +98,18 @@ function Test-VLiteHaObservationStorage {
         }
         $remaining.Add($collectorName, @{ share = $LedgerShareName; mode = 'ReadWrite' })
         $Mappings = @($Mappings) + , $collector
+    }
+
+    if ($evidenceMode) {
+        $evidenceName = "$DeploymentId-evidence"
+        $evidence = ConvertTo-VLiteObservationStorageObject $EvidenceMapping
+        if ($evidenceName.Length -gt 32 -or $remaining.ContainsKey($evidenceName) -or
+            $evidence['name'] -isnot [string] -or
+            -not [string]::Equals($evidence['name'], $evidenceName, [StringComparison]::Ordinal)) {
+            Stop-VLiteHaObservationStorage
+        }
+        $remaining.Add($evidenceName, @{ share = $EvidenceShareName; mode = 'ReadWrite' })
+        $Mappings = @($Mappings) + , $evidence
     }
 
     foreach ($mapping in $Mappings) {
