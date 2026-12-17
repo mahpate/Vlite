@@ -1,6 +1,6 @@
 //! feature-aca-ha ITEM-020 (OD-005, C-06/C-07): the local elapsed-time
-//! source of three freshness bounds: a reader's confirmation age, a tenant
-//! projection's causal budget and the full-feed control-state cache age.
+//! source for reader confirmation age, tenant projection budgets, control
+//! state cache age, fleet observations and their evidence leases.
 //!
 //! On Linux it is the kernel's `CLOCK_BOOTTIME`, which, unlike
 //! `CLOCK_MONOTONIC` (behind `Instant`), keeps counting while the system

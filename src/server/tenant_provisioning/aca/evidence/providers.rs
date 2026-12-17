@@ -259,7 +259,7 @@ impl sealed::Source for ArmFleet<'_> {}
 
 impl FleetReadSource for ArmFleet<'_> {
     fn read_fleet(&self, request: &Request) -> Result<Read<PlatformFleet>, ApiError> {
-        let started = Instant::now();
+        let started = monotonic().ok_or_else(unproven)?;
         #[cfg(not(test))]
         let attested_lease: Option<Duration> = None;
         #[cfg(test)]
@@ -272,9 +272,12 @@ impl FleetReadSource for ArmFleet<'_> {
             .observer
             .staleness_bound
             .min(Duration::from_millis(binding.staleness_bound_ms));
+        let elapsed = monotonic()
+            .and_then(|now| now.checked_sub(started))
+            .ok_or_else(unproven)?;
         let remaining_lease = attested_lease
             .min(bound)
-            .checked_sub(started.elapsed())
+            .checked_sub(elapsed)
             .filter(|left| !left.is_zero())
             .ok_or_else(unproven)?;
         Ok(Read {
@@ -609,6 +612,7 @@ mod tests {
         pages: Vec<(String, u16, Vec<u8>)>,
         seen: RefCell<Vec<String>>,
         attested_lease: Option<Duration>,
+        identity_delay: Duration,
     }
 
     impl ArmGet for Recorded {
@@ -617,6 +621,7 @@ mod tests {
         }
 
         fn identity(&self) -> Result<Subject, ApiError> {
+            advance_clock_by_for_test(self.identity_delay);
             self.subject
                 .clone()
                 .ok_or_else(|| conflict("token_unavailable", "no observer token"))
@@ -703,6 +708,7 @@ mod tests {
             pages,
             seen: RefCell::new(Vec::new()),
             attested_lease: None,
+            identity_delay: Duration::ZERO,
         }
     }
 
@@ -1241,12 +1247,17 @@ mod tests {
     #[test]
     fn attested_leases_are_capped_by_both_bounds_and_elapsed_time() {
         let mut reads = Inventory::new().arm();
+        reads.identity_delay = Duration::from_nanos(1);
         for lease in [Duration::ZERO, Duration::from_nanos(1)] {
             reads.attested_lease = Some(lease);
             unproven_read(read(&reads));
         }
         reads.attested_lease = Some(Duration::from_millis(100));
-        assert!(read(&reads).unwrap().remaining_lease <= Duration::from_millis(100));
+        reads.identity_delay = Duration::from_millis(60);
+        assert_eq!(
+            read(&reads).unwrap().remaining_lease,
+            Duration::from_millis(40)
+        );
         reads.attested_lease = Some(Duration::from_secs(60));
         assert!(read(&reads).unwrap().remaining_lease <= Duration::from_secs(1));
         let mut source = fleet(&reads);

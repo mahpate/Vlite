@@ -20,7 +20,6 @@ use crate::server::tenant_provisioning::archive_target;
 use crate::server::tenant_provisioning::reader_inputs::{self, Archive, Identity};
 use std::cell::Cell;
 use std::collections::BTreeSet;
-use std::time::Instant;
 
 /// Expected identity/scope comes from already resolved accepted inputs and the
 /// store's lifecycle route. None of these declarations is evidence by itself.
@@ -230,7 +229,7 @@ pub(in crate::server::tenant_provisioning) struct Read<T> {
 }
 
 impl<T> Read<T> {
-    fn check(&self, request: &Request, started: Instant) -> Result<Lease, ApiError> {
+    fn check(&self, request: &Request, started: Duration) -> Result<Lease, ApiError> {
         if self.request != *request
             || self.completeness != Completeness::Complete
             || self.version.trim().is_empty()
@@ -247,14 +246,14 @@ impl<T> Read<T> {
 }
 
 struct Lease {
-    started: Instant,
+    started: Duration,
     duration: Duration,
 }
 
 impl Lease {
     fn check(&self) -> Result<(), ApiError> {
-        if Instant::now()
-            .checked_duration_since(self.started)
+        if monotonic()
+            .and_then(|now| now.checked_sub(self.started))
             .is_none_or(|age| age >= self.duration)
         {
             return Err(unproven());
@@ -461,7 +460,7 @@ pub(in crate::server::tenant_provisioning) fn collect_scope(
     source: &dyn EffectivePermissionSource,
 ) -> Result<PinScope, ApiError> {
     let request = Request::new(binding)?;
-    let started = Instant::now();
+    let started = monotonic().ok_or_else(unproven)?;
     let read = source.read_effective(&request)?;
     let lease = read.check(&request, started)?;
     let access = read.value;
@@ -499,11 +498,11 @@ pub(in crate::server::tenant_provisioning) fn collect_fleet(
         return Err(unproven());
     }
     let request = Request::new(binding)?;
-    let observed_at = monotonic();
-    let started = Instant::now();
+    let started = monotonic().ok_or_else(unproven)?;
+    let observed_at = Some(started);
     let fleet = platform.read_fleet(&request)?;
     let fleet_lease = fleet.check(&request, started)?;
-    let started = Instant::now();
+    let started = monotonic().ok_or_else(unproven)?;
     let state = serving.read_serving(&request)?;
     let state_lease = state.check(&request, started)?;
     let (fleet, state) = (fleet.value, state.value);

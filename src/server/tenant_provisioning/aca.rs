@@ -3725,12 +3725,11 @@ fn replica_ineligible() -> ApiError {
 }
 
 /// ITEM-022: the local monotonic clock (never wall time) at full
-/// resolution, used only to age a fleet observation by the time elapsed
-/// since it was acquired. `None` when it cannot be read.
+/// resolution, used to age fleet observations and evidence leases from
+/// before acquisition. `None` when it cannot be read.
 #[cfg(not(test))]
 fn monotonic() -> Option<Duration> {
-    static BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    Some(BASE.get_or_init(std::time::Instant::now).elapsed())
+    crate::server::freshness_clock::now()
 }
 
 #[cfg(test)]

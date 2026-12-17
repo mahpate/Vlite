@@ -812,13 +812,18 @@ removed authority fails the follower with `writer_authority_missing`, and a
 replaced or regressed head fails it until re-enrollment.
 
 **Local freshness clock.** On Linux, reader confirmation age, the backend
-projection budget and the control-state cache age use `CLOCK_BOOTTIME`, so
+projection budget, control-state cache age, fleet observation age and
+evidence leases use `CLOCK_BOOTTIME`, so
 system suspend that the kernel reports counts toward their bounds. There is
 no fallback clock. If it cannot be read, the reader publishes no
 confirmation and returns `reader_stale`. A control-state poll fails with
 `control_state_clock_unavailable` and serving returns
 `control_state_stale`. The projection returns 503
-`projection_clock_unavailable` and changes nothing. Other platforms use the
+`projection_clock_unavailable` and changes nothing. The offline evidence
+collectors charge permission, platform and serving reads from before I/O.
+An unreadable or backwards sample or reaching the lease limit invalidates
+the evidence. This does not supply an authenticated production lease.
+Other platforms use the
 process monotonic clock, which may not count sleep. A VM pause or migration
 the guest kernel does not report is not covered. This is not clock proof.
 

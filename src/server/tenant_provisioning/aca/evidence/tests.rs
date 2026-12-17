@@ -526,6 +526,69 @@ fn proofs_are_bound_not_substitutable_and_observations_are_single_use() {
 }
 
 #[test]
+fn permission_lease_charges_the_read_and_refuses_an_unusable_clock() {
+    for finish in [Some(110), Some(99), None] {
+        set_clock_for_test(Some(100));
+        let result = collect_scope(
+            &binding(),
+            &Permissions(|r: &Request| {
+                set_clock_for_test(finish);
+                let mut read = recorded(r, access());
+                read.remaining_lease = Duration::from_millis(10);
+                Ok(read)
+            }),
+        );
+        assert_eq!(result.err().unwrap().code, "reader_evidence_unproven");
+    }
+    set_clock_for_test(None);
+    assert!(
+        collect_scope(
+            &binding(),
+            &Permissions(|_: &Request| panic!("must refuse before reading permissions")),
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn platform_and_serving_leases_expire_at_the_exact_boundary() {
+    for platform_first in [true, false] {
+        set_clock_for_test(Some(0));
+        let scope = scope();
+        let collect = || {
+            collect_fleet(
+                &scope,
+                APP,
+                &FleetReads(|r: &Request| {
+                    advance_clock_for_test(7);
+                    let mut read = recorded(r, platform());
+                    if platform_first {
+                        read.remaining_lease = Duration::from_millis(10);
+                    }
+                    Ok(read)
+                }),
+                &ServingReads(|r: &Request| {
+                    advance_clock_for_test(2);
+                    let mut read = recorded(r, serving(APP, "rev-7"));
+                    if !platform_first {
+                        read.remaining_lease = Duration::from_millis(3);
+                    }
+                    Ok(read)
+                }),
+            )
+        };
+        let fleet = collect().unwrap();
+        advance_clock_by_for_test(Duration::from_nanos(999_999));
+        fleet.current().unwrap();
+        advance_clock_by_for_test(Duration::from_nanos(1));
+        assert_eq!(
+            fleet.current().unwrap_err().code,
+            "reader_evidence_unproven"
+        );
+    }
+}
+
+#[test]
 fn held_observations_and_permission_leases_expire_before_consumption() {
     let mut scope = scope();
     let fleet = observe(&scope).unwrap();
