@@ -2556,7 +2556,7 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
 - **Capability boundaries (synthesis section 11.2, adjusted to `195e51cd`).** Each one limits a claim; none is a gate waiver. Absence of a demonstrated mechanism is not proof that Microsoft could never supply one.
   - **Existing tenants and migration.** This deliverable creates new, explicitly managed dedicated tenants only. Existing shared tenants, routes, storage and credentials remain unchanged. Existing-tenant migration and its acceptance are excluded, not passed; GATE-006 remains required for any separately authorized migration.
   - **Turning HA off.** Disabling HA does not merge or recover dedicated-tenant data into a shared database, and no automatic route-back is provided. A historical migration rollback additionally requires proof of no target mutation, preserved restrictions and an unreleased source.
-  - **Encrypted readers.** Reader enrollment and apply refuse encrypted databases. Encrypted seed custody support enables neither encrypted readers nor migration.
+  - **Encrypted readers.** At the December 2 baseline, enrollment and apply refused encrypted databases. Keyed HA readers now enroll, follow and roll over with the writer's original database key (see [Add or replace a reader](../../../HA-ACA.md#add-or-replace-a-reader)). This does not enable encrypted `disposable-v1` writer recovery, automatic provisioning or migration.
   - **Encrypted DD-009 tenants.** Encrypted create has offline seed and custody contracts only, and `seed_key_provenance_unproven` still refuses. It is not a qualified recoverable disposable-image profile: missing recovery or key-delivery evidence refuses activation, and no replacement key is generated on restart.
   - **No new authority.** Only existing Blob, private admin files and ACA mechanisms are used. A new counter, key, workflow or consensus service is outside scope. If these mechanisms cannot establish a required proof, the affected operation stays unavailable until the scope is explicitly changed.
   - **Property P.** P covers crash, pause, delay and partition faults of writers running the approved protocol only; S1 tested it in the model at `195e51cd`. It does not revoke retained credentials or fence arbitrary ARM, Blob or SMB requests, and principals with raw or retained credentials are outside P. Permission hardening and the existing production fence gates are not waived.
@@ -7064,3 +7064,14 @@ that same chain. Mixed publisher versions, rollback, elapsed-clock
 continuity through VM pauses, restart and the time through actual use
 would all need independent treatment. This ordering change does not
 replace section 3.4, qualify OD-005 or enable Active admission.
+
+### 2026-12-17: Writer readiness errors in the dashboard (ITEM-024)
+
+The shared dashboard action handler lacked the `tdReady` message target.
+A failed **Check writer readiness** request left "Checking..." on screen
+and a DOM error hid the original API error. `93b0e71b` connects the target.
+The button regression checks one POST, the original error and the displayed
+advice for `projection_source_changed`, `projection_conflict` and
+`projection_indeterminate`. The connected tour in `4f9e29c6` was captured
+from that clean source. The button test covers the refusal paths; the
+connected captures document the UI, not an Azure deployment.
