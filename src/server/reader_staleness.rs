@@ -1,9 +1,7 @@
 //! REST freshness admission and response metadata for archive-following readers.
 
 use axum::{
-    extract::{Request, State},
     http::{HeaderValue, StatusCode},
-    middleware::Next,
     response::Response,
 };
 use serde_json::{Value, json};
@@ -51,61 +49,38 @@ pub(super) fn report(service: &Service, hide: bool, _now: u64) -> Option<Value> 
     })
 }
 
-/// Marks a response to a request that authenticated, so reader identity
-/// and freshness headers never reach anonymous or rejected callers.
-#[derive(Clone, Copy)]
-pub(super) struct Authenticated;
-
-pub(super) async fn headers(
-    State(service): State<Service>,
-    request: Request,
-    next: Next,
-) -> Response {
-    // Sampled before the request runs: a generation is published only after
-    // it is swapped in, so the response was produced from this generation or
-    // a newer one, and its stamp is never newer than what served it.
-    let observed = service
-        .reader
-        .as_ref()
-        .map(|progress| progress.observation());
-    let mut response = next.run(request).await;
-    if service.serve.mode == ServeMode::Reader
-        && response.extensions().get::<Authenticated>().is_some()
-        && let (Some(progress), Some(observed)) = (&service.reader, observed)
-    {
-        let freshness = progress.freshness(observed);
-        let values = [
-            (
-                "x-vlite-lineage",
-                service.lineage.map(|lineage| format!("{lineage:016x}")),
-            ),
-            (
-                "x-vlite-binding-generation",
-                Some(service.binding_generation().to_string()),
-            ),
-            (
-                "x-vlite-applied-age-ms",
-                freshness.age_ms.map(|age| age.to_string()),
-            ),
-            (
-                "x-vlite-applied-sequence",
-                (!service.metrics_blocked_by_memory()).then(|| freshness.sequence.to_string()),
-            ),
-            (
-                "x-vlite-epoch",
-                freshness.epoch.map(|epoch| epoch.to_string()),
-            ),
-        ];
-        for (name, value) in values {
-            if let Some(value) = value {
-                response.headers_mut().insert(
-                    name,
-                    HeaderValue::from_str(&value).expect("numeric reader response header"),
-                );
-            }
+/// Stamp authenticated replies with the same age used for the final decision.
+pub(super) fn headers(service: &Service, freshness: Freshness, response: &mut Response) {
+    let values = [
+        (
+            "x-vlite-lineage",
+            service.lineage.map(|lineage| format!("{lineage:016x}")),
+        ),
+        (
+            "x-vlite-binding-generation",
+            Some(service.binding_generation().to_string()),
+        ),
+        (
+            "x-vlite-applied-age-ms",
+            freshness.age_ms.map(|age| age.to_string()),
+        ),
+        (
+            "x-vlite-applied-sequence",
+            (!service.metrics_blocked_by_memory()).then(|| freshness.sequence.to_string()),
+        ),
+        (
+            "x-vlite-epoch",
+            freshness.epoch.map(|epoch| epoch.to_string()),
+        ),
+    ];
+    for (name, value) in values {
+        if let Some(value) = value {
+            response.headers_mut().insert(
+                name,
+                HeaderValue::from_str(&value).expect("numeric reader response header"),
+            );
         }
     }
-    response
 }
 #[cfg(test)]
 mod tests {
@@ -198,8 +173,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn expiry_during_a_read_refuses_the_original_result_even_after_a_new_confirmation() {
+        use axum::routing::get;
+        for (path, status) in [
+            ("/ready", StatusCode::OK),
+            ("/v1/vectors/1", StatusCode::OK),
+            ("/v1/vectors/2", StatusCode::NOT_FOUND),
+            ("/v1/vectors/3", StatusCode::NOT_MODIFIED),
+        ] {
+            let (_dir, service, progress) = reader();
+            progress.set_bound(10_000);
+            confirm(&progress, 2, Some(1));
+            progress.set_clock_ms(11_000);
+            let advancing = progress.clone();
+            let app = axum::Router::new()
+                .route(
+                    path,
+                    get(move || async move {
+                        advancing.set_clock_ms(11_001);
+                        confirm(&advancing, 3, Some(2));
+                        (status, [("etag", "\"old\"")], "expired result")
+                    }),
+                )
+                .layer(axum::middleware::from_fn_with_state(
+                    service,
+                    crate::server::observe,
+                ));
+            let response = app
+                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+            let headers = response.headers();
+            assert_eq!(headers["x-vlite-applied-age-ms"], "10001");
+            assert_eq!(headers["x-vlite-applied-sequence"], "2");
+            assert_eq!(headers["x-vlite-epoch"], "1");
+            assert_eq!(headers["cache-control"], "no-store");
+            assert!(headers.contains_key("x-request-id"));
+            assert!(!headers.contains_key("etag"));
+            assert_eq!(body(response).await["error"]["code"], "reader_stale");
+            assert_eq!(progress.applied().0, 3);
+        }
+    }
+
+    #[tokio::test]
     async fn headers_never_pair_a_response_with_a_newer_observation() {
-        use axum::{response::IntoResponse, routing::get};
+        use axum::routing::get;
         let (_dir, service, progress) = reader();
         confirm(&progress, 7, Some(5));
         let swapping = progress.clone();
@@ -211,14 +230,12 @@ mod tests {
                 get(move || async move {
                     swapping.set_clock_ms(2_000);
                     confirm(&swapping, 9, Some(6));
-                    let mut response = StatusCode::OK.into_response();
-                    response.extensions_mut().insert(super::Authenticated);
-                    response
+                    StatusCode::OK
                 }),
             )
             .layer(axum::middleware::from_fn_with_state(
-                service.clone(),
-                super::headers,
+                service,
+                crate::server::observe,
             ));
         let response = app
             .oneshot(

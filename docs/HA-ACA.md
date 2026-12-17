@@ -793,7 +793,10 @@ and authentication failures get none of these headers. They provide no
 position token or read-your-writes guarantee.
 
 No freshness confirmation or age beyond the bound causes 503 `reader_stale`
-for readiness and authorized reads. A permanently failed follower fails
+for readiness and authorized reads. A read admitted at the bound can still
+expire while it runs. The final check and response headers use the same age
+of the original observation, even if the follower has advanced since then.
+A permanently failed follower fails
 readiness with 503 `reader_apply_failed`; inspect private logs for the
 reason. A newer baseline or broken continuity requires restart/re-enrollment,
 not automatic reseeding.

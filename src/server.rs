@@ -1093,7 +1093,6 @@ fn configured_routes(service: Service) -> Router {
 /// The routes of a service whose authentication state and memory reservations
 /// are already published.
 fn routes(service: Service) -> Router {
-    let observation = service.clone();
     let graph_routes = graph::routes();
     admin::routes()
         .merge(graph_routes)
@@ -1151,11 +1150,7 @@ fn routes(service: Service) -> Router {
             service.clone(),
             compaction::fence,
         ))
-        .layer(middleware::from_fn_with_state(observation, observe))
-        .layer(middleware::from_fn_with_state(
-            service.clone(),
-            reader_staleness::headers,
-        ))
+        .layer(middleware::from_fn_with_state(service.clone(), observe))
         .with_state(service)
 }
 
@@ -1687,6 +1682,8 @@ async fn observe(
     next: Next,
 ) -> Response {
     let started = Instant::now();
+    // A swap during the request must not lend a newer confirmation to its result.
+    let observed = service.reader.as_ref().and_then(|p| p.observation());
     service.metrics.in_flight.fetch_add(1, Ordering::Relaxed);
     let request_path = request.uri().path().to_owned();
     let request_id = next_request_id(&service);
@@ -1896,6 +1893,26 @@ async fn observe(
         )
         .await;
     }
+    if service.serve.mode == ServeMode::Reader
+        && let Some(progress) = &service.reader
+    {
+        let freshness = progress.freshness(observed);
+        let bounded = request_path == "/ready"
+            || (!public && !mutation && request_path != "/v1/admin/serve-status");
+        if bounded
+            && freshness.stale
+            && (response.status().is_success()
+                || matches!(
+                    response.status(),
+                    StatusCode::NOT_FOUND | StatusCode::NOT_MODIFIED
+                ))
+        {
+            response = reader_staleness::stale().into_response();
+        }
+        if role.is_some() {
+            reader_staleness::headers(&service, freshness, &mut response);
+        }
+    }
     if response.status() == StatusCode::UNAUTHORIZED {
         response.headers_mut().insert(
             header::WWW_AUTHENTICATE,
@@ -1933,11 +1950,6 @@ async fn observe(
             "x-vlite-epoch",
             epoch.to_string().parse().expect("decimal epoch"),
         );
-    }
-    if role.is_some() {
-        response
-            .extensions_mut()
-            .insert(reader_staleness::Authenticated);
     }
     response
 }

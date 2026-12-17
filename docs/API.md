@@ -964,6 +964,10 @@ same configuration to be eligible for that record's reads.
 before the first confirmation. No failure text is exposed. With a positive
 `bound_ms`, a reader that has never confirmed freshness or whose age exceeds
 the bound refuses `/ready` and authorized reads with 503 `reader_stale`.
+The reader checks again when preparing the response, using the confirmation
+captured before the handler ran. If it expired, even a missing record or
+an unchanged result becomes a 503. A later confirmation cannot refresh an
+in-flight result from an older generation.
 `/v1/admin/serve-status` remains available for diagnosis. A bound of 0 disables
 staleness gating. A permanently failed follower fails readiness with
 `reader_apply_failed`. gRPC staleness gating is not provided.

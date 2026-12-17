@@ -1850,8 +1850,8 @@ pub(in crate::server) mod tests {
 
     #[tokio::test]
     async fn strict_same_sequence_replacement_keeps_inflight_predecessor_stamp() {
-        use crate::server::{cloud_recovery::tests::checkpoint_ha, reader_staleness};
-        use axum::{response::IntoResponse, routing::get};
+        use crate::server::cloud_recovery::tests::checkpoint_ha;
+        use axum::routing::get;
         let (env, authority, claim) = setup_strict_ha();
         checkpoint_ha(&env, &authority, &claim, 9..=12);
         let mut old_config = strict_config(&env);
@@ -1890,17 +1890,13 @@ pub(in crate::server) mod tests {
                             .clone();
                         entered.notify_one();
                         resume.notified().await;
-                        let mut response = payload.into_response();
-                        response
-                            .extensions_mut()
-                            .insert(reader_staleness::Authenticated);
-                        response
+                        payload
                     }
                 }),
             )
             .layer(axum::middleware::from_fn_with_state(
                 service,
-                reader_staleness::headers,
+                crate::server::observe,
             ));
         let pending = tokio::spawn(
             app.oneshot(
