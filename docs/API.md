@@ -1228,8 +1228,13 @@ not start without that read. In this mode:
 * The poll thread raises the minimum accepted `A` to every generation it
   confirms, whether or not requests arrive. An envelope minted before a
   revocation is refused once the backend has polled. A copy older than
-  `s_ctl_ms` fails closed (503 `control_state_stale`), and a generation lower
-  than one already seen is refused and logged (`control_state_regressed`).
+  `s_ctl_ms` or an unreadable local elapsed clock fails closed (503
+  `control_state_stale`). A generation lower than one already seen is
+  refused and logged (`control_state_regressed`). If the clock cannot be
+  read when the gateway refreshes a stale envelope, the refresh fails
+  before reading the store (503 `control_state_clock_unavailable`).
+  A backend using a tenant projection instead of the full control state
+  refuses a decision on an unreadable clock with 503 `projection_clock_unavailable`.
 * The existing scope, admin-only, lineage, memory and quota guards run as for
   a `vlk_` credential. Tenant vector quotas come from the control state, and
   the backend keeps its own per-credential rate limit.

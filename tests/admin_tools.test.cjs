@@ -1746,8 +1746,10 @@ async function tenantDeploymentWriteTests() {
   // validator_signer_unproven is raised only by route activation (the worker and the command line). The ready route reports an
   // activation refusal as text in its success answer, never as an error, and without a qualified clock it names
   // serving_freshness_unproven there.
-  const NOT_FROM_PANEL_ROUTES = new Set(["activation_route_invalid", "actuator_fence_stale", "actuator_fence_unproven", "actuator_not_owner", "admin_dir_invalid", 
-    "control_state_exists", "credential_delivery_unacknowledged", "deployment_operation_mismatch", "directory_invalid", "invalid_arguments",
+  // control_state_clock_unavailable is raised by Feed::poll_once at startup, in the poll thread or during a gateway
+  // envelope refresh. The tenant deployment admin routes do not poll that feed.
+  const NOT_FROM_PANEL_ROUTES = new Set(["activation_route_invalid", "actuator_fence_stale", "actuator_fence_unproven", "actuator_not_owner", "admin_dir_invalid",
+    "control_state_clock_unavailable", "control_state_exists", "credential_delivery_unacknowledged", "deployment_operation_mismatch", "directory_invalid", "invalid_arguments",
     "lifecycle_cancellation_requested", "lifecycle_guard_held",
     "lifecycle_managed_tenant", "lifecycle_target_mismatch", "migration_source_released", "not_a_transfer", "operation_suffix_only",
     "qualification_missing", "rollback_requires_reconciliation", "seed_handoff_unconfigured", "suffix_headless",
