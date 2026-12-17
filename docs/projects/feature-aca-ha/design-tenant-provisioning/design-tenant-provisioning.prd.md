@@ -6218,3 +6218,57 @@ each single snapshot as a roster. The union covered six observed replicas,
 not proof of every launch. The challenge after waiting bounds the parent's
 receipt, not the child's last serving instant. Neither procedure establishes
 live fleet completeness, storage authenticity or serving-clock continuity.
+
+### 2026-12-17: installed encrypted writer launch ledgers (ITEM-010, local only)
+
+Docker/Azurite runs `696ee1f3` and `e28a0e71` used the Linux measurement
+image built from `6569957f61a244187b9ec51f35f747f888879b5c`. SHA-256 pins:
+
+- Image ID: `a7a6d4a8701926af4cdab653e90da1d76b6ab4a1b44e89ef12ee7581645e89cf`
+- Server: `59558a979cb16fee05d58d87376dc6d2bf01360a50f8ef77de462e8b6ecaa633`
+- Observer: `8f93fd8b6c5ad2b8fdf2f4a77b0763d81586a7185395a43f2aac53b8fee837a5`
+
+An independent collector pinned the expected roles before startup. Replay
+matched each registration byte for byte to its read-only permit, complete
+receipt and independently counted Docker launch. In each run three writer
+starts used one replica (main restart) or three distinct replicas
+(replacement), alongside one gateway lifetime with zero fallbacks. The
+interval from just after registration sync through permit wait and spawn
+was 51.11-51.48 ms across the eight launches. It is not credited to the
+writer absence interval.
+
+| Mode and journal | Strict reads | Serial probes | Late strict | Causal / same-host hold (s) | Max age (ms) | Max start gap (s, upper bound) |
+|---|---|---|---|---|---|---|
+| Main manual `c919d232583489e99d358b6f648d3d76` | 251/251 | 239/239 | 59 | 21.962499249 / 22.040884556 | 402 | 0.202 |
+| Main scheduled `c8b26feaea6f84ebea9296636378233e` | 232/232 | 222/222 | 59 | 21.723531780 / 21.796744588 | 226 | 0.201 |
+| Replacement manual `05f3103364703f0e0e5e4b1fdfee904e` | 248/248 | 238/238 | 70 | 23.906134695 / 23.955358200 | 217 | 0.201 |
+| Replacement scheduled `f5665f217becaa78039b2aeb4c3b593d` | 257/257 | 246/246 | 69 | 23.839985303 / 23.883138606 | 194 | 0.202 |
+
+Of 988/988 strict overlapping reads, 257 started more than ten seconds
+after the collector observed predecessor exit and finished before the
+challenge bounding the next launch. These are a subset, not additional
+requests. Neither the fixture's lifecycle window nor the independent
+945/945 serial probes use those same endpoints. All four journals finalized:
+manual preserved sequence 18 and reclaimed 1,231,853 bytes; scheduled
+preserved sequence 32 and reclaimed 1,253,563 bytes in each run.
+
+Main/replacement respectively: 7,914/8,096 challenges; 141/143 checks;
+all seven parent checks and six cleanup checks per run; 33/39 owned
+containers removed. Host continuity samples numbered 1,609/1,682, with
+maximum gaps below 295/286 ms and clock disagreement below 2/6 ms.
+Separate packaged controls produced no native launch on writable or
+missing permit mounts, missing or mismatched grants, or termination while
+waiting. The mounts were Docker binds, not ACA NFS. These are planned
+cuts, not a writer-loss drill or a production clock or storage proof.
+Both reports retain `qualified=false`.
+
+| Run | Result SHA-256 | Collector SHA-256 |
+|---|---|---|
+| `696ee1f3` | `140a84919f7ca29289af859c894fabff69d90d48c286926393669e0ac4a7fe57` | `59fd338d35a90ebad6c8c8f9444aa96b0414e4b8c84aed6c3fca36bb967bea58` |
+| `e28a0e71` | `3e0ac0374ad2d250f0f180de202c0505132efe584653a93f3ca83171cf84c2b3` | `218c5f5ffdb0f1986fbd572fd97bd1fbfab103e5e66902f2288a88bfaa77c9ce` |
+
+Both input manifests passed at execution. They reference the fixture
+exporter in a Cargo build directory, not a retained copy. A subsequent
+build replaced that binary; the original exporter cannot be rechecked at
+that path. Replay of the retained results and launch evidence does not
+invoke it.
