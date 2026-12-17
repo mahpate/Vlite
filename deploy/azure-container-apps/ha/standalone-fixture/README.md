@@ -155,7 +155,10 @@ one ready writer replica. Inactive revisions must have empty replica
 lists. Its `minimumLaunches` includes observed restarts. The app must
 return the rendered `revisionSuffix`. On the active revision, an explicit
 null is acceptable only after the full revision name and resource ID
-match. A missing field or a different suffix is rejected.
+match. A missing field or a different suffix is rejected. For a render
+from `prepare.ps1 -HoldAfterWriterExit`, also pass `-HoldAfterWriterExit`.
+The result then carries `holdAfterWriterExit: true`, which is the caller's
+opt-in and does not prove that any hold ran.
 
 For an **installed** generation-1 fixture, pass the transformed private
 writer render and both `-ExpectedOperationId` (32 lowercase hex digits)
@@ -180,6 +183,9 @@ $installed = New-VLiteHaInstalledRender -Config $driver -Manifests $manifests `
     -SessionId $session -OperationId $operation -EncryptionKeyHex $keyHex `
     -BundleJson $bundleJson -InstalledBootstrap $installedInit
 ```
+
+Add `-HoldAfterWriterExit` only for manifests from `prepare.ps1
+-HoldAfterWriterExit`. The installed writer keeps that command.
 
 Use the original verified key and exact bundle text for the operation.
 The returned copies contain secrets: never log them or put values on
@@ -381,6 +387,26 @@ and again after waiting for the child. Challenges add two file reads but
 no acknowledgement wait. When combined with the launch ledger, set
 `causal=True` only for the writer ledger. The command places
 `--require-launch-ledger` before `--causal-writer`.
+
+**Synthetic writer hold after exit (opt-in).** `prepare.ps1
+-HoldAfterWriterExit` needs `-Encrypted -ReaderOnlyQualification
+-ObservationStorageName -LaunchLedgerStorageName -CausalWriter` and
+appends `--hold-after-writer-exit` after `--causal-writer`, on the writer
+only. That observer then stays alive for a fixed 55 s after its native
+child exits, without restarting the server. It holds only when the child
+exited with code 1 and had exactly one start, one shutdown and no unparsed
+line, after stderr is drained, the child is reaped and the exit receipt is
+synchronized. Exit code 1 does not prove a planned cut. A `SIGTERM` or
+`SIGINT` before or during the wait stops it, and the observer returns 1. The
+wait is interruptible, bounded on `CLOCK_BOOTTIME` and checked at least
+once per second. Receipts and replay are unchanged. Registration and permits
+for the incoming writer are never deferred. 55 s is 5 s below the earliest
+kill that three 30 s liveness failures allow. That is not a timing
+guarantee, and ACA may still stop or restart the replica earlier. Not for
+production. Pass `-HoldAfterWriterExit` to both `writer-inventory.ps1` and
+`installed-render.ps1`. Each refuses the flag without the switch and the
+switch without the flag in the render, app or active revision. The opt-in
+is never inferred from a manifest.
 On the sampler host, create `witness = WriterWitness(receipt_root)` on
 the same mount. Call `witness.publish()` **before** creating the writer.
 Keep calling `collect()` and `publish()` serially on that witness during

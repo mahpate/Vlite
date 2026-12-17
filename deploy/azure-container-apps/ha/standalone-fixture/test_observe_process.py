@@ -2,6 +2,7 @@
 
 import io
 import json
+import os
 from pathlib import Path
 import re
 import select
@@ -11,9 +12,19 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, call, patch
 
 import observe_process as observer
+
+WRITER_ARGS = ["/data/vectors.vlite", "--serve-mode", "writer"]
+START = '{"event":"server_start"}\n'
+STOP = '{"event":"server_shutdown"}\n'
+
+
+def child(*lines, end="raise SystemExit(1)"):
+    """A synthetic native writer: these exact stderr lines, then `end`."""
+    return "\n".join(["import os, signal, sys", *(f"sys.stderr.write({line!r})" for line in lines),
+                      "sys.stderr.flush()", end])
 
 
 @unittest.skipUnless(sys.platform == "linux", "the observer runs in Linux containers")
@@ -814,6 +825,299 @@ signal.pause()
                 if proc.poll() is None:
                     proc.kill()
         self.assertTrue(self.rows()[-1]["shutdown"])
+
+    # Opt-in synthetic hold of the outgoing writer's parent (ITEM-010 slice).
+    def writer_env(self):
+        return dict(self.env, CONTAINER_APP_NAME="ha-si-w-test", CONTAINER_APP_REVISION="ha-si-w-test--g1",
+                    CONTAINER_APP_REPLICA_NAME="ha-si-w-test--g1-a-b", VLITE_HA_PROJECTION_ROLE="writer",
+                    VLITE_HA_PROJECTION_APP_NAME="ha-si-w-test")
+
+    def gated_writer(self, base):
+        receipts, permits = base / "writer", base / "permits"
+        receipts.mkdir(parents=True)
+        permits.mkdir()
+        (base / "writer-challenge").write_bytes(b"c" * 32)
+        identity = dict(observer.binding(WRITER_ARGS, self.writer_env()), server_sha256="d" * 64)
+        expected = {k: v for k, v in identity.items() if k != "replica"}
+        return receipts, permits, identity, observer.LaunchLedger(permits, expected, causal=True)
+
+    def writer_rows(self, receipts):
+        paths = list(receipts.glob("*.jsonl"))
+        self.assertEqual(1, len(paths))
+        return [json.loads(line) for line in paths[0].read_bytes().splitlines()]
+
+    def run_writer(self, program, base, **kwargs):
+        receipts, permits, identity, ledger = self.gated_writer(base)
+        with patch.object(observer.time, "sleep", side_effect=lambda _: ledger.collect(receipts)):
+            code = observer.observe(receipts, identity, [sys.executable, "-c", program], causal=True,
+                                    permits=permits, **kwargs)
+        return code, self.writer_rows(receipts)
+
+    def writer_parent(self, receipts, permits, identity, program, **kwargs):
+        source = ("import observe_process as o,sys; from pathlib import Path; "
+                  f"sys.exit(o.observe(Path({str(receipts)!r}), {identity!r}, [sys.executable, '-c', {program!r}], "
+                  f"causal=True, permits=Path({str(permits)!r}), hold=True))")
+        return subprocess.Popen([sys.executable, "-B", "-c", source], cwd=Path(__file__).parent, **kwargs)
+
+    def test_writer_hold_starts_only_after_the_reaped_synchronized_exit_receipt(self):
+        events, children, calls, during = [], [], [], []
+        real_record, real_fsync, real_popen = observer.record, os.fsync, subprocess.Popen
+        original = signal.getsignal(signal.SIGTERM)
+        receipts = self.root / "w" / "writer"
+
+        def record(stream, kind, **fields):
+            events.append(kind)
+            return real_record(stream, kind, **fields)
+
+        def fsync(fd):
+            events.append("fsync")
+            return real_fsync(fd)
+
+        def spawn(*args, **kwargs):
+            children.append(real_popen(*args, **kwargs))
+            return children[-1]
+
+        def hold(stopped):
+            calls.append(stopped())
+            self.assertEqual(["exited", "fsync"], events[-2:])
+            self.assertEqual(1, children[0].returncode)
+            self.assertTrue(children[0].stderr.closed)
+            self.assertIsNot(original, signal.getsignal(signal.SIGTERM))
+            during.extend(self.writer_rows(receipts))
+
+        with patch.object(observer, "record", record), patch.object(observer.os, "fsync", fsync), \
+                patch.object(subprocess, "Popen", spawn), patch.object(observer, "hold_after_exit", hold):
+            code, rows = self.run_writer(child(START, STOP), self.root / "w", hold=True)
+        self.assertEqual((1, [False]), (code, calls))
+        self.assertEqual(rows, during)
+        self.assertEqual(["registered", "launched", "exited"], [row["kind"] for row in rows])
+        self.assertEqual(dict(returncode=1, started=1, shutdown=1, unparsed=0, challenge="c" * 32),
+                         {k: rows[-1][k] for k in ("returncode", "started", "shutdown", "unparsed", "challenge")})
+        self.assertEqual(7, len(rows[-1]))
+        self.assertIs(original, signal.getsignal(signal.SIGTERM))
+
+    def test_writer_hold_is_skipped_unless_one_clean_lifecycle_ends_with_code_one(self):
+        stop_during_run = """
+import os, signal, sys
+def stop(*_):
+    print('{"event":"server_shutdown"}', file=sys.stderr, flush=True)
+    raise SystemExit(1)
+signal.signal(signal.SIGTERM, stop)
+signal.alarm(10)
+print('{"event":"server_start"}', file=sys.stderr, flush=True)
+os.kill(os.getppid(), signal.SIGTERM)
+signal.pause()
+"""
+        hold = dict(hold=True)
+        cases = (("exit 0", child(START, STOP, end="raise SystemExit(0)"), hold, 0),
+                 ("exit 2", child(START, STOP, end="raise SystemExit(2)"), hold, 2),
+                 ("killed", child(START, STOP, end="os.kill(os.getpid(), signal.SIGKILL)"), hold, 128 + 9),
+                 ("failed start", child(), hold, 1),
+                 ("shutdown only", child(STOP), hold, 1),
+                 ("start only", child(START), hold, 1),
+                 ("two starts", child(START, START, STOP), hold, 1),
+                 ("two shutdowns", child(START, STOP, STOP), hold, 1),
+                 ("unparsed line", child(START, "unparsed\n", STOP), hold, 1),
+                 ("unterminated final line", child(START, STOP, "{}"), hold, 1),
+                 ("default mode", child(START, STOP), {}, 1),
+                 ("operator stop during the run", stop_during_run, hold, 1))
+        for index, (label, program, kwargs, expected) in enumerate(cases):
+            with self.subTest(label), patch.object(observer, "hold_after_exit") as held:
+                code, rows = self.run_writer(program, self.root / f"case-{index}", **kwargs)
+                self.assertEqual(expected, code)
+                self.assertEqual(["registered", "launched", "exited"], [row["kind"] for row in rows])
+                held.assert_not_called()
+                if label == "operator stop during the run":
+                    # Otherwise a qualifying lifecycle: only the operator stop skips the hold.
+                    self.assertEqual((1, 1, 1, 0), tuple(rows[-1][k] for k in ("returncode", "started", "shutdown",
+                                                                               "unparsed")))
+        # A stop after the reap but before the hold is also honoured.
+        real_record = observer.record
+
+        def record(stream, kind, **fields):
+            line = real_record(stream, kind, **fields)
+            if kind == "exited":
+                os.kill(os.getpid(), signal.SIGTERM)
+            return line
+
+        with patch.object(observer, "record", record), patch.object(observer, "hold_after_exit") as held:
+            code, rows = self.run_writer(child(START, STOP), self.root / "late", hold=True)
+        self.assertEqual((1, 1, 1, 0), tuple(rows[-1][k] for k in ("returncode", "started", "shutdown", "unparsed")))
+        self.assertEqual(1, code)
+        held.assert_not_called()
+
+    def test_only_the_gated_causal_writer_may_request_a_hold(self):
+        receipts, permits, identity, _ = self.gated_writer(self.root)
+        gateway = dict(observer.binding(self.args, self.env), server_sha256="c" * 64)
+        with patch.object(subprocess, "Popen") as spawn:
+            for who, kwargs in ((identity, dict(hold=True)), (identity, dict(hold=True, causal=True)),
+                                (identity, dict(hold=True, permits=permits)),
+                                (gateway, dict(hold=True, permits=permits)),
+                                (gateway, dict(hold=True, causal=True, permits=permits))):
+                with self.subTest(role=who["role"], kwargs=sorted(kwargs)), self.assertRaises(ValueError):
+                    observer.observe(receipts, who, ["unused"], **kwargs)
+        spawn.assert_not_called()
+        self.assertEqual([], list(receipts.iterdir()) + list(permits.iterdir()))
+
+    def test_hold_waits_in_bounded_boottime_slices_with_both_stop_signals_blocked(self):
+        self.assertEqual(55, observer.HOLD_SECONDS)
+        stops = {signal.SIGINT, signal.SIGTERM}
+        before = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+        self.assertFalse(stops & before)
+        waits, masks = [], []
+
+        def wait(sigset, timeout):
+            waits.append((set(sigset), timeout))
+            masks.append(stops <= signal.pthread_sigmask(signal.SIG_BLOCK, []))
+
+        with patch.object(observer.time, "clock_gettime", side_effect=[100.0, 100.0, 154.6, 155.0]) as clock, \
+                patch.object(observer.signal, "sigtimedwait", side_effect=wait):
+            self.assertIsNone(observer.hold_after_exit(lambda: False))
+        self.assertEqual([call(time.CLOCK_BOOTTIME)] * 4, clock.call_args_list)
+        self.assertEqual([(stops, 1.0), (stops, ANY)], waits)
+        self.assertAlmostEqual(.4, waits[1][1])
+        self.assertEqual([True, True], masks)
+        self.assertEqual(before, signal.pthread_sigmask(signal.SIG_BLOCK, []))
+
+        # A stop already seen, or a stop signal taken by the wait, ends the hold.
+        with patch.object(observer.time, "clock_gettime", return_value=100.0), \
+                patch.object(observer.signal, "sigtimedwait", side_effect=AssertionError("waited after a stop")):
+            observer.hold_after_exit(lambda: True)
+        with patch.object(observer.time, "clock_gettime", return_value=100.0), \
+                patch.object(observer.signal, "sigtimedwait", return_value=Mock(si_signo=signal.SIGTERM)) as taken:
+            observer.hold_after_exit(lambda: False)
+        self.assertEqual(1, taken.call_count)
+        with patch.object(observer.time, "clock_gettime", return_value=100.0), \
+                patch.object(observer.signal, "sigtimedwait", side_effect=OSError), self.assertRaises(OSError):
+            observer.hold_after_exit(lambda: False)
+        self.assertEqual(before, signal.pthread_sigmask(signal.SIG_BLOCK, []))
+
+    def test_stop_signal_arriving_as_the_hold_blocks_signals_skips_the_wait(self):
+        stops = []
+        previous = signal.signal(signal.SIGTERM, lambda *_: stops.append(1))
+        self.addCleanup(signal.signal, signal.SIGTERM, previous)
+        real = signal.pthread_sigmask
+        before = real(signal.SIG_BLOCK, [])
+
+        def mask(how, sigset):
+            if how == signal.SIG_BLOCK and not stops:
+                os.kill(os.getpid(), signal.SIGTERM)
+            return real(how, sigset)
+
+        with patch.object(observer.signal, "pthread_sigmask", side_effect=mask), \
+                patch.object(observer.signal, "sigtimedwait", side_effect=AssertionError("waited after a stop")):
+            observer.hold_after_exit(lambda: bool(stops))
+        self.assertEqual([1], stops)
+        self.assertEqual(before, real(signal.SIG_BLOCK, []))
+
+    def test_qualifying_writer_exit_holds_for_the_bounded_delay_and_preserves_status(self):
+        originals = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
+        before = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+        with patch.object(observer, "HOLD_SECONDS", .2):
+            code, rows = self.run_writer(child(START, STOP), self.root / "w", hold=True)
+            returned = time.monotonic_ns()
+        self.assertEqual(1, code)
+        self.assertGreaterEqual(returned - rows[-1]["after"]["monotonic_ns"], 200_000_000)
+        self.assertEqual(["registered", "launched", "exited"], [row["kind"] for row in rows])
+        self.assertEqual(originals, {s: signal.getsignal(s) for s in originals})
+        self.assertEqual(before, signal.pthread_sigmask(signal.SIG_BLOCK, []))
+
+    def test_stop_signal_ends_the_real_hold_without_deferring_the_incoming_launch(self):
+        receipts, permits, identity, ledger = self.gated_writer(self.root)
+        replica = identity["replica"]
+
+        def collect_until(done):
+            deadline = time.monotonic() + 5
+            while not done():
+                self.assertLess(time.monotonic(), deadline)
+                ledger.collect(receipts)
+                time.sleep(.01)
+
+        with self.writer_parent(receipts, permits, identity, child(START, STOP)) as outgoing:
+            try:
+                collect_until(lambda: any(p.read_bytes().count(b"\n") == 3 for p in receipts.iterdir()))
+                time.sleep(.5)
+                self.assertIsNone(outgoing.poll())
+                incoming = self.writer_parent(receipts, permits, dict(identity, replica=replica + "-next"),
+                                              child(START, STOP, end="raise SystemExit(0)"))
+                with incoming:
+                    try:
+                        collect_until(lambda: incoming.poll() is not None)
+                        self.assertEqual(0, incoming.returncode)
+                    finally:
+                        if incoming.poll() is None:
+                            incoming.kill()
+                self.assertIsNone(outgoing.poll())
+                outgoing.send_signal(signal.SIGTERM)
+                self.assertEqual(1, outgoing.wait(timeout=5))
+            finally:
+                if outgoing.poll() is None:
+                    outgoing.kill()
+        self.assertEqual({replica: 1, replica + "-next": 1}, ledger.close())
+
+    def test_operator_stop_before_the_writer_exits_never_holds(self):
+        receipts, permits, identity, ledger = self.gated_writer(self.root)
+        program = """
+import signal, sys
+def stop(*_):
+    print('{"event":"server_shutdown"}', file=sys.stderr, flush=True)
+    raise SystemExit(1)
+signal.signal(signal.SIGTERM, stop)
+signal.signal(signal.SIGINT, stop)
+signal.alarm(10)
+print('{"event":"server_start"}', file=sys.stderr, flush=True)
+print("ready", flush=True)
+signal.pause()
+"""
+        with self.writer_parent(receipts, permits, identity, program, stdout=subprocess.PIPE) as proc:
+            try:
+                deadline = time.monotonic() + 5
+                while not ledger.starts:
+                    self.assertLess(time.monotonic(), deadline)
+                    ledger.collect(receipts)
+                    time.sleep(.01)
+                self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
+                self.assertEqual(b"ready\n", proc.stdout.readline())
+                proc.send_signal(signal.SIGINT)
+                self.assertEqual(1, proc.wait(timeout=5))
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+        rows = self.writer_rows(receipts)
+        self.assertEqual((1, 1, 1, 0), tuple(rows[-1][k] for k in ("returncode", "started", "shutdown", "unparsed")))
+
+    def test_main_accepts_the_hold_flag_only_after_the_gated_causal_writer_flags(self):
+        cutover = self.root / "measurement" / "cutover"
+        (cutover / "writer").mkdir(parents=True)
+        binary = self.root / "usr" / "local" / "bin" / "vlite-server"
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b"synthetic")
+        gated, hold = ["--require-launch-ledger", "--causal-writer"], "--hold-after-writer-exit"
+
+        def run(argv):
+            err = io.StringIO()
+            with patch.object(observer, "Path", lambda p: self.root / p.lstrip("/")), \
+                    patch.object(Path, "is_mount", return_value=True), \
+                    patch.object(observer.os, "geteuid", return_value=10001), \
+                    patch.dict(observer.os.environ, self.writer_env()), \
+                    patch.object(observer, "permit_directory", return_value="permits"), \
+                    patch.object(observer, "observe", return_value=0) as observe, \
+                    patch.object(sys, "argv", ["observe_process.py", *argv]), patch.object(sys, "stderr", err):
+                return observer.main(), observe, err.getvalue()
+
+        for argv, held in (([*gated, hold, *WRITER_ARGS], True), ([*gated, *WRITER_ARGS], False)):
+            code, observe, err = run(argv)
+            self.assertEqual((0, ""), (code, err))
+            observe.assert_called_once_with(cutover / "writer", ANY, [str(binary), *WRITER_ARGS],
+                                            causal=True, permits="permits", hold=held)
+            self.assertEqual("writer", observe.call_args.args[1]["role"])
+        for argv in ([hold, *WRITER_ARGS], [hold, *gated, *WRITER_ARGS], ["--require-launch-ledger", hold, *WRITER_ARGS],
+                     ["--require-launch-ledger", hold, "--causal-writer", *WRITER_ARGS], ["--causal-writer", hold, *WRITER_ARGS],
+                     [*gated, hold, hold, *WRITER_ARGS], [*gated, *WRITER_ARGS, hold]):
+            with self.subTest(argv=argv):
+                code, observe, err = run(argv)
+                self.assertEqual((1, "cutover_process_observation_failed\n"), (code, err))
+                observe.assert_not_called()
 
 
 if __name__ == "__main__":

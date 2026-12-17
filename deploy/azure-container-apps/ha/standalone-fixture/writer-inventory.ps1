@@ -4,12 +4,14 @@
 # -ObservationStorageName -LaunchLedgerStorageName) and its one expected active
 # revision. Not a production proof: it does not collect, nor prove a complete
 # revision/replica inventory or the exclusion of other writers. No secret value
-# or raw error is returned.
+# or raw error is returned. -HoldAfterWriterExit is the caller's explicit claim
+# that prepare.ps1 rendered the opt-in synthetic hold; it is never inferred.
 . (Join-Path $PSScriptRoot 'gateway-inventory.ps1')
 . (Join-Path $PSScriptRoot '..\tenant-installer-profile.ps1')
 
 $script:VLiteWriterInventoryCommand = @('/usr/bin/python3', '-I', '-B', '/usr/local/bin/observe_process.py',
     '--require-launch-ledger', '--causal-writer')
+$script:VLiteWriterInventoryHoldCommand = $script:VLiteWriterInventoryCommand + '--hold-after-writer-exit'
 
 # Explicit installed variant: both inputs are supplied independently of the
 # recording. Secret names are recomputed with tenant-installer-profile.ps1's
@@ -27,7 +29,8 @@ function New-VLiteWriterInstalledBinding($OperationId, $SessionId) {
 
 # Rebuilds the writer manifest exactly as prepare.ps1 renders it for this mode
 # and, with $Installed, as the installed seed-install contract transforms it.
-function New-VLiteWriterInventoryExpected($Render, [hashtable]$Config, [string]$Suffix, [string]$Observation, [string]$Ledger, $Installed) {
+function New-VLiteWriterInventoryExpected($Render, [hashtable]$Config, [string]$Suffix, [string]$Observation, [string]$Ledger, $Installed,
+    [switch]$HoldAfterWriterExit) {
     $g = "g$([int]$Config.SecretGeneration)"
     $keySecret = if ($null -ne $Installed) { $Installed.keyName } else { "encryption-key-$g" }
     # Custody names match ordinally: a culture-equal variant is an ordinary secret.
@@ -62,7 +65,8 @@ function New-VLiteWriterInventoryExpected($Render, [hashtable]$Config, [string]$
     $container.env = @($container.env) + @(@{ name = 'VLITE_ENCRYPTION_KEY_HEX'; secretRef = $keySecret })
     Add-VLiteProcessObservation $expected.properties.template $Observation $Ledger
     $container.command += '--causal-writer'
-    if (-not (Test-VLiteGatewayInventoryEqual $container.command $script:VLiteWriterInventoryCommand)) { throw 'command binding' }
+    if ($HoldAfterWriterExit) { $container.command += '--hold-after-writer-exit' }
+    Assert-VLiteWriterCommand $expected.properties.template -HoldAfterWriterExit:$HoldAfterWriterExit
     if ($null -ne $Installed) {
         # tenant-installer-profile.ps1's seed-install contract: session tag; the
         # bundle projected only into one init container pinned to the main image,
@@ -89,6 +93,15 @@ function New-VLiteWriterInventoryExpected($Render, [hashtable]$Config, [string]$
     return $expected
 }
 
+# The writer observer's exact launch for the stated mode: the hold flag is
+# present, last and once with -HoldAfterWriterExit, and absent otherwise.
+function Assert-VLiteWriterCommand($Template, [switch]$HoldAfterWriterExit) {
+    $command = if ($HoldAfterWriterExit) { $script:VLiteWriterInventoryHoldCommand } else { $script:VLiteWriterInventoryCommand }
+    if ($Template -isnot [Collections.IDictionary] -or $Template.containers -isnot [Collections.IList] -or
+        $Template.containers.Count -ne 1 -or $Template.containers[0] -isnot [Collections.IDictionary] -or
+        -not (Test-VLiteGatewayInventoryEqual $Template.containers[0].command $command)) { throw 'command binding' }
+}
+
 # ACA's ARM readback can add the unused credential pair to the one generated
 # managed-identity registry, both exactly empty strings. Only that pair is admitted;
 # the expectation is not modified.
@@ -102,7 +115,8 @@ function Test-VLiteWriterRegistryReadback($Actual, $Expected) {
 }
 
 function Assert-VLiteWriterInventoryCore {
-    param($App, $Revisions, $ReplicaInventories, $Render, $Config, $ExpectedImage, $ExpectedRevision, $ObservationStorageName, $LaunchLedgerStorageName, $Installed)
+    param($App, $Revisions, $ReplicaInventories, $Render, $Config, $ExpectedImage, $ExpectedRevision, $ObservationStorageName, $LaunchLedgerStorageName, $Installed,
+        [switch]$HoldAfterWriterExit)
     if ($Config -isnot [hashtable] -or $Render -isnot [Collections.IDictionary] -or
         $App -isnot [Collections.IDictionary] -or $App.identity -isnot [Collections.IDictionary] -or
         $Config.WriterEncrypted -isnot [bool] -or -not $Config.WriterEncrypted -or
@@ -115,7 +129,8 @@ function Assert-VLiteWriterInventoryCore {
     $prefix = "$($Config.WriterName)--"
     if (-not $ExpectedRevision.StartsWith($prefix, [StringComparison]::Ordinal)) { throw 'revision binding' }
     $generated = New-VLiteWriterInventoryExpected $Render $Config $ExpectedRevision.Substring($prefix.Length) `
-        $ObservationStorageName $LaunchLedgerStorageName $Installed
+        $ObservationStorageName $LaunchLedgerStorageName $Installed -HoldAfterWriterExit:$HoldAfterWriterExit
+    Assert-VLiteWriterCommand $Render.properties.template -HoldAfterWriterExit:$HoldAfterWriterExit
     if (-not (Test-VLiteGatewayInventoryEqual $Config.Image $ExpectedImage) -or
         -not (Test-VLiteGatewayInventoryEqual $Render $generated)) { throw 'render binding' }
 
@@ -180,6 +195,9 @@ function Assert-VLiteWriterInventoryCore {
         ($null -ne $template.revisionSuffix -and -not (Test-VLiteGatewayInventoryEqual $template.revisionSuffix $suffix))) {
         throw 'writer revision'
     }
+    # Hold presence or absence, independently of the equality checks above.
+    Assert-VLiteWriterCommand $p.template -HoldAfterWriterExit:$HoldAfterWriterExit
+    Assert-VLiteWriterCommand $template -HoldAfterWriterExit:$HoldAfterWriterExit
     $result = [ordered]@{
         status = $(if ($installedSeedInit) { 'InstalledWriterSnapshotMatchesRender' } else { 'WriterSnapshotMatchesRender' })
         revision = $ExpectedRevision
@@ -191,6 +209,9 @@ function Assert-VLiteWriterInventoryCore {
         completeInventoryProven = $false
         qualified = $false
     }
+    # The caller's explicit opt-in, now bound to every writer command; not a
+    # proof that a hold ran, nor of its timing.
+    if ($HoldAfterWriterExit) { $result.holdAfterWriterExit = $true }
     if ($installedSeedInit) {
         # ARM readback names secrets but returns no values, and init container
         # state is not interpreted: neither contents nor execution are proven.
@@ -229,10 +250,15 @@ function Test-VLiteHaStandaloneWriterInventory {
     more 8Gi; none otherwise), as the Rust custody check. Replicas may list
     that init container by name only. This does not prove secret contents, bundle
     bytes, or that seed-install ran or succeeded.
+    -HoldAfterWriterExit states that the render used prepare.ps1
+    -HoldAfterWriterExit: the render, the app and the active revision writer
+    command must then end with --hold-after-writer-exit, and without it none may
+    carry it. The recording never selects the mode. Proves neither that a hold
+    ran nor its timing.
     #>
     [CmdletBinding()]
     param($App, $Revisions, $ReplicaInventories, $Render, $Config, $ExpectedImage, $ExpectedRevision, $ObservationStorageName, $LaunchLedgerStorageName,
-        $ExpectedOperationId, $ExpectedSessionId)
+        $ExpectedOperationId, $ExpectedSessionId, [switch]$HoldAfterWriterExit)
     try {
         $binding = $null
         if ($PSBoundParameters.ContainsKey('ExpectedOperationId') -or $PSBoundParameters.ContainsKey('ExpectedSessionId')) {
@@ -243,7 +269,8 @@ function Test-VLiteHaStandaloneWriterInventory {
             -ReplicaInventories (ConvertTo-VLiteGatewayInventoryObject $ReplicaInventories) `
             -Render (ConvertTo-VLiteGatewayInventoryObject $Render) -Config (ConvertTo-VLiteGatewayInventoryObject $Config) `
             -ExpectedImage $ExpectedImage -ExpectedRevision $ExpectedRevision `
-            -ObservationStorageName $ObservationStorageName -LaunchLedgerStorageName $LaunchLedgerStorageName -Installed $binding
+            -ObservationStorageName $ObservationStorageName -LaunchLedgerStorageName $LaunchLedgerStorageName -Installed $binding `
+            -HoldAfterWriterExit:$HoldAfterWriterExit
     } catch {
         throw 'writer_inventory_refused: invalid, incomplete, or contradictory evidence; details withheld.'
     }

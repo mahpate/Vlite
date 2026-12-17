@@ -24,6 +24,10 @@
 # -ObservationStorageName: use the cutover-measure image with a separate receipt share.
 # -LaunchLedgerStorageName: require collector permission on a separate read-only mapping.
 # -CausalWriter: read sampler challenges from that share around the writer lifetime.
+# -HoldAfterWriterExit (opt-in, synthetic only; needs every switch above): after the
+# writer's native child exits 1 with one clean lifecycle and its exit receipt is
+# synchronized, the writer's observer stays alive for a fixed 55 s unless stopped.
+# No timing guarantee: ACA may still stop or restart the replica earlier.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Image,
@@ -42,6 +46,7 @@ param(
     $ObservationStorageName,
     $LaunchLedgerStorageName,
     [switch]$CausalWriter,
+    [switch]$HoldAfterWriterExit,
     [string]$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..\..')).Path,
     [string]$ConfigPath = (Join-Path $PSScriptRoot 'config.psd1')
 )
@@ -58,7 +63,12 @@ $EnvironmentDomain = $fixtureArgs.EnvironmentDomain; $SigningKeyFile = $fixtureA
 $PublicKeyBundleFile = $fixtureArgs.PublicKeyBundleFile; $OutDir = $fixtureArgs.OutDir; $ConfigPath = $fixtureArgs.ConfigPath
 $NfsShareName = $fixtureArgs.NfsShareName; $NfsStorageName = $fixtureArgs.NfsStorageName
 $Encrypted = $fixtureArgs.ContainsKey('Encrypted') -and $fixtureArgs.Encrypted.IsPresent
+$HoldAfterWriterExit = $fixtureArgs.ContainsKey('HoldAfterWriterExit') -and $fixtureArgs.HoldAfterWriterExit.IsPresent
 $ErrorActionPreference = 'Stop'
+if ($HoldAfterWriterExit -and -not ($Encrypted -and $ReaderOnlyQualification -and $ObservationStorageName -and
+        $LaunchLedgerStorageName -and $CausalWriter)) {
+    throw 'Writer hold after exit requires -Encrypted -ReaderOnlyQualification -ObservationStorageName -LaunchLedgerStorageName -CausalWriter.'
+}
 
 if ($EnvironmentDomain -cnotmatch '^[a-z0-9-]+(?:\.[a-z0-9-]+)+\z') { throw 'EnvironmentDomain must be the environment defaultDomain.' }
 if ($NfsShareName -cnotmatch '^[a-z0-9](?:[a-z0-9]|-(?!-)){1,61}[a-z0-9]\z' -or
@@ -202,6 +212,7 @@ foreach ($role in @('writer', 'reader', 'gateway')) {
     if ($ObservationStorageName -and $role -in 'writer', 'gateway') {
         Add-VLiteProcessObservation $template.properties.template $ObservationStorageName $LaunchLedgerStorageName
         if ($CausalWriter -and $role -eq 'writer') { $template.properties.template.containers[0].command += '--causal-writer' }
+        if ($HoldAfterWriterExit -and $role -eq 'writer') { $template.properties.template.containers[0].command += '--hold-after-writer-exit' }
     }
     $manifests[$role] = $template
     Write-VLiteHaPrivateJson (Join-Path $OutDir "$role.json") $template
@@ -264,6 +275,7 @@ $summary = [ordered]@{
 if ($ObservationStorageName) { $summary.observationStorageName = $ObservationStorageName }
 if ($LaunchLedgerStorageName) { $summary.launchLedgerStorageName = $LaunchLedgerStorageName }
 if ($CausalWriter) { $summary.causalWriter = $true }
+if ($HoldAfterWriterExit) { $summary.holdAfterWriterExit = $true }
 if ($Encrypted) {
     $summary.encryption = [ordered]@{ secret = $keySecret; variable = 'VLITE_ENCRYPTION_KEY_HEX'; roles = @('writer', 'reader', 'boot-init') }
 }

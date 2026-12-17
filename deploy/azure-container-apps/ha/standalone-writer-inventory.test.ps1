@@ -733,6 +733,78 @@ try {
         foreach ($n in 'App', 'Revisions', 'ReplicaInventories', 'Render') { $a[$n] = Copy-Recording $sessionGateway[$n] }
         $a.ExpectedRevision = $sessionGateway.ExpectedRevision
     } $installed
+
+    # Opt-in synthetic writer hold after exit. Only -HoldAfterWriterExit selects it, never the
+    # recording: the flag must then be the writer command's last entry, exactly once, in the
+    # render, the app and the active revision, and absent from all three otherwise.
+    $holdOut = Join-Path $root 'hold-render'
+    & $prepare -Image ('vlitehaq121346b476.azurecr.io/vlite-s8@sha256:' + ('ab' * 32)) -Location 'westus2' `
+        -SubnetId '/subscriptions/82506e98-9fdb-41f5-ab67-031005041a26/resourceGroups/vlite-ha-delivery-1212-46b476/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/test-subnet' `
+        -EnvironmentDomain 'example.westus2.azurecontainerapps.io' -SigningKeyFile $signing -PublicKeyBundleFile $bundle `
+        -OutDir $holdOut -NfsShareName 'ha-sa-test-share' -NfsStorageName 'ha-sa-test-nfs' `
+        -Encrypted -ReaderOnlyQualification -CausalWriter -ObservationStorageName $obs -LaunchLedgerStorageName $starts -HoldAfterWriterExit *>&1 | Out-Null
+    $hold = '--hold-after-writer-exit'
+    $holdCommand = @($command) + $hold
+    $holdRender = [IO.File]::ReadAllText((Join-Path $holdOut 'writer.json')) | ConvertFrom-Json -AsHashtable
+    Assert ((@($holdRender.properties.template.containers[0].command) -join ' ') -ceq ($holdCommand -join ' ')) 'Unexpected rendered holding writer command.'
+    function Set-WriterCommand($a, [string[]]$Value, [string[]]$Where = @('Render', 'App', 'Revision')) {
+        if ('Render' -cin $Where) { $a.Render.properties.template.containers[0].command = $Value }
+        if ('App' -cin $Where) { $a.App.properties.template.containers[0].command = $Value }
+        if ('Revision' -cin $Where) { $a.Revisions.value[0].properties.template.containers[0].command = $Value }
+    }
+    $script:holding = Copy-Recording $recording
+    Set-WriterCommand $holding $holdCommand
+    $holding.HoldAfterWriterExit = $true
+    $held = Test-VLiteHaStandaloneWriterInventory @holding
+    Assert ($held.status -ceq 'WriterSnapshotMatchesRender' -and $held.holdAfterWriterExit -is [bool] -and $held.holdAfterWriterExit -and
+        $held.causalWriter -and $held.launchLedger -and $held.qualified -eq $false -and $held.completeInventoryProven -eq $false -and
+        $held.minimumLaunches[$replicaName] -eq 3) 'Unexpected holding summary.'
+    Assert (-not $result.Contains('holdAfterWriterExit') -and -not $seeded.Contains('holdAfterWriterExit')) 'Only the explicit opt-in may report a hold.'
+    $explicitDefault = Copy-Recording $recording
+    $explicitDefault.HoldAfterWriterExit = $false
+    Assert (-not (Test-VLiteHaStandaloneWriterInventory @explicitDefault).Contains('holdAfterWriterExit')) 'An explicit false switch is the default.'
+    $holdObjects = @{} + $holding
+    foreach ($name in 'App', 'Revisions', 'Render') { $holdObjects[$name] = ConvertTo-Json $holding[$name] -Depth 100 | ConvertFrom-Json }
+    Assert ((Test-VLiteHaStandaloneWriterInventory @holdObjects).holdAfterWriterExit) 'Holding object input must validate.'
+
+    # Never inferred from the recording, and the switch never invents the flag.
+    Assert-Refused 'consistent hold flag without the switch' { param($a) $a.Remove('HoldAfterWriterExit') } $holding
+    Assert-Refused 'consistent hold flag with a false switch' { param($a) $a.HoldAfterWriterExit = $false } $holding
+    Assert-Refused 'switch on the default writer' { param($a) $a.HoldAfterWriterExit = $true }
+    # Contradictory inventory: every proper subset of the three carriers, with and without the switch.
+    foreach ($where in @(@('Render'), @('App'), @('Revision'), @('Render', 'App'), @('Render', 'Revision'), @('App', 'Revision'))) {
+        Assert-Refused "hold flag only in $($where -join '+')" { param($a) Set-WriterCommand $a $holdCommand $where }
+        Assert-Refused "switch with hold flag only in $($where -join '+')" { param($a) Set-WriterCommand $a $holdCommand $where; $a.HoldAfterWriterExit = $true }
+    }
+    foreach ($bad in @(
+            (@($command[0..4]) + $hold + '--causal-writer'),
+            (@($command[0..3]) + $hold + @($command[4..5])),
+            (@($command[0..4]) + $hold),
+            ($holdCommand + $hold),
+            (@($command) + '--Hold-After-Writer-Exit'),
+            (@($command) + '--hold-after-writer-exit=1'),
+            (@($command) + '--hold'))) {
+        Assert-Refused "misplaced hold flag $($bad[4..($bad.Count - 1)] -join ' ')" { param($a) Set-WriterCommand $a $bad } $holding
+    }
+    Assert-Refused 'hold flag in server arguments' {
+        param($a) foreach ($t in Get-InstalledTemplates $a) { $t.containers[0].args = @($t.containers[0].args) + $hold }
+    } $holding
+    Assert-Refused 'hold switch on other app' { param($a) $a.App.properties.template.containers[0].command = $command } $holding
+    Assert-Refused 'hold switch on other revision' { param($a) $a.Revisions.value[0].properties.template.containers[0].command = $command } $holding
+
+    # The installed seed-init variant composes with the explicit hold, under the same rules.
+    $installedHolding = Copy-Recording $installed
+    Set-WriterCommand $installedHolding $holdCommand
+    $installedHolding.HoldAfterWriterExit = $true
+    $installedHeld = Test-VLiteHaStandaloneWriterInventory @installedHolding
+    Assert ($installedHeld.status -ceq 'InstalledWriterSnapshotMatchesRender' -and $installedHeld.installedSeedInit -and
+        $installedHeld.holdAfterWriterExit -is [bool] -and $installedHeld.holdAfterWriterExit) 'Unexpected installed holding summary.'
+    Assert-Refused 'installed hold flag without the switch' { param($a) $a.Remove('HoldAfterWriterExit') } $installedHolding
+    Assert-Refused 'installed switch without the hold flag' { param($a) $a.HoldAfterWriterExit = $true } $installed
+    Assert-Refused 'installed hold flag only in the revision' {
+        param($a) $a.Revisions.value[0].properties.template.containers[0].command = $holdCommand
+    } $installed
+    Assert-Refused 'installed hold flag removed from the app' { param($a) $a.App.properties.template.containers[0].command = $command } $installedHolding
     Write-Host 'standalone-writer-inventory tests passed.'
 } finally {
     Remove-Item -LiteralPath $root -Recurse -Force

@@ -10,7 +10,9 @@
 # bootstrap, and their cryptographic lineage. This file never interprets their
 # contents: it checks only the runtime's shape bounds (64 lowercase hex key
 # characters, a 1..64 KiB bundle, a non-blank bootstrap). Every refusal is one
-# fixed, value-free error.
+# fixed, value-free error. -HoldAfterWriterExit states that the manifests come
+# from prepare.ps1 -HoldAfterWriterExit; the writer command must then carry the
+# hold flag, and without it must not. The manifests never select the mode.
 . (Join-Path $PSScriptRoot 'writer-inventory.ps1')
 . (Join-Path $PSScriptRoot 'bootstrap-job.ps1')
 
@@ -76,7 +78,7 @@ function ConvertTo-VLiteInstalledRenderRole($Manifest, [string]$Role, $Binding, 
 
 function New-VLiteHaInstalledRender {
     [CmdletBinding()]
-    param($Config, $Manifests, $SessionId, $OperationId, $EncryptionKeyHex, $BundleJson, $InstalledBootstrap)
+    param($Config, $Manifests, $SessionId, $OperationId, $EncryptionKeyHex, $BundleJson, $InstalledBootstrap, [switch]$HoldAfterWriterExit)
     $ErrorActionPreference = 'Stop'
     try {
         # Supplied values: shape only, never contents.
@@ -118,9 +120,11 @@ function New-VLiteHaInstalledRender {
         # Writer: exactly the writer inventory's prepared (not yet installed) writer.
         $writer = $in.writer
         $suffix = $writer.properties.template.revisionSuffix
+        Assert-VLiteWriterCommand $writer.properties.template -HoldAfterWriterExit:$HoldAfterWriterExit
         if (-not (Test-VLiteGatewayInventoryEqual $writer.properties.managedEnvironmentId $environmentId) -or
             $suffix -isnot [string] -or $suffix -cnotmatch '\Ag1-[a-f0-9]{12}\z' -or
-            -not (Test-VLiteGatewayInventoryEqual $writer (New-VLiteWriterInventoryExpected $writer $cfg $suffix $observation $ledger $null))) {
+            -not (Test-VLiteGatewayInventoryEqual $writer (New-VLiteWriterInventoryExpected $writer $cfg $suffix $observation $ledger $null `
+                        -HoldAfterWriterExit:$HoldAfterWriterExit))) {
             throw 'writer'
         }
         $writerSecrets = Get-VLiteInstalledRenderSecrets $writer
@@ -186,8 +190,10 @@ function New-VLiteHaInstalledRender {
             $result[$role] = ConvertTo-VLiteInstalledRenderRole $in[$role] $role $binding $EncryptionKeyHex $BundleJson $InstalledBootstrap
         }
         # The installed writer is the writer inventory's own installed expectation.
-        $installed = New-VLiteWriterInventoryExpected (ConvertTo-VLiteGatewayInventoryObject $result.writer) $cfg $suffix $observation $ledger $binding
+        $installed = New-VLiteWriterInventoryExpected (ConvertTo-VLiteGatewayInventoryObject $result.writer) $cfg $suffix $observation $ledger $binding `
+            -HoldAfterWriterExit:$HoldAfterWriterExit
         if (-not (Test-VLiteGatewayInventoryEqual $result.writer $installed)) { throw 'installed writer' }
+        Assert-VLiteWriterCommand $result.writer.properties.template -HoldAfterWriterExit:$HoldAfterWriterExit
         return $result
     } catch {
         throw $script:VLiteInstalledRenderRefusal

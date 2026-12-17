@@ -198,6 +198,36 @@ try {
         Assert-Throws { Invoke-Prepare 'invalid-ledger' $invalid } 'launch ledger storage'
         Assert (-not (Test-Path -LiteralPath (Join-Path $root 'invalid-ledger'))) 'Invalid launch ledger wrote private files.'
     }
+    # Opt-in synthetic writer hold after exit: only with every gated causal prerequisite,
+    # refused before any output otherwise, and only the writer's parent carries the flag.
+    Assert (-not (Read-Manifest $gated.Dir 'fixture').Contains('holdAfterWriterExit')) 'The default gated render must not hold.'
+    Assert (-not [IO.File]::ReadAllText((Join-Path $gated.Dir 'writer.json')).Contains('--hold-after-writer-exit')) 'The default gated writer must not hold.'
+    foreach ($missing in @('Encrypted', 'ReaderOnlyQualification', 'ObservationStorageName', 'LaunchLedgerStorageName', 'CausalWriter')) {
+        $invalid = $ledger.Clone()
+        $invalid.Remove($missing)
+        $invalid.HoldAfterWriterExit = $true
+        Assert-Throws { Invoke-Prepare 'invalid-hold' $invalid } 'Writer hold after exit requires'
+        Assert (-not (Test-Path -LiteralPath (Join-Path $root 'invalid-hold'))) "A hold without -$missing wrote private files."
+    }
+    Assert-Throws { Invoke-Prepare 'invalid-hold' @{ HoldAfterWriterExit = $true } } 'Writer hold after exit requires'
+    Assert (-not (Test-Path -LiteralPath (Join-Path $root 'invalid-hold'))) 'A bare hold wrote private files.'
+    $holding = Invoke-Prepare 'hold' ($ledger + @{ HoldAfterWriterExit = $true })
+    $holdSummary = Read-Manifest $holding.Dir 'fixture'
+    Assert ($holdSummary.holdAfterWriterExit -is [bool] -and $holdSummary.holdAfterWriterExit -and
+        $holdSummary.causalWriter -eq $true -and $holdSummary.launchLedgerStorageName -ceq $ledger.LaunchLedgerStorageName) 'Missing hold summary.'
+    foreach ($role in $roles) {
+        $container = Get-Container (Read-Manifest $holding.Dir $role)
+        $default = Get-Container (Read-Manifest $gated.Dir $role)
+        $expected = @($default.command)
+        if ($role -eq 'writer') { $expected += '--hold-after-writer-exit' }
+        Assert (($container.command -join ' ') -ceq ($expected -join ' ') -and
+            ($container.args -join ' ') -ceq ($default.args -join ' ')) "Incorrect holding $role launch."
+    }
+    Assert (((Get-Container (Read-Manifest $holding.Dir 'writer')).command -join ' ') -ceq
+        '/usr/bin/python3 -I -B /usr/local/bin/observe_process.py --require-launch-ledger --causal-writer --hold-after-writer-exit') 'Unexpected holding writer command.'
+    foreach ($role in 'reader', 'gateway', 'boot-init', 'boot-route') {
+        Assert (-not [IO.File]::ReadAllText((Join-Path $holding.Dir "$role.json")).Contains('hold-after')) "The writer hold leaked to $role."
+    }
 
     # Encrypted render with a non-default generation: one key, three carriers, secretRef only.
     $encConfig = New-FixtureConfig 'enc' 3

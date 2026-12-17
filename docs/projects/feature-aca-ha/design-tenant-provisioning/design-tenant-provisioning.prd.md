@@ -6807,3 +6807,49 @@ alone, null, nonempty, mistyped or miscapitalized fields, extra fields,
 and any other identity, server or registry count are still refused.
 Coverage is offline and synthetic; the live evidence was not replayed
 here and no qualification is inferred. Production admission is unchanged.
+
+### 2026-12-17: synthetic writer hold after exit (ITEM-010, still open)
+
+A synthetic Azure run showed a 10.453 s gap on the first scheduled
+attempt. It then showed a manual early restart with unparsed stderr
+before the operator deactivated the run. `prepare.ps1
+-HoldAfterWriterExit` now adds an opt-in hold to the encrypted standalone
+reader-only qualification. It requires `-Encrypted
+-ReaderOnlyQualification -ObservationStorageName -LaunchLedgerStorageName
+-CausalWriter`, and missing prerequisites are refused before any output.
+Only the writer observer receives `--require-launch-ledger
+--causal-writer --hold-after-writer-exit`, in that order.
+
+After the native child exits, that observer waits a fixed 55 s. This is
+5 s below the earliest kill that three healthy 30 s liveness failures
+allow. All of these must hold first:
+
+- the exit code is 1;
+- there was exactly one start, one shutdown and no unparsed line;
+- stderr is drained;
+- the child is reaped;
+- the exit receipt is synchronized.
+
+Exit code 1 is not taken as proof of planned maintenance. An operator
+`SIGTERM` or `SIGINT` before or during the wait ends it, and the
+observer keeps the child's status. The wait is interruptible and
+bounded on `CLOCK_BOOTTIME`, with no busy loop.
+
+These paths are unchanged:
+
+- failed starts, other exits, signal exits and default mode;
+- the gateway, cleanup and receipts, with no new record and no schema
+  change;
+- lifecycle checks, cadence, the first-attempt gap, the 20 s minimum
+  and replay;
+- registration and permits for the incoming writer.
+
+The writer inventory and installed renderer take an explicit
+`-HoldAfterWriterExit`. They independently require the flag in the
+generated and actual writer commands when it is set, and its absence
+when it is not; the manifest never selects the mode. Coverage is offline
+and synthetic: Linux signal and lifecycle tests plus PowerShell render
+and inventory tests. No Azure run was made. The hold does not guarantee
+timing, since ACA may still stop or restart the replica earlier, and it
+does not prove planned maintenance or qualification. Production is
+unchanged.

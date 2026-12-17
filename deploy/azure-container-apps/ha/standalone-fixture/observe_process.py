@@ -14,6 +14,10 @@ import time
 
 MAX_LAUNCHES = 4096
 MAX_CHALLENGES = 100_000
+# Opt-in synthetic hold of the outgoing writer's parent after its native child
+# exits: 5 s below the earliest kill that three 30 s liveness failures allow.
+# Not a timing guarantee: the platform may still stop or restart earlier.
+HOLD_SECONDS = 55
 
 
 def binding(args, env):
@@ -114,18 +118,38 @@ def permit_directory(root, role):
     return directory
 
 
-def observe(directory, identity, command, *, causal=False, permits=None):
+def hold_after_exit(stopped):
+    stops = {signal.SIGINT, signal.SIGTERM}
+    # Blocking runs any stop handler already due, so stopped() sees it; later
+    # stops stay pending for the wait below, which takes them and ends the hold.
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, stops)
+    try:
+        deadline = time.clock_gettime(time.CLOCK_BOOTTIME) + HOLD_SECONDS
+        while not stopped():
+            remaining = deadline - time.clock_gettime(time.CLOCK_BOOTTIME)
+            # sigtimedwait times out on a clock that omits suspend: re-read BOOTTIME each second.
+            if remaining <= 0 or signal.sigtimedwait(stops, min(remaining, 1.0)) is not None:
+                return
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+
+
+def observe(directory, identity, command, *, causal=False, permits=None, hold=False):
     if causal and identity["role"] != "writer":
         raise ValueError("only the writer uses sampler challenges")
+    if hold and (not causal or permits is None):
+        raise ValueError("only the gated causal writer may hold after exit")
     registration = {"challenge": challenge(directory)} if causal else {}
     if permits is not None:
         registration["ledger"] = True
     launch = secrets.token_hex(16)
     child = None
     pending = None
+    stopped = False
 
     def forward(signum, _frame):
-        nonlocal pending
+        nonlocal pending, stopped
+        stopped = True
         if child is None:
             pending = signum
         else:
@@ -166,7 +190,12 @@ def observe(directory, identity, command, *, causal=False, permits=None):
             if causal:
                 counts["challenge"] = challenge(directory)
             record(stream, "exited", after=stamp(), returncode=code, **counts)
-            return code if code >= 0 else 128 - code
+        # Only after the drained, reaped and synchronized exit receipt, and never
+        # after an operator stop. Exit code 1 alone does not prove a planned cut.
+        if (hold and not stopped and code == 1 and counts["started"] == counts["shutdown"] == 1
+                and not counts["unparsed"]):
+            hold_after_exit(lambda: stopped)
+        return code if code >= 0 else 128 - code
     finally:
         if child is not None and child.poll() is None:
             child.terminate()
@@ -575,6 +604,11 @@ def main():
         causal = args[:1] == ["--causal-writer"]
         if causal:
             args = args[1:]
+        hold = gated and causal and args[:1] == ["--hold-after-writer-exit"]
+        if hold:
+            args = args[1:]
+        if "--hold-after-writer-exit" in args:
+            raise ValueError("unexpected hold request")
         identity = binding(args, os.environ)
         directory = directory / identity["role"]
         if directory.is_symlink() or not directory.is_dir():
@@ -582,7 +616,7 @@ def main():
         with binary.open("rb") as stream:
             identity["server_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
         permits = permit_directory(Path("/measurement/starts"), identity["role"]) if gated else None
-        return observe(directory, identity, [str(binary), *args], causal=causal, permits=permits)
+        return observe(directory, identity, [str(binary), *args], causal=causal, permits=permits, hold=hold)
     except (KeyError, OSError, ValueError):
         print("cutover_process_observation_failed", file=sys.stderr)
         return 1

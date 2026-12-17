@@ -429,6 +429,65 @@ try {
     Assert-Refused 'extra secret field' {
         param($a) @($a.Manifests.writer.properties.configuration.secrets | Where-Object name -CEQ 'encryption-key-g1')[0].keyVaultUrl = 'https://example.invalid/'
     }
+
+    # Opt-in synthetic writer hold after exit: selected only by -HoldAfterWriterExit, never
+    # inferred from the manifests. The installed writer keeps the flag; no other role changes.
+    $hold = '--hold-after-writer-exit'
+    $holdOut = Join-Path $root 'hold-render'
+    & $prepare -Image ('vlitehaq121346b476.azurecr.io/vlite-s8@sha256:' + ('ab' * 32)) -Location 'westus2' `
+        -SubnetId '/subscriptions/82506e98-9fdb-41f5-ab67-031005041a26/resourceGroups/vlite-ha-delivery-1212-46b476/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/test-subnet' `
+        -EnvironmentDomain 'example.westus2.azurecontainerapps.io' -SigningKeyFile $signing -PublicKeyBundleFile $publicKeys `
+        -OutDir $holdOut -NfsShareName 'ha-sa-test-share' -NfsStorageName 'ha-sa-test-nfs' -ConfigPath $configPath `
+        -Encrypted -ReaderOnlyQualification -CausalWriter -ObservationStorageName $obs -LaunchLedgerStorageName $starts -HoldAfterWriterExit *>&1 | Out-Null
+    $holdConfig = Import-PowerShellDataFile -LiteralPath (Join-Path $holdOut 'driver.psd1')
+    $holdManifests = [ordered]@{}
+    foreach ($role in $roles) {
+        $holdManifests[$role] = [IO.File]::ReadAllText((Join-Path $holdOut "$role.json")) | ConvertFrom-Json -AsHashtable
+    }
+    $holdCommand = @($manifests.writer.properties.template.containers[0].command) + $hold
+    Assert ((@($holdManifests.writer.properties.template.containers[0].command) -join ' ') -ceq ($holdCommand -join ' ')) 'Unexpected prepared holding writer.'
+    $holdCall = @{} + $call
+    $holdCall.Config = $holdConfig; $holdCall.Manifests = $holdManifests
+    $held = New-VLiteHaInstalledRender @holdCall -HoldAfterWriterExit
+    $heldExpected = [ordered]@{
+        writer = ConvertTo-ExpectedInstalled $holdManifests.writer -Seed
+        reader = ConvertTo-ExpectedInstalled $holdManifests.reader
+        gateway = ConvertTo-ExpectedInstalled $holdManifests.gateway
+        'boot-init' = ConvertTo-ExpectedInstalled $holdManifests['boot-init'] -Seed -Bootstrap $installedBootstrap
+        'boot-route' = ConvertTo-ExpectedInstalled $holdManifests['boot-route']
+    }
+    Assert ((@($held.Keys) -join ',') -ceq ($roles -join ',')) 'The holding result must hold exactly the five roles in order.'
+    foreach ($role in $roles) {
+        Assert (Test-VLiteGatewayInventoryEqual $held[$role] $heldExpected[$role]) "The installed holding $role differs from the installed contract."
+    }
+    Assert ((@($held.writer.properties.template.containers[0].command) -join ' ') -ceq ($holdCommand -join ' ')) 'The installed writer must keep the hold flag.'
+    Assert (-not (ConvertTo-Json $result -Depth 100).Contains($hold)) 'The default installed render must not hold.'
+    $explicitDefault = @{} + $call
+    Assert (-not (ConvertTo-Json (New-VLiteHaInstalledRender @explicitDefault -HoldAfterWriterExit:$false) -Depth 100).Contains($hold)) 'An explicit false switch is the default.'
+
+    function Use-HoldRender($a) {
+        $a.Config = ConvertTo-VLiteGatewayInventoryObject $holdConfig
+        $a.Manifests = [ordered]@{}
+        foreach ($role in $roles) { $a.Manifests[$role] = Copy-Recording $holdManifests[$role] }
+    }
+    Assert-Refused 'holding manifests without the switch' { param($a) Use-HoldRender $a }
+    Assert-Refused 'holding manifests with a false switch' { param($a) Use-HoldRender $a; $a.HoldAfterWriterExit = $false }
+    Assert-Refused 'switch on default manifests' { param($a) $a.HoldAfterWriterExit = $true }
+    foreach ($bad in @(
+            (@($holdCommand[0..4]) + $hold + '--causal-writer'),
+            (@($holdCommand[0..4]) + $hold),
+            ($holdCommand + $hold),
+            (@($holdCommand[0..5]) + '--Hold-After-Writer-Exit'))) {
+        Assert-Refused "misplaced holding writer flag $($bad[4..($bad.Count - 1)] -join ' ')" {
+            param($a) Use-HoldRender $a; $a.HoldAfterWriterExit = $true; $a.Manifests.writer.properties.template.containers[0].command = $bad
+        }
+    }
+    Assert-Refused 'hold flag on the gateway' {
+        param($a) Use-HoldRender $a; $a.HoldAfterWriterExit = $true; $a.Manifests.gateway.properties.template.containers[0].command += $hold
+    }
+    Assert-Refused 'hold flag in writer arguments' {
+        param($a) Use-HoldRender $a; $a.HoldAfterWriterExit = $true; $a.Manifests.writer.properties.template.containers[0].args += $hold
+    }
     Assert ((Get-InputState) -ceq $inputState) 'The refusal cases changed the inputs.'
 } finally {
     # Remove exactly this run's directory and prove it is gone: a leftover would hold key material.
