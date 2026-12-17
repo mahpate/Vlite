@@ -23,9 +23,12 @@
 //! `projection_freshness_unproven` (OD-005), and there is no production
 //! constructor. Without a proof a backend decides causally, and only for a
 //! pending validation admission: that witness is valid for its own budget
-//! (at most S_ctl) on the backend's monotonic clock from the first read of
-//! its revision, never renewed by rereads, and withdrawn by the first
-//! non-pending witness. No wall clock is compared and no proof is implied.
+//! (at most S_ctl) on the backend's monotonic clock from the start of the
+//! first read that returned its revision (so the read and the wait for the
+//! lock consume the budget), never renewed by rereads, and withdrawn by the
+//! first non-pending witness. A monotonic clock that goes backwards is a
+//! sticky `projection_clock_regressed`. No wall clock is compared and no
+//! proof is implied.
 //! With a proof, a new revision's remaining validity,
 //! `deadline - wall - uncertainty`, is anchored to the monotonic clock and
 //! never extended by rereading the same witness, however healthy the
@@ -551,7 +554,27 @@ struct State {
     accepted: Option<Accepted>,
     /// (wall, monotonic) ms of the latest clock check.
     anchor: Option<(u64, u64)>,
+    /// A clock went backwards (the wall clock with a proof, the monotonic
+    /// clock without one); sticky until a restart.
     regressed: bool,
+    /// Causal mode: the latest monotonic ms sampled under the lock.
+    mono: u64,
+}
+
+impl State {
+    /// Serialize causal clock samples, not the store read between them.
+    /// A backwards step could revive a witness, so refusal is sticky.
+    fn monotonic(&mut self, mono: u64) -> Result<u64, ApiError> {
+        self.regressed |= self.mono > mono;
+        self.mono = mono;
+        if self.regressed {
+            return Err(unavailable(
+                "projection_clock_regressed",
+                "the monotonic clock went backwards; restart",
+            ));
+        }
+        Ok(mono)
+    }
 }
 
 /// A backend's view of its tenant's projection.
@@ -664,8 +687,9 @@ impl Reader {
 
     /// The clocks are sampled under the lock, after the read, so that
     /// concurrent callers present nondecreasing monotonic times. Without a
-    /// clock proof only a pending admission is decided (`poll_causal`).
-    fn poll_with(&self, now: impl FnOnce() -> (u64, u64)) -> Result<u64, ApiError> {
+    /// clock proof only a pending admission is decided (`poll_causal`),
+    /// which also samples the monotonic clock before the read.
+    fn poll_with(&self, now: impl Fn() -> (u64, u64)) -> Result<u64, ApiError> {
         if self.clock.is_none() {
             return self.poll_causal(now);
         }
@@ -721,36 +745,48 @@ impl Reader {
     /// Causal mode, without a clock proof: only a pending admission is
     /// usable. Its validity is the witness's own budget (`deadline -
     /// read_start`, at most S_ctl) on this backend's monotonic clock from
-    /// the first read of that revision, so no wall clock is compared and no
-    /// clock proof is implied. A reread never renews it; any non-pending
-    /// witness (activation, revocation, cancellation) withdraws it at once
-    /// and stays the regression floor. Only the operation's own validator,
-    /// read-only, at an unrouted tenant can be admitted this way, so a
-    /// stalled publisher can extend that validator's reads by at most S_ctl
-    /// after this backend last saw a newer pending witness.
-    fn poll_causal(&self, now: impl FnOnce() -> (u64, u64)) -> Result<u64, ApiError> {
+    /// the start of the first read that returned that revision. The read
+    /// (even if publication raced with it) and the wait for the lock
+    /// consume the budget instead of adding to it, and a first response at
+    /// or past its end is stale at once but still the regression floor. No
+    /// wall clock is compared and no clock proof is implied. A reread never
+    /// renews it (one that started earlier only shortens it); any
+    /// non-pending witness (activation, revocation, cancellation) withdraws
+    /// it at once and stays the regression floor. Only the operation's own
+    /// validator, read-only, at an unrouted tenant can be admitted this way,
+    /// so a stalled publisher can extend that validator's reads by at most
+    /// S_ctl after the start of this backend's read that first returned a
+    /// newer pending witness.
+    fn poll_causal(&self, now: impl Fn() -> (u64, u64)) -> Result<u64, ApiError> {
+        let start = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.monotonic(now().1)?
+        };
         let read = read(&*self.store, &self.name, &self.tenant, self.s_ctl_ms);
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let (_, mono) = now();
+        let mono = state.monotonic(now().1)?;
         let (projection, digest, _) = read?.ok_or_else(missing)?;
+        let expires = match projection.pending_operation() {
+            Some(_) => {
+                start.saturating_add(projection.deadline_unix_ms - projection.read_start_unix_ms)
+            }
+            None => start,
+        };
         if let Some(accepted) = &mut state.accepted {
             accepted.check_succession(&projection, &digest)?;
             if projection.witness_revision == accepted.projection.witness_revision {
+                accepted.expires = accepted.expires.min(expires);
                 return accepted.causal(mono);
             }
         }
-        let budget = projection.deadline_unix_ms - projection.read_start_unix_ms;
-        let pending = projection.pending_operation().is_some();
-        let accepted = state.accepted.insert(Accepted {
-            projection: Arc::new(projection),
-            digest,
-            expires: if pending {
-                mono.saturating_add(budget)
-            } else {
-                mono
-            },
-        });
-        accepted.causal(mono)
+        state
+            .accepted
+            .insert(Accepted {
+                projection: Arc::new(projection),
+                digest,
+                expires,
+            })
+            .causal(mono)
     }
 
     /// The projection to decide with, or the fail-closed 503.
@@ -758,6 +794,7 @@ impl Reader {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let (wall, mono) = now();
         if self.clock.is_none() {
+            state.monotonic(mono)?;
             let accepted = state.accepted.as_mut().ok_or_else(not_read)?;
             accepted.causal(mono)?;
             return Ok(accepted.projection.clone());
@@ -1262,6 +1299,163 @@ pub(in crate::server) mod tests {
         assert_eq!(code(reader.poll_at(0, 2)), "projection_unavailable");
         assert!(reader.current_at(0, S_CTL - 1).is_ok());
         assert_eq!(code(reader.current_at(0, S_CTL)), "projection_stale");
+    }
+
+    /// A causal poll at deterministic monotonic times: `clock` is sampled
+    /// before the projection read and again under the lock after it.
+    fn causal_poll(reader: &Reader, clock: &AtomicU64) -> Result<u64, ApiError> {
+        reader.poll_with(|| (0, clock.load(Ordering::SeqCst)))
+    }
+
+    /// The next projection read takes `by` ms.
+    fn slow_read(memory: &Memory, clock: &Arc<AtomicU64>, by: u64) {
+        let clock = clock.clone();
+        memory.hook(StoreOp::Get, "projection", move || {
+            clock.fetch_add(by, Ordering::SeqCst);
+        });
+    }
+
+    /// Without a clock proof a newly seen pending revision's budget runs
+    /// from the start of the read that returned it, so the GET (and the wait
+    /// for the lock, sampled after it) consumes that budget instead of
+    /// adding to it. A non-pending witness read slowly still withdraws at once.
+    #[test]
+    fn a_slow_causal_read_consumes_the_pending_budget_from_its_start() {
+        let memory = world(false, 0x1234);
+        let objects = Objects::new(memory.clone(), SOURCE);
+        let pending = pending("backend-t", 0x1234);
+        let p = publisher(&memory);
+        p.publish(T, Some(&pending), || 1_000).unwrap();
+        let reader = causal(&memory);
+        let clock = Arc::new(AtomicU64::new(100));
+        // Read from 100 to 4_100: valid until 100 + S_CTL, not 4_100 + S_CTL.
+        slow_read(&memory, &clock, 4_000);
+        assert_eq!(causal_poll(&reader, &clock).unwrap(), 2);
+        assert!(reader.current_at(0, 99 + S_CTL).is_ok());
+        assert_eq!(code(reader.current_at(0, 100 + S_CTL)), "projection_stale");
+        // A renewed pending witness, then its withdrawal read slowly while
+        // the renewal still has budget: refused at once.
+        p.renew_pending(T, &pending, || 2_000, |_| Ok(())).unwrap();
+        clock.store(100 + S_CTL, Ordering::SeqCst);
+        assert_eq!(causal_poll(&reader, &clock).unwrap(), 2);
+        objects.update(2, |c| c.request_cancel(T, OP, 1)).unwrap();
+        p.publish(T, None, || 3_000).unwrap();
+        slow_read(&memory, &clock, 1_000);
+        assert_eq!(
+            code(causal_poll(&reader, &clock)),
+            "projection_freshness_unproven"
+        );
+        assert_eq!(
+            code(reader.current_at(0, 1_100 + S_CTL)),
+            "projection_freshness_unproven"
+        );
+    }
+
+    /// A first response at or past the end of its budget, measured from the
+    /// read's start, is stale at once and stays so on reread, yet it is
+    /// still the regression floor: the older revision cannot be replayed.
+    #[test]
+    fn a_first_causal_read_at_or_past_its_budget_stays_stale_and_is_the_floor() {
+        for late in [S_CTL, S_CTL + 1] {
+            let memory = world(false, 0x1234);
+            let pending = pending("backend-t", 0x1234);
+            let p = publisher(&memory);
+            p.publish(T, Some(&pending), || 1_000).unwrap();
+            let replay = memory.raw(NAME).unwrap();
+            let reader = causal(&memory);
+            assert_eq!(reader.poll_at(0, 0).unwrap(), 2);
+            p.renew_pending(T, &pending, || 2_000, |_| Ok(())).unwrap();
+            let clock = Arc::new(AtomicU64::new(100));
+            slow_read(&memory, &clock, late);
+            assert_eq!(code(causal_poll(&reader, &clock)), "projection_stale");
+            assert_eq!(code(reader.current_at(0, 100 + late)), "projection_stale");
+            // A prompt reread of that revision does not start its budget.
+            assert_eq!(code(causal_poll(&reader, &clock)), "projection_stale");
+            assert_eq!(code(reader.current_at(0, 100 + late)), "projection_stale");
+            memory.set_raw(NAME, &replay);
+            assert_eq!(code(causal_poll(&reader, &clock)), "projection_regressed");
+        }
+    }
+
+    /// Reads may take the lock out of order. An older read that returns the
+    /// revision a newer read accepted first never renews it, and its earlier
+    /// start bounds the budget: the budget runs from the earliest read start.
+    #[test]
+    fn a_causal_budget_runs_from_the_earliest_read_that_returned_it() {
+        let memory = world(false, 0x1234);
+        publisher(&memory)
+            .publish(T, Some(&pending("backend-t", 0x1234)), || 1_000)
+            .unwrap();
+        let reader = Arc::new(causal(&memory));
+        let clock = Arc::new(AtomicU64::new(100));
+        // During the read from 100, a newer read from 3_100 accepts the
+        // same revision first.
+        let (newer, at) = (reader.clone(), clock.clone());
+        memory.hook(StoreOp::Get, "projection", move || {
+            at.store(3_100, Ordering::SeqCst);
+            assert_eq!(causal_poll(&newer, &at).unwrap(), 2);
+        });
+        assert_eq!(causal_poll(&reader, &clock).unwrap(), 2);
+        assert!(reader.current_at(0, 99 + S_CTL).is_ok());
+        assert_eq!(code(reader.current_at(0, 100 + S_CTL)), "projection_stale");
+    }
+
+    /// Every causal expiry is on the backend's monotonic clock, so its
+    /// regression, within one read or between decisions, refuses every
+    /// causal decision until a restart; it never revives a witness.
+    #[test]
+    fn a_causal_monotonic_regression_is_refused_until_restart() {
+        let memory = world(false, 0x1234);
+        publisher(&memory)
+            .publish(T, Some(&pending("backend-t", 0x1234)), || 1_000)
+            .unwrap();
+        // The sample under the lock precedes the read's start.
+        let reader = causal(&memory);
+        let clock = Arc::new(AtomicU64::new(5_000));
+        let back = clock.clone();
+        memory.hook(StoreOp::Get, "projection", move || {
+            back.fetch_sub(1, Ordering::SeqCst);
+        });
+        assert_eq!(
+            code(causal_poll(&reader, &clock)),
+            "projection_clock_regressed"
+        );
+        for mono in [4_999, 6_000] {
+            assert_eq!(code(reader.poll_at(0, mono)), "projection_clock_regressed");
+            assert_eq!(
+                code(reader.current_at(0, mono)),
+                "projection_clock_regressed"
+            );
+        }
+        // Between decisions: an expired witness is not revived.
+        let reader = causal(&memory);
+        assert_eq!(reader.poll_at(0, 0).unwrap(), 2);
+        assert_eq!(code(reader.current_at(0, S_CTL)), "projection_stale");
+        assert_eq!(
+            code(reader.current_at(0, S_CTL - 1)),
+            "projection_clock_regressed"
+        );
+        for mono in [S_CTL, S_CTL + 1] {
+            assert_eq!(code(reader.poll_at(0, mono)), "projection_clock_regressed");
+            assert_eq!(
+                code(reader.current_at(0, mono)),
+                "projection_clock_regressed"
+            );
+        }
+
+        // An observed regression at GET start must not be hidden by time
+        // spent waiting for the store to return.
+        let reader = causal(&memory);
+        assert_eq!(reader.poll_at(0, 500).unwrap(), 2);
+        let clock = AtomicU64::new(499);
+        assert_eq!(
+            code(reader.poll_with(|| (0, clock.fetch_add(2, Ordering::SeqCst)))),
+            "projection_clock_regressed"
+        );
+        assert_eq!(
+            code(reader.current_at(0, 501)),
+            "projection_clock_regressed"
+        );
     }
 
     #[test]

@@ -6073,6 +6073,14 @@ failed candidates advance the cursor without authorizing later operations.
 The repeated integration supplied the required isolated reader replica name
 and confirmed wrong-key refusal before successful original-key enrollment.
 
+For an unrouted Pending validator (ITEM-006), start the backend budget
+before its projection GET, not after reading and locking the cache. A stale
+first response advances the revision floor but grants no access. Overlapping
+reads of the same revision can only shorten the deadline. Check monotonic
+time under the lock both before and after I/O and on every decision; a
+backwards sample refuses admission until restart. This local bound does not
+prove the age of the publisher's source or change Active admission.
+
 Encrypted scaling verifies the original successful reader create, approval
 and immutable generation and changes only replica bounds. A loopback ARM
 exercise polled a retained matching update without staging secrets or issuing

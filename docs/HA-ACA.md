@@ -1349,8 +1349,11 @@ supplies just the key.
 For `ready`, use the generated `backend-<tenant_id>` audience, projection
 object `control/projection.json` under the bound control prefix, and
 `s_ctl_ms: 10000`. The backend polls on startup. Without clock proof, only
-the pending validator can read, for at most ten seconds from first observing
-a witness. Rereading it does not renew the budget. `ready` publishes a new
+the pending validator can read, for at most ten seconds from the start of
+the first backend GET that returned that witness. The GET and the wait to
+install the result consume this budget. A late first response stays expired
+on reread and still prevents replay of older revisions. A backwards step in
+the backend's monotonic clock refuses admission until restart. `ready` publishes a new
 checked witness and checks the live installation receipt and lineage. This
 does not by itself provide continuous refresh, activate a route or qualify a reader fleet.
 
