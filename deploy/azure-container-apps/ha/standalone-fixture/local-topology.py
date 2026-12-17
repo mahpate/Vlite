@@ -35,6 +35,7 @@ unless every read was reader-served (see README "Strict cutover reads").
 --planned-cut additionally qualifies encrypted planned maintenance and holds
 writer restarts past the unchanged reader staleness bound.
 --persistent-cutover-reads opts into strict sampling over a reusable connection.
+--overlap-cutover-reads uses four independent persistent connections on one cadence.
 Cleanup removes only what this run created: its Azurite container, its own
 processes and its own --work/run-<id> directory. It stops and joins the writer
 restart loop first. The run fails (status "failed", exit 1) unless every check
@@ -221,46 +222,85 @@ def cutover_read(status, body, headers, lineage):
 class CutoverSampler:
     """Background reader: one GET about every interval, no retry, dual-clock coverage."""
 
-    def __init__(self, fetch, lineage, secrets=(), interval=None, clock=time.monotonic):
-        self.fetch, self.lineage, self.secrets, self.clock = fetch, lineage, tuple(secrets), clock
+    def __init__(self, fetch, lineage, secrets=(), interval=None, clock=time.monotonic, *, extra_fetches=()):
+        self.lineage, self.secrets, self.clock = lineage, tuple(secrets), clock
         self.interval = CUTOVER_INTERVAL if interval is None else interval
         self.samples, self.error, self.origin = [], None, None
         self.stopping = threading.Event()
         self.start_lock = threading.Lock()
-        self.thread = threading.Thread(target=self._run, name="cutover-sampler", daemon=True)
+        self.threads = [threading.Thread(target=self._run, args=(fn,), name="cutover-sampler", daemon=True)
+                        for fn in (fetch, *extra_fetches)]
+        self.thread = self.threads[0]
+        self.first = self.due = None
+        self.started = self.active = 0
 
     def start(self):
         self.origin = self.clock()
-        self.thread.start()
+        for thread in self.threads:
+            thread.start()
 
-    def _run(self):
+    def _run(self, fetch):
         try:
-            while True:
+            delay = 0
+            while not self.stopping.wait(delay):
                 with self.start_lock:
                     if self.stopping.is_set():
                         break
+                    # A shared start slot, not one timer per lane. Never queue
+                    # a missed GET or send a catch-up burst.
+                    if self.due is not None:
+                        delay = self.due - self.clock()
+                        if delay > 0:
+                            continue
                     wall_start, t0 = time.time(), self.clock()
-                status, body, headers, transport = self.fetch()
-                t1 = self.clock()
+                    order = self.started
+                    self.started += 1
+                    self.active += 1
+                    self.due = t0 + self.interval
+                status, body, headers, transport = fetch()
+                t1, wall_finish = self.clock(), time.time()
                 sample = cutover_read(status, body, headers, self.lineage)
                 sample.update(t0=t0, t1=t1, wall_start=wall_start, transport=transport)
-                self.samples.append(sample)
-                self.stopping.wait(max(0.0, t0 + self.interval - self.clock()))
+                with self.start_lock:
+                    if len(self.threads) > 1:
+                        sample.update(start_order=order, wall_finish=wall_finish)
+                        if not self.stopping.is_set():
+                            self._check_capacity(t1)
+                    self.active -= 1
+                    self.samples.append(sample)
+                    if order == 0:
+                        self.first = sample
+                    delay = max(0.0, self.due - self.clock())
         except BaseException as error:  # recorded, never raised: the evaluation fails instead
-            self.error = redact(f"{type(error).__name__}: {error}", self.secrets)[:200]
+            with self.start_lock:
+                self.error = redact(f"{type(error).__name__}: {error}", self.secrets)[:200]
+                self.stopping.set()
+
+    def _check_capacity(self, now):
+        if len(self.threads) > 1 and self.active == len(self.threads) and now >= self.due:
+            self.error = "cutover lanes saturated at the next scheduled read"
 
     def end_observation(self):
         # Order the end against read starts, including any read still in flight.
         with self.start_lock:
-            end = self.clock(), time.time(), self.thread.is_alive()
+            end = self.clock(), time.time(), all(t.is_alive() for t in self.threads)
+            self._check_capacity(end[0])
             self.stopping.set()
             return end
 
     def stop(self, timeout=None):
         self.stopping.set()
-        if self.thread.ident is not None:
-            self.thread.join(CUTOVER_JOIN_SECONDS if timeout is None else timeout)
-        return not self.thread.is_alive()
+        deadline = time.monotonic() + (CUTOVER_JOIN_SECONDS if timeout is None else timeout)
+        for thread in self.threads:
+            if thread.ident is not None:
+                thread.join(max(0.0, deadline - time.monotonic()))
+        if any(t.is_alive() for t in self.threads):
+            return False
+        if len(self.threads) > 1:
+            for index, sample in enumerate(sorted(self.samples, key=lambda s: s["t1"])):
+                sample["completion_order"] = index
+            self.samples.sort(key=lambda s: s["start_order"])
+        return True
 
 
 def cutover_valid(sample, epochs):
@@ -333,11 +373,19 @@ def evaluate_cutover(samples, *, origin, cycle_start, observed_end, wall_end, fl
         if count:
             failures.append(f"{count} reader reads with {what}")
 
-    positions = [(s["epoch"], s["sequence"]) for s in samples
-                 if s.get("reader") and isinstance(s.get("epoch"), int) and isinstance(s.get("sequence"), int)]
-    regressions = sum(1 for a, b in zip(positions, positions[1:]) if b[0] < a[0] or b[1] < a[1])
+    def count_regressions(positions):
+        return sum(1 for a, b in zip(positions, positions[1:]) if b[0] < a[0] or b[1] < a[1])
+
+    positioned = [s for s in samples
+                  if s.get("reader") and isinstance(s.get("epoch"), int) and isinstance(s.get("sequence"), int)]
+    positions = [(s["epoch"], s["sequence"]) for s in positioned]
+    regressions = count_regressions(positions)
     if regressions:
         failures.append(f"{regressions} reader position regressions (epoch or applied sequence)")
+    completed = sorted(positioned, key=lambda s: (s["t1"], s.get("completion_order", 0)))
+    completion_regressions = count_regressions([(s["epoch"], s["sequence"]) for s in completed])
+    if completion_regressions and completed != positioned:
+        failures.append("reader position regression in completion order")
     below = sum(1 for e, q in positions if e < floor[0] or q < floor[1]) if floor else 0
     if below:
         failures.append(f"{below} reads below prior reader round high-water epoch {floor[0]} sequence {floor[1]}")
@@ -349,9 +397,8 @@ def evaluate_cutover(samples, *, origin, cycle_start, observed_end, wall_end, fl
         failures.append("no complete read before freeze")
     if not (samples and cutover_converged(samples[-1], successor, candidate)):
         failures.append(f"reader did not converge to successor epoch {successor} at sequence >= {candidate}")
-    converged = next((s["t1"] for s in samples if cutover_converged(s, successor, candidate)), None)
-    # Start-to-start, so a read that blocks counts in full, plus the final
-    # interval from the last read start to the end of observation.
+    converged = min((s["t1"] for s in samples if cutover_converged(s, successor, candidate)), default=None)
+    # Use observed starts, including the final interval to the stop request.
     starts = [s["t0"] for s in samples] + ([observed_end] if observed_end is not None else [])
     gaps = [max(0.0, b - a) for a, b in zip(starts, starts[1:])]
     longest = max(gaps, default=0.0)
@@ -401,7 +448,8 @@ def evaluate_cutover(samples, *, origin, cycle_start, observed_end, wall_end, fl
         if not segments or segments[-1]["kind"] != kind:
             segments.append({"kind": kind, "from_s": rel(s["t0"]), "to_s": rel(s["t1"]), "samples": 0})
         segment = segments[-1]
-        segment["to_s"], segment["samples"] = rel(s["t1"]), segment["samples"] + 1
+        segment["to_s"] = max(segment["to_s"], rel(s["t1"]))
+        segment["samples"] += 1
         if isinstance(s.get("sequence"), int):
             segment["sequence_min"] = min(segment.get("sequence_min", s["sequence"]), s["sequence"])
             segment["sequence_max"] = max(segment.get("sequence_max", s["sequence"]), s["sequence"])
@@ -436,12 +484,14 @@ def evaluate_cutover(samples, *, origin, cycle_start, observed_end, wall_end, fl
             "writer_served_200": writer, "floor": {"epoch": floor[0], "sequence": floor[1]} if floor else None,
             "predecessor_epoch": predecessor, "successor_epoch": successor, "candidate_sequence": candidate,
             "positions": by_epoch, "position_regressions": regressions, "below_floor": below,
+            "completion_regressions": completion_regressions,
+            "longest_read_s": round(max((s["t1"] - s["t0"] for s in samples), default=0.0), 3),
             "below_candidate": early,
             "first_read_completed_s": rel(samples[0]["t1"]) if samples else None, "cycle_start_s": rel(cycle_start),
             "old_writer_exit_s": rel(old_exit), "successor_launch_s": rel(launch),
             "interim_writer_launches": max(0, sum(1 for k, _ in later if k == "launch") - (launch is not None)),
             "gap_samples": len(gap), "gap_valid_samples": sum(gap), "converged_s": rel(converged),
-            "last_read_s": rel(samples[-1]["t1"]) if samples else None, "observed_end_s": rel(observed_end),
+            "last_read_s": rel(max((s["t1"] for s in samples), default=None)), "observed_end_s": rel(observed_end),
             "max_start_interval_s": round(longest, 3),
             "max_wall_start_interval_s": None if wall_longest is None else round(wall_longest, 3),
             "wall_clock_backwards_intervals": wall_backwards,
@@ -477,7 +527,8 @@ class Topology:
     def cutover_opt_in(self):
         # Subclasses (the container adapter) build args without this attribute: default off.
         return self.planned_cut or bool(getattr(self.args, "check_cutover_reads", False)
-                                        or getattr(self.args, "persistent_cutover_reads", False))
+                                        or getattr(self.args, "persistent_cutover_reads", False)
+                                        or getattr(self.args, "overlap_cutover_reads", False))
 
     def database_env(self, env):
         if self.encryption_key is None:
@@ -791,20 +842,22 @@ class Topology:
         url = self.gateway_url + CUTOVER_PATH
         floor = getattr(self, "reader_high_water", None)
         before = self.fallbacks()
-        persistent = getattr(self.args, "persistent_cutover_reads", False)
-        get = PersistentCutoverGet() if persistent else cutover_get
-        sampler = CutoverSampler(lambda: get(url, token), self.lineage, secrets=(token, self.encryption_key))
+        overlap = getattr(self.args, "overlap_cutover_reads", False)
+        persistent = overlap or getattr(self.args, "persistent_cutover_reads", False)
+        gets = [PersistentCutoverGet() for _ in range(4 if overlap else 1)] if persistent else [cutover_get]
+        fetches = [lambda get=get: get(url, token) for get in gets]
+        sampler = CutoverSampler(fetches[0], self.lineage, secrets=(token, self.encryption_key),
+                                 extra_fetches=fetches[1:])
         self.cutover_samplers.append(sampler)
         cycle_start = None
         try:
             sampler.start()
             deadline = time.monotonic() + CUTOVER_FIRST_SECONDS
-            while not sampler.samples and sampler.thread.is_alive() and time.monotonic() < deadline:
+            while sampler.first is None and sampler.thread.is_alive() and time.monotonic() < deadline:
                 time.sleep(0.02)
-            if self.planned_cut:
+            if self.planned_cut or overlap:
                 self.check(f"{label}: reader probe valid before freeze",
-                           bool(sampler.samples) and floor is not None and cutover_converged(
-                               sampler.samples[0], *floor))
+                           floor is not None and cutover_converged(sampler.first, *floor))
             cycle_start = time.monotonic()
             epoch = cycle()
             successor, candidate = self.cutover_target(label)
@@ -817,7 +870,8 @@ class Topology:
             observed_end, wall_end, alive = sampler.end_observation()
             stopped = sampler.stop()
             if persistent:
-                get.close()
+                for get in gets:
+                    get.close()
             try:
                 successor, candidate = self.cutover_target(label)
                 info = self.result.get(label) if isinstance(self.result.get(label), dict) else {}
@@ -833,6 +887,8 @@ class Topology:
                             "sampler": {"alive_at_stop": alive, "stopped": stopped, "error": sampler.error}}
             if persistent:
                 evidence["transport_mode"] = "persistent; no retries or redirects"
+            if overlap:
+                evidence["sampler"]["lanes"] = len(gets)
             reads[label] = evidence
         self.step(f"{label} strict cutover reads", samples=evidence.get("samples"),
                   valid=evidence.get("valid_samples"), statuses=evidence.get("status_counts"),
@@ -914,6 +970,8 @@ def parse_args(argv=None):
                         help="opt-in: strict single-attempt reader reads across each maintenance cycle")
     parser.add_argument("--persistent-cutover-reads", action="store_true",
                         help="enable strict reads and reuse one connection per cycle without retrying failures")
+    parser.add_argument("--overlap-cutover-reads", action="store_true",
+                        help="strict reads on one cadence with up to four independent persistent GETs in flight")
     parser.add_argument("--planned-cut", action="store_true",
                         help="opt-in: encrypted planned maintenance with strict cutover reads and a writer hold")
     return parser.parse_args(argv)

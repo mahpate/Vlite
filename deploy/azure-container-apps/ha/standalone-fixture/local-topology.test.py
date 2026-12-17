@@ -248,6 +248,17 @@ class EvaluateCutover(unittest.TestCase):
         self.assertFalse(evidence["passed"])
         self.assertIn("fallback", failures(evidence))
 
+    def test_overlapping_previous_epoch_response_cannot_hide_a_regression(self):
+        samples = timeline({7.8: lambda t: read(t, hdrs=headers(1, 20), dt=0.5)})
+        evidence = evaluate(samples)
+        self.assertFalse(evidence["passed"])
+        self.assertIn("completion order", failures(evidence))
+        self.assertEqual(1, evidence["completion_regressions"])
+        slow = evaluate(timeline({7.0: lambda t: read(t, hdrs=headers(1, 20), dt=1.02)}))
+        self.assertTrue(slow["passed"], failures(slow))
+        self.assertEqual(1.02, slow["longest_read_s"])
+        self.assertEqual(8.02, slow["segments"][0]["to_s"])
+
     def test_missing_or_invalid_fallback_counts_are_not_zero_delta(self):
         for counts in (None, (0,), (0, 0, 0), (None, None), (0, None), (-1, -1), (False, 0), ("0", "0")):
             with self.subTest(counts=counts):
@@ -307,6 +318,62 @@ class PlannedEvidence(unittest.TestCase):
 
 
 class Sampler(unittest.TestCase):
+    def test_another_lane_samples_while_one_get_is_still_in_flight(self):
+        release, second = threading.Event(), threading.Event()
+        calls = []
+        lock = threading.Lock()
+
+        def fetch(lane):
+            with lock:
+                calls.append(lane)
+                first = len(calls) == 1
+            if first:
+                release.wait(5)
+                return 502, BAD_GATEWAY, {}, None
+            second.set()
+            return 200, BODY, headers(1, 20), None
+
+        sampler = fixture.CutoverSampler(lambda: fetch(0), LINEAGE, interval=0.05,
+                                         extra_fetches=(lambda: fetch(1),))
+        sampler.start()
+        try:
+            self.assertTrue(second.wait(3))
+            end, _, alive = sampler.end_observation()
+            self.assertTrue(alive)
+            self.assertFalse(sampler.stop(timeout=0.01))
+        finally:
+            release.set()
+            self.assertTrue(sampler.stop())
+        self.assertIsNone(sampler.error)
+        self.assertNotEqual(calls[0], calls[1])
+        self.assertEqual(len(calls), len(sampler.samples))
+        first, second = sampler.samples[:2]
+        self.assertLess(first["t0"], second["t0"])
+        self.assertLess(second["t1"], first["t1"])
+        self.assertLessEqual(second["t0"], end)
+        self.assertEqual(502, first["status"])
+        self.assertEqual(200, second["status"])
+
+    def test_saturated_lanes_fail_without_queueing_extra_gets(self):
+        release, both = threading.Event(), threading.Barrier(3)
+
+        def fetch():
+            both.wait(timeout=3)
+            release.wait(5)
+            return 200, BODY, headers(1, 20), None
+
+        sampler = fixture.CutoverSampler(fetch, LINEAGE, interval=0.02, extra_fetches=(fetch,))
+        sampler.start()
+        try:
+            both.wait(timeout=3)
+            time.sleep(0.06)
+            sampler.end_observation()
+        finally:
+            release.set()
+            self.assertTrue(sampler.stop())
+        self.assertEqual(2, len(sampler.samples))
+        self.assertIn("saturated", sampler.error)
+
     def test_one_sample_per_fetch_without_retry(self):
         answers = [(502, BAD_GATEWAY, {}, None)] + [(200, BODY, headers(1, 20), None)] * 100
         calls = []
@@ -514,6 +581,8 @@ class TopologyCompatibility(unittest.TestCase):
         self.assertTrue(fixture.parse_args(base + ["--check-cutover-reads"]).check_cutover_reads)
         self.assertFalse(fixture.parse_args(base).planned_cut)
         self.assertFalse(fixture.parse_args(base).persistent_cutover_reads)
+        self.assertFalse(fixture.parse_args(base).overlap_cutover_reads)
+        self.assertTrue(fixture.Topology(fixture.parse_args(base + ["--overlap-cutover-reads"])).cutover_opt_in())
         self.assertTrue(fixture.Topology(fixture.parse_args(base + ["--persistent-cutover-reads"])).cutover_opt_in())
         args = fixture.parse_args(base + ["--planned-cut"])
         self.assertTrue(args.planned_cut)
@@ -833,6 +902,16 @@ class CutoverCycle(unittest.TestCase):
         self.assertGreaterEqual(evidence["gap_valid_samples"], 1)
         self.assertGreater(evidence["max_wall_start_interval_s"], 0)
         self.assertTrue(self.topo.result["checks"][-1]["ok"])
+
+    def test_overlapping_cycle_joins_independent_persistent_lanes(self):
+        self.topo.args.overlap_cutover_reads = True
+        value, error, evidence = self.run_cycle()
+        self.assertIsNone(error)
+        self.assertEqual(2, value)
+        self.assertTrue(evidence["passed"], failures(evidence))
+        self.assertEqual(4, evidence["sampler"]["lanes"])
+        self.assertEqual(evidence["samples"], len(self.gateway.auth))
+        self.assertFalse(any(t.is_alive() for t in self.topo.cutover_samplers[0].threads))
 
     def test_502_during_gap_fails(self):
         value, error, evidence = self.run_cycle(gap="down")

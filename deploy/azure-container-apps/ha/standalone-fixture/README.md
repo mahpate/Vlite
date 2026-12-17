@@ -141,6 +141,15 @@ HTTPS, fixes the origin, and records a dropped connection as a failed sample.
 Only the next sample may reconnect. The default transport, timing limits
 and pass criteria are unchanged.
 
+`--overlap-cutover-reads` enables strict sampling with up to four in-flight
+GETs. Each lane owns a persistent connection. They share **one** 200 ms
+cadence: a slow GET can finish after the next one starts, but there are no
+queued catch-up requests or retries. Saturation at the next scheduled start,
+a failed lane or an unjoined request fails the cycle. The sampler retains
+both start and completion order. Positions must not regress in either;
+overlapping responses that disagree on ordering cannot qualify. Coverage
+still uses actual start times on both clocks, not scheduled times.
+
 For scheduled ACA runs, `restart_observations.evaluate_restart` checks a
 chronological sequence of observations of the same writer revision and
 replica. It requires a ready baseline, a not-ready Waiting state during the
@@ -205,14 +214,15 @@ evidence:
 - `writer_served_200`;
 - the floor, the predecessor and successor epochs, and the candidate
   sequence;
-- the per-epoch sequence range, `position_regressions`, `below_floor` and
-  `below_candidate`;
+- the per-epoch sequence range, `position_regressions` (start order),
+  `completion_regressions`, `below_floor` and `below_candidate`;
 - the cycle start, the old writer exit, the successor launch and
   `observed_end_s`, as seconds from sampling start;
 - `interim_writer_launches`, `gap_samples` and `gap_valid_samples`;
 - `max_wall_start_interval_s` and `wall_clock_backwards_intervals`;
-- `converged_s`, `max_start_interval_s`, the fallback counts and the sampler
-  state (`alive_at_stop`, `stopped`, `error`);
+- `converged_s`, `longest_read_s` (including slow overlapping requests),
+  `max_start_interval_s`, the fallback counts and the sampler state
+  (`alive_at_stop`, `stopped`, `error`, and `lanes` in overlapping mode);
 - run-length `segments` (≤ 40, with the middle elided).
 
 No token, response body or header value is stored. Sampler exceptions are
