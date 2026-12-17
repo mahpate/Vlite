@@ -175,7 +175,8 @@ A cycle passes only if all of the following hold:
   floor.
 - The last read shows the converged successor. No successor-epoch read was
   below the journal candidate's sequence, even if a later read converged.
-- There were no new `gateway_reader_fallback` events.
+- There were no new `gateway_reader_fallback` events. Both counters must
+  be nonnegative integers. Two missing counters do not prove a zero delta.
 - No interval between read starts exceeded 1 s on either the monotonic or wall
   clock, including the final interval to observation end. Missing wall stamps
   and backwards wall steps fail the run. This catches gaps such as a host

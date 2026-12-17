@@ -248,6 +248,14 @@ class EvaluateCutover(unittest.TestCase):
         self.assertFalse(evidence["passed"])
         self.assertIn("fallback", failures(evidence))
 
+    def test_missing_or_invalid_fallback_counts_are_not_zero_delta(self):
+        for counts in (None, (0,), (0, 0, 0), (None, None), (0, None), (-1, -1), (False, 0), ("0", "0")):
+            with self.subTest(counts=counts):
+                evidence = evaluate(fallbacks=counts)
+                self.assertFalse(evidence["passed"])
+                self.assertIn("fallback counters", failures(evidence))
+                self.assertIn(None, evidence["gateway_reader_fallbacks"].values())
+
     def test_thread_failure_or_incomplete_sampling_fails(self):
         self.assertIn("sampler thread", failures(evaluate(thread_error="RuntimeError: boom")))
         self.assertIn("sampler thread", failures(evaluate(thread_stopped=False)))

@@ -371,8 +371,13 @@ def evaluate_cutover(samples, *, origin, cycle_start, observed_end, wall_end, fl
             failures.append(f"wall-clock read start interval {wall_longest:.3f}s > {CUTOVER_MAX_START_INTERVAL}s")
         if wall_backwards:
             failures.append(f"wall clock moved backwards in {wall_backwards} read start interval(s)")
-    if fallbacks[0] != fallbacks[1]:
-        failures.append(f"gateway reader fallbacks {fallbacks[0]} -> {fallbacks[1]}")
+    if not isinstance(fallbacks, (list, tuple)) or len(fallbacks) != 2:
+        fallbacks = (None, None)
+    before, after = (n if type(n) is int and n >= 0 else None for n in fallbacks)
+    if before is None or after is None:
+        failures.append("missing or invalid gateway reader fallback counters")
+    elif before != after:
+        failures.append(f"gateway reader fallbacks {before} -> {after}")
 
     # Old writer exit: first exit after the cycle began. Successor launch: the
     # last launch, with no exit after it (still serving). Refused restarts while
@@ -440,7 +445,7 @@ def evaluate_cutover(samples, *, origin, cycle_start, observed_end, wall_end, fl
             "max_start_interval_s": round(longest, 3),
             "max_wall_start_interval_s": None if wall_longest is None else round(wall_longest, 3),
             "wall_clock_backwards_intervals": wall_backwards,
-            "gateway_reader_fallbacks": {"before": fallbacks[0], "after": fallbacks[1]},
+            "gateway_reader_fallbacks": {"before": before, "after": after},
             "sampler": {"alive_at_stop": thread_alive, "stopped": thread_stopped, "error": thread_error},
             "segments": segments, **planned_evidence}
 
