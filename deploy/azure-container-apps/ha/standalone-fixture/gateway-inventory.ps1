@@ -79,10 +79,24 @@ function Assert-VLiteGatewayInventoryJsonKeys([System.Text.Json.JsonElement]$Ele
     }
 }
 
-function Assert-VLiteGatewayInventoryTemplate($Actual, $Expected, [string]$Image) {
+# Canonical lowercase hyphenated UUID, as written to the installed vlite-session tag.
+function Test-VLiteStandaloneSessionId($Value) {
+    return $Value -is [string] -and $Value -cmatch '\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z'
+}
+
+# Init containers are refused unless the caller explicitly selects the installed
+# writer, which must carry exactly its one generated seed-install init container.
+function Assert-VLiteGatewayInventoryTemplate($Actual, $Expected, [string]$Image, [switch]$InstalledSeedInit) {
     if ($Actual -isnot [Collections.IDictionary] -or $Actual.containers -isnot [Collections.IList] -or
-        $Actual.containers.Count -ne 1 -or $Actual.containers[0] -isnot [Collections.IDictionary] -or
-        ($null -ne $Actual.initContainers -and ($Actual.initContainers -isnot [Collections.IList] -or $Actual.initContainers.Count -ne 0))) {
+        $Actual.containers.Count -ne 1 -or $Actual.containers[0] -isnot [Collections.IDictionary]) {
+        throw 'container shape'
+    }
+    if ($InstalledSeedInit) {
+        if ($Expected.initContainers -isnot [Collections.IList] -or $Expected.initContainers.Count -ne 1 -or
+            $Actual.initContainers -isnot [Collections.IList] -or $Actual.initContainers.Count -ne 1 -or
+            -not (Test-VLiteGatewayInventoryEqual $Actual.initContainers $Expected.initContainers)) { throw 'init binding' }
+    } elseif ($null -ne $Actual.initContainers -and
+        ($Actual.initContainers -isnot [Collections.IList] -or $Actual.initContainers.Count -ne 0)) {
         throw 'container shape'
     }
     $a = $Actual.containers[0]; $e = $Expected.containers[0]
@@ -102,8 +116,10 @@ function Assert-VLiteGatewayInventoryTemplate($Actual, $Expected, [string]$Image
 }
 
 function Assert-VLiteGatewayInventoryCore {
-    param($App, $Revisions, $ReplicaInventories, $Render, $Config, $ExpectedImage, $ExpectedRevision, $ExpectedFqdn, $ConfigurationAttested, $ObservationStorageName, $LaunchLedgerStorageName)
-    if ($Config -isnot [hashtable] -or $Render -isnot [Collections.IDictionary] -or
+    param($App, $Revisions, $ReplicaInventories, $Render, $Config, $ExpectedImage, $ExpectedRevision, $ExpectedFqdn, $ConfigurationAttested, $ObservationStorageName, $LaunchLedgerStorageName, $ExpectedSessionId)
+    $sessionBound = $PSBoundParameters.ContainsKey('ExpectedSessionId')
+    if (($sessionBound -and -not (Test-VLiteStandaloneSessionId $ExpectedSessionId)) -or
+        $Config -isnot [hashtable] -or $Render -isnot [Collections.IDictionary] -or
         $App -isnot [Collections.IDictionary] -or $ReplicaInventories -isnot [Collections.IList] -or
         $ExpectedImage -isnot [string] -or $ExpectedImage -cnotmatch '\A[a-z0-9][a-z0-9.-]*(?::[0-9]+)?/[a-z0-9][a-z0-9._/-]*@sha256:[0-9a-f]{64}\z' -or
         $ExpectedRevision -isnot [string] -or $ExpectedRevision -cnotmatch '\A[a-z0-9][a-z0-9-]{0,62}\z' -or
@@ -128,9 +144,13 @@ function Assert-VLiteGatewayInventoryCore {
     $generated = New-VLiteHaGatewayTemplate -Config $Config -EnvironmentId $Render.properties.managedEnvironmentId `
         -Secrets $secrets -Revision $suffix -ReaderOnlyQualification
     # Accept the base template and prepare.ps1's tagged fixture, never a mixture.
-    if ($Render.tags.Contains('vliteHaFixture') -or $Render.tags.Contains('vliteHaQualification') -or
+    # A vlite-session tag is accepted only with -ExpectedSessionId, on the tagged
+    # fixture, with exactly that value and no other tag.
+    if (-not $sessionBound -and ($Render.tags.Contains('vlite-session') -or $App.tags.Contains('vlite-session'))) { throw 'session tag' }
+    if ($sessionBound -or $Render.tags.Contains('vliteHaFixture') -or $Render.tags.Contains('vliteHaQualification') -or
         $App.tags.Contains('vliteHaFixture') -or $App.tags.Contains('vliteHaQualification')) {
         Set-VLiteStandaloneFixtureTags $generated
+        if ($sessionBound) { $generated.tags['vlite-session'] = $ExpectedSessionId }
         if (-not (Test-VLiteGatewayInventoryEqual $App.tags $generated.tags)) { throw 'fixture tags' }
     }
     if ($null -ne $ObservationStorageName) {
@@ -191,11 +211,22 @@ function Assert-VLiteGatewayInventoryCore {
         qualified = $false
     }
     if ($null -ne $ObservationStorageName) { $result.minimumLaunches = $minimumLaunches }
+    if ($sessionBound) { $result.sessionTagBound = $true }
     return $result
 }
 
+# Replica init state is not interpreted. The installed writer may list at most
+# its one seed-install init container by name; nothing else is accepted.
+function Test-VLiteStandaloneReplicaInit($InitContainers, [bool]$InstalledSeedInit) {
+    if ($null -eq $InitContainers) { return $true }
+    if ($InitContainers -isnot [Collections.IList]) { return $false }
+    if ($InitContainers.Count -eq 0) { return $true }
+    return $InstalledSeedInit -and $InitContainers.Count -eq 1 -and $InitContainers[0] -is [Collections.IDictionary] -and
+        (Test-VLiteGatewayInventoryEqual $InitContainers[0].name 'seed-install')
+}
+
 function Assert-VLiteStandaloneReplicas {
-    param($App, $Revisions, $ReplicaInventories, $Generated, $ExpectedImage, $ExpectedRevision, $ObservationStorageName)
+    param($App, $Revisions, $ReplicaInventories, $Generated, $ExpectedImage, $ExpectedRevision, $ObservationStorageName, [switch]$InstalledSeedInit)
     $prefix = "$($Generated.name)--"
     $list = Get-VLiteGatewayInventoryList $Revisions
     if ($list.Count -eq 0 -or $ReplicaInventories -isnot [Collections.IList] -or
@@ -221,7 +252,7 @@ function Assert-VLiteStandaloneReplicas {
                 -not (Test-VLiteGatewayInventoryEqual $rp.healthState 'Healthy') -or
                 (-not $atMax -and -not (Test-VLiteGatewayInventoryEqual $rp.runningState 'Running')) -or
                 -not (Test-VLiteGatewayInventoryEqual $rp.provisioningState 'Provisioned')) { throw 'revision readiness' }
-            Assert-VLiteGatewayInventoryTemplate $rp.template $Generated.properties.template $ExpectedImage
+            Assert-VLiteGatewayInventoryTemplate $rp.template $Generated.properties.template $ExpectedImage -InstalledSeedInit:$InstalledSeedInit
         } elseif ($rp.active -or $rp.replicas -ne 0) { throw 'other revision' }
         $inventories = @($ReplicaInventories | Where-Object {
             $_ -is [Collections.IDictionary] -and (Test-VLiteGatewayInventoryEqual $_.revisionName $revision.name)
@@ -238,8 +269,7 @@ function Assert-VLiteStandaloneReplicas {
                 $replica.properties -isnot [Collections.IDictionary] -or
                 -not (Test-VLiteGatewayInventoryEqual $replica.properties.runningState 'Running') -or
                 $replica.properties.containers -isnot [Collections.IList] -or $replica.properties.containers.Count -ne 1 -or
-                ($null -ne $replica.properties.initContainers -and
-                    ($replica.properties.initContainers -isnot [Collections.IList] -or $replica.properties.initContainers.Count -ne 0))) { throw 'replica binding' }
+                -not (Test-VLiteStandaloneReplicaInit $replica.properties.initContainers $InstalledSeedInit.IsPresent)) { throw 'replica binding' }
             $c = $replica.properties.containers[0]
             if ($c -isnot [Collections.IDictionary] -or -not (Test-VLiteGatewayInventoryEqual $c.name 'vlite') -or
                 -not (Test-VLiteGatewayInventoryEqual $c.runningState 'Running') -or
@@ -271,19 +301,26 @@ function Test-VLiteHaStandaloneGatewayInventory {
     With no such assertion the result is explicitly partial. Neither result
     proves a fleet fallback counter or qualification. Throws a value-free error
     on any malformed or contradictory inventory.
+    Optional ExpectedSessionId (canonical lowercase UUID, supplied independently
+    of the recording) selects the installed gateway: the tags must be exactly the
+    role, deployment and both fixture tags plus vlite-session equal to it. Without
+    it, any vlite-session tag is refused. sessionTagBound reports only that tag
+    equality, not who installed the gateway or when.
     #>
     [CmdletBinding()]
     param(
         $App, $Revisions, $ReplicaInventories, $Render, $Config,
         $ExpectedImage, $ExpectedRevision, $ExpectedFqdn,
-        $ConfigurationAttested = $false, $ObservationStorageName, $LaunchLedgerStorageName
+        $ConfigurationAttested = $false, $ObservationStorageName, $LaunchLedgerStorageName, $ExpectedSessionId
     )
     try {
         if ($PSBoundParameters.ContainsKey('LaunchLedgerStorageName')) {
             if ($null -eq $ObservationStorageName) { throw 'missing observation mapping' }
             Assert-VLiteLaunchLedgerStorage $Config $LaunchLedgerStorageName
         }
-        Assert-VLiteGatewayInventoryCore -App (ConvertTo-VLiteGatewayInventoryObject $App) `
+        $session = @{}
+        if ($PSBoundParameters.ContainsKey('ExpectedSessionId')) { $session.ExpectedSessionId = $ExpectedSessionId }
+        Assert-VLiteGatewayInventoryCore @session -App (ConvertTo-VLiteGatewayInventoryObject $App) `
             -Revisions (ConvertTo-VLiteGatewayInventoryObject $Revisions) `
             -ReplicaInventories (ConvertTo-VLiteGatewayInventoryObject $ReplicaInventories) `
             -Render (ConvertTo-VLiteGatewayInventoryObject $Render) -Config (ConvertTo-VLiteGatewayInventoryObject $Config) `

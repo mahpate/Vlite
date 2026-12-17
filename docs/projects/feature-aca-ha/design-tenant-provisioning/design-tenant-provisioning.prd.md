@@ -6455,3 +6455,76 @@ readback verified the ten protected resources, original storage
 fingerprint and both disposable shares soft-deleted. The 35-entry
 manifest SHA-256 is
 `47b70688d893edcd98e9c2d51d7eb2fd56a3cc3142f73ac2dcd70dda5c78bafd`.
+
+### 2026-12-17: installed snapshots and encrypted restarts (ITEM-010)
+
+The offline standalone writer checker now supports an explicit installed
+generation-1 fixture. It binds the session and operation independently,
+recomputes the key and bundle names and verifies the exact init command,
+image, resources, key reference and bundle projection on the app and
+active revision. The gateway can bind the same session tag, but never
+accepts an init container. Windows and Linux checked synthetic recordings
+from the real renderer. ARM names are not proof of secret contents,
+installer execution, continuous exclusion or fleet completeness.
+
+Separate local encrypted runs used the optimized `4e0b7ac6` measurement
+image (native server SHA-256
+`3fa67a72a9727af1686280c7957f5c2f45cfc31bcaaec5c8930cc810b682c136`),
+the retained fixture exporter `d3078d5d` and an independent collector.
+Closed-ledger replay matched the Docker rosters, chronological start
+counts, permit bytes, causal witness and gateway lifetimes.
+
+| Run / cycle | Strict reads | Serial probes | Causal hold (s) | Strict reads after 10 s inside hold |
+|---|---:|---:|---:|---:|
+| `5a250e02` main restart, manual | 291/291 | 274/274 | 21.968985793 | 60 |
+| `5a250e02` main restart, scheduled | 260/260 | 247/247 | 21.863282648 | 59 |
+| `05d3c6e3` replacement, manual | 275/275 | 262/262 | 24.576179353 | 73 |
+| `05d3c6e3` replacement, scheduled | 289/289 | 274/274 | 24.421499989 | 72 |
+
+Three writer launches per run used one and three replicas respectively.
+Both gateway lifetimes closed with zero fallbacks. Each manual journal
+finalized at sequence 18 and reclaimed 1,231,853 bytes; each scheduled
+journal finalized at 32 and reclaimed 1,253,563 bytes. Maximum reported
+strict start interval was 0.201 s; maximum confirmation age was 407 ms.
+All 69 owned containers were removed. These runs overlapped on one host,
+not on ACA. The causal holds are not platform exclusion or recovery SLOs.
+
+Result and collector SHA-256, respectively:
+
+- Main: `ec03a529a128dc6127af0e9710e851d163f85f96efb547d2b9b3a0b1bddbafa5`,
+  `23191c35aa16405c2f98a999793c1809ba376594b7622be8205076dc081e57d5`.
+- Replacement: `9de629f2c81ac5dbfe7a98ac3eb292e467f1e4658552dd04e5e3632da9776679`,
+  `5c5525dfd4232a3a3ce7863275f1a140065b6a8db1972c28006c34ad367e9a9c`.
+
+### 2026-12-17: encrypted visibility under local load (ITEM-033, MEAS-002)
+
+Run `e959102c` used the `1d729fd5` helper and the same optimized server,
+one continuous encrypted writer and reader, a strict loopback gateway
+and Azurite. The archive interval stayed at 60 s; the reader polled
+every 100 ms with a 10 s confirmation bound. All 7,200 slots at 20/s
+over 360 s produced acknowledgments: 7,128 ordinary inserts and 72 unique
+sentinels, no skips or duplicate indices. There were no gateway fallbacks
+or role restarts. Maximum scheduler gap was 59.953 ms and maximum observed
+clock divergence was 0.537 ms. Cleanup removed all roles and the emulator.
+
+The observer polled every 200 ms. Independent replay recomputed every
+interval from the PUT and GET endpoints, then sorted lower and upper
+bounds separately using nearest rank. Values are rounded to milliseconds.
+
+| Statistic | Commit-to-visible lower (s) | Upper (s) | Ordinary PUT acknowledgment (ms) |
+|---|---:|---:|---:|
+| Minimum | 0.200 | 0.416 | 8.883 |
+| p50 | 25.425 | 25.640 | 13.173 |
+| p90 | 50.446 | 50.661 | 18.597 |
+| p95 | 55.265 | 55.481 | 22.178 |
+| p99 | 55.451 | 55.669 | 36.761 |
+| Maximum | 55.451 | 55.669 | 185.316 |
+
+First matching GET confirmation ages were only 50-272 ms. The 72
+sentinels clustered at six applied sequences, 12 per sequence: sampling
+every five seconds against a fixed archive interval does not sample
+every commit or establish a worst case. The last sampled sequence was
+7,123, not evidence of convergence for every later ordinary insert.
+This is a shared-host synthetic observation, not archive-stage timing,
+a fleet distribution, production qualification or a proposed SLO.
+Result SHA-256 `f118d7842fdbd197e150ddd1e71104550f2f747c7d2cc6b2fc4cc31946339837`.

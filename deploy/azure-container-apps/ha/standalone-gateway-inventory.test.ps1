@@ -271,4 +271,50 @@ Assert-Refused 'unknown secret name' { param($a) $a.App.properties.configuration
 Assert-Refused 'unhealthy revision' { param($a) $a.Revisions.value[0].properties.healthState = 'Degraded' }
 Assert-Refused 'one replica' { param($a) $a.Revisions.value[0].properties.replicas = 1; $a.ReplicaInventories[0].inventory.value = @($a.ReplicaInventories[0].inventory.value[0]) }
 
+# Init containers stay refused for the gateway in every mode.
+Assert-Refused 'gateway init container' { param($a) $a.Revisions.value[0].properties.template.initContainers = @(@{ name = 'seed-install'; image = $a.ExpectedImage }) }
+Assert-Refused 'gateway replica init' { param($a) $a.ReplicaInventories[0].inventory.value[0].properties.initContainers = @(@{ name = 'seed-install' }) }
+
+# Optional session binding of an installed gateway: exactly the two fixture tags and one
+# canonical vlite-session tag equal to the independently supplied -ExpectedSessionId.
+$session = '0f8fad5b-d9cb-469f-a165-70867728950e'
+$otherSession = 'c56a4180-65aa-42ec-a945-5fd21dec0538'
+$script:sessionRecording = Copy-Recording $recording
+foreach ($m in $sessionRecording.Render, $sessionRecording.App) { Set-VLiteStandaloneFixtureTags $m; $m.tags['vlite-session'] = $session }
+$sessionRecording.ExpectedSessionId = $session
+$bound = Test-VLiteHaStandaloneGatewayInventory @sessionRecording
+Assert ($bound.status -ceq 'PartialConfigurationUnverified' -and $bound.sessionTagBound -is [bool] -and $bound.sessionTagBound -and
+    -not $bound.qualified -and -not $bound.fleetFallbackCounterProven) 'A session binding must not imply attestation or qualification.'
+Assert (-not $partial.Contains('sessionTagBound')) 'Do not report a session binding without the explicit session.'
+$boundObjects = @{} + $sessionRecording
+foreach ($name in 'App', 'Revisions', 'ReplicaInventories', 'Render') {
+    $boundObjects[$name] = ConvertFrom-Json -InputObject (ConvertTo-Json -InputObject $sessionRecording[$name] -Depth 100) -NoEnumerate
+}
+Assert ((Test-VLiteHaStandaloneGatewayInventory @boundObjects).sessionTagBound) 'Session-bound object input must validate.'
+$boundAttested = Test-VLiteHaStandaloneGatewayInventory @sessionRecording -ConfigurationAttested $true
+Assert ($boundAttested.status -ceq 'InventoryValidatedConfigurationAttested' -and $boundAttested.sessionTagBound) 'Attestation and session binding are independent.'
+Assert-Refused 'session tag without explicit session' { param($a) $a.Remove('ExpectedSessionId') } $sessionRecording
+Assert-Refused 'explicit session on untagged recording' { param($a) $a.ExpectedSessionId = $session }
+Assert-Refused 'session tag on base recording' { param($a) $a.App.tags['vlite-session'] = $session }
+Assert-Refused 'session tag on base render and app' { param($a) foreach ($m in $a.Render, $a.App) { $m.tags['vlite-session'] = $session } }
+Assert-Refused 'explicit session on fixture without session tag' { param($a) foreach ($m in $a.Render, $a.App) { $m.tags.Remove('vlite-session') } } $sessionRecording
+Assert-Refused 'session without fixture tags' { param($a) foreach ($m in $a.Render, $a.App) { $m.tags.Remove('vliteHaFixture'); $m.tags.Remove('vliteHaQualification') } } $sessionRecording
+Assert-Refused 'session without one fixture tag' { param($a) foreach ($m in $a.Render, $a.App) { $m.tags.Remove('vliteHaQualification') } } $sessionRecording
+Assert-Refused 'other expected session' { param($a) $a.ExpectedSessionId = $otherSession } $sessionRecording
+Assert-Refused 'consistent other session tag' { param($a) foreach ($m in $a.Render, $a.App) { $m.tags['vlite-session'] = $otherSession } } $sessionRecording
+Assert-Refused 'app session drift' { param($a) $a.App.tags['vlite-session'] = $otherSession } $sessionRecording
+Assert-Refused 'render session drift' { param($a) $a.Render.tags['vlite-session'] = $otherSession } $sessionRecording
+Assert-Refused 'session tag key case' { param($a) foreach ($m in $a.Render, $a.App) { $m.tags.Remove('vlite-session'); $m.tags['VLITE-SESSION'] = $session } } $sessionRecording
+Assert-Refused 'extra tag' { param($a) foreach ($m in $a.Render, $a.App) { $m.tags.owner = 'synthetic' } } $sessionRecording
+Assert-Refused 'app extra tag' { param($a) $a.App.tags.owner = 'synthetic' } $sessionRecording
+Assert-Refused 'session role tag' { param($a) $a.App.tags.vliteHaRole = 'writer' } $sessionRecording
+Assert-Refused 'session init container' { param($a) $a.App.properties.template.initContainers = @(@{ name = 'seed-install'; image = $a.ExpectedImage }) } $sessionRecording
+foreach ($bad in @($null, '', $session.ToUpperInvariant(), "{$session}", $session.Replace('-', ''), "$session`n", " $session",
+        $session.Substring(1), @($session), [guid]$session, 7)) {
+    Assert-Refused 'malformed expected session' { param($a) $a.ExpectedSessionId = $bad } $sessionRecording
+}
+foreach ($bad in @($session.ToUpperInvariant(), "$session`n", $session.Replace('-', ''))) {
+    Assert-Refused 'malformed session tag' { param($a) foreach ($m in $a.Render, $a.App) { $m.tags['vlite-session'] = $bad }; $a.ExpectedSessionId = $bad } $sessionRecording
+}
+
 'standalone gateway inventory: synthetic offline tests passed'

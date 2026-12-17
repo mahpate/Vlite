@@ -6,25 +6,48 @@
 # revision/replica inventory or the exclusion of other writers. No secret value
 # or raw error is returned.
 . (Join-Path $PSScriptRoot 'gateway-inventory.ps1')
+. (Join-Path $PSScriptRoot '..\tenant-installer-profile.ps1')
 
 $script:VLiteWriterInventoryCommand = @('/usr/bin/python3', '-I', '-B', '/usr/local/bin/observe_process.py',
     '--require-launch-ledger', '--causal-writer')
 
-# Rebuilds the writer manifest exactly as prepare.ps1 renders it for this mode.
-function New-VLiteWriterInventoryExpected($Render, [hashtable]$Config, [string]$Suffix, [string]$Observation, [string]$Ledger) {
+# Explicit installed variant: both inputs are supplied independently of the
+# recording. Secret names are recomputed with tenant-installer-profile.ps1's
+# operation-bound naming, never read from the recording.
+function New-VLiteWriterInstalledBinding($OperationId, $SessionId) {
+    if ($OperationId -isnot [string] -or $OperationId -cnotmatch '\A[0-9a-f]{32}\z' -or
+        -not (Test-VLiteStandaloneSessionId $SessionId)) { throw 'installed input' }
+    return @{
+        operation = $OperationId
+        session = $SessionId
+        keyName = 's' + (Get-VLiteHaTenantTextDigest "vlite.seed-key/1`0$OperationId").Substring(0, 16) + '-g1'
+        bundleName = 'b' + (Get-VLiteHaTenantTextDigest "vlite.seed-bundle/1`0$OperationId").Substring(0, 16) + '-g1'
+    }
+}
+
+# Rebuilds the writer manifest exactly as prepare.ps1 renders it for this mode
+# and, with $Installed, as the installed seed-install contract transforms it.
+function New-VLiteWriterInventoryExpected($Render, [hashtable]$Config, [string]$Suffix, [string]$Observation, [string]$Ledger, $Installed) {
     $g = "g$([int]$Config.SecretGeneration)"
-    $keySecret = "encryption-key-$g"
+    $keySecret = if ($null -ne $Installed) { $Installed.keyName } else { "encryption-key-$g" }
+    $custody = @($keySecret) + @(if ($null -ne $Installed) { $Installed.bundleName })
     if ($Render.properties.configuration.secrets -isnot [Collections.IList]) { throw 'render secrets' }
     $secrets = @{}
-    $key = $null
+    $extracted = @{}
     foreach ($secret in $Render.properties.configuration.secrets) {
+        # Both tables compare names case-insensitively, so no name may shadow another.
         if ($secret -isnot [Collections.IDictionary] -or $secret.Count -ne 2 -or $secret.name -isnot [string] -or
-            $secret.value -isnot [string] -or $secrets.ContainsKey($secret.name) -or
-            ($null -ne $key -and [string]::Equals($secret.name, $keySecret, [StringComparison]::OrdinalIgnoreCase))) { throw 'render secrets' }
-        if ([string]::Equals($secret.name, $keySecret, [StringComparison]::Ordinal)) { $key = $secret.value; continue }
+            $secret.value -isnot [string] -or $secrets.ContainsKey($secret.name) -or $extracted.ContainsKey($secret.name)) { throw 'render secrets' }
+        if ($custody -ccontains $secret.name) { $extracted[$secret.name] = $secret.value; continue }
         $secrets[$secret.name] = $secret.value
     }
+    $key = $extracted[$keySecret]
     if ($key -isnot [string] -or $key -cnotmatch '\A[0-9a-f]{64}\z') { throw 'render key' }
+    if ($null -ne $Installed) {
+        # The runtime accepts 1..64 KiB bundles. Contents are not interpreted here.
+        $bundle = $extracted[$Installed.bundleName]
+        if ($bundle -isnot [string] -or $bundle.Length -eq 0 -or [Text.Encoding]::UTF8.GetByteCount($bundle) -gt 65536) { throw 'render bundle' }
+    }
     $roleConfig = $Config.Clone()
     $roleConfig.Audience = $Config.WriterAudience
     $expected = New-VLiteHaWriterTemplate -Config $roleConfig -EnvironmentId $Render.properties.managedEnvironmentId `
@@ -37,15 +60,37 @@ function New-VLiteWriterInventoryExpected($Render, [hashtable]$Config, [string]$
     Add-VLiteProcessObservation $expected.properties.template $Observation $Ledger
     $container.command += '--causal-writer'
     if (-not (Test-VLiteGatewayInventoryEqual $container.command $script:VLiteWriterInventoryCommand)) { throw 'command binding' }
+    if ($null -ne $Installed) {
+        # tenant-installer-profile.ps1's seed-install contract: session tag; the
+        # bundle projected only into one init container pinned to the main image,
+        # sharing the main resources, operation-bound key and data mount.
+        $template = $expected.properties.template
+        $data = @($container.volumeMounts | Where-Object { Test-VLiteGatewayInventoryEqual $_.mountPath '/data' })
+        if ($data.Count -ne 1 -or -not (Test-VLiteGatewayInventoryEqual $data[0].volumeName 'vlite-data') -or
+            $null -ne $template.initContainers) { throw 'installed shape' }
+        $expected.tags['vlite-session'] = $Installed.session
+        $configuration.secrets = @($configuration.secrets) + @(@{ name = $Installed.bundleName; value = $bundle })
+        $template.volumes = @($template.volumes) + @(@{
+                name = 'seed-install'; storageType = 'Secret'; secrets = @(@{ secretRef = $Installed.bundleName; path = 'bundle.json' })
+            })
+        $template.initContainers = @(@{
+                name = 'seed-install'; image = $container.image; command = @('/usr/local/bin/vlite-server')
+                args = @('tenant-deployment', 'seed-install', '--operation', $Installed.operation)
+                resources = (ConvertTo-VLiteGatewayInventoryObject $container.resources)
+                env = @(@{ name = 'VLITE_ENCRYPTION_KEY_HEX'; secretRef = $keySecret })
+                volumeMounts = @((ConvertTo-VLiteGatewayInventoryObject $data[0]), @{ volumeName = 'seed-install'; mountPath = '/run/vlite-seed' })
+            })
+    }
     return $expected
 }
 
 function Assert-VLiteWriterInventoryCore {
-    param($App, $Revisions, $ReplicaInventories, $Render, $Config, $ExpectedImage, $ExpectedRevision, $ObservationStorageName, $LaunchLedgerStorageName)
+    param($App, $Revisions, $ReplicaInventories, $Render, $Config, $ExpectedImage, $ExpectedRevision, $ObservationStorageName, $LaunchLedgerStorageName, $Installed)
     if ($Config -isnot [hashtable] -or $Render -isnot [Collections.IDictionary] -or
         $App -isnot [Collections.IDictionary] -or $App.identity -isnot [Collections.IDictionary] -or
         $Config.WriterEncrypted -isnot [bool] -or -not $Config.WriterEncrypted -or
         $Config.WriterName -isnot [string] -or
+        ($null -ne $Installed -and -not (Test-VLiteGatewayInventoryEqual $Config.SecretGeneration 1)) -or
         $ExpectedImage -isnot [string] -or $ExpectedImage -cnotmatch '\A[a-z0-9][a-z0-9.-]*(?::[0-9]+)?/[a-z0-9][a-z0-9._/-]*@sha256:[0-9a-f]{64}\z' -or
         $ExpectedRevision -isnot [string] -or $ExpectedRevision -cnotmatch '\A[a-z0-9][a-z0-9-]{0,62}\z') { throw 'input shape' }
     Assert-VLiteObservationStorage $Config $ObservationStorageName
@@ -53,7 +98,7 @@ function Assert-VLiteWriterInventoryCore {
     $prefix = "$($Config.WriterName)--"
     if (-not $ExpectedRevision.StartsWith($prefix, [StringComparison]::Ordinal)) { throw 'revision binding' }
     $generated = New-VLiteWriterInventoryExpected $Render $Config $ExpectedRevision.Substring($prefix.Length) `
-        $ObservationStorageName $LaunchLedgerStorageName
+        $ObservationStorageName $LaunchLedgerStorageName $Installed
     if (-not (Test-VLiteGatewayInventoryEqual $Config.Image $ExpectedImage) -or
         -not (Test-VLiteGatewayInventoryEqual $Render $generated)) { throw 'render binding' }
 
@@ -103,17 +148,18 @@ function Assert-VLiteWriterInventoryCore {
         if ($s -isnot [Collections.IDictionary] -or $s.name -isnot [string] -or -not $names.Add($s.name)) { throw 'secret names' }
     }
     foreach ($s in $expectedSecrets) { if (-not $names.Contains($s.name)) { throw 'secret names' } }
-    Assert-VLiteGatewayInventoryTemplate $p.template $generated.properties.template $ExpectedImage
+    $installedSeedInit = $null -ne $Installed
+    Assert-VLiteGatewayInventoryTemplate $p.template $generated.properties.template $ExpectedImage -InstalledSeedInit:$installedSeedInit
 
     $minimumLaunches = Assert-VLiteStandaloneReplicas $App $Revisions $ReplicaInventories $generated `
-        $ExpectedImage $ExpectedRevision $ObservationStorageName
+        $ExpectedImage $ExpectedRevision $ObservationStorageName -InstalledSeedInit:$installedSeedInit
     $active = $Revisions.value | Where-Object { $_.properties.active }
     $suffix = $generated.properties.template.revisionSuffix
     if ($minimumLaunches.Count -ne 1 -or
         -not (Test-VLiteGatewayInventoryEqual $p.template.revisionSuffix $suffix) -or
         -not (Test-VLiteGatewayInventoryEqual $active.properties.template.revisionSuffix $suffix)) { throw 'writer revision' }
-    return [ordered]@{
-        status = 'WriterSnapshotMatchesRender'
+    $result = [ordered]@{
+        status = $(if ($installedSeedInit) { 'InstalledWriterSnapshotMatchesRender' } else { 'WriterSnapshotMatchesRender' })
         revision = $ExpectedRevision
         replicas = 1
         minimumLaunches = $minimumLaunches
@@ -123,6 +169,15 @@ function Assert-VLiteWriterInventoryCore {
         completeInventoryProven = $false
         qualified = $false
     }
+    if ($installedSeedInit) {
+        # ARM readback names secrets but returns no values, and init container
+        # state is not interpreted: neither contents nor execution are proven.
+        $result.installedSeedInit = $true
+        $result.sessionTagBound = $true
+        $result.secretContentsProven = $false
+        $result.seedInstallExecutionProven = $false
+    }
+    return $result
 }
 
 function Test-VLiteHaStandaloneWriterInventory {
@@ -137,16 +192,30 @@ function Test-VLiteHaStandaloneWriterInventory {
     list envelopes as for the gateway. Only the latest ready revision may be
     active, with one ready replica. Does not prove a complete inventory, the
     absence of other writers, or qualification. Throws one value-free error.
+    Supplying ExpectedOperationId (32 lowercase hex) or ExpectedSessionId
+    (canonical lowercase UUID) selects the installed seed-install variant and
+    requires both, independently of the recording. Render is then that same
+    writer.json after the installed transform: tags exactly the generated ones
+    plus vlite-session; the operation-bound key in place of encryption-key-g1;
+    the operation-bound bundle (1..64 KiB) projected only into exactly one pinned
+    seed-install init container in the app and active revision. Replicas may list
+    that init container by name only. This does not prove secret contents, bundle
+    bytes, or that seed-install ran or succeeded.
     #>
     [CmdletBinding()]
-    param($App, $Revisions, $ReplicaInventories, $Render, $Config, $ExpectedImage, $ExpectedRevision, $ObservationStorageName, $LaunchLedgerStorageName)
+    param($App, $Revisions, $ReplicaInventories, $Render, $Config, $ExpectedImage, $ExpectedRevision, $ObservationStorageName, $LaunchLedgerStorageName,
+        $ExpectedOperationId, $ExpectedSessionId)
     try {
+        $binding = $null
+        if ($PSBoundParameters.ContainsKey('ExpectedOperationId') -or $PSBoundParameters.ContainsKey('ExpectedSessionId')) {
+            $binding = New-VLiteWriterInstalledBinding $ExpectedOperationId $ExpectedSessionId
+        }
         Assert-VLiteWriterInventoryCore -App (ConvertTo-VLiteGatewayInventoryObject $App) `
             -Revisions (ConvertTo-VLiteGatewayInventoryObject $Revisions) `
             -ReplicaInventories (ConvertTo-VLiteGatewayInventoryObject $ReplicaInventories) `
             -Render (ConvertTo-VLiteGatewayInventoryObject $Render) -Config (ConvertTo-VLiteGatewayInventoryObject $Config) `
             -ExpectedImage $ExpectedImage -ExpectedRevision $ExpectedRevision `
-            -ObservationStorageName $ObservationStorageName -LaunchLedgerStorageName $LaunchLedgerStorageName
+            -ObservationStorageName $ObservationStorageName -LaunchLedgerStorageName $LaunchLedgerStorageName -Installed $binding
     } catch {
         throw 'writer_inventory_refused: invalid, incomplete, or contradictory evidence; details withheld.'
     }

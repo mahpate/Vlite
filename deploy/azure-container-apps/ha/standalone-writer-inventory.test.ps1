@@ -8,8 +8,8 @@ $ErrorActionPreference = 'Stop'
 function Assert($Condition, [string]$Message) { if (-not $Condition) { throw $Message } }
 function Copy-Recording($Value) { return , (ConvertFrom-Json -AsHashtable -InputObject (ConvertTo-Json -InputObject $Value -Depth 100)) }
 $refusal = 'writer_inventory_refused: invalid, incomplete, or contradictory evidence; details withheld.'
-function Assert-Refused([string]$Label, [scriptblock]$Change) {
-    $a = Copy-Recording $script:recording
+function Assert-Refused([string]$Label, [scriptblock]$Change, $Source = $script:recording) {
+    $a = Copy-Recording $Source
     & $Change $a
     $errorText = $null
     try { Test-VLiteHaStandaloneWriterInventory @a | Out-Null } catch { $errorText = $_.Exception.Message }
@@ -175,6 +175,231 @@ try {
     Assert ((Test-VLiteHaStandaloneWriterInventory @prior).replicas -eq 1) 'An empty inactive revision is allowed.'
     Assert-Refused 'second active revision' { param($a) $a.Revisions = $prior.Revisions; $a.ReplicaInventories = $prior.ReplicaInventories; $a.Revisions.value[1].properties.active = $true }
     Assert-Refused 'app failed' { param($a) $a.App.properties.provisioningState = 'Failed' }
+    Assert-Refused 'replica init outside explicit mode' { param($a) $a.ReplicaInventories[0].inventory.value[0].properties.initContainers = @(@{ name = 'seed-install' }) }
+
+    # Installed seed-init variant, selected only by -ExpectedOperationId and -ExpectedSessionId.
+    # The test applies the installed contract (installed-aca-render.ps1, tenant-installer-profile.ps1)
+    # to the same prepare.ps1 render: the generic key is renamed to the operation-bound key, a
+    # synthetic bundle is projected only into one pinned seed-install init container, and the
+    # manifest carries the session tag. The names are the independent vectors recorded in
+    # tenant-installer-profile.test.ps1, not this checker's naming code.
+    $operation = '4f45fe64ed14eceaad0152bd54e6d216'
+    $otherOperation = '759f0e134a992c669853206386126dec'
+    $session = '0f8fad5b-d9cb-469f-a165-70867728950e'
+    $otherSession = '0f8fad5b-d9cb-469f-a165-70867728950f'
+    $keyName = 's68757e46f6f4c315-g1'; $bundleName = 'bf89ad9a52ea90908-g1'
+    $seedBundle = '{"synthetic":"seed-bundle-never-print"}'
+    function ConvertTo-InstalledWriter($Manifest) {
+        $m = Copy-Recording $Manifest
+        $t = $m.properties.template; $main = $t.containers[0]; $c = $m.properties.configuration
+        $keys = @($c.secrets | Where-Object name -CEQ 'encryption-key-g1')
+        $vars = @($main.env | Where-Object name -CEQ 'VLITE_ENCRYPTION_KEY_HEX')
+        $mount = @($main.volumeMounts | Where-Object mountPath -CEQ '/data')
+        Assert ($keys.Count -eq 1 -and $vars.Count -eq 1 -and $mount.Count -eq 1 -and $mount[0].volumeName -ceq 'vlite-data' -and
+            -not $t.Contains('initContainers')) 'Unexpected prepared writer custody.'
+        $m.tags['vlite-session'] = $session
+        $keys[0].name = $keyName; $vars[0].secretRef = $keyName
+        $c.secrets += @(@{ name = $bundleName; value = $seedBundle })
+        $t.volumes += @(@{ name = 'seed-install'; storageType = 'Secret'; secrets = @(@{ secretRef = $bundleName; path = 'bundle.json' }) })
+        $t.initContainers = @(@{ name = 'seed-install'; image = $main.image; command = @('/usr/local/bin/vlite-server')
+            args = @('tenant-deployment', 'seed-install', '--operation', $operation); resources = $main.resources
+            env = @(@{ name = 'VLITE_ENCRYPTION_KEY_HEX'; secretRef = $keyName })
+            volumeMounts = @($mount[0], @{ volumeName = 'seed-install'; mountPath = '/run/vlite-seed' }) })
+        return , (Copy-Recording $m)
+    }
+    function Get-InstalledTemplates($a) { $a.Render.properties.template, $a.App.properties.template, $a.Revisions.value[0].properties.template }
+    function Rename-InstalledSecret($a, [string]$From, [string]$To) {
+        foreach ($s in @($a.Render.properties.configuration.secrets) + @($a.App.properties.configuration.secrets)) {
+            if ($s.name -ceq $From) { $s.name = $To }
+        }
+        foreach ($t in Get-InstalledTemplates $a) {
+            foreach ($c in @($t.containers) + @($t.initContainers)) { foreach ($e in @($c.env)) { if ($e.secretRef -ceq $From) { $e.secretRef = $To } } }
+            foreach ($v in @($t.volumes)) { foreach ($p in @($v.secrets)) { if ($p.secretRef -ceq $From) { $p.secretRef = $To } } }
+        }
+    }
+    $installedRender = ConvertTo-InstalledWriter $render
+    $installedText = ConvertTo-Json $installedRender -Depth 100
+    Assert (-not $installedText.Contains('encryption-key-g1') -and $installedText.Contains($keyName) -and
+        $installedText.Contains($bundleName)) 'The installed render must use only operation-bound secret names.'
+    $script:installed = Copy-Recording $recording
+    $installed.Render = $installedRender
+    $installed.App.tags = Copy-Recording $installedRender.tags
+    $installed.App.properties.template = Copy-Recording $installedRender.properties.template
+    $installed.App.properties.configuration.secrets = @($installedRender.properties.configuration.secrets | ForEach-Object { @{ name = $_.name } })
+    $installed.Revisions.value[0].properties.template = Copy-Recording $installedRender.properties.template
+    $installed.ExpectedOperationId = $operation
+    $installed.ExpectedSessionId = $session
+
+    $seeded = Test-VLiteHaStandaloneWriterInventory @installed
+    Assert ($seeded.status -ceq 'InstalledWriterSnapshotMatchesRender' -and $seeded.revision -ceq $revisionName -and
+        $seeded.installedSeedInit -is [bool] -and $seeded.installedSeedInit -and
+        $seeded.sessionTagBound -is [bool] -and $seeded.sessionTagBound -and
+        $seeded.secretContentsProven -is [bool] -and -not $seeded.secretContentsProven -and
+        $seeded.seedInstallExecutionProven -is [bool] -and -not $seeded.seedInstallExecutionProven -and
+        $seeded.completeInventoryProven -eq $false -and $seeded.qualified -eq $false -and
+        $seeded.minimumLaunches.Count -eq 1 -and $seeded.minimumLaunches[$replicaName] -eq 3) 'Unexpected installed summary.'
+    $seededJson = ConvertTo-Json $seeded -Depth 10
+    Assert ($seededJson.IndexOf($key, [StringComparison]::OrdinalIgnoreCase) -lt 0 -and -not $seededJson.Contains('seed-bundle-never-print') -and
+        -not $seededJson.Contains($keyName) -and -not $seededJson.Contains($bundleName)) 'Installed summary disclosed secret material or names.'
+    Assert ($result.status -ceq 'WriterSnapshotMatchesRender' -and -not $result.Contains('installedSeedInit')) 'The generic mode must not report an installed binding.'
+    # Serde: ConvertFrom-Json objects, and a name-only replica init readback that proves nothing about execution.
+    $readback = Copy-Recording $installed
+    $readback.ReplicaInventories[0].inventory.value[0].properties.initContainers = @(@{
+            name = 'seed-install'; runningState = 'Terminated'; ready = $false; started = $false; restartCount = 0 })
+    Assert (-not (Test-VLiteHaStandaloneWriterInventory @readback).seedInstallExecutionProven) 'A replica init entry is not execution evidence.'
+    $installedObjects = @{} + $readback
+    foreach ($name in 'App', 'Revisions', 'ReplicaInventories', 'Render') {
+        $installedObjects[$name] = ConvertFrom-Json -InputObject (ConvertTo-Json -InputObject $readback[$name] -Depth 100) -NoEnumerate
+    }
+    Assert ((Test-VLiteHaStandaloneWriterInventory @installedObjects).status -ceq 'InstalledWriterSnapshotMatchesRender') 'Installed object input must validate.'
+    $maxBundle = Copy-Recording $installed
+    ($maxBundle.Render.properties.configuration.secrets | Where-Object name -CEQ $bundleName).value = 'x' * 65536
+    Assert ((Test-VLiteHaStandaloneWriterInventory @maxBundle).installedSeedInit) 'A bundle at the 64 KiB runtime bound is valid.'
+
+    # Explicit mode only, with both independently supplied canonical inputs.
+    Assert-Refused 'installed snapshot without explicit mode' { param($a) $a.Remove('ExpectedOperationId'); $a.Remove('ExpectedSessionId') } $installed
+    Assert-Refused 'operation without session' { param($a) $a.Remove('ExpectedSessionId') } $installed
+    Assert-Refused 'session without operation' { param($a) $a.Remove('ExpectedOperationId') } $installed
+    Assert-Refused 'generic render in explicit mode' { param($a) $a.ExpectedOperationId = $operation; $a.ExpectedSessionId = $session }
+    foreach ($bad in @($null, '', $operation.ToUpperInvariant(), $operation.Substring(1), "${operation}0", "$operation`n",
+            @($operation), "$($operation.Substring(1))g", $otherOperation)) {
+        Assert-Refused 'invalid or other operation' { param($a) $a.ExpectedOperationId = $bad } $installed
+    }
+    foreach ($bad in @($null, '', $session.ToUpperInvariant(), "{$session}", $session.Replace('-', ''), "$session`n",
+            @($session), [guid]$session, $otherSession)) {
+        Assert-Refused 'invalid or other session' { param($a) $a.ExpectedSessionId = $bad } $installed
+    }
+    Assert-Refused 'installed generation' { param($a) $a.Config.SecretGeneration = 2 } $installed
+
+    # Exact tags: deployment and role, both fixture tags and the session, nothing else.
+    Assert-Refused 'app session drift' { param($a) $a.App.tags['vlite-session'] = $otherSession } $installed
+    Assert-Refused 'render session missing' { param($a) $a.Render.tags.Remove('vlite-session') } $installed
+    Assert-Refused 'consistent other session' { param($a) foreach ($t in $a.Render.tags, $a.App.tags) { $t['vlite-session'] = $otherSession } } $installed
+    Assert-Refused 'uppercase session tag' { param($a) foreach ($t in $a.Render.tags, $a.App.tags) { $t['vlite-session'] = $session.ToUpperInvariant() } } $installed
+    Assert-Refused 'session tag key case' { param($a) foreach ($t in $a.Render.tags, $a.App.tags) { $t.Remove('vlite-session'); $t['Vlite-Session'] = $session } } $installed
+    Assert-Refused 'session tag removed' { param($a) foreach ($t in $a.Render.tags, $a.App.tags) { $t.Remove('vlite-session') } } $installed
+    Assert-Refused 'extra app tag' { param($a) $a.App.tags.owner = 'synthetic' } $installed
+    Assert-Refused 'extra consistent tag' { param($a) foreach ($t in $a.Render.tags, $a.App.tags) { $t.owner = 'synthetic' } } $installed
+    Assert-Refused 'missing fixture tag' { param($a) foreach ($t in $a.Render.tags, $a.App.tags) { $t.Remove('vliteHaFixture') } } $installed
+    Assert-Refused 'missing qualification tag' { param($a) foreach ($t in $a.Render.tags, $a.App.tags) { $t.Remove('vliteHaQualification') } } $installed
+    Assert-Refused 'installed role tag' { param($a) foreach ($t in $a.Render.tags, $a.App.tags) { $t.vliteHaRole = 'reader' } } $installed
+
+    # Key and bundle custody by operation-bound name.
+    Assert-Refused 'generic key name' { param($a) Rename-InstalledSecret $a $keyName 'encryption-key-g1' } $installed
+    Assert-Refused 'other operation key name' { param($a) Rename-InstalledSecret $a $keyName 's8d379a1e7816ce6f-g1' } $installed
+    Assert-Refused 'other operation bundle name' { param($a) Rename-InstalledSecret $a $bundleName 'b0123456789abcdef-g1' } $installed
+    Assert-Refused 'swapped key and bundle' {
+        param($a)
+        Rename-InstalledSecret $a $keyName 'swap'; Rename-InstalledSecret $a $bundleName $keyName; Rename-InstalledSecret $a 'swap' $bundleName
+    } $installed
+    Assert-Refused 'extra generic key' {
+        param($a)
+        $a.Render.properties.configuration.secrets += @{ name = 'encryption-key-g1'; value = $key }
+        $a.App.properties.configuration.secrets += @{ name = 'encryption-key-g1' }
+    } $installed
+    Assert-Refused 'duplicate key name' {
+        param($a)
+        $a.Render.properties.configuration.secrets += @{ name = $keyName.ToUpperInvariant(); value = $key }
+    } $installed
+    Assert-Refused 'main key secretRef (app)' { param($a) ($a.App.properties.template.containers[0].env | Where-Object name -CEQ 'VLITE_ENCRYPTION_KEY_HEX').secretRef = $bundleName } $installed
+    Assert-Refused 'main key secretRef (revision)' { param($a) ($a.Revisions.value[0].properties.template.containers[0].env | Where-Object name -CEQ 'VLITE_ENCRYPTION_KEY_HEX').secretRef = 'encryption-key-g1' } $installed
+    Assert-Refused 'main key secretRef (consistent)' {
+        param($a)
+        foreach ($t in Get-InstalledTemplates $a) { ($t.containers[0].env | Where-Object name -CEQ 'VLITE_ENCRYPTION_KEY_HEX').secretRef = $bundleName }
+    } $installed
+    Assert-Refused 'main key removed' {
+        param($a)
+        foreach ($t in Get-InstalledTemplates $a) { $t.containers[0].env = @($t.containers[0].env | Where-Object name -CNE 'VLITE_ENCRYPTION_KEY_HEX') }
+    } $installed
+    Assert-Refused 'malformed installed key' { param($a) ($a.Render.properties.configuration.secrets | Where-Object name -CEQ $keyName).value = $key.ToUpperInvariant() } $installed
+    Assert-Refused 'render bundle missing' { param($a) $a.Render.properties.configuration.secrets = @($a.Render.properties.configuration.secrets | Where-Object name -CNE $bundleName) } $installed
+    foreach ($bad in @('', ('x' * 65537), ([string][char]0xe9 * 32769), 1, $null)) {
+        Assert-Refused 'invalid bundle' { param($a) ($a.Render.properties.configuration.secrets | Where-Object name -CEQ $bundleName).value = $bad } $installed
+    }
+    Assert-Refused 'app bundle secret missing' { param($a) $a.App.properties.configuration.secrets = @($a.App.properties.configuration.secrets | Where-Object name -CNE $bundleName) } $installed
+    Assert-Refused 'app key secret missing' { param($a) $a.App.properties.configuration.secrets = @($a.App.properties.configuration.secrets | Where-Object name -CNE $keyName) } $installed
+
+    # One exactly matching pinned seed-install init container, in the app and the active revision.
+    $initDrifts = [ordered]@{
+        'init operation' = { param($i) $i.args[3] = $otherOperation }
+        'init argument order' = { param($i) $i.args = @('tenant-deployment', 'seed-install', $operation, '--operation') }
+        'init extra argument' = { param($i) $i.args += '--force' }
+        'init command' = { param($i) $i.command = @('/bin/sh') }
+        'init image' = { param($i) $i.image = 'vlitehaq121346b476.azurecr.io/vlite-s8@sha256:' + ('cd' * 32) }
+        'init tag image' = { param($i) $i.image = 'vlitehaq121346b476.azurecr.io/vlite-s8:latest' }
+        'init key reference' = { param($i) $i.env[0].secretRef = $bundleName }
+        'init literal key' = { param($i) $i.env[0].Remove('secretRef'); $i.env[0].value = $key }
+        'init extra env' = { param($i) $i.env += @{ name = 'VLITE_HA_PROJECTION_ROLE'; value = 'writer' } }
+        'init no env' = { param($i) $i.env = @() }
+        'init cpu' = { param($i) $i.resources.cpu = 0.5 }
+        'init memory' = { param($i) $i.resources.memory = '1Gi' }
+        'init ephemeral storage' = { param($i) $i.resources.ephemeralStorage = '1Gi' }
+        'init data path' = { param($i) $i.volumeMounts[0].mountPath = '/data/seed' }
+        'init data volume' = { param($i) $i.volumeMounts[0].volumeName = 'cutover-starts' }
+        'init bundle path' = { param($i) $i.volumeMounts[1].mountPath = '/run/vlite' }
+        'init mount order' = { param($i) [array]::Reverse($i.volumeMounts) }
+        'init missing data' = { param($i) $i.volumeMounts = @($i.volumeMounts[1]) }
+        'init extra mount' = { param($i) $i.volumeMounts += @{ volumeName = 'vlite-config'; mountPath = '/run/vlite' } }
+        'init name' = { param($i) $i.name = 'seed' }
+        'init extra field' = { param($i) $i.probes = @() }
+    }
+    foreach ($label in $initDrifts.Keys) {
+        $drift = $initDrifts[$label]
+        Assert-Refused "$label (app)" { param($a) & $drift $a.App.properties.template.initContainers[0] } $installed
+        Assert-Refused "$label (revision)" { param($a) & $drift $a.Revisions.value[0].properties.template.initContainers[0] } $installed
+        Assert-Refused "$label (consistent)" { param($a) foreach ($t in Get-InstalledTemplates $a) { & $drift $t.initContainers[0] } } $installed
+    }
+    Assert-Refused 'two init containers' { param($a) foreach ($t in Get-InstalledTemplates $a) { $t.initContainers += (Copy-Recording $t.initContainers[0]) } } $installed
+    Assert-Refused 'revision second init' { param($a) $t = $a.Revisions.value[0].properties.template; $t.initContainers += @{ name = 'init'; image = $a.ExpectedImage } } $installed
+    Assert-Refused 'app init missing' { param($a) $a.App.properties.template.Remove('initContainers') } $installed
+    Assert-Refused 'revision init empty' { param($a) $a.Revisions.value[0].properties.template.initContainers = @() } $installed
+    Assert-Refused 'init scalar' { param($a) $a.App.properties.template.initContainers = $a.App.properties.template.initContainers[0] } $installed
+    Assert-Refused 'no init anywhere' { param($a) foreach ($t in Get-InstalledTemplates $a) { $t.Remove('initContainers') } } $installed
+
+    # Bundle projection volume, never mounted by the main container.
+    $volumeDrifts = [ordered]@{
+        'bundle file' = { param($v) $v.secrets[0].path = 'seed.json' }
+        'bundle reference' = { param($v) $v.secrets[0].secretRef = $keyName }
+        'bundle storage type' = { param($v) $v.storageType = 'EmptyDir' }
+        'extra bundle projection' = { param($v) $v.secrets += @{ secretRef = $keyName; path = 'key' } }
+        'bundle volume name' = { param($v) $v.name = 'seed' }
+    }
+    foreach ($label in $volumeDrifts.Keys) {
+        $drift = $volumeDrifts[$label]
+        Assert-Refused "$label (app)" { param($a) & $drift ($a.App.properties.template.volumes | Where-Object name -CEQ 'seed-install') } $installed
+        Assert-Refused "$label (revision)" { param($a) & $drift ($a.Revisions.value[0].properties.template.volumes | Where-Object name -CEQ 'seed-install') } $installed
+        Assert-Refused "$label (consistent)" { param($a) foreach ($t in Get-InstalledTemplates $a) { & $drift ($t.volumes | Where-Object name -CEQ 'seed-install') } } $installed
+    }
+    Assert-Refused 'bundle volume missing' { param($a) foreach ($t in Get-InstalledTemplates $a) { $t.volumes = @($t.volumes | Where-Object name -CNE 'seed-install') } } $installed
+    Assert-Refused 'main mounts bundle (app)' { param($a) $a.App.properties.template.containers[0].volumeMounts += @{ volumeName = 'seed-install'; mountPath = '/run/vlite-seed' } } $installed
+    Assert-Refused 'main mounts bundle (consistent)' {
+        param($a)
+        foreach ($t in Get-InstalledTemplates $a) { $t.containers[0].volumeMounts += @{ volumeName = 'seed-install'; mountPath = '/run/vlite-seed' } }
+    } $installed
+
+    # Application, revision, replica, role and issuer context stay bound in explicit mode.
+    Assert-Refused 'installed identity' { param($a) $a.App.identity.userAssignedIdentities = @{ other = @{} } } $installed
+    Assert-Refused 'installed issuer audience' { param($a) $a.Config.WriterAudience = 'other-audience' } $installed
+    Assert-Refused 'installed reader args' { param($a) $a.Revisions.value[0].properties.template.containers[0].args[2] = 'reader' } $installed
+    Assert-Refused 'installed plain server' { param($a) $a.App.properties.template.containers[0].command = @('/usr/local/bin/vlite-server') } $installed
+    Assert-Refused 'installed sidecar' { param($a) $a.App.properties.template.containers += @{ name = 'sidecar'; image = $a.ExpectedImage } } $installed
+    Assert-Refused 'installed image pin' { param($a) $a.ExpectedImage = 'vlitehaq121346b476.azurecr.io/vlite-s8@sha256:' + ('cd' * 32) } $installed
+    Assert-Refused 'installed second active revision' {
+        param($a)
+        $a.Revisions.value += @{ name = $priorName; id = "$appId/revisions/$priorName"; properties = @{ active = $true; replicas = 0 } }
+        $a.ReplicaInventories += @{ revisionName = $priorName; inventory = @{ value = @() } }
+    } $installed
+    Assert-Refused 'installed two replicas' { param($a) $a.Revisions.value[0].properties.replicas = 2 } $installed
+    Assert-Refused 'installed missing replica' { param($a) $a.ReplicaInventories[0].inventory.value = @() } $installed
+    Assert-Refused 'installed restart count' { param($a) $a.ReplicaInventories[0].inventory.value[0].properties.containers[0].Remove('restartCount') } $installed
+    Assert-Refused 'installed observation not selected' { param($a) $a.Remove('ObservationStorageName') } $installed
+    Assert-Refused 'installed ledger not selected' { param($a) $a.Remove('LaunchLedgerStorageName') } $installed
+    Assert-Refused 'installed app failed' { param($a) $a.App.properties.provisioningState = 'Failed' } $installed
+    Assert-Refused 'installed plaintext config' { param($a) $a.Config.WriterEncrypted = $false } $installed
+    Assert-Refused 'replica second init' { param($a) $a.ReplicaInventories[0].inventory.value[0].properties.initContainers = @(@{ name = 'seed-install' }, @{ name = 'seed-install' }) } $installed
+    Assert-Refused 'replica other init' { param($a) $a.ReplicaInventories[0].inventory.value[0].properties.initContainers = @(@{ name = 'other' }) } $installed
+    Assert-Refused 'replica init scalar' { param($a) $a.ReplicaInventories[0].inventory.value[0].properties.initContainers = @{ name = 'seed-install' } } $installed
+    Assert-Refused 'replica init unnamed' { param($a) $a.ReplicaInventories[0].inventory.value[0].properties.initContainers = @(@{ runningState = 'Terminated' }) } $installed
 
     # Both roles must accept the very same prepare.ps1 run, including its fixture tags.
     $gw = [IO.File]::ReadAllText((Join-Path $out 'gateway.json')) | ConvertFrom-Json -AsHashtable
@@ -205,6 +430,45 @@ try {
         ObservationStorageName = $obs; LaunchLedgerStorageName = $starts
     }
     Assert ((Test-VLiteHaStandaloneGatewayInventory @gateway).minimumLaunches.Count -eq 2) 'Prepared gateway must match its snapshot.'
+    Assert (-not (Test-VLiteHaStandaloneGatewayInventory @gateway).Contains('sessionTagBound')) 'An untagged gateway must not report a session binding.'
+
+    # The installed gateway carries only the same session tag; -ExpectedSessionId binds it exactly.
+    $gatewayRefusal = 'gateway_inventory_refused: invalid, incomplete, or contradictory evidence; details withheld.'
+    function Assert-GatewayRefused([string]$Label, [scriptblock]$Change) {
+        $a = Copy-Recording $script:sessionGateway
+        & $Change $a
+        $errorText = $null
+        try { Test-VLiteHaStandaloneGatewayInventory @a | Out-Null } catch { $errorText = $_.Exception.Message }
+        Assert ($errorText -ceq $gatewayRefusal) "Expected safe gateway refusal: $Label"
+    }
+    $script:sessionGateway = Copy-Recording $gateway
+    foreach ($m in $sessionGateway.Render, $sessionGateway.App) { $m.tags['vlite-session'] = $session }
+    $sessionGateway.ExpectedSessionId = $session
+    $bound = Test-VLiteHaStandaloneGatewayInventory @sessionGateway
+    Assert ($bound.sessionTagBound -is [bool] -and $bound.sessionTagBound -and $bound.qualified -eq $false -and
+        $bound.fleetFallbackCounterProven -eq $false -and $bound.minimumLaunches.Count -eq 2) 'The installed gateway must match its session-tagged snapshot.'
+    Assert ((Test-VLiteHaStandaloneWriterInventory @installed).installedSeedInit) 'The installed writer from the same session must still validate.'
+    Assert-GatewayRefused 'session tag without explicit session' { param($a) $a.Remove('ExpectedSessionId') }
+    Assert-GatewayRefused 'explicit session on untagged gateway' { param($a) foreach ($m in $a.Render, $a.App) { $m.tags.Remove('vlite-session') } }
+    Assert-GatewayRefused 'other expected session' { param($a) $a.ExpectedSessionId = $otherSession }
+    Assert-GatewayRefused 'consistent other session' { param($a) foreach ($m in $a.Render, $a.App) { $m.tags['vlite-session'] = $otherSession } }
+    Assert-GatewayRefused 'app session drift' { param($a) $a.App.tags['vlite-session'] = $otherSession }
+    Assert-GatewayRefused 'uppercase expected session' { param($a) $a.ExpectedSessionId = $session.ToUpperInvariant() }
+    Assert-GatewayRefused 'uppercase session tag' { param($a) foreach ($m in $a.Render, $a.App) { $m.tags['vlite-session'] = $session.ToUpperInvariant() } }
+    Assert-GatewayRefused 'null expected session' { param($a) $a.ExpectedSessionId = $null }
+    Assert-GatewayRefused 'array expected session' { param($a) $a.ExpectedSessionId = @($session) }
+    Assert-GatewayRefused 'extra gateway tag' { param($a) foreach ($m in $a.Render, $a.App) { $m.tags.owner = 'synthetic' } }
+    Assert-GatewayRefused 'gateway fixture tag missing' { param($a) foreach ($m in $a.Render, $a.App) { $m.tags.Remove('vliteHaFixture') } }
+    Assert-GatewayRefused 'installed writer as gateway' {
+        param($a)
+        foreach ($n in 'App', 'Revisions', 'ReplicaInventories', 'Render') { $a[$n] = Copy-Recording $installed[$n] }
+        $a.ExpectedRevision = $installed.ExpectedRevision; $a.ExpectedFqdn = $installed.App.properties.configuration.ingress.fqdn
+    }
+    Assert-Refused 'session gateway as installed writer' {
+        param($a)
+        foreach ($n in 'App', 'Revisions', 'ReplicaInventories', 'Render') { $a[$n] = Copy-Recording $sessionGateway[$n] }
+        $a.ExpectedRevision = $sessionGateway.ExpectedRevision
+    } $installed
     Write-Host 'standalone-writer-inventory tests passed.'
 } finally {
     Remove-Item -LiteralPath $root -Recurse -Force

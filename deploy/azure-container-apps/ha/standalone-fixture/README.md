@@ -150,9 +150,24 @@ and `-LaunchLedgerStorageName`. Use `-Encrypted -ReaderOnlyQualification
 -CausalWriter` and both mappings at render time. The check requires the
 configured writer identity, registry, encryption secret reference and
 one ready writer replica. Inactive revisions must have empty replica
-lists. Its `minimumLaunches` includes observed restarts. This checks
-the standalone template, not an installer init container or the mounted
-secret values. `completeInventoryProven` and `qualified` remain false.
+lists. Its `minimumLaunches` includes observed restarts.
+
+For an **installed** generation-1 fixture, pass the transformed private
+writer render and both `-ExpectedOperationId` (32 lowercase hex digits)
+and `-ExpectedSessionId` (lowercase hyphenated UUID). Supply these from
+the installation plan, not the ARM recording. The checker regenerates
+the operation-bound key and bundle names and requires a single pinned
+`seed-install` init container in both the app and active revision. Only
+that init container mounts the bundle; it shares the key reference and
+data mount with the writer. A replica may report that init by name.
+Without those parameters the ordinary writer still rejects init containers.
+
+Pass the same `-ExpectedSessionId` to the gateway checker when using a
+session-tagged gateway. Both roles require the exact fixture tags and
+matching `vlite-session` in this mode. A gateway with no expected session
+rejects that tag; gateways always reject init containers. A matching
+snapshot proves neither the mounted secret contents nor execution of
+the installer. `completeInventoryProven` and `qualified` remain false.
 
 - **`seed`, `churn`, `verify`: gateway continuity only.** Any backend may
   answer. Because reads go to a reader that tails the archive, each read
