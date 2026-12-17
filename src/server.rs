@@ -1378,7 +1378,9 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 
 fn authenticate(service: &Service, headers: &HeaderMap) -> Result<Option<admin::Role>, ApiError> {
     if let Some(trust) = &service.trust {
-        return trust.authenticate(headers, service.lineage);
+        return trust
+            .authenticate(headers, service.lineage)
+            .map(|(role, _)| role);
     }
     let value = bearer(headers);
     {
@@ -1751,6 +1753,9 @@ async fn observe(
     // A gateway-trusted backend answers `/ready` to its platform probe
     // without credentials (it holds no bearer token a probe could carry).
     let public = public || (service.trust.is_some() && request.uri().path() == "/ready");
+    // design-tenant-provisioning ITEM-006: the causal pending witness that
+    // admitted a gateway-signed request, rechecked once it is answered.
+    let mut witness = None;
     // A session cookie is used only when no Authorization header is present.
     let (authentication, principal) = match users::resolve(
         &service,
@@ -1760,7 +1765,18 @@ async fn observe(
     ) {
         Some(Ok(signed_in)) => (Ok(Some(signed_in.role)), Some(signed_in.principal)),
         Some(Err(error)) => (Err(error), None),
-        None => (authenticate(&service, request.headers()), None),
+        None => match &service.trust {
+            Some(trust) => (
+                trust
+                    .authenticate(request.headers(), service.lineage)
+                    .map(|(role, admitted)| {
+                        witness = admitted;
+                        role
+                    }),
+                None,
+            ),
+            None => (authenticate(&service, request.headers()), None),
+        },
     };
     let role = authentication.as_ref().ok().cloned().flatten();
     request
@@ -1893,6 +1909,29 @@ async fn observe(
             site,
         )
         .await;
+    }
+    // design-tenant-provisioning ITEM-006 (PRD 3.4): a signed read's (or
+    // `/ready`'s) result is sent only while the causal pending witness that
+    // admitted it (that `/ready` echoes) still holds; a renewal during the
+    // handler never extends it. A refusal replaces the response, as the
+    // reader bound below does.
+    let echoed = response
+        .extensions_mut()
+        .remove::<tenant_provisioning::projection::Witness>();
+    let witness = if request_path == "/ready" {
+        echoed
+    } else {
+        witness.filter(|_| !public && !mutation)
+    };
+    if let Some(witness) = witness
+        && (response.status().is_success()
+            || matches!(
+                response.status(),
+                StatusCode::NOT_FOUND | StatusCode::NOT_MODIFIED
+            ))
+        && let Err(error) = witness.confirm()
+    {
+        response = error.into_response();
     }
     if service.serve.mode == ServeMode::Reader
         && let Some(progress) = &service.reader
@@ -2698,7 +2737,7 @@ fn decode_payload(text: &str) -> Result<Vec<u8>, ApiError> {
     })
 }
 
-async fn ready(State(service): State<Service>) -> Result<Json<Value>, ApiError> {
+async fn ready(State(service): State<Service>) -> Result<Response, ApiError> {
     service.writer_fence.admit_mutation()?;
     if service.draining() {
         return Err(gateway_trust::draining());
@@ -2711,13 +2750,20 @@ async fn ready(State(service): State<Service>) -> Result<Json<Value>, ApiError> 
     }
     if let Some(trust) = &service.trust {
         // Fresh control state is what lets this backend authorize anything.
-        let body = ready_identity(&service, trust.ready()?)?;
-        return service
+        let (body, witness) = trust.ready()?;
+        let body = ready_identity(&service, body)?;
+        let mut response = service
             .run_read(move |db| {
                 db.get(0)?;
                 Ok(Json(body))
             })
-            .await;
+            .await?
+            .into_response();
+        // `observe` rechecks the causal witness this body echoes.
+        if let Some(witness) = witness {
+            response.extensions_mut().insert(witness);
+        }
+        return Ok(response);
     }
     let body = ready_identity(&service, json!({"status": "ready"}))?;
     service
@@ -2726,6 +2772,7 @@ async fn ready(State(service): State<Service>) -> Result<Json<Value>, ApiError> 
             Ok(Json(body))
         })
         .await
+        .map(IntoResponse::into_response)
 }
 
 fn ready_identity(service: &Service, mut body: Value) -> Result<Value, ApiError> {

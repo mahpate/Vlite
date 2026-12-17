@@ -31,7 +31,7 @@
 use super::cloud_backup::ObjectStore;
 use super::control_state::{Feed, Source};
 use super::principal_envelope::{Policy, Refusal, Verifier};
-use super::tenant_provisioning::projection::{ClockProof, Reader};
+use super::tenant_provisioning::projection::{ClockProof, Reader, Witness};
 use super::*;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -400,25 +400,43 @@ impl Trust {
         }
     }
 
+    /// A projection view over `reader`, which the test polls itself.
+    #[cfg(test)]
+    pub(super) fn for_projection_test(
+        verifier: Verifier,
+        reader: Arc<Reader>,
+        audience: &str,
+    ) -> Self {
+        Self {
+            verifier,
+            view: View::Projection(reader),
+            audience: audience.to_owned(),
+            propagation: Duration::ZERO,
+            draining: AtomicBool::new(false),
+        }
+    }
+
     /// The request's role: `None` without an envelope (then 401), the
     /// envelope's scoped grant when this backend serves its tenant.
     /// `lineage` is this backend's database lineage. Under a projection's
-    /// pending admission only the operation's read-only validator is served.
+    /// pending admission only the operation's read-only validator is served,
+    /// and a causal decision also returns the witness that admitted it, for
+    /// `observe` to recheck when the response is complete.
     pub(super) fn authenticate(
         &self,
         headers: &HeaderMap,
         lineage: Option<u64>,
-    ) -> Result<Option<admin::Role>, ApiError> {
+    ) -> Result<(Option<admin::Role>, Option<Witness>), ApiError> {
         let mut values = headers.get_all(principal_envelope::HEADER).iter();
         let Some(value) = values.next() else {
-            return Ok(None);
+            return Ok((None, None));
         };
         let token = match (value.to_str(), values.next()) {
             (Ok(token), None) => token,
             _ => return Err(Refusal::Malformed.error()),
         };
         let now = admin::now_ms() as u64;
-        let grant = match &self.view {
+        let (grant, witness) = match &self.view {
             View::Full(feed) => {
                 let snapshot = feed.current()?;
                 let grant = self
@@ -436,10 +454,10 @@ impl Trust {
                     .as_deref()
                     .ok_or_else(|| Refusal::Tenant.error())?;
                 snapshot.admit(tenant)?;
-                grant
+                (grant, None)
             }
             View::Projection(reader) => {
-                let projection = reader.current()?;
+                let (projection, witness) = reader.witnessed()?;
                 let grant = self
                     .verifier
                     .verify_with(token, now, |tenant| {
@@ -447,10 +465,10 @@ impl Trust {
                     })
                     .map_err(Refusal::error)?;
                 projection.admit_grant(&grant)?;
-                grant
+                (grant, witness)
             }
         };
-        Ok(Some(admin::Role::Scoped(grant)))
+        Ok((Some(admin::Role::Scoped(grant)), witness))
     }
 
     /// The tenant quota from the current view (fail closed when stale).
@@ -470,17 +488,18 @@ impl Trust {
         }
     }
 
-    /// `/ready` in this mode.
-    pub(super) fn ready(&self) -> Result<Value, ApiError> {
+    /// `/ready` in this mode, with a causal decision's witness (see
+    /// `authenticate`).
+    pub(super) fn ready(&self) -> Result<(Value, Option<Witness>), ApiError> {
         if self.draining.load(Ordering::SeqCst) {
             return Err(draining());
         }
-        let (generation, pending) = match &self.view {
-            View::Full(feed) => (feed.current()?.generation(), None),
+        let (generation, pending, witness) = match &self.view {
+            View::Full(feed) => (feed.current()?.generation(), None, None),
             View::Projection(reader) => {
-                let projection = reader.current()?;
+                let (projection, witness) = reader.witnessed()?;
                 let pending = projection.pending_operation().map(str::to_owned);
-                (projection.source_generation(), pending)
+                (projection.source_generation(), pending, witness)
             }
         };
         let mut body = json!({"status":"ready","generation":generation,
@@ -491,7 +510,7 @@ impl Trust {
             body["admission"] = json!("pending");
             body["operation_id"] = json!(operation);
         }
-        Ok(body)
+        Ok((body, witness))
     }
 }
 

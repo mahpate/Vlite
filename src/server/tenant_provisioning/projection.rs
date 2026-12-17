@@ -178,6 +178,20 @@ impl Projection {
         }
     }
 
+    /// Whether `next` only renews this pending witness: the next revision
+    /// of the same source read, admitting the same validation of the same
+    /// tenant record, so it authorizes exactly what this one did.
+    fn renewed_by(&self, next: &Projection) -> bool {
+        let record = |projection: &Projection| serde_json::to_value(&projection.tenant).ok();
+        self.pending_operation().is_some()
+            && self.witness_revision.checked_add(1) == Some(next.witness_revision)
+            && self.tenant_id == next.tenant_id
+            && self.admission == next.admission
+            && self.source_generation == next.source_generation
+            && self.source_digest == next.source_digest
+            && record(self).is_some_and(|this| Some(this) == record(next))
+    }
+
     /// Whether an envelope for `tenant` naming `audience` is served by this
     /// backend of database `lineage`.
     pub(in crate::server) fn serves(
@@ -569,6 +583,10 @@ impl Accepted {
 #[derive(Default)]
 struct State {
     accepted: Option<Accepted>,
+    /// Causal mode: the unexpired earlier pending witnesses `accepted` only
+    /// renews (`Projection::renewed_by`, unbroken), each with its own
+    /// expiry, so that responses they admitted are judged by their own.
+    renewed: Vec<(Arc<Projection>, u64)>,
     /// (wall, monotonic) ms of the latest clock check.
     anchor: Option<(u64, u64)>,
     /// A clock went backwards (the wall clock with a proof, the monotonic
@@ -773,7 +791,9 @@ impl Reader {
     /// so a stalled publisher can extend that validator's reads by at most
     /// S_ctl after the start of this backend's read that first returned a
     /// newer pending witness. An unreadable clock, before or after the
-    /// read, refuses this poll and changes nothing.
+    /// read, refuses this poll and changes nothing. A next revision that
+    /// only renews the witness admits new requests with its own budget; a
+    /// response the earlier one admitted keeps that one's (`confirm_with`).
     fn poll_causal(&self, now: impl Fn() -> Option<(u64, u64)>) -> Result<u64, ApiError> {
         let sample = || now().map(|(_, mono)| mono).ok_or_else(clock_unavailable);
         let start = {
@@ -797,10 +817,18 @@ impl Reader {
                 return accepted.causal(mono);
             }
         }
+        let projection = Arc::new(projection);
+        match state.accepted.take() {
+            Some(old) if old.projection.renewed_by(&projection) => {
+                state.renewed.push((old.projection, old.expires));
+            }
+            _ => state.renewed.clear(),
+        }
+        state.renewed.retain(|(_, expires)| mono < *expires);
         state
             .accepted
             .insert(Accepted {
-                projection: Arc::new(projection),
+                projection,
                 digest,
                 expires,
             })
@@ -826,6 +854,72 @@ impl Reader {
             return Err(stale());
         }
         Ok(accepted.projection.clone())
+    }
+
+    /// `current`, and in causal mode (without a clock proof) the witness a
+    /// response decided with it must still hold when complete.
+    pub(in crate::server) fn witnessed(
+        self: &Arc<Self>,
+    ) -> Result<(Arc<Projection>, Option<Witness>), ApiError> {
+        let projection = self.current()?;
+        let witness = self.clock.is_none().then(|| Witness {
+            reader: self.clone(),
+            projection: projection.clone(),
+        });
+        Ok((projection, witness))
+    }
+
+    /// Causal mode: whether a response decided with `projection` (from
+    /// `witnessed`) may be sent now. Only while the current witness still
+    /// admits (`current`) and `projection` is it, or one it only renews, and
+    /// before `projection`'s own expiry: a renewal never extends it, and a
+    /// withdrawal, other witness or broken clock refuses it.
+    fn confirm_with(
+        &self,
+        projection: &Arc<Projection>,
+        now: impl FnOnce() -> Option<(u64, u64)>,
+    ) -> Result<(), ApiError> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let (_, mono) = now().ok_or_else(clock_unavailable)?;
+        state.monotonic(mono)?;
+        let accepted = state.accepted.as_ref().ok_or_else(not_read)?;
+        accepted.causal(mono)?;
+        let expires = if Arc::ptr_eq(&accepted.projection, projection) {
+            Some(accepted.expires)
+        } else {
+            state
+                .renewed
+                .iter()
+                .find(|(renewed, _)| Arc::ptr_eq(renewed, projection))
+                .map(|(_, expires)| *expires)
+        };
+        match expires {
+            Some(expires) if mono < expires => Ok(()),
+            _ => Err(stale()),
+        }
+    }
+}
+
+/// A causal pending witness that admitted a request (`Reader::witnessed`),
+/// rechecked once its response is complete.
+#[derive(Clone)]
+pub(in crate::server) struct Witness {
+    reader: Arc<Reader>,
+    projection: Arc<Projection>,
+}
+
+impl Witness {
+    /// Whether the response decided with this witness may still be sent.
+    pub(in crate::server) fn confirm(&self) -> Result<(), ApiError> {
+        self.reader
+            .confirm_with(&self.projection, || self.reader.now())
+    }
+
+    /// `confirm` at monotonic `mono` ms.
+    #[cfg(test)]
+    fn confirm_at(&self, mono: u64) -> Result<(), ApiError> {
+        self.reader
+            .confirm_with(&self.projection, || Some((0, mono)))
     }
 }
 
@@ -1233,6 +1327,15 @@ pub(in crate::server) mod tests {
         Reader::new(memory.clone(), NAME, T, S_CTL, None).unwrap()
     }
 
+    /// A causal reader of `NAME` on this thread's fake kernel clock, polled
+    /// only by the test.
+    #[cfg(target_os = "linux")]
+    pub(in crate::server) fn causal_on_fake_clock(memory: &Arc<Memory>) -> Arc<Reader> {
+        let mut reader = causal(memory);
+        reader.elapsed = crate::server::freshness_clock::fake::now_ms;
+        Arc::new(reader)
+    }
+
     /// Without a clock proof a pending validation admission is decided by
     /// the backend's monotonic clock alone: its own budget from the first
     /// read of its revision, whatever the wall clocks say, never renewed by
@@ -1595,6 +1698,171 @@ pub(in crate::server) mod tests {
         assert_eq!(causal_poll(&reader, &clock).unwrap(), 2);
         assert!(reader.current_at(0, 99 + S_CTL).is_ok());
         assert_eq!(code(reader.current_at(0, 100 + S_CTL)), "projection_stale");
+    }
+
+    /// design-tenant-provisioning ITEM-006 (PRD 3.4): the witness a causal
+    /// decision used confirms its response only within that witness's own
+    /// budget. Renewals seen meanwhile keep it confirming (no spurious
+    /// refusal) and keep the reader serving, but never extend it.
+    #[test]
+    fn a_witness_confirms_only_within_its_own_budget_across_renewals() {
+        let memory = world(false, 0x1234);
+        let pending = pending("backend-t", 0x1234);
+        let p = publisher(&memory);
+        p.publish(T, Some(&pending), || 1_000).unwrap();
+        let decided = Arc::new(causal(&memory));
+        assert_eq!(decided.poll_at(0, 100).unwrap(), 2);
+        let witness = |at| Witness {
+            reader: decided.clone(),
+            projection: decided.current_at(0, at).unwrap(),
+        };
+        let first = witness(100);
+        assert!(first.confirm_at(99 + S_CTL).is_ok());
+        assert_eq!(code(first.confirm_at(100 + S_CTL)), "projection_stale");
+        assert_eq!(code(decided.current_at(0, 100 + S_CTL)), "projection_stale");
+
+        let decided = Arc::new(causal(&memory));
+        let witness = |at| Witness {
+            reader: decided.clone(),
+            projection: decided.current_at(0, at).unwrap(),
+        };
+        assert_eq!(decided.poll_at(0, 100).unwrap(), 2);
+        let first = witness(100);
+        p.renew_pending(T, &pending, || 2_000, |_| Ok(())).unwrap();
+        assert_eq!(decided.poll_at(0, 5_000).unwrap(), 2);
+        let second = witness(5_000);
+        p.renew_pending(T, &pending, || 3_000, |_| Ok(())).unwrap();
+        assert_eq!(decided.poll_at(0, 6_000).unwrap(), 2);
+        assert!(first.confirm_at(99 + S_CTL).is_ok());
+        assert!(second.confirm_at(99 + S_CTL).is_ok());
+        assert_eq!(code(first.confirm_at(100 + S_CTL)), "projection_stale");
+        assert!(second.confirm_at(100 + S_CTL).is_ok());
+        assert!(decided.current_at(0, 100 + S_CTL).is_ok());
+        assert!(second.confirm_at(4_999 + S_CTL).is_ok());
+        assert_eq!(code(second.confirm_at(5_000 + S_CTL)), "projection_stale");
+        let third = witness(5_000 + S_CTL);
+        assert!(third.confirm_at(5_999 + S_CTL).is_ok());
+        assert_eq!(code(third.confirm_at(6_000 + S_CTL)), "projection_stale");
+    }
+
+    /// ITEM-006: a witness keeps its revision's deadline as shortened by an
+    /// older read of that revision that took the lock later, even once a
+    /// renewal replaced it.
+    #[test]
+    fn a_renewed_witness_keeps_its_shortened_deadline() {
+        let memory = world(false, 0x1234);
+        let pending = pending("backend-t", 0x1234);
+        let p = publisher(&memory);
+        p.publish(T, Some(&pending), || 1_000).unwrap();
+        let decided = Arc::new(causal(&memory));
+        let clock = Arc::new(AtomicU64::new(100));
+        // During the read from 100, a newer read from 3_100 accepts the
+        // same revision first, and a request is decided with it.
+        let seen = Arc::new(Mutex::new(None));
+        let (newer, at, witness) = (decided.clone(), clock.clone(), seen.clone());
+        memory.hook(StoreOp::Get, "projection", move || {
+            at.store(3_100, Ordering::SeqCst);
+            assert_eq!(causal_poll(&newer, &at).unwrap(), 2);
+            *witness.lock().unwrap() = Some(Witness {
+                reader: newer.clone(),
+                projection: newer.current_at(0, 3_100).unwrap(),
+            });
+        });
+        assert_eq!(causal_poll(&decided, &clock).unwrap(), 2);
+        let witness = seen.lock().unwrap().take().unwrap();
+        p.renew_pending(T, &pending, || 2_000, |_| Ok(())).unwrap();
+        assert_eq!(decided.poll_at(0, 3_200).unwrap(), 2);
+        assert!(witness.confirm_at(99 + S_CTL).is_ok());
+        assert_eq!(code(witness.confirm_at(100 + S_CTL)), "projection_stale");
+        assert!(decided.current_at(0, 100 + S_CTL).is_ok());
+    }
+
+    /// ITEM-006: a witness withdrawn (seen or not), replaced by any other
+    /// admission or source, or checked on an unreadable or regressed clock
+    /// never confirms, whatever the current witness allows.
+    #[test]
+    fn a_withdrawn_replaced_or_unclocked_witness_never_confirms() {
+        let pending = pending("backend-t", 0x1234);
+        let admitted = || {
+            let memory = world(false, 0x1234);
+            publisher(&memory)
+                .publish(T, Some(&pending), || 1_000)
+                .unwrap();
+            let decided = Arc::new(causal(&memory));
+            assert_eq!(decided.poll_at(0, 100).unwrap(), 2);
+            let projection = decided.current_at(0, 100).unwrap();
+            let witness = Witness {
+                reader: decided,
+                projection,
+            };
+            (publisher(&memory), memory, witness)
+        };
+        // A withdrawal seen, then a re-admission of the same operation.
+        let (p, _, witness) = admitted();
+        p.publish(T, None, || 2_000).unwrap();
+        assert_eq!(
+            code(witness.reader.poll_at(0, 200)),
+            "projection_freshness_unproven"
+        );
+        assert_eq!(
+            code(witness.confirm_at(300)),
+            "projection_freshness_unproven"
+        );
+        p.publish(T, Some(&pending), || 3_000).unwrap();
+        assert_eq!(witness.reader.poll_at(0, 400).unwrap(), 2);
+        assert!(witness.reader.current_at(0, 500).is_ok());
+        assert_eq!(code(witness.confirm_at(500)), "projection_stale");
+        // A withdrawal never seen: the revision gap breaks the renewal chain.
+        let (p, _, witness) = admitted();
+        p.publish(T, None, || 2_000).unwrap();
+        p.publish(T, Some(&pending), || 3_000).unwrap();
+        assert_eq!(witness.reader.poll_at(0, 200).unwrap(), 2);
+        assert_eq!(code(witness.confirm_at(300)), "projection_stale");
+        // Another validator's admission.
+        let (p, _, witness) = admitted();
+        let mut other = pending.clone();
+        other.validator = "aaaaaaaaaaaa".into();
+        p.publish(T, Some(&other), || 2_000).unwrap();
+        assert_eq!(witness.reader.poll_at(0, 200).unwrap(), 2);
+        assert_eq!(code(witness.confirm_at(300)), "projection_stale");
+        // The same admission from a new source generation.
+        let (p, memory, witness) = admitted();
+        Objects::new(memory, SOURCE)
+            .update(2, |c| Ok(c.clone()))
+            .unwrap();
+        p.publish(T, Some(&pending), || 2_000).unwrap();
+        assert_eq!(witness.reader.poll_at(0, 200).unwrap(), 3);
+        assert_eq!(code(witness.confirm_at(300)), "projection_stale");
+        // An unreadable clock, then one that went backwards (for good).
+        let (_, _, witness) = admitted();
+        assert_eq!(
+            code(witness.reader.confirm_with(&witness.projection, || None)),
+            "projection_clock_unavailable"
+        );
+        assert!(witness.confirm_at(200).is_ok());
+        assert_eq!(code(witness.confirm_at(199)), "projection_clock_regressed");
+        assert_eq!(code(witness.confirm_at(300)), "projection_clock_regressed");
+    }
+
+    /// ITEM-006: only a causal decision (no clock proof) carries a witness.
+    #[test]
+    fn only_a_causal_decision_carries_a_witness() {
+        let wall = || crate::server::admin::now_ms() as u64;
+        let memory = world(false, 0x1234);
+        publisher(&memory)
+            .publish(T, Some(&pending("backend-t", 0x1234)), wall)
+            .unwrap();
+        let decided = Arc::new(causal(&memory));
+        decided.poll().unwrap();
+        let (projection, witness) = decided.witnessed().unwrap();
+        let witness = witness.unwrap();
+        assert!(Arc::ptr_eq(&witness.projection, &projection));
+        assert!(witness.confirm().is_ok());
+        let memory = world(true, 0x1234);
+        publisher(&memory).publish(T, None, wall).unwrap();
+        let proven = Arc::new(reader(&memory));
+        proven.poll().unwrap();
+        assert!(proven.witnessed().unwrap().1.is_none());
     }
 
     /// Every causal expiry is on the backend's monotonic clock, so its
