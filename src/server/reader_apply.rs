@@ -17,7 +17,7 @@ use std::{
         Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use axum::http::StatusCode;
@@ -35,11 +35,12 @@ pub(in crate::server) use follower::pin_reason;
 pub use follower::{EnrollmentHead, EnrollmentTarget};
 pub use follower::{ReaderApply, ReaderApplyConfig};
 
-/// The local monotonic time source a reader ages its confirmations with.
+/// The local time source a reader ages its confirmations with.
 #[derive(Clone)]
 pub(super) enum Clock {
-    /// Elapsed time since this origin.
-    Monotonic(Instant),
+    /// Time since a fixed origin, `None` when unreadable: the local
+    /// freshness clock (ITEM-020), which on Linux counts a reported suspend.
+    System(fn() -> Option<Duration>),
     /// Test-only: nanoseconds set explicitly by the test.
     #[cfg(test)]
     Manual(Arc<AtomicU64>),
@@ -47,13 +48,13 @@ pub(super) enum Clock {
 
 impl Clock {
     pub(super) fn system() -> Self {
-        Self::Monotonic(Instant::now())
+        Self::System(super::freshness_clock::now)
     }
 
     /// Elapsed time since the origin, `None` when it cannot be read.
     fn now(&self) -> Option<Duration> {
         match self {
-            Self::Monotonic(origin) => Instant::now().checked_duration_since(*origin),
+            Self::System(read) => read(),
             #[cfg(test)]
             Self::Manual(nanos) => Some(Duration::from_nanos(nanos.load(Ordering::SeqCst))),
         }
@@ -66,7 +67,7 @@ impl Clock {
             Self::Manual(nanos) => {
                 nanos.store(u64::try_from(at.as_nanos()).unwrap(), Ordering::SeqCst);
             }
-            Self::Monotonic(_) => panic!("not a manual clock"),
+            Self::System(_) => panic!("not a manual clock"),
         }
     }
 }
@@ -4321,9 +4322,64 @@ pub(in crate::server) mod tests {
         let regressed = progress.freshness(progress.observation());
         assert_eq!(regressed.age_ms, None);
         assert!(regressed.stale);
-        // A system progress ages on Instant.
+        // A system progress ages on the local freshness clock.
         let system = Progress::default();
         assert!(system.publish(1, None, system.sample().unwrap(), 0));
         assert!(system.freshness(system.observation()).age_ms.is_some());
+    }
+
+    /// ITEM-020 (OD-005, C-06/C-07): on Linux a system progress samples the
+    /// kernel's `CLOCK_BOOTTIME`, which keeps counting through a system
+    /// suspend the kernel reports, so such a suspend ages a confirmation.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_system_progress_samples_boottime() {
+        use crate::server::freshness_clock::kernel_boottime;
+        let progress = Progress::default();
+        let before = kernel_boottime();
+        let sample = progress.sample().unwrap();
+        let after = kernel_boottime();
+        assert!(
+            before <= sample && sample <= after,
+            "{before:?} <= {sample:?} <= {after:?}"
+        );
+    }
+
+    /// ITEM-020: a suspend the kernel reports ages a confirmation as running
+    /// time does; the bound stays inclusive.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_reported_suspend_ages_a_confirmation_past_its_bound() {
+        use crate::server::freshness_clock::fake;
+        fake::boot();
+        let progress = Progress::with_clock(super::Clock::System(fake::now));
+        progress.set_bound(30_000);
+        assert!(progress.publish(3, Some(2), progress.sample().unwrap(), 1));
+        fake::run(1_000);
+        fake::suspend(29_000);
+        let at_bound = progress.freshness(progress.observation());
+        assert_eq!((at_bound.age_ms, at_bound.stale), (Some(30_000), false));
+        fake::suspend(1);
+        let past = progress.freshness(progress.observation());
+        assert_eq!((past.age_ms, past.stale), (Some(30_001), true));
+    }
+
+    /// ITEM-020: an unreadable clock samples no anchor, publishes nothing
+    /// and ages a confirmation to unknown, which is stale under a bound.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unreadable_clock_fails_closed() {
+        use crate::server::freshness_clock::fake;
+        fake::boot();
+        let progress = Progress::with_clock(super::Clock::System(fake::now));
+        progress.set_bound(30_000);
+        let anchor = progress.sample().unwrap();
+        assert!(progress.publish(3, Some(2), anchor, 1));
+        fake::break_clock();
+        assert_eq!(progress.sample(), None);
+        assert!(!progress.publish(4, Some(2), anchor, 2));
+        assert_eq!(progress.applied(), (3, 1));
+        let unknown = progress.freshness(progress.observation());
+        assert_eq!((unknown.age_ms, unknown.stale), (None, true));
     }
 }

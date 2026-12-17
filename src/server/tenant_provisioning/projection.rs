@@ -29,6 +29,10 @@
 //! first non-pending witness. A monotonic clock that goes backwards is a
 //! sticky `projection_clock_regressed`. No wall clock is compared and no
 //! proof is implied.
+//! The monotonic clock is the local freshness clock (feature-aca-ha
+//! ITEM-020): on Linux `CLOCK_BOOTTIME`, so a system suspend the kernel
+//! reports consumes a budget. When it cannot be read, a poll or decision
+//! is 503 `projection_clock_unavailable` and changes nothing.
 //! With a proof, a new revision's remaining validity,
 //! `deadline - wall - uncertainty`, is anchored to the monotonic clock and
 //! never extended by rereading the same witness, however healthy the
@@ -54,7 +58,7 @@ use crate::server::control_state::PollThread;
 use crate::server::credentials::{Grant, Op};
 use crate::server::principal_envelope::Refusal;
 use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub(in crate::server) const SCHEMA: &str = "vlite.control-projection/1";
 const MAX_PROJECTION_BYTES: u64 = 64 * 1024;
@@ -128,6 +132,13 @@ fn stale() -> ApiError {
     unavailable(
         "projection_stale",
         "the control projection's freshness deadline has passed",
+    )
+}
+
+fn clock_unavailable() -> ApiError {
+    unavailable(
+        "projection_clock_unavailable",
+        "the local clock cannot be read",
     )
 }
 
@@ -584,7 +595,8 @@ pub(in crate::server) struct Reader {
     tenant: String,
     s_ctl_ms: u64,
     clock: Option<ClockProof>,
-    base: Instant,
+    /// The local freshness clock in ms (ITEM-020); `None` when unreadable.
+    elapsed: fn() -> Option<u64>,
     state: Mutex<State>,
     worker: PollThread,
 }
@@ -606,7 +618,7 @@ impl Reader {
             tenant: tenant.to_owned(),
             s_ctl_ms,
             clock,
-            base: Instant::now(),
+            elapsed: crate::server::freshness_clock::now_ms,
             state: Mutex::new(State::default()),
             worker: PollThread::default(),
         })
@@ -631,12 +643,10 @@ impl Reader {
         self.worker.stop();
     }
 
-    /// (wall, monotonic) now, in ms.
-    fn now(&self) -> (u64, u64) {
-        (
-            crate::server::admin::now_ms() as u64,
-            u64::try_from(self.base.elapsed().as_millis()).unwrap_or(u64::MAX),
-        )
+    /// (wall, monotonic) now, in ms; `None` when the monotonic (local
+    /// freshness) clock cannot be read.
+    fn now(&self) -> Option<(u64, u64)> {
+        Some((crate::server::admin::now_ms() as u64, (self.elapsed)()?))
     }
 
     pub(in crate::server) fn poll(&self) -> Result<u64, ApiError> {
@@ -682,20 +692,20 @@ impl Reader {
     /// Returns the source generation.
     #[cfg(test)]
     pub(in crate::server) fn poll_at(&self, wall: u64, mono: u64) -> Result<u64, ApiError> {
-        self.poll_with(|| (wall, mono))
+        self.poll_with(|| Some((wall, mono)))
     }
 
     /// The clocks are sampled under the lock, after the read, so that
     /// concurrent callers present nondecreasing monotonic times. Without a
     /// clock proof only a pending admission is decided (`poll_causal`),
     /// which also samples the monotonic clock before the read.
-    fn poll_with(&self, now: impl Fn() -> (u64, u64)) -> Result<u64, ApiError> {
+    fn poll_with(&self, now: impl Fn() -> Option<(u64, u64)>) -> Result<u64, ApiError> {
         if self.clock.is_none() {
             return self.poll_causal(now);
         }
         let read = read(&*self.store, &self.name, &self.tenant, self.s_ctl_ms);
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let (wall, mono) = now();
+        let (wall, mono) = now().ok_or_else(clock_unavailable)?;
         let uncertainty = self.check_clock(&mut state, wall, mono)?;
         let (projection, digest, _) = read?.ok_or_else(missing)?;
         if let Some(accepted) = &state.accepted {
@@ -739,7 +749,7 @@ impl Reader {
         wall: u64,
         mono: u64,
     ) -> Result<Arc<Projection>, ApiError> {
-        self.current_with(|| (wall, mono))
+        self.current_with(|| Some((wall, mono)))
     }
 
     /// Causal mode, without a clock proof: only a pending admission is
@@ -756,15 +766,17 @@ impl Reader {
     /// validator, read-only, at an unrouted tenant can be admitted this way,
     /// so a stalled publisher can extend that validator's reads by at most
     /// S_ctl after the start of this backend's read that first returned a
-    /// newer pending witness.
-    fn poll_causal(&self, now: impl Fn() -> (u64, u64)) -> Result<u64, ApiError> {
+    /// newer pending witness. An unreadable clock, before or after the
+    /// read, refuses this poll and changes nothing.
+    fn poll_causal(&self, now: impl Fn() -> Option<(u64, u64)>) -> Result<u64, ApiError> {
+        let sample = || now().map(|(_, mono)| mono).ok_or_else(clock_unavailable);
         let start = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.monotonic(now().1)?
+            state.monotonic(sample()?)?
         };
         let read = read(&*self.store, &self.name, &self.tenant, self.s_ctl_ms);
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let mono = state.monotonic(now().1)?;
+        let mono = state.monotonic(sample()?)?;
         let (projection, digest, _) = read?.ok_or_else(missing)?;
         let expires = match projection.pending_operation() {
             Some(_) => {
@@ -790,9 +802,12 @@ impl Reader {
     }
 
     /// The projection to decide with, or the fail-closed 503.
-    fn current_with(&self, now: impl FnOnce() -> (u64, u64)) -> Result<Arc<Projection>, ApiError> {
+    fn current_with(
+        &self,
+        now: impl FnOnce() -> Option<(u64, u64)>,
+    ) -> Result<Arc<Projection>, ApiError> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let (wall, mono) = now();
+        let (wall, mono) = now().ok_or_else(clock_unavailable)?;
         if self.clock.is_none() {
             state.monotonic(mono)?;
             let accepted = state.accepted.as_mut().ok_or_else(not_read)?;
@@ -1301,10 +1316,101 @@ pub(in crate::server) mod tests {
         assert_eq!(code(reader.current_at(0, S_CTL)), "projection_stale");
     }
 
+    /// ITEM-020 (OD-005, C-06/C-07): on Linux a pending budget runs on the
+    /// kernel's `CLOCK_BOOTTIME` from the read's start, so a system suspend
+    /// the kernel reports consumes it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_causal_budget_runs_on_boottime() {
+        use crate::server::freshness_clock::kernel_boottime_ms;
+        let memory = world(false, 0x1234);
+        publisher(&memory)
+            .publish(T, Some(&pending("backend-t", 0x1234)), || 1_000)
+            .unwrap();
+        let reader = causal(&memory);
+        let before = kernel_boottime_ms();
+        assert_eq!(reader.poll().unwrap(), 2);
+        let after = kernel_boottime_ms();
+        let state = reader.state.lock().unwrap();
+        let start = state.accepted.as_ref().unwrap().expires - S_CTL;
+        assert!(
+            (before..=after).contains(&start),
+            "{before} <= {start} <= {after}"
+        );
+    }
+
+    /// ITEM-020: a suspend the kernel reports consumes a pending budget as
+    /// running time does; the budget still ends at S_ctl, exclusive.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_reported_suspend_consumes_a_causal_budget() {
+        use crate::server::freshness_clock::fake;
+        let memory = world(false, 0x1234);
+        publisher(&memory)
+            .publish(T, Some(&pending("backend-t", 0x1234)), || 1_000)
+            .unwrap();
+        fake::boot();
+        let mut reader = causal(&memory);
+        reader.elapsed = fake::now_ms;
+        assert_eq!(reader.poll().unwrap(), 2);
+        fake::run(1_000);
+        fake::suspend(S_CTL - 1_001);
+        assert!(reader.current().is_ok());
+        assert_eq!(reader.poll().unwrap(), 2);
+        fake::suspend(1);
+        assert_eq!(code(reader.current()), "projection_stale");
+        assert_eq!(code(reader.poll()), "projection_stale");
+    }
+
+    /// ITEM-020: an unreadable clock, before or after the read, refuses the
+    /// decision with 503 `projection_clock_unavailable` and changes nothing,
+    /// so once the clock reads again the witness keeps its old budget.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unreadable_clock_refuses_and_changes_nothing() {
+        use crate::server::freshness_clock::fake;
+        fake::boot();
+        // With a (test) clock proof.
+        let memory = world(true, 0x1234);
+        publisher(&memory).publish(T, None, || 1_000).unwrap();
+        let mut proven = reader(&memory);
+        proven.elapsed = fake::now_ms;
+        fake::break_clock();
+        assert_eq!(code(proven.poll()), "projection_clock_unavailable");
+        assert_eq!(code(proven.current()), "projection_clock_unavailable");
+        // Without one, deciding causally.
+        let memory = world(false, 0x1234);
+        publisher(&memory)
+            .publish(T, Some(&pending("backend-t", 0x1234)), || 1_000)
+            .unwrap();
+        fake::boot();
+        let mut reader = causal(&memory);
+        reader.elapsed = fake::now_ms;
+        assert_eq!(reader.poll().unwrap(), 2);
+        fake::break_clock();
+        let refused = reader.poll().err().unwrap();
+        assert_eq!(
+            (refused.status, refused.code),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "projection_clock_unavailable"
+            )
+        );
+        assert_eq!(code(reader.current()), "projection_clock_unavailable");
+        fake::boot();
+        memory.hook(StoreOp::Get, "projection", fake::break_clock);
+        assert_eq!(code(reader.poll()), "projection_clock_unavailable");
+        fake::boot();
+        fake::run(S_CTL - 1);
+        assert!(reader.current().is_ok());
+        fake::run(1);
+        assert_eq!(code(reader.current()), "projection_stale");
+    }
+
     /// A causal poll at deterministic monotonic times: `clock` is sampled
     /// before the projection read and again under the lock after it.
     fn causal_poll(reader: &Reader, clock: &AtomicU64) -> Result<u64, ApiError> {
-        reader.poll_with(|| (0, clock.load(Ordering::SeqCst)))
+        reader.poll_with(|| Some((0, clock.load(Ordering::SeqCst))))
     }
 
     /// The next projection read takes `by` ms.
@@ -1449,7 +1555,7 @@ pub(in crate::server) mod tests {
         assert_eq!(reader.poll_at(0, 500).unwrap(), 2);
         let clock = AtomicU64::new(499);
         assert_eq!(
-            code(reader.poll_with(|| (0, clock.fetch_add(2, Ordering::SeqCst)))),
+            code(reader.poll_with(|| Some((0, clock.fetch_add(2, Ordering::SeqCst))))),
             "projection_clock_regressed"
         );
         assert_eq!(

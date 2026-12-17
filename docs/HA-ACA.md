@@ -811,6 +811,17 @@ is retried without advancing; a
 removed authority fails the follower with `writer_authority_missing`, and a
 replaced or regressed head fails it until re-enrollment.
 
+**Local freshness clock.** On Linux, reader confirmation age, the backend
+projection budget and the control-state cache age use `CLOCK_BOOTTIME`, so
+system suspend that the kernel reports counts toward their bounds. There is
+no fallback clock. If it cannot be read, the reader publishes no
+confirmation and returns `reader_stale`. A control-state poll fails with
+`control_state_clock_unavailable` and serving returns
+`control_state_stale`. The projection returns 503
+`projection_clock_unavailable` and changes nothing. Other platforms use the
+process monotonic clock, which may not count sleep. A VM pause or migration
+the guest kernel does not report is not covered. This is not clock proof.
+
 **Back out:** remove the reader from routing, stop it, and keep reads on the
 writer (`read_routing: writer_only` in the directory). Keep ACA routing
 writer-only until reader qualification passes. Never route writes to a

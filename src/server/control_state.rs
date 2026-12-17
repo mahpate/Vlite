@@ -32,7 +32,7 @@ use serde::Serialize;
 use std::io::Read as _;
 use std::path::PathBuf;
 use std::sync::{PoisonError, mpsc};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub(super) const SCHEMA: &str = "vlite.control-state/1";
 /// Same bound as `credentials.json` and `tenants.json`.
@@ -2439,14 +2439,15 @@ impl Poller {
     /// The snapshot to authorize with at monotonic time `now` (ms).
     #[cfg(test)]
     pub(super) fn current(&self, now: u64) -> Result<Arc<Snapshot>, ApiError> {
-        self.current_with(|| now)
+        self.current_with(|| Some(now))
     }
 
-    /// The snapshot to authorize with, or 503 when none was read or it was
-    /// last confirmed more than S_ctl before the monotonic time `now` (ms).
-    /// `now` is sampled under the cache lock, so a wait for the lock counts
-    /// against S_ctl rather than letting an expired snapshot through.
-    fn current_with(&self, now: impl FnOnce() -> u64) -> Result<Arc<Snapshot>, ApiError> {
+    /// The snapshot to authorize with, or 503 when none was read, it was
+    /// last confirmed more than S_ctl before the monotonic time `now` (ms),
+    /// or `now` cannot be read (`None`). `now` is sampled under the cache
+    /// lock, so a wait for the lock counts against S_ctl rather than
+    /// letting an expired snapshot through.
+    fn current_with(&self, now: impl FnOnce() -> Option<u64>) -> Result<Arc<Snapshot>, ApiError> {
         let cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
         let now = now();
         let cached = cache.as_ref().ok_or_else(|| {
@@ -2455,7 +2456,7 @@ impl Poller {
                 "control state has not been read",
             )
         })?;
-        match now.checked_sub(cached.confirmed) {
+        match now.and_then(|now| now.checked_sub(cached.confirmed)) {
             Some(age) if age <= self.s_ctl_ms => Ok(cached.snapshot.clone()),
             _ => Err(unavailable(
                 "control_state_stale",
@@ -2608,7 +2609,8 @@ impl PollThread {
 /// last confirmed more than S_ctl ago.
 pub(super) struct Feed {
     poller: Poller,
-    base: Instant,
+    /// The local freshness clock in ms (ITEM-020); `None` when unreadable.
+    elapsed: fn() -> Option<u64>,
     interval: Duration,
     worker: PollThread,
 }
@@ -2624,24 +2626,28 @@ impl Feed {
         }
         Ok(Self {
             poller: Poller::new(objects, s_ctl_ms)?,
-            base: Instant::now(),
+            elapsed: super::freshness_clock::now_ms,
             interval: Duration::from_millis(poll_interval_ms),
             worker: PollThread::default(),
         })
     }
 
-    fn now(&self) -> u64 {
-        u64::try_from(self.base.elapsed().as_millis()).unwrap_or(u64::MAX)
-    }
-
     /// The snapshot to authorize with now, or the fail-closed 503.
     pub(super) fn current(&self) -> Result<Arc<Snapshot>, ApiError> {
-        self.poller.current_with(|| self.now())
+        self.poller.current_with(self.elapsed)
     }
 
-    /// One blocking read; a failure is logged and returned.
+    /// One blocking read; a failure is logged and returned. An unreadable
+    /// clock refuses the poll before the read and confirms nothing.
     pub(super) fn poll_once(&self) -> Result<u64, ApiError> {
-        let result = self.poller.poll(self.now());
+        let result = (self.elapsed)()
+            .ok_or_else(|| {
+                unavailable(
+                    "control_state_clock_unavailable",
+                    "the local clock cannot be read",
+                )
+            })
+            .and_then(|now| self.poller.poll(now));
         if let Err(error) = &result {
             log_stderr(
                 "warn",
@@ -3124,8 +3130,8 @@ mod tests {
         let cache = &poller.cache;
         let clock = |arrive: u64, acquire: u64| {
             move || match cache.try_lock() {
-                Ok(_) => arrive,
-                Err(std::sync::TryLockError::WouldBlock) => acquire,
+                Ok(_) => Some(arrive),
+                Err(std::sync::TryLockError::WouldBlock) => Some(acquire),
                 Err(std::sync::TryLockError::Poisoned(_)) => unreachable!(),
             }
         };
@@ -3139,6 +3145,94 @@ mod tests {
                 .map(|e| e.code),
             Some("control_state_stale")
         );
+    }
+
+    /// ITEM-020 (OD-005, C-06/C-07): on Linux a feed confirms its cache at
+    /// the kernel's `CLOCK_BOOTTIME`, which keeps counting through a system
+    /// suspend the kernel reports, so such a suspend ages the cache.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_feed_confirms_its_cache_on_boottime() {
+        use crate::server::freshness_clock::kernel_boottime_ms;
+        let w = world();
+        w.objects().create(w.import(), 1).unwrap();
+        let feed = Feed::new(w.objects(), 60_000, 10).unwrap();
+        let before = kernel_boottime_ms();
+        assert_eq!(feed.poll_once().unwrap(), 1);
+        let after = kernel_boottime_ms();
+        let confirmed = feed
+            .poller
+            .cache
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .confirmed;
+        assert!(
+            (before..=after).contains(&confirmed),
+            "{before} <= {confirmed} <= {after}"
+        );
+    }
+
+    /// ITEM-020: a suspend the kernel reports ages the cache as running
+    /// time does, up to the inclusive S_ctl boundary.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_reported_suspend_ages_the_cache_past_s_ctl() {
+        use crate::server::freshness_clock::fake;
+        let w = world();
+        w.objects().create(w.import(), 1).unwrap();
+        fake::boot();
+        let mut feed = Feed::new(w.objects(), 5_000, 10).unwrap();
+        feed.elapsed = fake::now_ms;
+        assert_eq!(feed.poll_once().unwrap(), 1);
+        fake::run(1_000);
+        fake::suspend(4_000);
+        assert_eq!(feed.current().unwrap().generation(), 1);
+        fake::suspend(1);
+        assert_eq!(feed.current().err().unwrap().code, "control_state_stale");
+    }
+
+    /// ITEM-020: an unreadable clock refuses a poll before the store is
+    /// read, leaves the cache's confirmation as it was and refuses the
+    /// cached snapshot.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unreadable_clock_fails_the_feed_closed() {
+        use crate::server::freshness_clock::fake;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let w = world();
+        w.objects().create(w.import(), 1).unwrap();
+        fake::boot();
+        let mut feed = Feed::new(w.objects(), 5_000, 10).unwrap();
+        feed.elapsed = fake::now_ms;
+        assert_eq!(feed.poll_once().unwrap(), 1);
+        let confirmed = || {
+            feed.poller
+                .cache
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .confirmed
+        };
+        let before = confirmed();
+        fake::break_clock();
+        let read = Arc::new(AtomicBool::new(false));
+        let flag = read.clone();
+        w.memory
+            .hook(Op::Get, NAME, move || flag.store(true, Ordering::SeqCst));
+        let error = feed.poll_once().err().unwrap();
+        assert_eq!(
+            (error.status, error.code),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "control_state_clock_unavailable"
+            )
+        );
+        assert!(!read.load(Ordering::SeqCst), "the store was not read");
+        assert_eq!(confirmed(), before);
+        assert_eq!(feed.current().err().unwrap().code, "control_state_stale");
     }
 
     #[test]

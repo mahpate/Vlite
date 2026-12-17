@@ -46,6 +46,7 @@ mod failover_proof;
 mod features;
 #[cfg(test)]
 mod fencing_fault_tests;
+mod freshness_clock;
 mod gateway;
 pub mod gateway_measure;
 mod gateway_mode;
