@@ -6272,3 +6272,49 @@ exporter in a Cargo build directory, not a retained copy. A subsequent
 build replaced that binary; the original exporter cannot be rechecked at
 that path. Replay of the retained results and launch evidence does not
 invoke it.
+
+### 2026-12-17: paired ACA NFS mappings (ITEM-010, transport only)
+
+Two manual, single-replica Jobs used the same disposable 100 GiB NFS
+RootSquash export with separate environment mappings. Direct ARM GETs
+returned ReadWrite for the collector and ReadOnly for the consumer. Both
+ran as UID 10001; these are effective `statvfs` observations, not just the
+values requested in their templates:
+
+- `ha-lp-46b476j-collect-mpc9qk4`: `ST_RDONLY` clear. Exclusive create,
+  file sync, rename, directory and parent sync, and byte readback succeeded.
+- `ha-lp-46b476j-check-torr52m`: `ST_RDONLY` set. The later Job saw only
+  the expected directory and file, with the same readable bytes.
+- Record SHA-256: `7993c87fcac06002e4f3ae728c86bc6fd941aba9063d35710b5c13a90538f3bd`.
+  The pinned rehearsal image digest was
+  `sha256:ce19eef209f5df3e9ff7bcbc2127847b4d566650f4e81f0a4de63f6baa2600d5`.
+
+The initial guard stopped after share creation because list results
+omitted ownership metadata. A second guard compared timestamps in different
+time zones and stopped before dispatch. The continuation verified the
+existing intent, direct child metadata and UTC `lastModifiedTime`; it did
+not repeat creation. Each Job ran once and succeeded. Both Jobs and both
+mappings were removed, and the share entered the existing seven-day soft
+delete window. Independent inventory confirmed the ten protected resources
+and only the retained mapping and export active. The 24-entry evidence
+manifest has SHA-256
+`f7836f4e17b9a841f6ff85c6fe5338f88b8ed4b38528840f43d98413190e81eb`.
+
+The offline checker now accepts a separate collector readback in addition
+to the three application mappings. It rejects a collector pointed at data
+or receipts and rejects the retained maintenance mapping and export. This
+sequential probe did not exercise the writer data or receipt shares,
+concurrent visibility, an attempted write through the read-only mount,
+exclusion of alternate mappings, host loss, or fleet completeness.
+
+### 2026-12-17: pre-dispatch observation budget (EPIC-008, offline)
+
+The loopback ARM adapter sent a bound create after identity lookup had
+consumed the entire 30-minute readback budget. `1db258dc` checks the
+original deadline after identity validation: at expiry only the identity
+GET occurs (`observation_expired`); unavailable or regressing time refuses
+with `clock_unavailable`. A PUT sent just before expiry whose reply arrives
+at expiry keeps its original handle and polls Unknown. Kernel-reported
+suspend now consumes the budget even at fixed UTC on Linux. This check
+cannot fence an actuator paused between the last sample and ARM admission.
+It changes neither writer-key delivery nor production qualification.
