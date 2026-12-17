@@ -22,6 +22,7 @@
 # Absent or $false renders as before; any other value is refused before output.
 # -ReaderOnlyQualification: disable writer fallback on this synthetic gateway only.
 # -ObservationStorageName: use the cutover-measure image with a separate receipt share.
+# -LaunchLedgerStorageName: require collector permission on a separate read-only mapping.
 # -CausalWriter: read sampler challenges from that share around the writer lifetime.
 [CmdletBinding()]
 param(
@@ -38,7 +39,8 @@ param(
     [Parameter(Mandatory)][string]$NfsStorageName,
     [switch]$Encrypted,
     [switch]$ReaderOnlyQualification,
-    [string]$ObservationStorageName,
+    $ObservationStorageName,
+    $LaunchLedgerStorageName,
     [switch]$CausalWriter,
     [string]$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..\..')).Path,
     [string]$ConfigPath = (Join-Path $PSScriptRoot 'config.psd1')
@@ -101,6 +103,10 @@ if ($CausalWriter -and -not $ObservationStorageName) { throw 'Causal writer obse
 if ($fixtureArgs.ContainsKey('ObservationStorageName')) {
     if (-not $ReaderOnlyQualification) { throw 'Process observation requires -ReaderOnlyQualification.' }
     Assert-VLiteObservationStorage $config $ObservationStorageName
+}
+if ($fixtureArgs.ContainsKey('LaunchLedgerStorageName')) {
+    if (-not $ObservationStorageName) { throw 'Launch ledger requires -ObservationStorageName.' }
+    Assert-VLiteLaunchLedgerStorage $config $LaunchLedgerStorageName
 }
 if ($Encrypted) { $config.WriterEncrypted = $true }
 foreach ($protected in @('asendme-rg', 'asendmeops96997023', 'vlite-app')) {
@@ -211,7 +217,7 @@ foreach ($role in @('writer', 'reader', 'gateway')) {
     $template.tags.vliteHaFixture = 'standalone-aca'
     if ($Encrypted -and $role -ne 'gateway') { Add-FixtureEncryptionKey $template }
     if ($ObservationStorageName -and $role -in 'writer', 'gateway') {
-        Add-VLiteProcessObservation $template.properties.template $ObservationStorageName
+        Add-VLiteProcessObservation $template.properties.template $ObservationStorageName $LaunchLedgerStorageName
         if ($CausalWriter -and $role -eq 'writer') { $template.properties.template.containers[0].command += '--causal-writer' }
     }
     $manifests[$role] = $template
@@ -321,6 +327,7 @@ $summary = [ordered]@{
 }
 # Value-free key custody only; the key itself stays in the three manifests.
 if ($ObservationStorageName) { $summary.observationStorageName = $ObservationStorageName }
+if ($LaunchLedgerStorageName) { $summary.launchLedgerStorageName = $LaunchLedgerStorageName }
 if ($CausalWriter) { $summary.causalWriter = $true }
 if ($Encrypted) {
     $summary.encryption = [ordered]@{ secret = $keySecret; variable = 'VLITE_ENCRYPTION_KEY_HEX'; roles = @('writer', 'reader', 'boot-init') }

@@ -167,6 +167,37 @@ try {
         Assert-Throws { Invoke-Prepare 'foreign' @{ ReaderOnlyQualification = $true; ObservationStorageName = $invalid } } 'observation storage'
         Assert (-not (Test-Path -LiteralPath (Join-Path $root 'foreign'))) 'Invalid observer mapping wrote private files.'
     }
+    $ledger = @{ ReaderOnlyQualification = $true; Encrypted = $true; CausalWriter = $true
+        ObservationStorageName = 'ha-sa-46b476-obs'; LaunchLedgerStorageName = 'ha-sa-46b476-starts' }
+    $gated = Invoke-Prepare 'gated' $ledger
+    Assert ((Read-Manifest $gated.Dir 'fixture').launchLedgerStorageName -ceq $ledger.LaunchLedgerStorageName) 'Missing launch ledger mapping.'
+    Assert (-not (Read-Manifest $causal.Dir 'fixture').Contains('launchLedgerStorageName')) 'Ordinary observation must not select a ledger.'
+    foreach ($role in $roles) {
+        $template = (Read-Manifest $gated.Dir $role).properties.template
+        $container = $template.containers[0]
+        $ordinary = Get-Container (Read-Manifest $observed.Dir $role)
+        $expected = @($ordinary.command)
+        $starts = @($template.volumes | Where-Object name -CEQ 'cutover-starts')
+        $mounts = @($container.volumeMounts | Where-Object volumeName -CEQ 'cutover-starts')
+        if ($role -in 'writer', 'gateway') {
+            $expected += '--require-launch-ledger'
+            if ($role -eq 'writer') { $expected += '--causal-writer' }
+            Assert ($starts.Count -eq 1 -and $starts[0].storageName -ceq $ledger.LaunchLedgerStorageName -and
+                $starts[0].storageType -ceq 'NfsAzureFile' -and $mounts.Count -eq 1 -and
+                $mounts[0].mountPath -ceq '/measurement/starts') "Missing $role launch ledger."
+        } else {
+            Assert (-not $starts.Count -and -not $mounts.Count) "Launch ledger leaked to $role."
+        }
+        Assert (($container.command -join ' ') -ceq ($expected -join ' ') -and
+            ($container.args -join ' ') -ceq ($ordinary.args -join ' ')) "Incorrect gated $role launch."
+    }
+    Assert-Throws { Invoke-Prepare 'missing-obs' @{ LaunchLedgerStorageName = $ledger.LaunchLedgerStorageName } } 'requires.*ObservationStorageName'
+    foreach ($bad in @('', $null, 'ha-sa-foreign-starts', 'ha-sa-46b476-STARTS', 'ha-sa-46b476-obs', @('ha-sa-46b476-starts'))) {
+        $invalid = $ledger.Clone()
+        $invalid.LaunchLedgerStorageName = $bad
+        Assert-Throws { Invoke-Prepare 'invalid-ledger' $invalid } 'launch ledger storage'
+        Assert (-not (Test-Path -LiteralPath (Join-Path $root 'invalid-ledger'))) 'Invalid launch ledger wrote private files.'
+    }
 
     # Encrypted render with a non-default generation: one key, three carriers, secretRef only.
     $encConfig = New-FixtureConfig 'enc' 3

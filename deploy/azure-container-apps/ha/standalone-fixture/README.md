@@ -203,6 +203,36 @@ launches, missing, extra or incomplete receipts, and gateway drain timeouts
 cannot qualify. Require zero gateway fallbacks and check that the roster
 covers every traffic-bearing lifetime, including short-lived replicas.
 
+**Independent launch ledger (opt in).** Add `-LaunchLedgerStorageName
+<DeploymentId>-starts` to both the instrumented render and gateway
+inventory check. Create a separate, fresh share with empty `writer` and
+`gateway` directories. Give only the independent collector write access.
+Map it **ReadOnly** at `/measurement/starts` for the two observed apps.
+Verify the actual environment mappings, share identities and absence of
+other writable paths to that share; template names alone prove none of
+this. Check the deployed image digest, command, revision and configuration
+on every traffic-bearing revision before using these receipts.
+
+The parent requires a read-only mount with `--require-launch-ledger`.
+It writes a new registration per attempt and checks for the exact same
+bytes under the same filename on the permit mount every 50 ms. It refuses
+missing, mismatched or late permission (60 seconds, including Linux
+kernel-reported suspend). The launch lower bound precedes this wait.
+Report the additional startup latency separately from the writer hold.
+
+Before launching, instantiate `ledger = LaunchLedger(permit_root / role,
+expected, causal=use_challenges)` per role in the independent collector.
+Use the pinned identity above, never values copied from a registration.
+Continuously call `ledger.collect(receipt_root / role)` serially per ledger,
+independently of the GET sampler. Keep the collector running through final
+shutdown. A failed scan, publication, restart of the collector or incomplete
+lifetime invalidates the run; never backfill permissions. After all parents
+stop, take a final scan, call `roster = ledger.close()` and retain the exact
+registration bytes, roster, permits and receipts outside app-writable
+storage. Pass `ledger=ledger` to `reconcile` along with that roster and the
+gateway snapshots or writer witness as applicable. A permit alone does not
+prove that a native child launched, served or stopped cleanly.
+
 For each finalized operation call `writer_gap(report, operation_id, start_ns,
 end_ns, offsets)` with the reconciled writer report, journal ID, observation
 window and independent per-launch `[minimum, maximum]` offsets **added** to
@@ -217,8 +247,10 @@ still says `qualified: false`.
 
 **Different clock domains.** With `-CausalWriter` on the instrumented
 render, the writer parent reads `writer-challenge` before registration
-and again after waiting for the child. It never waits for an acknowledgement
-or adds a restart delay. This adds two file reads, so report the mode.
+and again after waiting for the child. Challenges add two file reads but
+no acknowledgement wait. When combined with the launch ledger, set
+`causal=True` only for the writer ledger. The command places
+`--require-launch-ledger` before `--causal-writer`.
 On the sampler host, create `witness = WriterWitness(receipt_root)` on
 the same mount. Call `witness.publish()` **before** creating the writer.
 Keep calling `collect()` and `publish()` serially on that witness during

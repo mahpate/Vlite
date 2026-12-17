@@ -102,7 +102,7 @@ function Assert-VLiteGatewayInventoryTemplate($Actual, $Expected, [string]$Image
 }
 
 function Assert-VLiteGatewayInventoryCore {
-    param($App, $Revisions, $ReplicaInventories, $Render, $Config, $ExpectedImage, $ExpectedRevision, $ExpectedFqdn, $ConfigurationAttested, $ObservationStorageName)
+    param($App, $Revisions, $ReplicaInventories, $Render, $Config, $ExpectedImage, $ExpectedRevision, $ExpectedFqdn, $ConfigurationAttested, $ObservationStorageName, $LaunchLedgerStorageName)
     if ($Config -isnot [hashtable] -or $Render -isnot [Collections.IDictionary] -or
         $App -isnot [Collections.IDictionary] -or $ReplicaInventories -isnot [Collections.IList] -or
         $ExpectedImage -isnot [string] -or $ExpectedImage -cnotmatch '\A[a-z0-9][a-z0-9.-]*(?::[0-9]+)?/[a-z0-9][a-z0-9._/-]*@sha256:[0-9a-f]{64}\z' -or
@@ -129,7 +129,7 @@ function Assert-VLiteGatewayInventoryCore {
         -Secrets $secrets -Revision $suffix -ReaderOnlyQualification
     if ($null -ne $ObservationStorageName) {
         Assert-VLiteObservationStorage $Config $ObservationStorageName
-        Add-VLiteProcessObservation $generated.properties.template $ObservationStorageName
+        Add-VLiteProcessObservation $generated.properties.template $ObservationStorageName $LaunchLedgerStorageName
     }
     if (-not (Test-VLiteGatewayInventoryEqual $Config.Image $ExpectedImage) -or
         -not (Test-VLiteGatewayInventoryEqual $Render $generated)) { throw 'render binding' }
@@ -261,15 +261,20 @@ function Test-VLiteHaStandaloneGatewayInventory {
     param(
         $App, $Revisions, $ReplicaInventories, $Render, $Config,
         $ExpectedImage, $ExpectedRevision, $ExpectedFqdn,
-        $ConfigurationAttested = $false, $ObservationStorageName
+        $ConfigurationAttested = $false, $ObservationStorageName, $LaunchLedgerStorageName
     )
     try {
+        if ($PSBoundParameters.ContainsKey('LaunchLedgerStorageName')) {
+            if ($null -eq $ObservationStorageName) { throw 'missing observation mapping' }
+            Assert-VLiteLaunchLedgerStorage $Config $LaunchLedgerStorageName
+        }
         Assert-VLiteGatewayInventoryCore -App (ConvertTo-VLiteGatewayInventoryObject $App) `
             -Revisions (ConvertTo-VLiteGatewayInventoryObject $Revisions) `
             -ReplicaInventories (ConvertTo-VLiteGatewayInventoryObject $ReplicaInventories) `
             -Render (ConvertTo-VLiteGatewayInventoryObject $Render) -Config (ConvertTo-VLiteGatewayInventoryObject $Config) `
             -ExpectedImage $ExpectedImage -ExpectedRevision $ExpectedRevision `
-            -ExpectedFqdn $ExpectedFqdn -ConfigurationAttested $ConfigurationAttested -ObservationStorageName $ObservationStorageName
+            -ExpectedFqdn $ExpectedFqdn -ConfigurationAttested $ConfigurationAttested -ObservationStorageName $ObservationStorageName `
+            -LaunchLedgerStorageName $LaunchLedgerStorageName
     } catch {
         throw 'gateway_inventory_refused: invalid, incomplete, or contradictory evidence; details withheld.'
     }

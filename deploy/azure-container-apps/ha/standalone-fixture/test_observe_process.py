@@ -76,6 +76,151 @@ print('{"event":"server_shutdown"}', file=sys.stderr)
             observer.observe(self.root / "absent", observer.binding(self.args, self.env), ["unused"])
         spawn.assert_not_called()
 
+    def test_launch_ledger_covers_short_lived_gateways_and_same_replica_restarts(self):
+        permits = self.root / "permits"
+        receipts = self.root / "gateway"
+        permits.mkdir()
+        receipts.mkdir()
+        identity = dict(observer.binding(self.args, self.env), server_sha256="c" * 64)
+        replica = identity.pop("replica")
+        ledger = observer.LaunchLedger(permits, identity)
+        child = ('import sys; print(\'{"event":"gateway_started"}\',file=sys.stderr);'
+                 'print(\'{"event":"server_shutdown"}\',file=sys.stderr)')
+        for name in (replica, replica + "-brief", replica):
+            program = ("import observe_process as o,sys; from pathlib import Path; "
+                       f"sys.exit(o.observe(Path({str(receipts)!r}), {dict(identity, replica=name)!r}, "
+                       f"[sys.executable, '-c', {child!r}], permits=Path({str(permits)!r})))")
+            with subprocess.Popen([sys.executable, "-B", "-c", program], cwd=Path(__file__).parent) as parent:
+                try:
+                    deadline = time.monotonic() + 5
+                    while parent.poll() is None:
+                        self.assertLess(time.monotonic(), deadline)
+                        ledger.collect(receipts)
+                        time.sleep(.01)
+                    self.assertEqual(0, parent.returncode)
+                finally:
+                    if parent.poll() is None:
+                        parent.kill()
+        roster = {replica: 2, replica + "-brief": 1}
+        with self.assertRaises(ValueError):
+            observer.reconcile(receipts, identity, roster, ledger=ledger)
+        self.assertEqual(roster, ledger.close())
+        with self.assertRaises(ValueError):
+            ledger.collect(receipts)
+        with self.assertRaises(ValueError):
+            observer.reconcile(receipts, identity, roster)
+        report = observer.reconcile(receipts, identity, roster, ledger=ledger, snapshots=[{replica: 1}, {replica: 2}])
+        self.assertEqual(0, report["fallbacks"])
+        self.assertFalse(report["qualified"])
+        path = next(receipts.iterdir())
+        saved = path.read_bytes()
+        path.write_bytes(saved.replace(b'"wall_ns":', b'"wall_ns": ', 1))
+        with self.assertRaises(ValueError):
+            observer.reconcile(receipts, identity, roster, ledger=ledger)
+        path.unlink()
+        smaller = roster.copy()
+        missing = json.loads(saved.splitlines()[0])["replica"]
+        smaller[missing] -= 1
+        if not smaller[missing]:
+            del smaller[missing]
+        with self.assertRaises(ValueError):
+            observer.reconcile(receipts, identity, smaller, ledger=ledger)
+
+    def test_ledger_refuses_stale_foreign_or_missing_permits_before_spawn(self):
+        permits = self.root / "permits"
+        permits.mkdir()
+        identity = dict(observer.binding(self.args, self.env), server_sha256="c" * 64)
+        with patch.object(Path, "is_mount", return_value=True), self.assertRaises(ValueError):
+            observer.permit_directory(self.root, "permits")
+        for stale in (False, True):
+            folder = self.root / str(stale)
+            folder.mkdir()
+            launch = ("e" if stale else "d") * 32
+            if stale:
+                (permits / (launch + ".jsonl")).write_bytes(b"other\n")
+            with self.subTest(stale=stale), patch.object(observer.secrets, "token_hex", return_value=launch), \
+                    patch.object(observer.time, "clock_gettime", side_effect=[0, 100]), \
+                    patch.object(subprocess, "Popen") as spawn, self.assertRaises(ValueError):
+                observer.observe(folder, identity, ["unused"], permits=permits)
+            spawn.assert_not_called()
+        with self.assertRaises(ValueError):
+            observer.LaunchLedger(permits, identity)
+
+    def test_ledger_never_backfills_launches_or_approves_a_different_registration(self):
+        receipts = self.root / "writer"
+        receipts.mkdir()
+        expected = dict(deployment="ha-si-test", app="ha-si-w-test", role="writer", generation=1,
+                        revision="ha-si-w-test--g1", server_sha256="d" * 64)
+        launch = "a" * 32
+        path = receipts / (launch + ".jsonl")
+        row = dict(expected, launch=launch, kind="registered", schema="vlite.cutover-process/1",
+                   replica=expected["revision"] + "-abc", at=observer.stamp(), ledger=True, challenge="c" * 32)
+        for index, (change, extra) in enumerate((({"generation": True}, b""), ({"app": "other"}, b""),
+                                                 ({"ledger": 1}, b""), ({"challenge": None}, b""),
+                                                 ({"unexpected": "field"}, b""), ({}, b"{"))):
+            permits = self.root / str(index)
+            permits.mkdir()
+            ledger = observer.LaunchLedger(permits, expected, causal=True)
+            line = json.dumps({**row, **change}).encode() + b"\n"
+            path.write_bytes(line[:-1])
+            ledger.collect(receipts)
+            self.assertFalse(list(permits.iterdir()))
+            path.write_bytes(line + extra)
+            with self.subTest(change=change, extra=extra), self.assertRaises(ValueError):
+                ledger.collect(receipts)
+            self.assertFalse(list(permits.iterdir()))
+            with self.assertRaises(ValueError):
+                ledger.close()
+
+    def test_ledger_needs_pinned_identity_and_intact_permits_at_close(self):
+        permits, receipts = self.root / "grants", self.root / "gateway"
+        permits.mkdir()
+        receipts.mkdir()
+        identity = dict(observer.binding(self.args, self.env), server_sha256="e" * 64)
+        expected = identity.copy()
+        del expected["replica"]
+        for invalid in (identity, dict(expected, generation=True), dict(expected, server_sha256="unknown")):
+            with self.assertRaises(ValueError):
+                observer.LaunchLedger(permits, invalid)
+        ledger = observer.LaunchLedger(permits, expected)
+        launch = "a" * 32
+        path = receipts / (launch + ".jsonl")
+        with path.open("x") as stream:
+            observer.record(stream, "registered", schema="vlite.cutover-process/1", launch=launch,
+                            ledger=True, **identity, at=observer.stamp())
+        ledger.collect(receipts)
+        (permits / path.name).unlink()
+        with self.assertRaises(ValueError):
+            ledger.close()
+
+    def test_ledger_never_qualifies_a_permitted_but_unlaunched_process(self):
+        permits, receipts = self.root / "starts", self.root / "gateway"
+        permits.mkdir()
+        receipts.mkdir()
+        expected = dict(observer.binding(self.args, self.env), server_sha256="b" * 64)
+        replica = expected.pop("replica")
+        ledger = observer.LaunchLedger(permits, expected)
+        with patch.object(observer.time, "sleep", side_effect=lambda _: ledger.collect(receipts)), \
+                patch.object(subprocess, "Popen", side_effect=OSError("spawn failed")), self.assertRaises(OSError):
+            observer.observe(receipts, dict(expected, replica=replica), ["unused"], permits=permits)
+        roster = ledger.close()
+        self.assertEqual({replica: 1}, roster)
+        with self.assertRaisesRegex(ValueError, "incomplete process receipt"):
+            observer.reconcile(receipts, expected, roster, ledger=ledger)
+
+    def test_ledger_refuses_permission_that_arrives_after_the_deadline(self):
+        permits, receipts = self.root / "starts", self.root / "gateway"
+        permits.mkdir()
+        receipts.mkdir()
+        expected = dict(observer.binding(self.args, self.env), server_sha256="b" * 64)
+        replica = expected.pop("replica")
+        ledger = observer.LaunchLedger(permits, expected)
+        with patch.object(observer.time, "sleep", side_effect=lambda _: ledger.collect(receipts)), \
+                patch.object(observer.time, "clock_gettime", side_effect=[0, 1, 60]), \
+                patch.object(subprocess, "Popen") as spawn, self.assertRaisesRegex(ValueError, "launch permit"):
+            observer.observe(receipts, dict(expected, replica=replica), ["unused"], permits=permits)
+        spawn.assert_not_called()
+
     def test_incomplete_gateway_line_never_becomes_zero_fallbacks(self):
         identity = observer.binding(self.args, self.env)
         observer.observe(self.root, identity, [sys.executable, "-c", "import sys; sys.stderr.write('partial')"])
@@ -285,10 +430,13 @@ print('{"event":"server_shutdown"}', file=sys.stderr)
     def test_witness_observes_live_child_and_retains_first_complete_records(self):
         writer = self.root / "writer"
         writer.mkdir()
+        permits = self.root / "writer-permits"
+        permits.mkdir()
         witness = observer.WriterWitness(self.root)
         witness.publish()
         identity = dict(deployment="ha-si-test", app="ha-si-w-test", role="writer", generation=1,
                         revision="ha-si-w-test--g1", server_sha256="d" * 64)
+        ledger = observer.LaunchLedger(permits, identity, causal=True)
         replica = identity["revision"] + "-abc"
         child = """
 import signal, sys
@@ -303,10 +451,15 @@ signal.pause()
 """
         parent = ("import observe_process as o,sys; from pathlib import Path; "
                   f"sys.exit(o.observe(Path({str(writer)!r}), {dict(identity, replica=replica)!r}, "
-                  f"[sys.executable, '-c', {child!r}], causal=True))")
+                  f"[sys.executable, '-c', {child!r}], causal=True, permits=Path({str(permits)!r})))")
         with subprocess.Popen([sys.executable, "-B", "-c", parent], cwd=Path(__file__).parent,
                               stdout=subprocess.PIPE) as proc:
             try:
+                deadline = time.monotonic() + 5
+                while not ledger.starts:
+                    self.assertLess(time.monotonic(), deadline)
+                    ledger.collect(writer)
+                    time.sleep(.01)
                 self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
                 self.assertEqual(b"ready\n", proc.stdout.readline())
                 deadline = time.monotonic() + 5
@@ -320,17 +473,36 @@ signal.pause()
             finally:
                 if proc.poll() is None:
                     proc.kill()
+        self.assertEqual({replica: 1}, ledger.close())
         with self.assertRaises(ValueError):
-            observer.reconcile(writer, identity, {replica: 1}, witness=witness)
+            observer.reconcile(writer, identity, {replica: 1}, witness=witness, ledger=ledger)
         witness.collect()
-        result = observer.reconcile(writer, identity, {replica: 1}, witness=witness)["processes"][0]
+        result = observer.reconcile(writer, identity, {replica: 1}, witness=witness, ledger=ledger)["processes"][0]
         self.assertLess(result["launch_upper_ns"], result["post_wait_lower_ns"])
         self.assertLessEqual(result["launch_lower_ns"], result["before_launch"]["monotonic_ns"])
         self.assertLessEqual(result["exit"]["after"]["monotonic_ns"], result["exit_upper_ns"])
         receipt = writer / (result["launch"] + ".jsonl")
-        receipt.write_bytes(receipt.read_bytes()[:-1])
+        saved = receipt.read_bytes()
+        receipt.write_bytes(saved[:-1])
         with self.assertRaises(ValueError):
             witness.collect()
+        receipt.write_bytes(saved)
+        with self.assertRaises(ValueError):
+            observer.reconcile(writer, identity, {replica: 1}, witness=witness, ledger=ledger)
+
+    def test_witness_rejects_clock_recovery_and_overlong_history(self):
+        witness = observer.WriterWitness(self.root)
+        with patch.object(observer.time, "monotonic_ns", side_effect=[15, 10, 20]):
+            witness.publish()
+            with self.assertRaises(ValueError):
+                witness.publish()
+            with self.assertRaises(ValueError):
+                witness.publish()
+        with patch.object(observer, "MAX_CHALLENGES", 1):
+            witness = observer.WriterWitness(self.root)
+            witness.publish()
+            with self.assertRaises(ValueError):
+                witness.publish()
 
     def test_termination_is_forwarded_and_parent_waits_for_child(self):
         child = """

@@ -13,6 +13,7 @@ import sys
 import time
 
 MAX_LAUNCHES = 4096
+MAX_CHALLENGES = 100_000
 
 
 def binding(args, env):
@@ -43,9 +44,19 @@ def stamp():
 
 
 def record(stream, kind, **fields):
-    stream.write(json.dumps(dict(kind=kind, **fields), separators=(",", ":")) + "\n")
+    line = json.dumps(dict(kind=kind, **fields), separators=(",", ":")) + "\n"
+    stream.write(line)
     stream.flush()
     os.fsync(stream.fileno())
+    return line.encode("ascii")
+
+
+def sync_directory(directory):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def unique(pairs):
@@ -85,17 +96,30 @@ def drain(stream, gateway):
 
 
 def challenge(directory):
-    with (directory.parent / "writer-challenge").open("rb") as stream:
+    path = directory.parent / "writer-challenge"
+    if path.is_symlink() or path.stat().st_size != 32 or not path.is_file():
+        raise ValueError("invalid writer challenge")
+    with path.open("rb") as stream:
         token = stream.read(33)
     if not re.fullmatch(rb"[0-9a-f]{32}", token):
         raise ValueError("invalid writer challenge")
     return token.decode("ascii")
 
 
-def observe(directory, identity, command, *, causal=False):
+def permit_directory(root, role):
+    directory = root / role
+    if (root.is_symlink() or not root.is_mount() or directory.is_symlink() or not directory.is_dir()
+            or not os.statvfs(directory).f_flag & os.ST_RDONLY):
+        raise ValueError("expected a separate read-only launch ledger")
+    return directory
+
+
+def observe(directory, identity, command, *, causal=False, permits=None):
     if causal and identity["role"] != "writer":
         raise ValueError("only the writer uses sampler challenges")
     registration = {"challenge": challenge(directory)} if causal else {}
+    if permits is not None:
+        registration["ledger"] = True
     launch = secrets.token_hex(16)
     child = None
     pending = None
@@ -110,17 +134,25 @@ def observe(directory, identity, command, *, causal=False):
     previous = {sig: signal.signal(sig, forward) for sig in (signal.SIGINT, signal.SIGTERM)}
     try:
         with (directory / (launch + ".jsonl")).open("x", encoding="ascii") as stream:
-            record(stream, "registered", schema="vlite.cutover-process/1", launch=launch,
-                   **identity, **registration, at=stamp())
+            line = record(stream, "registered", schema="vlite.cutover-process/1", launch=launch,
+                          **identity, **registration, at=stamp())
             # A lost directory entry would hide a short-lived replica.
-            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(fd)
-            finally:
-                os.close(fd)
+            sync_directory(directory)
+            # Do not credit time spent waiting for permission to the writer hold.
+            before = stamp()
+            if permits is not None:
+                permit = permits / (launch + ".jsonl")
+                deadline = time.clock_gettime(time.CLOCK_BOOTTIME) + 60
+                while not permit.exists():
+                    if pending is not None:
+                        return 128 + pending
+                    if time.clock_gettime(time.CLOCK_BOOTTIME) >= deadline:
+                        raise ValueError("missing launch permit")
+                    time.sleep(.05)
+                if receipt_bytes(permit) != line or time.clock_gettime(time.CLOCK_BOOTTIME) >= deadline:
+                    raise ValueError("inconsistent launch permit")
             if pending is not None:
                 return 128 + pending
-            before = stamp()
             child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE,
                                      start_new_session=True)
             after = stamp()
@@ -156,6 +188,101 @@ def receipt_bytes(path):
     return data
 
 
+def check_expected(expected):
+    if (set(expected) != {"deployment", "app", "role", "revision", "generation", "server_sha256"}
+            or any(not isinstance(v, str) or not v for k, v in expected.items() if k != "generation")
+            or expected["role"] not in ("gateway", "writer")
+            or type(expected["generation"]) is not int or not 0 < expected["generation"] <= 2147483647
+            or not re.fullmatch(r"[0-9a-f]{64}", expected["server_sha256"])):
+        raise ValueError("invalid expected process identity")
+
+
+def check_clock(t):
+    if (not isinstance(t, dict) or set(t) != {"wall_ns", "monotonic_ns", "boottime_ns"}
+            or any(type(v) is not int or v <= 0 for v in t.values())):
+        raise ValueError("invalid process clock samples")
+
+
+def check_registration(row, name, expected):
+    replica = row.get("replica")
+    if (not isinstance(replica, str)
+            or not re.fullmatch(re.escape(expected["revision"]) + r"-[a-z0-9-]{1,120}", replica)
+            or type(row.get("generation")) is not int
+            or row != dict(kind="registered", schema="vlite.cutover-process/1", launch=name,
+                           replica=replica, at=row.get("at"), **expected)):
+        raise ValueError("inconsistent process registration")
+    return replica
+
+
+class LaunchLedger:
+    """One independent collector per role, with exclusive write access to permits."""
+
+    def __init__(self, permits, expected, *, causal=False):
+        check_expected(expected)
+        if (permits.is_symlink() or not permits.is_dir() or any(permits.iterdir())
+                or (causal and expected["role"] != "writer")):
+            raise ValueError("expected a fresh launch ledger")
+        self.permits = permits
+        self.expected = dict(expected)
+        self.causal = causal
+        self.starts = {}
+        self.roster = Counter()
+        self.active = True
+        self.closed = False
+
+    def collect(self, directory):
+        if not self.active:
+            raise ValueError("launch ledger stopped")
+        # A failed scan or publication invalidates the entire run.
+        self.active = False
+        with os.scandir(directory) as entries:
+            for index, entry in enumerate(entries):
+                if index >= MAX_LAUNCHES:
+                    raise ValueError("too many launch requests")
+                path = Path(entry.path)
+                if path.name in self.starts:
+                    continue
+                data = receipt_bytes(path)
+                if b"\n" not in data:
+                    continue
+                if len(self.starts) >= MAX_LAUNCHES or data.index(b"\n") != len(data) - 1:
+                    raise ValueError("cannot grant a retrospective launch")
+                row = json.loads(data, object_pairs_hook=unique)
+                if not isinstance(row, dict) or row.pop("ledger", None) is not True:
+                    raise ValueError("missing launch request")
+                if self.causal:
+                    nonce = row.pop("challenge", None)
+                    if not isinstance(nonce, str) or not re.fullmatch(r"[0-9a-f]{32}", nonce):
+                        raise ValueError("invalid writer challenge")
+                replica = check_registration(row, path.stem, self.expected)
+                check_clock(row["at"])
+                self.starts[path.name] = data
+                self.roster[replica] += 1
+                temporary = self.permits / (path.name + ".tmp")
+                with temporary.open("xb") as stream:
+                    stream.write(data)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                temporary.rename(self.permits / path.name)
+                sync_directory(self.permits)
+        self.active = True
+
+    def close(self):
+        if not self.active or not self.starts:
+            raise ValueError("invalid or empty launch ledger")
+        self.active = False
+        count = 0
+        with os.scandir(self.permits) as entries:
+            for entry in entries:
+                if self.starts.get(entry.name) != receipt_bytes(Path(entry.path)):
+                    raise ValueError("launch permit changed")
+                count += 1
+        if count != len(self.starts):
+            raise ValueError("missing launch permits")
+        self.closed = True
+        return dict(self.roster)
+
+
 class WriterWitness:
     """Single sampler thread; retain this ledger outside the shared mount."""
 
@@ -164,6 +291,7 @@ class WriterWitness:
         self.published = {}
         self.observed = {}
         self.last_ns = 0
+        self.valid = True
 
     def _now(self):
         now = time.monotonic_ns()
@@ -175,6 +303,10 @@ class WriterWitness:
     def publish(self):
         # The writer reads the latest available nonce once, never waiting
         # for the sampler. A stale read can only widen the uncertainty.
+        if not self.valid or len(self.published) >= MAX_CHALLENGES:
+            self.valid = False
+            raise ValueError("invalid or exhausted writer witness")
+        self.valid = False
         token = secrets.token_hex(16)
         if token in self.published:
             raise ValueError("duplicate writer challenge")
@@ -183,8 +315,12 @@ class WriterWitness:
         with temporary.open("xb") as stream:
             stream.write(token.encode("ascii"))
         temporary.replace(self.root / "writer-challenge")
+        self.valid = True
 
     def collect(self):
+        if not self.valid:
+            raise ValueError("invalid writer witness")
+        self.valid = False
         with os.scandir(self.root / "writer") as entries:
             for entry in entries:
                 path = Path(entry.path)
@@ -203,6 +339,7 @@ class WriterWitness:
                     digest = hashlib.sha256(b"\n".join(lines[:n]) + b"\n").hexdigest()
                     if seen.setdefault(event, (digest, now))[0] != digest:
                         raise ValueError("writer receipt changed")
+        self.valid = True
 
     def bounds(self, name, data, registration, exit_row):
         seen = self.observed.get(name, {})
@@ -232,16 +369,17 @@ def check_gateway_snapshots(roster, snapshots):
             highest[replica] = count
 
 
-def reconcile(directory, expected, roster, *, witness=None, snapshots=None):
+def reconcile(directory, expected, roster, *, witness=None, snapshots=None, ledger=None):
     """Check one closed role directory against independently supplied starts per replica."""
+    check_expected(expected)
     gateway = expected.get("role") == "gateway"
-    if (set(expected) != {"deployment", "app", "role", "revision", "generation", "server_sha256"}
-            or expected["role"] not in ("gateway", "writer") or (gateway and witness is not None)
-            or type(expected["generation"]) is not int or expected["generation"] <= 0
-            or not re.fullmatch(r"[0-9a-f]{64}", expected["server_sha256"])
+    if ((witness is not None and (gateway or not witness.valid))
             or not roster or len(roster) > MAX_LAUNCHES or any(type(n) is not int or n < 1 for n in roster.values())
             or sum(roster.values()) > MAX_LAUNCHES):
         raise ValueError("invalid expected process inventory")
+    if ledger is not None and (not ledger.closed or ledger.expected != expected
+                               or ledger.roster != roster or ledger.causal != (witness is not None)):
+        raise ValueError("launch ledger mismatch")
     if snapshots is not None:
         if not gateway:
             raise ValueError("gateway snapshots require gateway receipts")
@@ -266,14 +404,11 @@ def reconcile(directory, expected, roster, *, witness=None, snapshots=None):
         registration, launch, exit_row = [json.loads(line, object_pairs_hook=unique) for line in data.splitlines()]
         if not all(isinstance(row, dict) for row in (registration, launch, exit_row)):
             raise ValueError("invalid process record")
+        if ledger is not None and (registration.pop("ledger", None) is not True
+                                   or ledger.starts.get(path.name) != data[:data.index(b"\n") + 1]):
+            raise ValueError("launch does not match its independent permit")
         bounds = {} if witness is None else witness.bounds(path.stem, data, registration, exit_row)
-        replica = registration.get("replica")
-        if (not isinstance(replica, str) or replica not in roster
-                or not re.fullmatch(re.escape(expected["revision"]) + r"-[a-z0-9-]{1,120}", replica)
-                or type(registration.get("generation")) is not int
-                or registration != dict(kind="registered", schema="vlite.cutover-process/1", launch=path.stem,
-                                        replica=replica, at=registration.get("at"), **expected)):
-            raise ValueError("inconsistent process registration")
+        replica = check_registration(registration, path.stem, expected)
         counts[replica] += 1
         if (set(launch) != {"kind", "pid", "before", "after"} or launch["kind"] != "launched"
                 or type(launch["pid"]) is not int or launch["pid"] <= 0):
@@ -291,10 +426,9 @@ def reconcile(directory, expected, roster, *, witness=None, snapshots=None):
                 raise ValueError("incomplete gateway lifetime")
             fallbacks += exit_row["fallbacks"]
         times = [registration["at"], launch["before"], launch["after"], exit_row["after"]]
-        clocks = {"wall_ns", "monotonic_ns", "boottime_ns"}
-        if (any(not isinstance(t, dict) or set(t) != clocks or
-                any(type(v) is not int or v <= 0 for v in t.values()) for t in times)
-                or any(a[k] > b[k] for a, b in zip(times, times[1:]) for k in clocks)):
+        for t in times:
+            check_clock(t)
+        if any(a[k] > b[k] for a, b in zip(times, times[1:]) for k in a):
             raise ValueError("invalid process clock samples")
         processes.append(dict(launch=path.stem, replica=replica, before_launch=launch["before"],
                               after_launch=launch["after"], exit=exit_row, **bounds))
@@ -379,6 +513,9 @@ def main():
         if os.geteuid() != 10001 or not directory.is_mount():
             raise ValueError("expected non-root fixture with a separate receipt mount")
         args = sys.argv[1:]
+        gated = args[:1] == ["--require-launch-ledger"]
+        if gated:
+            args = args[1:]
         causal = args[:1] == ["--causal-writer"]
         if causal:
             args = args[1:]
@@ -388,7 +525,8 @@ def main():
             raise ValueError("missing role directory")
         with binary.open("rb") as stream:
             identity["server_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
-        return observe(directory, identity, [str(binary), *args], causal=causal)
+        permits = permit_directory(Path("/measurement/starts"), identity["role"]) if gated else None
+        return observe(directory, identity, [str(binary), *args], causal=causal, permits=permits)
     except (KeyError, OSError, ValueError):
         print("cutover_process_observation_failed", file=sys.stderr)
         return 1

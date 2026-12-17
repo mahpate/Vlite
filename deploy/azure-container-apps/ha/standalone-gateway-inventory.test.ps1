@@ -123,6 +123,25 @@ Assert-Refused 'observer not explicitly selected' { param($a) $a.Remove('Observa
 Assert-Refused 'observer command changed' { param($a) $a.Revisions.value[0].properties.template.containers[0].command = @('/usr/local/bin/vlite-server') } $instrumented
 Assert-Refused 'unknown storage' { param($a) $a.App.properties.template.volumes[-1].storageName = 'other' } $instrumented
 Assert-Refused 'unobserved strict launch' { param($a) $a.ObservationStorageName = 'synthetic-ha-obs' }
+$gated = Copy-Recording $instrumented
+$gated.LaunchLedgerStorageName = 'synthetic-ha-starts'
+foreach ($template in @($gated.Render.properties.template, $gated.App.properties.template, $gated.Revisions.value[0].properties.template)) {
+    $template.containers[0].command += '--require-launch-ledger'
+    $template.volumes += @{ name = 'cutover-starts'; storageType = 'NfsAzureFile'; storageName = 'synthetic-ha-starts' }
+    $template.containers[0].volumeMounts += @{ volumeName = 'cutover-starts'; mountPath = '/measurement/starts' }
+}
+$result = Test-VLiteHaStandaloneGatewayInventory @gated
+Assert (-not $result.qualified -and -not $result.fleetFallbackCounterProven -and
+    $result.minimumLaunches["$revisionName-replica2"] -eq 3) 'A ledger mapping is not a closed roster.'
+Assert-Refused 'ledger not selected' { param($a) $a.Remove('LaunchLedgerStorageName') } $gated
+Assert-Refused 'ledger without receipts' { param($a) $a.LaunchLedgerStorageName = 'synthetic-ha-starts' }
+Assert-Refused 'writer storage collision' { param($a) $a.Config.WriterStorageName = 'synthetic-ha-starts' } $gated
+Assert-Refused 'ledger missing in deployed revision' { param($a) $a.Revisions.value[0].properties.template.containers[0].command = $instrumented.Render.properties.template.containers[0].command } $gated
+Assert-Refused 'wrong ledger volume' { param($a) $a.App.properties.template.volumes[-1].storageName = 'synthetic-ha-obs' } $gated
+Assert-Refused 'wrong ledger path' { param($a) $a.Render.properties.template.containers[0].volumeMounts[-1].mountPath = '/measurement/cutover' } $gated
+foreach ($bad in @('', $null, @('synthetic-ha-starts'), 'synthetic-ha-obs', "synthetic-ha-starts`u{200d}")) {
+    Assert-Refused 'invalid ledger name' { param($a) $a.LaunchLedgerStorageName = $bad } $gated
+}
 $json = ConvertTo-Json -InputObject $recording -Depth 100
 $raw = ConvertFrom-Json -InputObject $json
 $rawArgs = @{}
