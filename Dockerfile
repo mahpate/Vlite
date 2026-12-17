@@ -99,6 +99,16 @@ RUN apt-get update \
 COPY deploy/azure-container-apps/ha/standalone-fixture/observe_process.py /usr/local/bin/observe_process.py
 USER 10001:10001
 
+FROM cutover-measure AS cutover-collector
+COPY --from=source /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+COPY deploy/azure-container-apps/ha/standalone-fixture/local-topology.py \
+     deploy/azure-container-apps/ha/standalone-fixture/causal_window.py \
+     deploy/azure-container-apps/ha/standalone-fixture/reader_visibility.py /usr/local/bin/
+RUN /usr/bin/python3 -I -B -c "import ssl, sys; sys.path.insert(0, '/usr/local/bin'); import causal_window, reader_visibility; assert ssl.create_default_context().cert_store_stats()['x509_ca'] > 0"
+ENTRYPOINT ["/usr/bin/python3", "-I", "-B"]
+CMD ["/run/vlite-collector/collect.py"]
+
 FROM source AS gateway-measure-build
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \

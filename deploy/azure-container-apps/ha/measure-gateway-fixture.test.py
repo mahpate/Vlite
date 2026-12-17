@@ -420,6 +420,12 @@ class PackagingTests(unittest.TestCase):
             self.assertNotIn("python3", production)
             self.assertNotIn("measure-gateway-entrypoint", production)
             self.assertNotIn("observe_process", production)
+        collector = stage("cutover-measure AS cutover-collector")
+        for helper in ("local-topology.py", "causal_window.py", "reader_visibility.py"):
+            self.assertIn(f"standalone-fixture/{helper}", collector)
+            self.assertNotIn(helper, text.split("FROM cutover-measure AS cutover-collector")[0])
+        self.assertIn("COPY --from=source /etc/ssl/certs/ca-certificates.crt", collector)
+        self.assertIn('ENTRYPOINT ["/usr/bin/python3", "-I", "-B"]', collector)
         ignores = (HERE.parents[2] / ".dockerignore").read_text(encoding="utf-8").splitlines()
         for declaration, helper, excluded in (
                 ("debian:bookworm-slim AS gateway-measure", "measure-gateway-entrypoint.py", "observe_process"),

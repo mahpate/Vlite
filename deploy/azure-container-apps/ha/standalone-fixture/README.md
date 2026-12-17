@@ -220,8 +220,8 @@ verdict.
 ### Synthetic process receipts
 
 From the repository root, build `docker build --target cutover-measure .`
-and pin the resulting registry digest. Only this qualification stage adds
-Python to the API image. Mount a separate empty NFS share, not a second
+and pin the resulting registry digest. The ordinary API image does not
+include Python. Mount a separate empty NFS share, not a second
 mapping of the writer share. Pre-create `writer` and `gateway` directories
 writable by UID 10001. Check mount identity, write access and directory
 fsync from the actual environment. Supply `-ReaderOnlyQualification
@@ -230,6 +230,21 @@ fsync from the actual environment. Supply `-ReaderOnlyQualification
 The writer and gateway run `/usr/bin/python3 -I -B
 /usr/local/bin/observe_process.py` with their original server arguments.
 The reader and bootstrap Jobs do not mount the receipt store.
+
+Build `docker build --target cutover-collector .` separately for the
+independent test Job and pin its own digest. This child stage adds the
+builder's existing CA bundle for verified HTTPS and the sampler, visibility
+and replay modules. The build checks imports and the default trust store
+as UID 10001. It does **not** include a deployment-specific controller,
+credentials or evidence. Mount the independently pinned controller at
+`/run/vlite-collector/collect.py` read-only, never on either application
+share. The default command requires it and runs with `python3 -I -B`.
+In that controller add only the image-owned `/usr/local/bin` to `sys.path`
+before importing `causal_window`, `observe_process` and `reader_visibility`.
+Use `causal_window.topology.CutoverSampler` and the writer witness in the
+same Job execution. Do not disable TLS verification or pool clocks across
+executions. A successful image build is not evidence of endpoint trust,
+collector isolation or a completed cutover.
 
 For an instrumented snapshot, `minimumLaunches` maps each currently
 running replica to one plus its ARM `restartCount`. Missing or
