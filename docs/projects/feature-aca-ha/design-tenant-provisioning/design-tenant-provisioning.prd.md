@@ -6193,3 +6193,28 @@ had no configured diagnostic settings or Log Analytics destination on
 readback. Live log streams, minute-level restart metrics and before/after
 ARM snapshots cannot establish a closed roster of short-lived replicas.
 No production storage, freshness or activation decision follows from these runs.
+
+### 2026-12-17: sampler-side writer bounds (ITEM-010, local only)
+
+The `6700a984` observer and topology ran with the server extracted from
+the `d64af9d4` image above, not a rebuilt ACA image. A separate sampler
+thread published 3,052 challenges and retained the first complete launch
+and exit observations. The supervisor counted the actual three writer
+launches and one gateway launch independently. Both causal intervals were
+strictly inside the same-host parent intervals, with the same predecessor
+and successor. No remote clock offsets were used in the causal calculation.
+
+| Journal | Strict reads | Maximum age (ms) | Causal / same-host hold (s, rounded down) | Reads after 10 s |
+|---|---|---|---|---|
+| Manual `6fb5125257657e395bd15afaabe44e26` | 149/149 | 191 | 21.024 / 21.117 | 55 |
+| Scheduled `a1ed4a14d8cb326d1b22bf63b36a266f` | 153/153 | 311 | 20.949 / 21.127 | 55 |
+
+Both encrypted journals finalized, with zero gateway fallbacks and all
+cleanup checks passing. Both causal bounds clear the fixture's 20-second
+minimum; the scheduled bound does **not** establish a full 21 seconds.
+Result SHA-256: `b1c04a62e1f9818118ef2e08f757e7d49698458a55c10f02d3ef69a16f0dfa36`.
+Separately, replay of the four archived ACA gateway snapshots rejected
+each single snapshot as a roster. The union covered six observed replicas,
+not proof of every launch. The challenge after waiting bounds the parent's
+receipt, not the child's last serving instant. Neither procedure establishes
+live fleet completeness, storage authenticity or serving-clock continuity.
