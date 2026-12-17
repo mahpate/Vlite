@@ -14,6 +14,7 @@ production resources: `prepare.ps1` and `maintenance-driver.ps1` refuse
 | `bootstrap.sh` | Bootstrap Job script (`init`, `route`); also used by the local runner. LF only. |
 | `assert.ps1` | Data/credential assertions through the gateway (`seed`, `churn`, `verify`, `reader`). |
 | `local-topology.py` | Complete local topology qualification (Linux + Azurite, real processes). |
+| `reader_visibility.py` | Bounds visibility of one fresh synthetic write using the caller's strict transport and clock. |
 | `local-topology.test.py` | Offline stdlib tests for strict and planned cutover (`python3 -B local-topology.test.py`). |
 
 Image is a parameter. Label every result with the image's source pin. For
@@ -29,7 +30,7 @@ python3 deploy/azure-container-apps/ha/standalone-fixture/local-topology.py \
   --bin /root/<own-target>/debug/vlite-server --work /root/sa-topo \
   --result /mnt/q/Temp/<new-dir>/local-topology.json [--keep] [--check-cutover-reads] \
   [--persistent-cutover-reads | --overlap-cutover-reads] [--planned-cut] \
-  [--reader-only-qualification]
+  [--reader-only-qualification [--measure-reader-visibility]]
 ```
 
 Requires docker (Azurite 3.38.0), pwsh 7.2+ and python3. Each run owns:
@@ -100,6 +101,21 @@ For the same gateway policy locally, pass `--reader-only-qualification` to
 `gateway_read_policy` and enables strict continuous reads. The `reader`
 rounds also fail immediately if a reader returns a 200 or 404 without a
 valid confirmation age within 10 seconds. A later retry cannot erase it.
+
+`--measure-reader-visibility` requires that strict mode. After `reader/3`,
+it checks that vector `docs/901` is absent at or above the previous
+reader position, sends **one** PUT through the loopback gateway, then
+polls for the exact record every 200 ms with a 240-second total budget.
+Never retry an ambiguous PUT. The ID is reserved only in this run's fresh
+synthetic collection. The extra write does not change either journal.
+
+`reader_visibility` records monotonic offsets in nanoseconds. Commit falls
+between PUT dispatch and acknowledgment. For this single continuous reader,
+visibility falls between the later of dispatch and the last absent GET's
+start, and the first matching GET's completion. `commit_to_visible_ns`
+subtracts opposite endpoints, with a minimum of zero. Confirmation age
+is reported separately. One interval is not a fleet distribution, an
+archive-upload timestamp or a production SLO; `qualified` stays false.
 
 Verify the pinned gateway image, mounted configuration, ingress and every
 serving revision and replica before attributing observations to that policy.

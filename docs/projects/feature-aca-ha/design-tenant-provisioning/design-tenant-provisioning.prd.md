@@ -6398,3 +6398,29 @@ removed; the shares remain soft-deleted. Independent inventory matched
 the ten protected resources and retained storage fingerprint. The
 35-entry manifest SHA-256 is
 `27872f2a7c4a023054332d34796c26bb160df1e04728814fb6b3ce89ec5795a9`.
+
+### 2026-12-17: encrypted reader visibility (ITEM-033, TEST-006, local only)
+
+`local-topology.py --planned-cut --reader-only-qualification
+--overlap-cutover-reads --measure-reader-visibility` now bounds one
+post-maintenance mutation. It requires exact, fresh vector absence
+at or above the last reader round's position before dispatching one
+write. A failed or ambiguous acknowledgment, stale response, regression,
+wrong epoch, wrong record or fallback invalidates the observation.
+
+Run `db8405f5` used the optimized `6569957f` server, loopback processes,
+Azurite, a 60-second archive interval and a single reader. Manual and
+scheduled encrypted compaction finalized at sequences 18 and 32, with
+147/147 and 177/177 strict reads and no fallback. The subsequent
+verification write brought the reader to 33. The sentinel became visible
+at 34, epoch 3. The measured commit-to-visible interval was
+**50.739551712 to 51.080902039 seconds**, despite the first matching
+GET reporting only **84 ms** of confirmation age. The two measures
+answer different questions.
+
+Result SHA-256 `e9d4c0a9cee7b386d32ebca872df758afcce627614c8be36daa5722df312c595`.
+The driver recorded success and cleanup. The outer shell subsequently
+exited 2 on a trailing carriage return in its exit argument. Independent
+replay verified the retained digests, both journals, timing bounds and
+removal of the run directory and emulator. This is one local observation,
+not a write-load distribution, an archive upload time or ACA qualification.

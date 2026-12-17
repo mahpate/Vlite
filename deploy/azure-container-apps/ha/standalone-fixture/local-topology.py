@@ -37,6 +37,7 @@ writer restarts past the unchanged reader staleness bound.
 --persistent-cutover-reads opts into strict sampling over a reusable connection.
 --overlap-cutover-reads uses four independent persistent connections on one cadence.
 --reader-only-qualification requires a strict gateway that cannot fall back on reads.
+--measure-reader-visibility adds one synthetic write after both cycles, through that strict gateway.
 Cleanup removes only what this run created: its Azurite container, its own
 processes and its own --work/run-<id> directory. It stops and joins the writer
 restart loop first. The run fails (status "failed", exit 1) unless every check
@@ -939,6 +940,34 @@ class Topology:
         reads = self.result.get("cutover_reads") or {}
         return all((reads.get(label) or {}).get("passed") is True for label in ("manual", "scheduled"))
 
+    def measure_visibility(self, epoch):
+        from reader_visibility import Response, measure_reader_visibility
+
+        if not self.reader_only or epoch != self.reader_high_water[0]:
+            raise ValueError("visibility needs a strict reader round at the current epoch")
+        token = self.cutover_token()
+
+        def request(method, path, body, remaining_ns):
+            connection = HTTPConnection("127.0.0.1", self.gateway_port,
+                                        timeout=min(CUTOVER_TIMEOUT, remaining_ns / 1e9))
+            try:
+                headers = {"Authorization": f"Bearer {token}", "Cache-Control": "no-store"}
+                if body is not None:
+                    headers["Content-Type"] = "application/json"
+                connection.request(method, path, body=None if body is None else json.dumps(body), headers=headers)
+                with connection.getresponse() as response:
+                    return Response(response.status, response.getheaders(), response.read())
+            finally:
+                connection.close()
+
+        # Each topology owns a fresh collection. Reserve 901 outside seed and verification writes.
+        observation = measure_reader_visibility(
+            request=request, monotonic_ns=time.monotonic_ns, sleep_ns=lambda ns: time.sleep(ns / 1e9),
+            collection="docs", sentinel_id=901, vector=[0.25, -0.5], lineage=self.lineage, epoch=epoch,
+            max_age_ms=READER_STALENESS_MS, timeout_ns=CUTOVER_CONVERGE_SECONDS * 1_000_000_000,
+            poll_interval_ns=int(CUTOVER_INTERVAL * 1e9), min_sequence=self.reader_high_water[1])
+        self.result["reader_visibility"] = observation
+
     def run_all(self):
         self.setup()
         self.start()
@@ -953,6 +982,10 @@ class Topology:
         epoch = self.cutover_cycle("scheduled", self.scheduled_cycle)
         self.assert_phase("verify", 2)
         self.check_reader_round(3, epoch)
+        if getattr(self.args, "measure_reader_visibility", False):
+            before = self.fallbacks()
+            self.measure_visibility(epoch)
+            self.check("visibility: no gateway reader fallback", self.fallbacks() == before)
         self.check("reader and gateway never restarted", self.reader.poll() is None and self.gateway.poll() is None and
                    self.reader.pid == reader_pid and self.gateway.pid == gateway_pid)
         if self.cutover_opt_in():
@@ -1014,7 +1047,12 @@ def parse_args(argv=None):
                         help="enable strict reads and require the gateway to refuse writer fallback")
     parser.add_argument("--planned-cut", action="store_true",
                         help="opt-in: encrypted planned maintenance with strict cutover reads and a writer hold")
-    return parser.parse_args(argv)
+    parser.add_argument("--measure-reader-visibility", action="store_true",
+                        help="bound one post-maintenance sentinel write through the strict gateway")
+    args = parser.parse_args(argv)
+    if args.measure_reader_visibility and not args.reader_only_qualification:
+        parser.error("--measure-reader-visibility requires --reader-only-qualification")
+    return args
 
 
 def main():
