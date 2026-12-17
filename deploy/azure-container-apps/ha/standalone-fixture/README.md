@@ -178,6 +178,14 @@ The writer and gateway run `/usr/bin/python3 -I -B
 /usr/local/bin/observe_process.py` with their original server arguments.
 The reader and bootstrap Jobs do not mount the receipt store.
 
+For an instrumented snapshot, `minimumLaunches` maps each currently
+running gateway replica to one plus its ARM `restartCount`. Missing or
+invalid counts fail the snapshot. Keep the highest count per replica
+across snapshots, including replicas that later disappear. A closed
+roster must cover these lower bounds; do not use them as the roster.
+They count container starts, not successful native child launches, and
+can miss entire replicas between snapshots.
+
 Collect `/measurement/cutover/<role>/*.jsonl` after **all** processes have
 stopped. The parent syncs a registration before spawning, times the launch
 and records the exit after consuming the whole stderr stream. It does not

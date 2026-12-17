@@ -96,8 +96,24 @@ foreach ($template in @($instrumented.Render.properties.template, $instrumented.
     $template.volumes += @{ name = 'cutover-receipts'; storageType = 'NfsAzureFile'; storageName = 'synthetic-ha-obs' }
     $template.containers[0].volumeMounts += @{ volumeName = 'cutover-receipts'; mountPath = '/measurement/cutover' }
 }
+$instrumented.ReplicaInventories[0].inventory.value[0].properties.containers[0].restartCount = 0
+$instrumented.ReplicaInventories[0].inventory.value[1].properties.containers[0].restartCount = 2
 $observed = Test-VLiteHaStandaloneGatewayInventory @instrumented
 Assert (-not $observed.qualified -and -not $observed.fleetFallbackCounterProven) 'An observed launch cannot establish complete coverage.'
+Assert ($observed.minimumLaunches.Count -eq 2 -and $observed.minimumLaunches["$revisionName-replica1"] -eq 1 -and
+    $observed.minimumLaunches["$revisionName-replica2"] -eq 3) 'Count the initial start and every observed restart per replica.'
+Assert (-not $partial.Contains('minimumLaunches')) 'Do not infer launch counts for the ordinary render.'
+Assert-Refused 'missing restart counter' { param($a) $a.ReplicaInventories[0].inventory.value[0].properties.containers[0].Remove('restartCount') } $instrumented
+foreach ($badCount in @($null, -1, '2', $true, 1.25, 4096, [long]::MaxValue, @(1))) {
+    Assert-Refused 'invalid restart counter' { param($a) $a.ReplicaInventories[0].inventory.value[1].properties.containers[0].restartCount = $badCount } $instrumented
+}
+Assert-Refused 'aggregate launch limit' { param($a) $a.ReplicaInventories[0].inventory.value[0].properties.containers[0].restartCount = 4093 } $instrumented
+Assert-Refused 'noncanonical replica suffix' {
+    param($a)
+    $rep = $a.ReplicaInventories[0].inventory.value[0]
+    $rep.name += '!'
+    $rep.id += '!'
+} $instrumented
 Assert-Refused 'observer not explicitly selected' { param($a) $a.Remove('ObservationStorageName') } $instrumented
 Assert-Refused 'observer command changed' { param($a) $a.Revisions.value[0].properties.template.containers[0].command = @('/usr/local/bin/vlite-server') } $instrumented
 Assert-Refused 'unknown storage' { param($a) $a.App.properties.template.volumes[-1].storageName = 'other' } $instrumented

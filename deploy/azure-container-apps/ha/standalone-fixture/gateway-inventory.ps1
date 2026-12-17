@@ -180,6 +180,8 @@ function Assert-VLiteGatewayInventoryCore {
     if ($list.Count -eq 0 -or $ReplicaInventories.Count -ne $list.Count) { throw 'revision inventory' }
     $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $activeCount = 0
+    $minimumLaunches = [ordered]@{}
+    $remainingLaunches = 4096
     foreach ($revision in $list) {
         if ($revision -isnot [Collections.IDictionary] -or $revision.name -isnot [string] -or
             -not $revision.name.StartsWith($prefix, [StringComparison]::Ordinal) -or
@@ -220,15 +222,25 @@ function Assert-VLiteGatewayInventoryCore {
             if ($c -isnot [Collections.IDictionary] -or -not (Test-VLiteGatewayInventoryEqual $c.name 'vlite') -or
                 -not (Test-VLiteGatewayInventoryEqual $c.runningState 'Running') -or
                 $c.ready -isnot [bool] -or -not $c.ready -or $c.started -isnot [bool] -or -not $c.started) { throw 'replica readiness' }
+            if ($null -ne $ObservationStorageName) {
+                $restarts = $c.restartCount
+                if (($restarts -isnot [int] -and $restarts -isnot [long]) -or
+                    $restarts -lt 0 -or $restarts -ge $remainingLaunches -or
+                    $replica.name.Substring($revision.name.Length + 1) -cnotmatch '\A[a-z0-9-]{1,120}\z') { throw 'replica launch evidence' }
+                $minimumLaunches[$replica.name] = 1 + $restarts
+                $remainingLaunches -= 1 + $restarts
+            }
         }
     }
     if ($activeCount -ne 1 -or -not $seen.Contains($ExpectedRevision)) { throw 'active revisions' }
-    return [ordered]@{
+    $result = [ordered]@{
         status = $(if ($ConfigurationAttested) { 'InventoryValidatedConfigurationAttested' } else { 'PartialConfigurationUnverified' })
         configurationAttestedByCaller = $ConfigurationAttested
         fleetFallbackCounterProven = $false
         qualified = $false
     }
+    if ($null -ne $ObservationStorageName) { $result.minimumLaunches = $minimumLaunches }
+    return $result
 }
 
 function Test-VLiteHaStandaloneGatewayInventory {
