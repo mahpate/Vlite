@@ -1,4 +1,6 @@
 import copy
+import gzip
+import hashlib
 import io
 import json
 import os
@@ -89,6 +91,72 @@ class CollectorReplayTest(unittest.TestCase):
         self.assertIs(reports["gateway"]["qualified"], False)
         self.assertIn("launch_lower_ns", reports["writer"]["processes"][0])
         self.assertNotIn("launch_lower_ns", reports["gateway"]["processes"][0])
+
+    def test_export_binds_both_cycles_to_separate_operator_records(self):
+        plan = dict(run="e" * 32, pins=self.expected, domain="abc.westus2.azurecontainerapps.io",
+                    lineage="f" * 16)
+        doc = dict(self.evidence, **plan, qualified=False, cycles={}, max_clock_intervals_ns=[100] * 3,
+                   elapsed_boottime_ns=300_000_000_000,
+                   clock_divergence_ns=[12, 0, 0], monotonic_start_ns=1, monotonic_end_ns=300_000_000_000)
+        for name, root in (("receipts", self.receipts), ("permits", self.permits)):
+            doc[name] = {r: {p.name: p.read_bytes().decode() for p in (root / r).iterdir()} for r in self.expected}
+        offset = next(iter(doc["published"].values()))
+        doc["monotonic_start_ns"] += offset - 1
+        doc["monotonic_end_ns"] += offset
+        records = {}
+        for epoch, phase in enumerate(("manual", "scheduled"), 1):
+            operation = str(epoch) * 32
+            revision = ("c" if epoch == 1 else "d") * 32
+            position = [epoch, epoch * 10]
+            start = offset / 10**9 + epoch * 60
+            records[phase] = dict(operation_id=operation, high_water=position,
+                                  journal=dict(cut_revision=revision, candidate={"sequence": epoch * 10}))
+            doc["cycles"][phase] = dict(operation_id=operation, high_water=position, cut_revision=revision,
+                                        origin=start, observed_end=start + 40, candidate_sequence=epoch * 10,
+                                        samples=[{"t1": start + 40, "sequence": epoch * 10}])
+        records["manual"]["expected_revision"] = "c" * 32
+
+        def replay(data, digest=None):
+            raw = gzip.compress(json.dumps(data).encode())
+            return collector_replay.replay_export(archive=raw, sha256=digest or hashlib.sha256(raw).hexdigest(),
+                                                   plan=plan, snapshots=self.snapshots, records=records)
+
+        # The separate causal_window suite exercises real journal, clock and sample evaluation.
+        with patch("causal_window.evaluate_causal_window", side_effect=lambda **kw: {
+                "passed": True, "qualified": False, "operation_id": kw["operation_id"]}) as evaluate:
+            verdicts = replay(doc)
+            self.assertEqual(["1" * 32, "2" * 32], [v["operation_id"] for v in verdicts.values()])
+            self.assertEqual(evaluate.call_count, 2)
+            self.assertEqual(evaluate.call_args.kwargs["journal"], records["scheduled"]["journal"])
+            self.assertEqual(evaluate.call_args.kwargs["writer_report"], doc["reports"]["writer"])
+            with self.assertRaises(ValueError):
+                replay(doc, "f" * 64)
+            for field, bad in (("max_clock_intervals_ns", [0, 1_000_000_001, 0]),
+                               ("max_clock_intervals_ns", [0, 50_000_000, 0]),
+                               ("elapsed_boottime_ns", 3_600_000_000_000), ("elapsed_boottime_ns", True),
+                               ("clock_divergence_ns", [100_000_000, 0, 0]), ("qualified", 0),
+                               ("monotonic_end_ns", offset + 130_000_000_000), ("run", "a" * 32),
+                               ("receipts", doc["permits"]), ("permits", doc["receipts"])):
+                with self.subTest(field=field), self.assertRaises(ValueError):
+                    replay(doc | {field: bad})
+            for field, bad in (("operation_id", "0" * 32), ("cut_revision", "e" * 32),
+                               ("candidate_sequence", True), ("high_water", [True, 10]),
+                               ("observed_end", offset / 10**9 + 125)):
+                changed = copy.deepcopy(doc)
+                changed["cycles"]["manual"][field] = bad
+                with self.subTest(field=field), self.assertRaises(ValueError):
+                    replay(changed)
+            changed = copy.deepcopy(doc)
+            changed["cycles"]["manual"]["samples"][0]["sequence"] = 21
+            with self.assertRaises(ValueError):
+                replay(changed)
+            changed = copy.deepcopy(doc)
+            changed["cycles"]["scheduled"]["cut_revision"] = "c" * 32
+            with patch.dict(records["scheduled"]["journal"], cut_revision="c" * 32), self.assertRaises(ValueError):
+                replay(changed)
+            records["manual"]["expected_revision"] = "a" * 32
+            with self.assertRaises(ValueError):
+                replay(doc)
 
     def test_requires_complete_exact_role_maps(self):
         self.assert_rejected(evidence=[])

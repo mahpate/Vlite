@@ -104,8 +104,9 @@ COPY --from=source /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certific
 ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 COPY deploy/azure-container-apps/ha/standalone-fixture/local-topology.py \
      deploy/azure-container-apps/ha/standalone-fixture/causal_window.py \
+     deploy/azure-container-apps/ha/standalone-fixture/collector_clock.py \
      deploy/azure-container-apps/ha/standalone-fixture/reader_visibility.py /usr/local/bin/
-RUN /usr/bin/python3 -I -B -c "import ssl, sys; sys.path.insert(0, '/usr/local/bin'); import causal_window, reader_visibility; assert ssl.create_default_context().cert_store_stats()['x509_ca'] > 0"
+RUN /usr/bin/python3 -I -B -c "import ssl, sys; sys.path.insert(0, '/usr/local/bin'); import causal_window, collector_clock, reader_visibility; assert ssl.create_default_context().cert_store_stats()['x509_ca'] > 0"
 ENTRYPOINT ["/usr/bin/python3", "-I", "-B"]
 CMD ["/run/vlite-collector/collect.py"]
 

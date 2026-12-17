@@ -421,7 +421,7 @@ class PackagingTests(unittest.TestCase):
             self.assertNotIn("measure-gateway-entrypoint", production)
             self.assertNotIn("observe_process", production)
         collector = stage("cutover-measure AS cutover-collector")
-        for helper in ("local-topology.py", "causal_window.py", "reader_visibility.py"):
+        for helper in ("local-topology.py", "causal_window.py", "reader_visibility.py", "collector_clock.py"):
             self.assertIn(f"standalone-fixture/{helper}", collector)
             self.assertNotIn(helper, text.split("FROM cutover-measure AS cutover-collector")[0])
         self.assertIn("COPY --from=source /etc/ssl/certs/ca-certificates.crt", collector)

@@ -239,9 +239,9 @@ The writer and gateway run `/usr/bin/python3 -I -B
 The reader and bootstrap Jobs do not mount the receipt store.
 
 Build `docker build --target cutover-collector .` separately for the
-independent test Job and pin its own digest. This child stage adds the
+independent collector and pin its own digest. This child stage adds the
 builder's existing CA bundle for verified HTTPS and the sampler, visibility
-and replay modules. The build checks imports and the default trust store
+and clock modules. The build checks imports and the default trust store
 as UID 10001. It does **not** include a deployment-specific controller,
 credentials or evidence. Mount the independently pinned controller at
 `/run/vlite-collector/collect.py` read-only, never on either application
@@ -249,7 +249,7 @@ share. The default command requires it and runs with `python3 -I -B`.
 In that controller add only the image-owned `/usr/local/bin` to `sys.path`
 before importing `causal_window`, `observe_process` and `reader_visibility`.
 Use `causal_window.topology.CutoverSampler` and the writer witness in the
-same Job execution. Do not disable TLS verification or pool clocks across
+same process. Do not disable TLS verification or pool clocks across
 executions. A successful image build is not evidence of endpoint trust,
 collector isolation or a completed cutover.
 
@@ -305,7 +305,10 @@ To check the collector too, pass its single ARM child GET separately as
 `-CollectorMapping`. It must map `<DeploymentId>-collector` ReadWrite to
 the same export as the applications' ReadOnly `<DeploymentId>-starts`.
 Check `mappingCount=4`: omitting this parameter checks only the three
-application mappings. Unknown parameter names fail binding. Both results
+application mappings. For `collect.py` additionally pass `-EvidenceMapping`
+and `-EvidenceShareName`. Require `mappingCount=5`: `<DeploymentId>-evidence`
+must map a distinct fourth export ReadWrite, mounted **only** by the
+collector. Unknown parameter names fail binding. All results
 return `qualified=false`: they do not establish effective mount permissions,
 rule out other mappings or prove collector isolation.
 
@@ -413,6 +416,58 @@ maps. Replay derives each roster from the independent grants and checks
 the retained pins, rosters and reports including scalar types. Reject
 `ValueError`. A match is not a cutover verdict: verify zero fallbacks,
 the collector clock and each operation's window separately.
+
+**Single-replica controller (synthetic only).** Run `collect.py` in one
+ingress-disabled `<DeploymentId>-collector` Container App. Before starting
+either observed role, mount **empty** writable receipt, collector ledger
+and evidence roots at `/measurement/cutover`, `/measurement/starts` and
+`/independent`. This controller creates the role directories itself. Mount
+`collect.py`, `reader.token` (the fixture read credential without a newline)
+and `plan.json` read-only under `/run/vlite-collector`. Pin the exact
+controller and plan bytes via `VLITE_COLLECTOR_SHA256` and
+`VLITE_COLLECTOR_PLAN_SHA256`. Verify the image, command, projection,
+identity and effective mounts independently; self-checks cannot prove them.
+The plan contains only `run` (32 random lowercase hex digits), `lineage`
+(16 lowercase hex digits), `domain` (the ACA environment DNS suffix) and
+`pins` (the two role maps above). The gateway app and domain determine the
+HTTPS origin. Keep `/tmp` private and writable. A durable `started` file
+prevents reusing a prior run, including after replica replacement.
+
+Use the same exact replica for the whole run. Invoke
+`/usr/bin/python3 -I -B /run/vlite-collector/collect.py RUN COMMAND ...`;
+require one `vlite.collector/1 RUN ` line with the expected reply. `status`
+reports the phase. Submit each signal **once** and require `submitted`:
+
+| Phase | Command and arguments |
+|---|---|
+| `ready` | `begin-manual FLOOR OPERATION EXPECTED_REVISION` |
+| `sampling-manual` | `end-manual SEQUENCE OPERATION CUT_REVISION` |
+| `complete-manual` | `begin-scheduled FLOOR` |
+| `sampling-scheduled` | `end-scheduled SEQUENCE OPERATION CUT_REVISION` |
+| `complete-scheduled` | `close` |
+
+Wait for `sampling-*` **before** issuing the corresponding native action.
+Use the independent reader floor and the exact manual freeze arguments.
+Take the end positions from independently validated finalized journals;
+the scheduled command chooses its own cut. Stop all observed processes
+before `close`. Fail the run on `failed`, missing or ambiguous replies,
+loss of the original replica, clock failure or an incomplete export.
+After `closed LENGTH SHA256`, retrieve `chunk OFFSET` at byte offsets
+0, 24576, ... within 30 minutes. Strictly decode each base64 response,
+verify lengths and the final digest and retain the original gzip bytes
+privately. Both compressed and expanded sizes are limited to 32 MiB.
+
+Call `collector_replay.replay_export(archive=raw, sha256=digest, plan=plan,
+snapshots=snapshots, records=records)` off-box. Supply the independent
+plan and snapshot maps above, plus `records` keyed by `manual` and
+`scheduled`. Each record contains `operation_id`, `high_water` (the
+`[epoch, floor]` pair) and `journal`; manual also requires
+`expected_revision`. Reject exceptions and require `passed` on **both**
+returned verdicts. Neither verdict qualifies production. The collector
+checks its three clocks at most one second apart, refuses offset spreads
+of 100 ms or more and stops before an hour of BOOTTIME. Replay checks
+summary bounds and coverage, not the authenticity of the clocks or the
+completeness of platform observations.
 
 **Overlapping read replay.** Retain the actual `CutoverSampler.samples`
 after joining all lanes. The bounded topology summary alone is insufficient.

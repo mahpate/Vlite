@@ -6685,3 +6685,23 @@ against it. That additional comparison was not recorded at `f8900ed5`;
 the scheduled command selects its own revision. These were local
 loopback reads, process-pipe coordination, Linux bind mounts and Azurite,
 not ACA HTTPS, NFS isolation, an unplanned loss drill or a production gate.
+
+### 2026-12-17: bounded collector coordination (ITEM-010, still open)
+
+The synthetic mounted controller now uses a once-only replica-local
+mailbox instead of parent stdin. It binds both application identities,
+the projected plan and controller digests, the manual freeze request
+and the native scheduled completion. A separate writable evidence
+export is required in addition to the collector's writable permit alias.
+The mapping checker supports that fifth mapping; no storage network
+rule changes or new external dependencies are required.
+
+The private gzip export includes actual permits and receipts as well as
+grants, clock bounds, witness history and both overlapping sample sets.
+Independent replay requires the original plan, chronological platform
+observations, reader floors, manual request and finalized journals.
+It does not infer any of those from the export. See the standalone
+fixture README for the protocol. Live console argument delivery, exact
+replica continuity, physical NFS isolation and full encrypted ACA replay
+remain unproven. This does not change production admission or qualify
+automatic failover.
