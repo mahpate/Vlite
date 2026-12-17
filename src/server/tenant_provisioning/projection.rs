@@ -11,7 +11,9 @@
 //! No credential (hash or otherwise) and no other tenant is ever in it.
 //! Publishing writes nothing to the control state, so the public gateway,
 //! which routes by the control-state directory, never sees a pending
-//! tenant. Publication is a compare-and-swap that refuses a source,
+//! tenant. Publication is a compare-and-swap against the projection ETag
+//! (or absence) pinned before the source read starts, so a write during that
+//! read is a conflict, not a predecessor; it refuses a source,
 //! read-start or revision regression, and other source content at the same
 //! generation (a fork, as `control_state::Poller` refuses); the publisher
 //! keeps no cache, so a restarted or resumed worker publishes only from a
@@ -396,12 +398,15 @@ impl Publisher {
                 "the tenant ID must be 32 lowercase hex",
             ));
         }
+        // Pin the predecessor (ETag or absence) before the source read starts:
+        // a write during that read is then a CAS conflict, never a
+        // predecessor to rebase on.
+        let current = read(&*self.store, &self.name, tenant, self.s_ctl_ms)?;
         let read_start = wall();
         let (snapshot, source_etag) = self.source.read()?;
         let (record, admission) = derive(&snapshot, tenant, pending)?;
         let source_digest =
             sha256_hex(&serde_json::to_vec(&snapshot).expect("a snapshot always serializes"));
-        let current = read(&*self.store, &self.name, tenant, self.s_ctl_ms)?;
         if !matches!(publication, Publication::Explicit)
             && match &current {
                 None => matches!(publication, Publication::Renewal),
@@ -447,7 +452,8 @@ impl Publisher {
             None => Cond::Create,
         };
         check(&snapshot)?;
-        if !matches!(publication, Publication::Explicit) && self.source.read()?.1 != source_etag {
+        // Any pending validation, explicit included, holds only on that source.
+        if pending.is_some() && self.source.read()?.1 != source_etag {
             return Err(conflict(
                 "projection_source_changed",
                 "control state changed during pending validation",
@@ -1074,8 +1080,8 @@ pub(in crate::server) mod tests {
             "projection_regressed"
         );
         assert_eq!(memory.raw(NAME).unwrap(), first);
-        // A worker that read the source at 6_000 resumes after another
-        // published from a read at 7_000: refused, nothing written.
+        // Another worker published from a read at 7_000 just before this one
+        // pinned the projection; this one's clock then reads 6_000: refused.
         let other = memory.clone();
         memory.hook(StoreOp::Get, "projection", move || {
             publisher(&other).publish(T, None, || 7_000).unwrap();
@@ -1085,6 +1091,18 @@ pub(in crate::server) mod tests {
             "projection_regressed"
         );
         assert_eq!(revision(&memory), 2);
+        // A worker that started its source read at 7_500 resumes after
+        // another published from a read at 7_600: its pinned predecessor is
+        // gone, so the CAS refuses it and nothing is written.
+        let other = memory.clone();
+        memory.hook(StoreOp::Get, SOURCE, move || {
+            publisher(&other).publish(T, None, || 7_600).unwrap();
+        });
+        assert_eq!(
+            code(publisher(&memory).publish(T, None, || 7_500)),
+            "projection_conflict"
+        );
+        assert_eq!(revision(&memory), 3);
         // A write between its read and its put: the CAS refuses it.
         let other = memory.clone();
         let winner = memory.raw(NAME).unwrap();
@@ -1105,9 +1123,44 @@ pub(in crate::server) mod tests {
             code(publisher(&memory).publish(T, None, || 8_000)),
             "projection_unavailable"
         );
-        assert_eq!(revision(&memory), 2);
-        publisher(&memory).publish(T, None, || 8_000).unwrap();
         assert_eq!(revision(&memory), 3);
+        publisher(&memory).publish(T, None, || 8_000).unwrap();
+        assert_eq!(revision(&memory), 4);
+    }
+
+    /// Each publisher pins the projection's absence or exact ETag before its
+    /// source read starts, so a same-ms explicit withdrawal at the same
+    /// generation, written during an explicit pending publisher's source
+    /// read, is never its predecessor: the withdrawal's bytes win, with no
+    /// further revision.
+    #[test]
+    fn a_withdrawal_during_a_pending_source_read_is_never_overwritten() {
+        for existing in [false, true] {
+            let memory = world(false, 0x1234);
+            let pending = pending("backend-t", 0x1234);
+            if existing {
+                publisher(&memory)
+                    .publish(T, Some(&pending), || 1_000)
+                    .unwrap();
+            }
+            let won = Arc::new(Mutex::new(None));
+            let (other, slot) = (memory.clone(), won.clone());
+            memory.hook(StoreOp::Get, SOURCE, move || {
+                let withdrawn = publisher(&other).publish(T, None, || 2_000).unwrap();
+                assert!(withdrawn.admission.is_none());
+                *slot.lock().unwrap() = other.raw(NAME);
+            });
+            let refused = publisher(&memory)
+                .publish(T, Some(&pending), || 2_000)
+                .err()
+                .map(|error| error.code);
+            let winner = won.lock().unwrap().take().unwrap();
+            assert_eq!(
+                (refused, revision(&memory), memory.raw(NAME) == Some(winner)),
+                (Some("projection_conflict"), 1 + u64::from(existing), true),
+                "existing witness: {existing}"
+            );
+        }
     }
 
     /// A source rewritten at the same generation `A` with other content (a
@@ -1269,6 +1322,44 @@ pub(in crate::server) mod tests {
             code(p.renew_pending(T, &pending, || 2_001, |_| Ok(()))),
             "projection_pending_unbound"
         );
+    }
+
+    /// An explicit pending publication (`ready_create`'s) rechecks the
+    /// source after its validation too: a cancellation during the validation
+    /// closure refuses it without writing.
+    #[test]
+    fn explicit_pending_validation_rechecks_the_control_source() {
+        for existing in [false, true] {
+            let memory = world(false, 0x1234);
+            let p = publisher(&memory);
+            let pending = pending("backend-t", 0x1234);
+            if existing {
+                p.publish(T, Some(&pending), || 1_000).unwrap();
+            }
+            let before = memory.raw(NAME);
+            let raced = p.publish_checked(
+                T,
+                Some(&pending),
+                || 2_000,
+                |_| {
+                    p.source()
+                        .update(2, |c| c.request_cancel(T, OP, 1))
+                        .map(drop)
+                },
+            );
+            assert_eq!(
+                (
+                    raced.err().map(|error| error.code),
+                    memory.raw(NAME) == before
+                ),
+                (Some("projection_source_changed"), true),
+                "existing witness: {existing}"
+            );
+            assert_eq!(
+                code(p.publish(T, Some(&pending), || 2_001)),
+                "projection_pending_unbound"
+            );
+        }
     }
 
     /// Cancellation or revocation withdraws a causal pending admission at
