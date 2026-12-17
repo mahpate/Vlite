@@ -160,9 +160,14 @@ function Assert-VLiteWriterInventoryCore {
         $ExpectedImage $ExpectedRevision $ObservationStorageName -InstalledSeedInit:$installedSeedInit
     $active = $Revisions.value | Where-Object { $_.properties.active }
     $suffix = $generated.properties.template.revisionSuffix
+    # ACA can return an explicit null on the revision after the full name and ID were verified above.
+    $template = $active.properties.template
     if ($minimumLaunches.Count -ne 1 -or
         -not (Test-VLiteGatewayInventoryEqual $p.template.revisionSuffix $suffix) -or
-        -not (Test-VLiteGatewayInventoryEqual $active.properties.template.revisionSuffix $suffix)) { throw 'writer revision' }
+        [Array]::IndexOf(@($template.PSBase.Keys), 'revisionSuffix') -lt 0 -or
+        ($null -ne $template.revisionSuffix -and -not (Test-VLiteGatewayInventoryEqual $template.revisionSuffix $suffix))) {
+        throw 'writer revision'
+    }
     $result = [ordered]@{
         status = $(if ($installedSeedInit) { 'InstalledWriterSnapshotMatchesRender' } else { 'WriterSnapshotMatchesRender' })
         revision = $ExpectedRevision

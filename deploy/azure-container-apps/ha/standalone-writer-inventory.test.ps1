@@ -106,6 +106,19 @@ try {
     Assert-Refused 'missing pull identity' { param($a) $a.App.properties.configuration.registries[0].Remove('identity') }
     Assert-Refused 'writer revision suffix' { param($a) $a.Revisions.value[0].properties.template.revisionSuffix = 'other' }
     Assert-Refused 'app revision suffix' { param($a) $a.App.properties.template.revisionSuffix = 'other' }
+    $provider = Copy-Recording $recording
+    $provider.Revisions.value[0].properties.template.revisionSuffix = $null
+    Assert ((Test-VLiteHaStandaloneWriterInventory @provider).revision -ceq $revisionName) 'Explicit null on the pinned revision.'
+    Assert-Refused 'missing revision suffix' { param($a) $a.Revisions.value[0].properties.template.Remove('revisionSuffix') } $provider
+    Assert-Refused 'wrong-case null suffix' {
+        param($a)
+        $t = $a.Revisions.value[0].properties.template
+        $t.Remove('revisionSuffix')
+        $t['RevisionSuffix'] = $null
+    } $provider
+    Assert-Refused 'missing app suffix with null revision suffix' { param($a) $a.App.properties.template.revisionSuffix = $null } $provider
+    Assert-Refused 'foreign id with null revision suffix' { param($a) $a.Revisions.value[0].id += '-other' } $provider
+    Assert-Refused 'foreign name with null revision suffix' { param($a) $a.Revisions.value[0].name += '-other' } $provider
 
     # Pinned revision and image.
     Assert-Refused 'other expected revision' { param($a) $a.ExpectedRevision = "$($config.WriterName)--g1-000000000000" }
@@ -244,6 +257,7 @@ try {
     Assert ($result.status -ceq 'WriterSnapshotMatchesRender' -and -not $result.Contains('installedSeedInit')) 'The generic mode must not report an installed binding.'
     # Serde: ConvertFrom-Json objects, and a name-only replica init readback that proves nothing about execution.
     $readback = Copy-Recording $installed
+    $readback.Revisions.value[0].properties.template.revisionSuffix = $null
     $readback.ReplicaInventories[0].inventory.value[0].properties.initContainers = @(@{
             name = 'seed-install'; runningState = 'Terminated'; ready = $false; started = $false; restartCount = 0 })
     Assert (-not (Test-VLiteHaStandaloneWriterInventory @readback).seedInstallExecutionProven) 'A replica init entry is not execution evidence.'

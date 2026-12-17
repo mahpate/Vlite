@@ -52,6 +52,7 @@ $fixtureArgs.ConfigPath = $ConfigPath
 $fixtureScriptRoot = $PSScriptRoot
 . (Join-Path $RepoRoot 'deploy\azure-container-apps\ha\deploy.ps1')
 . (Join-Path $fixtureScriptRoot 'process-observation.ps1')
+. (Join-Path $fixtureScriptRoot 'bootstrap-job.ps1')
 $Image = $fixtureArgs.Image; $Location = $fixtureArgs.Location; $SubnetId = $fixtureArgs.SubnetId
 $EnvironmentDomain = $fixtureArgs.EnvironmentDomain; $SigningKeyFile = $fixtureArgs.SigningKeyFile
 $PublicKeyBundleFile = $fixtureArgs.PublicKeyBundleFile; $OutDir = $fixtureArgs.OutDir; $ConfigPath = $fixtureArgs.ConfigPath
@@ -162,23 +163,6 @@ if ($Encrypted) {
     $keyBytes = [Security.Cryptography.RandomNumberGenerator]::GetBytes(32)
     try { $encryptionKey = [Convert]::ToHexString($keyBytes).ToLowerInvariant() } finally { [Array]::Clear($keyBytes) }
 }
-# Adds the key to one rendered app or Job: an ACA secret plus a secretRef variable
-# on its single vlite container, refusing any manifest that already carries key custody.
-function Add-FixtureEncryptionKey([hashtable]$Manifest) {
-    $containers = @($Manifest.properties.template.containers)
-    if ($containers.Count -ne 1 -or -not [string]::Equals([string]$containers[0].name, 'vlite', [StringComparison]::Ordinal)) {
-        throw "$($Manifest.name) has no single vlite container; its database key was not added."
-    }
-    $container = $containers[0]
-    $configuration = $Manifest.properties.configuration
-    if (@($configuration.secrets | Where-Object { [string]::Equals([string]$_.name, $keySecret, [StringComparison]::OrdinalIgnoreCase) }).Count -or
-        @($container.env | Where-Object { ([string]$_.name).IndexOf('ENCRYPTION', [StringComparison]::OrdinalIgnoreCase) -ge 0 }).Count -or
-        @(@($container.args) + @($container.command) | Where-Object { ([string]$_).IndexOf('--encryption-key-file', [StringComparison]::OrdinalIgnoreCase) -ge 0 }).Count) {
-        throw "$($Manifest.name) already carries database key custody; its key was not added."
-    }
-    $configuration.secrets = @($configuration.secrets) + @(@{ name = $keySecret; value = $encryptionKey })
-    $container.env = @($container.env) + @(@{ name = 'VLITE_ENCRYPTION_KEY_HEX'; secretRef = $keySecret })
-}
 Set-VLitePrivateDirectory $OutDir
 $manifests = @{}
 foreach ($role in @('writer', 'reader', 'gateway')) {
@@ -214,7 +198,7 @@ foreach ($role in @('writer', 'reader', 'gateway')) {
     $template.tags.vliteHaDeployment = $config.DeploymentId
     $template.tags.vliteHaRole = $role
     Set-VLiteStandaloneFixtureTags $template
-    if ($Encrypted -and $role -ne 'gateway') { Add-FixtureEncryptionKey $template }
+    if ($Encrypted -and $role -ne 'gateway') { Add-VLiteStandaloneEncryptionKey $template $keySecret $encryptionKey }
     if ($ObservationStorageName -and $role -in 'writer', 'gateway') {
         Add-VLiteProcessObservation $template.properties.template $ObservationStorageName $LaunchLedgerStorageName
         if ($CausalWriter -and $role -eq 'writer') { $template.properties.template.containers[0].command += '--causal-writer' }
@@ -229,58 +213,10 @@ $script = [IO.File]::ReadAllText((Join-Path $fixtureScriptRoot 'bootstrap.sh')).
 $writerUrl = "https://$($config.WriterName).internal.$EnvironmentDomain"
 $readerUrl = "https://$($config.ReaderName).internal.$EnvironmentDomain"
 foreach ($mode in @('init', 'route')) {
-    $name = "$($fixture.BootstrapJobName)-$mode"
-    $jobArgs = if ($mode -eq 'init') { @('/run/vlite/bootstrap.sh', 'init') }
-        else { @('/run/vlite/bootstrap.sh', 'route', $writerUrl, $config.WriterAudience, $readerUrl, '1') }
-    $configuration = @{
-        triggerType = 'Manual'; replicaTimeout = 1800; replicaRetryLimit = 0
-        manualTriggerConfig = @{ parallelism = 1; replicaCompletionCount = 1 }
-        secrets = @(
-            @{ name = "archive-target-$g"; value = $secrets["writer-archive-target-$g"] }
-            @{ name = "control-target-$g"; value = $secrets["writer-control-target-$g"] }
-            @{ name = 'bootstrap-script'; value = $script }
-        )
-    }
-    Add-VLiteHaImageRegistry $config $configuration $identityId
-    $job = @{
-        name = $name; location = $config.Location
-        tags = @{ vliteHaDeployment = $config.DeploymentId; vliteHaRole = 'bootstrap'; vliteHaProduction = 'false'; vliteHaFixture = 'standalone-aca' }
-        identity = @{ type = 'UserAssigned'; userAssignedIdentities = @{ $identityId = @{} } }
-        properties = @{
-            environmentId = $environmentId; workloadProfileName = $config.WorkloadProfileName
-            configuration = $configuration
-            template = @{
-                volumes = @(
-                    @{ name = 'vlite-config'; storageType = 'Secret'; secrets = @(
-                        @{ secretRef = "archive-target-$g"; path = 'archive-target.json' }
-                        @{ secretRef = "control-target-$g"; path = 'control-target.json' }
-                        @{ secretRef = 'bootstrap-script'; path = 'bootstrap.sh' }
-                    ) }
-                    (New-VLiteHaWriterDataVolume $config)
-                )
-                containers = @(@{
-                    name = 'vlite'; image = $config.Image
-                    command = @('/bin/bash'); args = $jobArgs
-                    env = @(
-                        @{ name = 'VLITE_FIXTURE_CONTROL_OBJECT'; value = $config.ControlObject }
-                        @{ name = 'VLITE_FIXTURE_SCOPE'; value = $config.DeploymentId }
-                    )
-                    resources = @{ cpu = 0.5; memory = '1Gi' }
-                    volumeMounts = @(
-                        @{ volumeName = 'vlite-config'; mountPath = '/run/vlite' }
-                        @{ volumeName = 'vlite-data'; mountPath = '/data' }
-                    )
-                })
-            }
-        }
-    }
-    if ($mode -eq 'init' -and $config.ContainsKey('WriterAuthorityBinding')) {
-        $job.properties.template.containers[0].env += @{
-            name = 'VLITE_FIXTURE_AUTHORITY_BINDING'; value = $config.WriterAuthorityBinding
-        }
-    }
+    $job = New-VLiteStandaloneBootstrapJob $config $fixture.BootstrapJobName $mode $environmentId $writerUrl $readerUrl `
+        $secrets["writer-archive-target-$g"] $secrets["writer-control-target-$g"] $script
     # Only init starts a server (it creates the database); route reads no data.
-    if ($Encrypted -and $mode -eq 'init') { Add-FixtureEncryptionKey $job }
+    if ($Encrypted -and $mode -eq 'init') { Add-VLiteStandaloneEncryptionKey $job $keySecret $encryptionKey }
     Write-VLiteHaPrivateJson (Join-Path $OutDir "boot-$mode.json") $job
 }
 # Drop every key reference before the driver config and summary are written.

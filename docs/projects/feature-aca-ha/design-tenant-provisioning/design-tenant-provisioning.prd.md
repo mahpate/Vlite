@@ -6773,3 +6773,24 @@ through synthetic responses. The live collector had **no workloads or
 issued reader token**. No maintenance signal or archive transfer was
 attempted there. Full encrypted ACA replay and continuing former-writer
 exclusion remain open; production admission is unchanged.
+
+### 2026-12-17: installed workload rendering and bootstrap (ITEM-010, still open)
+
+The offline installed renderer binds the five generation-1 manifests to
+one session and the seed operation. It rebuilds the prepared templates,
+checks the shared control, archive and verification projections, and
+preserves the strict gateway and causal writer observation mounts.
+The writer inventory accepts the explicit null revision suffix observed
+on the ACA collector only with the full expected revision name and ID
+and the exact application suffix. Writer coverage for that provider
+representation is synthetic, not an Azure writer observation.
+
+A non-root Docker/Azurite rehearsal installed a fresh encrypted seed,
+imported native tenant and credential records, and read back the bound
+authority and first control generation with no routes. The collector
+grant was read-only and separate from the two workload credentials.
+Reopening with the original bundle preserved the database digest.
+Retained rehearsal receipt SHA-256:
+`0904c669b72fbade46d0f1bd85a0716b7a12c956d8bd534f9144c20d033aa1ff`.
+This does not demonstrate live routing, scheduled maintenance, complete
+fleet evidence, storage durability or automatic failover.

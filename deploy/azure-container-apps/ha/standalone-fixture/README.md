@@ -152,7 +152,10 @@ and `-LaunchLedgerStorageName`. Use `-Encrypted -ReaderOnlyQualification
 -CausalWriter` and both mappings at render time. The check requires the
 configured writer identity, registry, encryption secret reference and
 one ready writer replica. Inactive revisions must have empty replica
-lists. Its `minimumLaunches` includes observed restarts.
+lists. Its `minimumLaunches` includes observed restarts. The app must
+return the rendered `revisionSuffix`. On the active revision, an explicit
+null is acceptable only after the full revision name and resource ID
+match. A missing field or a different suffix is rejected.
 
 For an **installed** generation-1 fixture, pass the transformed private
 writer render and both `-ExpectedOperationId` (32 lowercase hex digits)
@@ -163,6 +166,32 @@ the operation-bound key and bundle names and requires a single pinned
 that init container mounts the bundle; it shares the key reference and
 data mount with the writer. A replica may report that init by name.
 Without those parameters the ordinary writer still rejects init containers.
+
+To build these **synthetic** manifests offline, run `prepare.ps1` with
+generation 1, `PlannedMaintenanceCut = $true`, `-Encrypted`,
+`-ReaderOnlyQualification`, `-CausalWriter`, `-ObservationStorageName`
+and `-LaunchLedgerStorageName`. Load its `driver.psd1` and the five
+private JSON manifests (`writer`, `reader`, `gateway`, `boot-init`,
+`boot-route`) with `ConvertFrom-Json -AsHashtable` for each JSON file.
+
+```powershell
+. .\installed-render.ps1
+$installed = New-VLiteHaInstalledRender -Config $driver -Manifests $manifests `
+    -SessionId $session -OperationId $operation -EncryptionKeyHex $keyHex `
+    -BundleJson $bundleJson -InstalledBootstrap $installedInit
+```
+
+Use the original verified key and exact bundle text for the operation.
+The returned copies contain secrets: never log them or put values on
+the command line. Only the writer, reader and `boot-init` receive the
+replacement key. Only the writer and `boot-init` receive the bundle in
+their init containers. `boot-init` runs the supplied script **after**
+installation; `boot-route` keeps the prepared script. The renderer
+checks structure and shared projections, not the authenticity of the
+inputs. Independently pin the Job names, environment domain, bootstrap,
+seed, lineage and any additional bootstrap-only state. Issue a separate
+read-only credential for the collector, not the normal workload token.
+Rendering does not create resources or establish that installation ran.
 
 The installed writer's main and init resources must match the independent
 render in both the app and its active revision. For the fixture's 0.25 vCPU
