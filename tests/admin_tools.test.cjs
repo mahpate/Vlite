@@ -1798,6 +1798,26 @@ async function tenantDeploymentWriteTests() {
   assert.match(READY_HINTS.validator_signer_unscoped, /validator signer[\s\S]*server operator/);
   assert.match(READY_HINTS.seed_install_unauthorized, /Do not edit records by hand/);
   assert.match(deploymentExplain(fail(409, "validator_unbound"), READY_HINTS), /^HTTP 409: validator_unbound: x\nThat validator credential ID is not/);
+  // Explicit pending publisher: a changed source or a concurrent publisher (409) means this check published nothing; an unknown
+  // write (503) may have. The panel speaks only for this check (never for the tenant's routing or another publisher's admission),
+  // reads status first and never retries a cancelled or withdrawn operation.
+  for (const [code, status] of [["projection_source_changed", 409], ["projection_conflict", 409], ["projection_indeterminate", 503]]) {
+    const shown = deploymentExplain(fail(status, code), READY_HINTS);
+    assert.ok(shown.startsWith(`HTTP ${status}: ${code}: x\n`) && !/no explanation for this code/.test(shown), code);
+    assert.match(shown, /Select Check status first/, code);
+    assert.match(shown, /Do not retry a cancelled or withdrawn operation/, code);
+    assert.doesNotMatch(shown, /tenant is not routed|Nothing was published|\b(?:force|resend|credential|key)\b/i, code);
+    const scoped = shown.split("\n")[1].split(/(?<=\.)\s+/).filter((s) => /pending admission|\brout/.test(s));
+    assert.ok(scoped.some((s) => /\brout/.test(s)) && scoped.every((s) => s.startsWith("This check ")), code);
+    if (status === 409) {
+      assert.match(shown, /This check did not publish/, code);
+      assert.doesNotMatch(shown, /may have published|reconcile/, code);
+    } else {
+      assert.match(shown, /This check may have published[\s\S]*server operator reconcile[\s\S]*before retrying/, code);
+      assert.doesNotMatch(shown, /did not publish/, code);
+    }
+  }
+  assert.match(deploymentExplain(fail(409, "projection_conflict"), READY_HINTS), /concurrent publisher/);
   // The custody verbs behind deployment_operation_mismatch and seed_handoff_unconfigured are never called from the dashboard.
   for (const file of fs.readdirSync("src/dashboard").filter((name) => name.endsWith(".js")))
     assert.doesNotMatch(fs.readFileSync(`src/dashboard/${file}`, "utf8"), /\/(?:seed-writer|deliver-writer-key)\b/, file);

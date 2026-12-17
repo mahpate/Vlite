@@ -159,6 +159,10 @@
     candidate_superseded: "Another request replaced or cancelled this candidate before its token reached this page, so no token is shown (it would not work). Select Check status to read the current candidate.",
   };
   // Check writer readiness (ITEM-010): the server reads the writer back and never routes the tenant.
+  // The explicit pending publisher's refusals speak only for this check, never for the tenant or another publisher.
+  const READY_STATUS_FIRST = "Select Check status first.";
+  const READY_NO_RETRY = "Do not retry a cancelled or withdrawn operation.";
+  const READY_UNPUBLISHED = `This check did not publish its pending admission or route the tenant. ${READY_STATUS_FIRST} ${READY_NO_RETRY}`;
   const READY_HINTS = {
     ...DEPLOY_HINTS,
     operation_request_invalid: "The server refused a field (the first line says which): only a create can be checked, with its writer app's resource ID and a 12-character validator credential ID. Nothing was published.",
@@ -184,6 +188,10 @@
     // Refused after the pending admission is published: the tenant is still not routed.
     seed_install_unobserved: "The writer has not reported that it finished installing this create's first database (seed), so readiness is not proven. The pending admission may already be published, but the tenant is not routed. If the first line says the validator signer is needed, the server has no validator signer for this tenant: report it to the server operator. Otherwise wait and select Check writer readiness again; if it persists, report the operation ID to the server operator.",
     validator_unauthenticated: "The writer refused a request signed with this tenant's validator key (for example, it does not trust that signer). The pending admission may already be published, but the tenant is not routed. Report the operation ID to the server operator; checking again does not help until the writer trusts the validator signer.",
+    // Publishing the pending admission itself.
+    projection_source_changed: `The control state changed. ${READY_UNPUBLISHED}`,
+    projection_conflict: `A concurrent publisher changed the control projection. ${READY_UNPUBLISHED}`,
+    projection_indeterminate: `This check may have published its pending admission but did not route the tenant. ${READY_STATUS_FIRST} Have the server operator reconcile the projection before retrying. ${READY_NO_RETRY}`,
   };
   const READY_APP = /^\/subscriptions\/[^/]+\/resourceGroups\/[^/]+\/providers\/Microsoft\.App\/containerApps\/[^/]+$/i;
   const READY_VALIDATOR = /^[a-z2-7]{12}$/;
