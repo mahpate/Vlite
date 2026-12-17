@@ -28,7 +28,8 @@ CARGO_TARGET_DIR=/root/<own-target> cargo build --features server --bin vlite-se
 python3 deploy/azure-container-apps/ha/standalone-fixture/local-topology.py \
   --bin /root/<own-target>/debug/vlite-server --work /root/sa-topo \
   --result /mnt/q/Temp/<new-dir>/local-topology.json [--keep] [--check-cutover-reads] \
-  [--persistent-cutover-reads] [--planned-cut]
+  [--persistent-cutover-reads | --overlap-cutover-reads] [--planned-cut] \
+  [--reader-only-qualification]
 ```
 
 Requires docker (Azurite 3.38.0), pwsh 7.2+ and python3. Each run owns:
@@ -93,6 +94,12 @@ then require a distinct reader origin. A missing or ineligible reader, a
 writer-only route or an upstream failure cannot dispatch the read to the
 writer. Writes still go to the writer. A refreshed request must qualify again.
 Omitting the switch leaves the normal policy unchanged.
+
+For the same gateway policy locally, pass `--reader-only-qualification` to
+`local-topology.py`. It sets both the configuration and launch guard, records
+`gateway_read_policy` and enables strict continuous reads. The `reader`
+rounds also fail immediately if a reader returns a 200 or 404 without a
+valid confirmation age within 10 seconds. A later retry cannot erase it.
 
 Verify the pinned gateway image, mounted configuration, ingress and every
 serving revision and replica before attributing observations to that policy.
@@ -177,7 +184,10 @@ A cycle passes only if all of the following hold:
   status, a transport error, or a writer-served 200 (no
   `x-vlite-applied-sequence`) fails the cycle.
 - Every read carried a positive applied sequence, the tenant lineage, the
-  seed vector, and the predecessor or successor epoch.
+  seed vector, and the predecessor or successor epoch. Each response must
+  carry exactly one decimal `x-vlite-applied-age-ms` within the fixture's
+  10,000 ms bound, including during the writer hold. This is confirmation
+  age, not the time from a write to its appearance on a reader.
 - Positions (epoch, applied sequence) never regress.
 - Positions are ≥ the high-water of the preceding `reader` round. The
   predecessor before the scheduled cycle may lag `churn/2`, but not that
@@ -211,7 +221,7 @@ evidence:
 
 - `passed`, plus up to 20 `failures` and their `failure_count`;
 - the sample counts and `status_counts`;
-- `writer_served_200`;
+- `writer_served_200` and `max_applied_age_ms`;
 - the floor, the predecessor and successor epochs, and the candidate
   sequence;
 - the per-epoch sequence range, `position_regressions` (start order),

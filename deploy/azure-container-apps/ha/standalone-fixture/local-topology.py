@@ -36,6 +36,7 @@ unless every read was reader-served (see README "Strict cutover reads").
 writer restarts past the unchanged reader staleness bound.
 --persistent-cutover-reads opts into strict sampling over a reusable connection.
 --overlap-cutover-reads uses four independent persistent connections on one cadence.
+--reader-only-qualification requires a strict gateway that cannot fall back on reads.
 Cleanup removes only what this run created: its Azurite container, its own
 processes and its own --work/run-<id> directory. It stops and joins the writer
 restart loop first. The run fails (status "failed", exit 1) unless every check
@@ -145,7 +146,7 @@ def cutover_get(url, token, timeout=None):
     request = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
     try:
         with CUTOVER_OPENER.open(request, timeout=timeout or CUTOVER_TIMEOUT) as r:
-            return r.status, r.read(), dict(r.headers.items()), None
+            return r.status, r.read(), r.headers, None
     except urllib.error.HTTPError as e:
         try:
             body = e.read()
@@ -153,7 +154,7 @@ def cutover_get(url, token, timeout=None):
             body = b""
         finally:
             e.close()
-        return e.code, body, dict(e.headers.items()) if e.headers else {}, None
+        return e.code, body, e.headers, None
     except (OSError, HTTPException) as e:
         return None, b"", {}, type(getattr(e, "reason", e)).__name__
 
@@ -190,7 +191,7 @@ class PersistentCutoverGet:
         try:
             self.connection.request("GET", path, headers={"Authorization": f"Bearer {token}"})
             with self.connection.getresponse() as response:
-                return response.status, response.read(), dict(response.headers.items()), None
+                return response.status, response.read(), response.headers, None
         except (OSError, HTTPException) as error:
             self.close()
             return None, b"", {}, type(error).__name__
@@ -198,7 +199,11 @@ class PersistentCutoverGet:
 
 def cutover_read(status, body, headers, lineage):
     """Classify one read; keeps no body, header value or credential beyond these fields."""
-    h = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
+    h = {}
+    for key, value in (headers or {}).items():
+        name = key.lower()
+        # A second, fresher stamp must not hide the first.
+        h[name] = "" if name in h else str(value)
 
     def number(name):
         value = h.get(name, "")
@@ -213,6 +218,7 @@ def cutover_read(status, body, headers, lineage):
     code = error.get("code") if isinstance(error, dict) else None
     return {"status": status, "reader": "x-vlite-applied-sequence" in h,
             "sequence": number("x-vlite-applied-sequence"), "epoch": number("x-vlite-epoch"),
+            "applied_age_ms": number("x-vlite-applied-age-ms"),
             "lineage_ok": h.get("x-vlite-lineage") == lineage,
             "vector_ok": status == 200 and isinstance(vector, list) and len(vector) == len(CUTOVER_VECTOR) and all(
                 isinstance(x, (int, float)) and not isinstance(x, bool) for x in vector) and vector == CUTOVER_VECTOR,
@@ -303,9 +309,15 @@ class CutoverSampler:
         return True
 
 
+def fresh_read(sample):
+    age = sample.get("applied_age_ms")
+    return type(age) is int and 0 <= age <= READER_STALENESS_MS
+
+
 def cutover_valid(sample, epochs):
     return (sample.get("status") == 200 and sample.get("reader") is True and isinstance(sample.get("sequence"), int)
-            and sample["sequence"] > 0 and sample.get("lineage_ok") is True and sample.get("vector_ok") is True
+            and sample["sequence"] > 0 and fresh_read(sample)
+            and sample.get("lineage_ok") is True and sample.get("vector_ok") is True
             and sample.get("epoch") in epochs)
 
 
@@ -366,6 +378,8 @@ def evaluate_cutover(samples, *, origin, cycle_start, observed_end, wall_end, fl
     served = [s for s in samples if s.get("status") == 200 and s.get("reader")]
     for count, what in ((sum(1 for s in served if not (isinstance(s.get("sequence"), int) and s["sequence"] > 0)),
                          "non-positive or missing applied sequence"),
+                        (sum(not fresh_read(s) for s in served),
+                         f"missing or invalid confirmation age (required 0..{READER_STALENESS_MS}ms)"),
                         (sum(1 for s in served if not s.get("lineage_ok")), "wrong lineage"),
                         (sum(1 for s in served if not s.get("vector_ok")), f"vector != {CUTOVER_VECTOR}"),
                         (sum(1 for s in served if s.get("epoch") not in epochs),
@@ -481,6 +495,8 @@ def evaluate_cutover(samples, *, origin, cycle_start, observed_end, wall_end, fl
     return {"passed": not failures, "failures": failures[:CUTOVER_FAILURES], "failure_count": len(failures),
             "path": CUTOVER_PATH, "interval_ms": round(CUTOVER_INTERVAL * 1000), "retries": 0,
             "samples": len(samples), "valid_samples": sum(valid), "status_counts": dict(statuses),
+            "max_applied_age_ms": max((s["applied_age_ms"] for s in served
+                                       if type(s.get("applied_age_ms")) is int), default=None),
             "writer_served_200": writer, "floor": {"epoch": floor[0], "sequence": floor[1]} if floor else None,
             "predecessor_epoch": predecessor, "successor_epoch": successor, "candidate_sequence": candidate,
             "positions": by_epoch, "position_regressions": regressions, "below_floor": below,
@@ -516,6 +532,9 @@ class Topology:
         self.cutover_samplers = []
         self.stop_writer = threading.Event()
         self.result = {"schema": "vlite.standalone-local-topology/1", "run": self.run, "steps": [], "checks": []}
+        self.reader_only = bool(getattr(args, "reader_only_qualification", False))
+        if self.reader_only:
+            self.result["gateway_read_policy"] = "reader_only_qualification"
         self.planned_cut = bool(getattr(args, "planned_cut", False))
         self.encryption_key = secrets.token_hex(32) if self.planned_cut else None
         if self.planned_cut:
@@ -526,9 +545,8 @@ class Topology:
 
     def cutover_opt_in(self):
         # Subclasses (the container adapter) build args without this attribute: default off.
-        return self.planned_cut or bool(getattr(self.args, "check_cutover_reads", False)
-                                        or getattr(self.args, "persistent_cutover_reads", False)
-                                        or getattr(self.args, "overlap_cutover_reads", False))
+        return self.planned_cut or self.reader_only or any(getattr(self.args, name, False) for name in
+            ("check_cutover_reads", "persistent_cutover_reads", "overlap_cutover_reads"))
 
     def database_env(self, env):
         if self.encryption_key is None:
@@ -597,12 +615,14 @@ class Topology:
         wait_for("azurite", lambda: container(endpoint, "maintenance-data") == 201, 60)
         self.check("coordination container created", container(endpoint, "maintenance-coordination") == 201)
         self.key = os.path.join(self.cfg, "emulator.key")
-        open(self.key, "w").write(KEY_TEXT)
+        with open(self.key, "w") as key:
+            key.write(KEY_TEXT)
         base = {"account": ACCOUNT, "auth": "emulator_shared_key", "endpoint": endpoint,
                 "container": "maintenance-data", "coordination_container": "maintenance-coordination"}
         self.archive_target = os.path.join(self.cfg, "archive-target.json")
         self.control_target = os.path.join(self.cfg, "control-target.json")
-        write_json(self.archive_target, {**base, "prefix": f"ha/standalone/local-{self.run}/tenant/"})
+        archive = {**base, "prefix": f"ha/standalone/local-{self.run}/tenant/"}
+        write_json(self.archive_target, archive)
         write_json(self.control_target, {**base, "prefix": f"ha/standalone/local-{self.run}/control/"})
         control_state = {"object": OBJECT, "target_file": self.control_target, "shared_key_file": self.key}
         signing, bundle = os.path.join(self.cfg, "signing-key"), os.path.join(self.cfg, "public-keys.json")
@@ -615,7 +635,7 @@ class Topology:
         self.policy = os.path.join(self.cfg, "archive-policy.json")
         write_json(self.policy, {"archive": {"enabled": True, "interval_secs": 60}, "drill_every": 24, "enabled": True,
                                  "interval_secs": 3600, "keep_days": 30, "keep_sets": 3, "orphan_grace_hours": 24,
-                                 "retention_enabled": False, "target": json.load(open(self.archive_target))})
+                                 "retention_enabled": False, "target": archive})
         self.follower = os.path.join(self.root, "reader-data")
         os.makedirs(self.follower)
         self.reader_apply = os.path.join(self.cfg, "reader.json")
@@ -624,14 +644,18 @@ class Topology:
                                        "shared_key_file": self.key})
         self.gateway_port = free_port()
         self.gateway_cfg = os.path.join(self.cfg, "gateway.json")
-        write_json(self.gateway_cfg, {"active_kid": "ha-sa-k1", "allow_remote": False, "bind": f"127.0.0.1:{self.gateway_port}",
-                                      "control_state": control_state, "drain_timeout_ms": 1000, "envelope_lifetime_ms": 1000,
-                                      "max_buckets": 10000, "max_in_flight": 256, "max_replicas": 4,
-                                      "max_request_bytes": 1048576, "poll_interval_ms": 100, "public_key_bundle_file": bundle,
-                                      "readiness_propagation_ms": 1000, "s_ctl_ms": 5000, "signing_key_file": signing,
-                                      "upstream_timeout_ms": 30000})
+        gateway = {"active_kid": "ha-sa-k1", "allow_remote": False, "bind": f"127.0.0.1:{self.gateway_port}",
+                   "control_state": control_state, "drain_timeout_ms": 1000, "envelope_lifetime_ms": 1000,
+                   "max_buckets": 10000, "max_in_flight": 256, "max_replicas": 4,
+                   "max_request_bytes": 1048576, "poll_interval_ms": 100, "public_key_bundle_file": bundle,
+                   "readiness_propagation_ms": 1000, "s_ctl_ms": 5000, "signing_key_file": signing,
+                   "upstream_timeout_ms": 30000}
+        if self.reader_only:
+            gateway["read_policy"] = self.result["gateway_read_policy"]
+        write_json(self.gateway_cfg, gateway)
         self.token_file = os.path.join(self.cfg, "backend.token")
-        open(self.token_file, "w").write(secrets.token_hex(32))
+        with open(self.token_file, "w") as token_file:
+            token_file.write(secrets.token_hex(32))
         self.writer_port, self.reader_port = free_port(), free_port()
         self.database = os.path.join(self.data, "vectors.vlite")
 
@@ -699,7 +723,10 @@ class Topology:
         self.step("reader ready", pid=self.reader.pid)
         out = self.bootstrap("route", writer, AUDIENCE, reader, "1")
         self.step("bootstrap route", routed=next(l for l in out.splitlines() if l.startswith("VLITE_FIXTURE_ROUTED")))
-        self.gateway = self.spawn("gateway", [self.args.bin, "gateway", "--config", self.gateway_cfg])
+        gateway_argv = [self.args.bin, "gateway", "--config", self.gateway_cfg]
+        if self.reader_only:
+            gateway_argv.append("--require-reader-only-qualification")
+        self.gateway = self.spawn("gateway", gateway_argv)
         self.gateway_url = f"http://127.0.0.1:{self.gateway_port}"
         wait_for("gateway /ready", lambda: http("GET", self.gateway_url + "/ready")[0] == 200, 120)
         self.step("gateway ready", pid=self.gateway.pid)
@@ -855,7 +882,7 @@ class Topology:
             deadline = time.monotonic() + CUTOVER_FIRST_SECONDS
             while sampler.first is None and sampler.thread.is_alive() and time.monotonic() < deadline:
                 time.sleep(0.02)
-            if self.planned_cut or overlap:
+            if self.planned_cut or overlap or self.reader_only:
                 self.check(f"{label}: reader probe valid before freeze",
                            floor is not None and cutover_converged(sampler.first, *floor))
             cycle_start = time.monotonic()
@@ -972,6 +999,8 @@ def parse_args(argv=None):
                         help="enable strict reads and reuse one connection per cycle without retrying failures")
     parser.add_argument("--overlap-cutover-reads", action="store_true",
                         help="strict reads on one cadence with up to four independent persistent GETs in flight")
+    parser.add_argument("--reader-only-qualification", action="store_true",
+                        help="enable strict reads and require the gateway to refuse writer fallback")
     parser.add_argument("--planned-cut", action="store_true",
                         help="opt-in: encrypted planned maintenance with strict cutover reads and a writer hold")
     return parser.parse_args(argv)

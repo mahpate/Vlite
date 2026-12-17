@@ -22,7 +22,8 @@
 #                   survivors, deleted churn ids, verify-round vectors < Round+10)
 #                   must be answered by the READER, identified by the reader-only
 #                   response headers (x-vlite-applied-sequence, x-vlite-lineage =
-#                   the tenant lineage, x-vlite-epoch >= -MinReaderEpoch), which
+#                   the tenant lineage, x-vlite-epoch >= -MinReaderEpoch,
+#                   x-vlite-applied-age-ms within the fixture's 10 s bound), which
 #                   only a --serve-mode reader emits and the gateway forwards only
 #                   after its lineage/binding/epoch checks. Retries the whole set
 #                   until -ReaderTimeoutSeconds (the reader tails the archive).
@@ -61,6 +62,7 @@ function Call([string]$Method, [string]$Path, [string]$Token, [string]$Body) {
         $script:readerServed++
         $reader = [ordered]@{ sequence = [string]$response.Headers['x-vlite-applied-sequence']
             epoch = [string]$response.Headers['x-vlite-epoch']; lineage = [string]$response.Headers['x-vlite-lineage']
+            applied_age_ms = [string]$response.Headers['x-vlite-applied-age-ms']
             binding_generation = [string]$response.Headers['x-vlite-binding-generation'] }
     }
     [pscustomobject]@{ Status = [int]$response.StatusCode; Body = [string]$response.Content; Reader = $reader }
@@ -109,6 +111,10 @@ if ($Phase -ceq 'reader') {
             $r = Call GET "/v1/collections/$($item[0])" $tokens.token ''
             $reader = $r.Reader
             if (-not $reader) { $failure = "$($item[0]) answered without reader headers (status $($r.Status))"; break }
+            if ($r.Status -in 200, 404 -and
+                ($reader.applied_age_ms -cnotmatch '\A[0-9]{1,5}\z' -or [int]$reader.applied_age_ms -gt 10000)) {
+                Check 'reader confirmation age' $false "$($item[0]) missing, malformed or over 10000 ms"
+            }
             if ($reader.lineage -cne $tokens.lineage) { $failure = "$($item[0]) reader lineage $($reader.lineage)"; break }
             if (-not ($reader.epoch -cmatch '^[1-9][0-9]*$') -or [long]$reader.epoch -lt $MinReaderEpoch) { $failure = "$($item[0]) reader epoch '$($reader.epoch)' < $MinReaderEpoch"; break }
             if ($r.Status -ne $item[1]) { $failure = "$($item[0]) reader status $($r.Status), wanted $($item[1])"; break }

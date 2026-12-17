@@ -6078,3 +6078,27 @@ and immutable generation and changes only replica bounds. A loopback ARM
 exercise polled a retained matching update without staging secrets or issuing
 a fresh mutation. These checks do not qualify ACA storage, actuator isolation,
 reader pins, fleet observations, serving freshness, or production cutovers.
+
+### 2026-12-17: reader response expiry (ITEM-020, partial)
+
+[CI 49940623233](https://github.com/mahpate/Vlite/actions/runs/49940623233)
+returned a reader 200 with applied age 10,001 ms during a Blob outage
+(seed 424242, bound 10,000 ms). A manual clock reproduced expiry between
+admission and response preparation, even when a newer confirmation arrived.
+`d8256f1d` checks the original observation before returning the result and
+uses the same age for its headers. The focused reader suites passed 216
+tests and the actual ignored Azurite outage case passed in 60.53 seconds
+with the original seed and bound. This checks response preparation, not
+network transit, end-to-end write lag or suspend-safe production clocks.
+
+Future strict cutover samples require one in-bound confirmation age. The
+earlier ACA observations did not retain that measurement and cannot be
+requalified by replaying stored sequence and epoch information.
+
+A fresh Linux/Azurite exercise using the strict gateway launch and four
+overlapping lanes finalized both encrypted cuts (epochs 1 to 2 to 3).
+All 167 manual and 186 scheduled samples qualified, with maximum ages of
+6,074 and 5,537 ms respectively. Each cycle included 55 complete reads
+after ten seconds of enforced writer absence. Both start intervals stayed
+within 201 ms on both clocks and the single gateway logged no fallback.
+This local process exercise does not supply the missing ACA fleet evidence.

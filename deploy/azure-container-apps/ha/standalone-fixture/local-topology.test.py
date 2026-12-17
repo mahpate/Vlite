@@ -41,7 +41,8 @@ WALL_ORIGIN = 1_700_000_000.0
 
 
 def headers(epoch, sequence, lineage=LINEAGE):
-    return {"X-Vlite-Applied-Sequence": str(sequence), "X-Vlite-Epoch": str(epoch), "X-Vlite-Lineage": lineage}
+    return {"X-Vlite-Applied-Sequence": str(sequence), "X-Vlite-Epoch": str(epoch), "X-Vlite-Lineage": lineage,
+            "X-Vlite-Applied-Age-Ms": "12"}
 
 
 def read(t, status=200, hdrs=None, body=BODY, dt=0.05, transport=None):
@@ -104,6 +105,24 @@ class EvaluateCutover(unittest.TestCase):
         self.assertFalse(evidence["passed"])
         self.assertIn("without reader headers", failures(evidence))
         self.assertEqual(1, evidence["writer_served_200"])
+
+    def test_every_read_requires_a_bounded_confirmation_age(self):
+        for age in (None, "", "-1", "1.5", "10001", "0", "10000"):
+            with self.subTest(age=age):
+                hdrs = headers(1, 20)
+                if age is None:
+                    del hdrs["X-Vlite-Applied-Age-Ms"]
+                else:
+                    hdrs["X-Vlite-Applied-Age-Ms"] = age
+                evidence = evaluate(timeline({3.0: lambda t: read(t, hdrs=hdrs)}))
+                if age in ("0", "10000"):
+                    self.assertTrue(evidence["passed"], failures(evidence))
+                    self.assertEqual(max(12, int(age)), evidence["max_applied_age_ms"])
+                else:
+                    self.assertFalse(evidence["passed"])
+                    self.assertIn("confirmation age", failures(evidence))
+                    self.assertEqual(60, evidence["valid_samples"])
+                    self.assertEqual(21, evidence["gap_valid_samples"])
 
     def test_transport_error_fails(self):
         evidence = evaluate(timeline({3.0: lambda t: read(t, None, {}, b"", transport="TimeoutError")}))
@@ -447,6 +466,10 @@ class FakeGateway:
                     return
                 if gateway.mode == "down":
                     return self.reply(502, BAD_GATEWAY, {})
+                if gateway.mode == "duplicate_age":
+                    self.send_response(200)
+                    self.send_header("X-Vlite-Applied-Age-Ms", "10001")
+                    return self.send_body(BODY, headers(1, 20))
                 if gateway.mode == "redirect":  # once: a followed redirect would then get a 200
                     gateway.mode = "pred"
                     return self.reply(302, b"", {"Location": fixture.CUTOVER_PATH})
@@ -454,6 +477,9 @@ class FakeGateway:
 
             def reply(self, status, body, extra):
                 self.send_response(status)
+                self.send_body(body, extra)
+
+            def send_body(self, body, extra):
                 for key, value in extra.items():
                     self.send_header(key, value)
                 self.send_header("Content-Length", str(len(body)))
@@ -510,6 +536,19 @@ class CutoverGet(unittest.TestCase):
         with self.assertRaises(ValueError):
             get("https://example.invalid/", TOKEN)
         self.assertEqual([True], gateway.auth)
+
+    def test_duplicate_age_cannot_hide_a_stale_response(self):
+        gateway = FakeGateway()
+        self.addCleanup(gateway.close)
+        gateway.mode = "duplicate_age"
+        persistent = fixture.PersistentCutoverGet()
+        self.addCleanup(persistent.close)
+        for get in (fixture.cutover_get, persistent):
+            with self.subTest(get=get):
+                status, body, hdrs, _ = get(gateway.url + fixture.CUTOVER_PATH, TOKEN)
+                self.assertEqual(200, status)
+                sample = fixture.cutover_read(status, body, hdrs, LINEAGE)
+                self.assertFalse(fixture.cutover_converged(sample, 1, 20))
 
     def test_single_authenticated_get(self):
         gateway = FakeGateway()
@@ -582,11 +621,32 @@ class TopologyCompatibility(unittest.TestCase):
         self.assertFalse(fixture.parse_args(base).planned_cut)
         self.assertFalse(fixture.parse_args(base).persistent_cutover_reads)
         self.assertFalse(fixture.parse_args(base).overlap_cutover_reads)
+        self.assertFalse(fixture.parse_args(base).reader_only_qualification)
         self.assertTrue(fixture.Topology(fixture.parse_args(base + ["--overlap-cutover-reads"])).cutover_opt_in())
         self.assertTrue(fixture.Topology(fixture.parse_args(base + ["--persistent-cutover-reads"])).cutover_opt_in())
         args = fixture.parse_args(base + ["--planned-cut"])
         self.assertTrue(args.planned_cut)
         self.assertTrue(fixture.Topology(args).cutover_opt_in())
+
+    def test_reader_only_qualification_sets_both_the_policy_and_launch_guard(self):
+        for strict in (False, True):
+            topo = topology(self.work, reader_only_qualification=strict)
+            topo.writer_loop = mock.Mock()
+            with mock.patch.object(fixture.subprocess, "run"), mock.patch.object(fixture, "container", return_value=201), \
+                    mock.patch.object(topo, "cli"), mock.patch.object(topo, "spawn", return_value=mock.Mock(pid=7)) as spawn, \
+                    mock.patch.object(topo, "bootstrap", side_effect=[
+                        'VLITE_FIXTURE_TOKENS {"lineage":"a","tenant":"b"}', "VLITE_FIXTURE_ROUTED {}"]), \
+                    mock.patch.object(fixture, "http", return_value=(200, b"", {})), \
+                    mock.patch.object(topo, "operator", return_value={"head": {"epoch": 1}, "epoch": 1}), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                topo.setup()
+                topo.start()
+                topo.writer_thread.join(timeout=5)
+            policy = "reader_only_qualification" if strict else None
+            self.assertEqual(policy, json.loads(Path(topo.gateway_cfg).read_text()).get("read_policy"))
+            self.assertEqual(policy, topo.result.get("gateway_read_policy"))
+            self.assertEqual(strict, "--require-reader-only-qualification" in spawn.call_args.args[1])
+            self.assertEqual(strict, topo.cutover_opt_in())
 
     def test_adapter_namespace_without_opt_in_runs_plain_cycle(self):
         for opt_in in (None, False):

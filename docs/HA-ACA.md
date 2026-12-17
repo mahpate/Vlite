@@ -2411,11 +2411,17 @@ on every gateway revision and replica receiving traffic, including all
 ingress paths. `Test-VLiteHaStandaloneGatewayInventory` checks the app,
 revision and replica snapshots against the rendered launch. It does not
 measure fleet counters. Bounded log tails alone cannot rule out fleet-wide fallback.
-Omitting the switch keeps normal routing and retry behavior.
+Omitting the switch keeps normal routing and retry behavior. For the same
+policy locally, use `local-topology.py --reader-only-qualification`. The
+continuous probes and explicit reader rounds reject missing, ambiguous or
+out-of-bound confirmation ages on reader results.
 
 Gateway reads that follow a write may reach a reader that has not yet applied
-it. That reader lag is bounded by the reader staleness limit, so the fixture
-retries those reads for a bounded time and records `consistency_retries`.
+it. The reader staleness limit bounds time since confirmation of the archive
+head, **not** time since a writer commit. An unchanged head can be confirmed
+while a write is still waiting for the next archive checkpoint. The fixture
+retries continuity reads for a bounded time and records `consistency_retries`.
+Continuous cutover reads never retry.
 
 The scheduled Job makes no ARM calls and needs no Container Apps role. Only
 the operator who runs `maintenance-driver.ps1` needs ARM actions.
