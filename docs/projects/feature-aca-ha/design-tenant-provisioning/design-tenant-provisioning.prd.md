@@ -6795,6 +6795,67 @@ Retained rehearsal receipt SHA-256:
 This does not demonstrate live routing, scheduled maintenance, complete
 fleet evidence, storage durability or automatic failover.
 
+### 2026-12-17: encrypted installed ACA observation without an artificial hold (ITEM-010, still open)
+
+**Both encrypted compactions finalized, but neither writer-absence
+window qualified.** The complete sample set had 5,588 correct reader
+responses and zero fallbacks across six reconciled gateway lifetimes.
+These observations are not a continuous-availability guarantee.
+
+The first installation was interrupted before its initial status report
+was retained. The Job had succeeded but its replica was gone. No result
+was inferred or dispatch repeated. That installation was retired. A fresh
+installation used a new encrypted seed, protected authorization bootstrap,
+an independent read-only collector credential and early execution-ID
+retention before waiting for manual Jobs. The runtime was built from
+`fd939290`, with installed rendering from `23ad8b1e`. The paired empty
+registry defaults below were checked in memory during observation. All
+four unchanged writer ARM recordings later reproduced the recorded
+minimum launch counts with `59607dc5`, without the temporary adapter.
+
+The initial writer matched the encrypted seed at epoch/sequence 1/0.
+At 1/18 the operator requested a sealed freeze against the observed
+revision, deactivated the writer, confirmed zero replicas, compacted,
+restarted and finalized at 2/18 (1,254,183 to 22,330 bytes; 1,231,853
+reclaimed). A write reached 2/19. After more churn, a single actual cron
+execution, not a manual start, compacted 2/32 to 3/32 (1,275,938 to
+22,375 bytes; 1,253,563 reclaimed). A write reached 3/33. Reader rounds
+at 1/18, 2/19, 2/32 and 3/33 returned 26, 27, 27 and 28 matching reads.
+Gateway replicas went from four to two across the scheduled cycle.
+The same writer replica went from ready to Waiting to ready with exactly
+one restart across 26 samples. The execution's explicit UTC offsets
+were converted losslessly for chronological replay, not used for the
+process bounds.
+
+The original collector closed after the measured roles drained. Its
+924,343-byte gzip export transferred in 54,846 ms. Independent replay
+matched the plan, 24,312 challenges, four writer lifetimes and six
+gateway lifetimes. The combined strict replay **refused**. Separate
+diagnostics on the unchanged evidence showed why:
+
+- Manual: 2,735/2,735 valid samples; maximum reported age 485 ms,
+  maximum start interval 0.201121 s. The first restart attempt came
+  about 10.381 s after the conservative exit bound, before deactivation.
+  It failed before `server_start` with one unparsed event. Its stderr
+  contents were not retained. The incomplete lifecycle precludes a
+  verdict; the later successful replacement is not the first attempt.
+- Scheduled: 2,853/2,853 valid samples; maximum reported age 345 ms,
+  maximum start interval 0.266795 s. The causal gap was 10.453387418 s,
+  with 52 complete valid reads inside it, three entirely past 10 s.
+  This fails the required 20 s even though the platform restart
+  chronology and read checks passed.
+
+Five encrypted archive headers across epochs 1-3 matched their manifests;
+this was **not** a full independent restore. The generation-3 directory
+digest independently matched the intended dedicated route (route epoch
+1, not authority epoch 3). All 12 disposable workload lifecycles were
+reconciled, five mappings and four shares removed, four Blob prefixes
+confirmed empty, and the protected baseline and retained NFS mapping
+rechecked. Private 198-entry retirement manifest SHA-256:
+`844e4b2d208799c47b25ff5f87669950b7ffbb71ebe22174591b94e44ee96ddf`.
+Any deliberately extended gap in a subsequent experiment must be
+reported separately from default ACA restart behavior.
+
 ### 2026-12-17: writer registry readback pair (ITEM-010, still open)
 
 An ACA ARM app recording of the generated writer carried `username` and
