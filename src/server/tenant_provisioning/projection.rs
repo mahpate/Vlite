@@ -59,7 +59,7 @@ use super::*;
 use crate::server::control_state::PollThread;
 use crate::server::credentials::{Grant, Op};
 use crate::server::principal_envelope::Refusal;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 pub(in crate::server) const SCHEMA: &str = "vlite.control-projection/1";
@@ -584,9 +584,10 @@ impl Accepted {
 struct State {
     accepted: Option<Accepted>,
     /// Causal mode: the unexpired earlier pending witnesses `accepted` only
-    /// renews (`Projection::renewed_by`, unbroken), each with its own
-    /// expiry, so that responses they admitted are judged by their own.
-    renewed: Vec<(Arc<Projection>, u64)>,
+    /// renews (`Projection::renewed_by`, unbroken) that a response they
+    /// admitted still holds, each with its own expiry, so that such a
+    /// response is judged by its own (`Reader::confirm_with`).
+    renewed: Vec<Renewed>,
     /// (wall, monotonic) ms of the latest clock check.
     anchor: Option<(u64, u64)>,
     /// A clock went backwards (the wall clock with a proof, the monotonic
@@ -594,6 +595,15 @@ struct State {
     regressed: bool,
     /// Causal mode: the latest monotonic ms sampled under the lock.
     mono: u64,
+}
+
+/// A renewed causal witness. Weak, so that only an outstanding decision
+/// (`Witness`) keeps it, and each poll forgets it once dropped or expired.
+struct Renewed {
+    projection: Weak<Projection>,
+    digest: String,
+    /// Monotonic ms at which the witness expires here.
+    expires: u64,
 }
 
 impl State {
@@ -609,6 +619,12 @@ impl State {
             ));
         }
         Ok(mono)
+    }
+
+    /// Forgets the renewed witnesses no decision holds or that have expired.
+    fn trim(&mut self, mono: u64) {
+        self.renewed
+            .retain(|renewed| mono < renewed.expires && renewed.projection.strong_count() > 0);
     }
 }
 
@@ -793,7 +809,9 @@ impl Reader {
     /// newer pending witness. An unreadable clock, before or after the
     /// read, refuses this poll and changes nothing. A next revision that
     /// only renews the witness admits new requests with its own budget; a
-    /// response the earlier one admitted keeps that one's (`confirm_with`).
+    /// response the earlier one admitted keeps that one's (`confirm_with`),
+    /// which a late read of that revision still shortens, though refused as
+    /// a regression.
     fn poll_causal(&self, now: impl Fn() -> Option<(u64, u64)>) -> Result<u64, ApiError> {
         let sample = || now().map(|(_, mono)| mono).ok_or_else(clock_unavailable);
         let start = {
@@ -803,6 +821,7 @@ impl Reader {
         let read = read(&*self.store, &self.name, &self.tenant, self.s_ctl_ms);
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let mono = state.monotonic(sample()?)?;
+        state.trim(mono);
         let (projection, digest, _) = read?.ok_or_else(missing)?;
         let expires = match projection.pending_operation() {
             Some(_) => {
@@ -811,7 +830,14 @@ impl Reader {
             None => start,
         };
         if let Some(accepted) = &mut state.accepted {
-            accepted.check_succession(&projection, &digest)?;
+            if let Err(error) = accepted.check_succession(&projection, &digest) {
+                // A late read of a renewed revision (the same bytes) still
+                // shortens its expiry; it never adds or revives one.
+                for renewed in state.renewed.iter_mut().filter(|r| r.digest == digest) {
+                    renewed.expires = renewed.expires.min(expires);
+                }
+                return Err(error);
+            }
             if projection.witness_revision == accepted.projection.witness_revision {
                 accepted.expires = accepted.expires.min(expires);
                 return accepted.causal(mono);
@@ -820,11 +846,15 @@ impl Reader {
         let projection = Arc::new(projection);
         match state.accepted.take() {
             Some(old) if old.projection.renewed_by(&projection) => {
-                state.renewed.push((old.projection, old.expires));
+                state.renewed.push(Renewed {
+                    projection: Arc::downgrade(&old.projection),
+                    digest: old.digest,
+                    expires: old.expires,
+                });
             }
             _ => state.renewed.clear(),
         }
-        state.renewed.retain(|(_, expires)| mono < *expires);
+        state.trim(mono);
         state
             .accepted
             .insert(Accepted {
@@ -887,11 +917,12 @@ impl Reader {
         let expires = if Arc::ptr_eq(&accepted.projection, projection) {
             Some(accepted.expires)
         } else {
+            // The witness holds `projection`, so its address is not reused.
             state
                 .renewed
                 .iter()
-                .find(|(renewed, _)| Arc::ptr_eq(renewed, projection))
-                .map(|(_, expires)| *expires)
+                .find(|renewed| std::ptr::eq(renewed.projection.as_ptr(), Arc::as_ptr(projection)))
+                .map(|renewed| renewed.expires)
         };
         match expires {
             Some(expires) if mono < expires => Ok(()),
@@ -1775,6 +1806,125 @@ pub(in crate::server) mod tests {
         assert!(witness.confirm_at(99 + S_CTL).is_ok());
         assert_eq!(code(witness.confirm_at(100 + S_CTL)), "projection_stale");
         assert!(decided.current_at(0, 100 + S_CTL).is_ok());
+    }
+
+    /// ITEM-006: an older read of a revision that returns only after its
+    /// renewal was accepted is refused as a regression, keeps the renewal as
+    /// the floor, and still shortens the deadline of the responses that
+    /// revision admitted.
+    #[test]
+    fn a_late_read_of_a_renewed_revision_still_shortens_it() {
+        let memory = world(false, 0x1234);
+        let pending = pending("backend-t", 0x1234);
+        publisher(&memory)
+            .publish(T, Some(&pending), || 1_000)
+            .unwrap();
+        let decided = Arc::new(causal(&memory));
+        let first = memory.raw(&decided.name).unwrap();
+        let clock = Arc::new(AtomicU64::new(100));
+        // During the read from 100, a newer read from 3_100 accepts the
+        // revision, a request is decided with it, its renewal is accepted
+        // at 3_200, and then the older read returns the first revision.
+        let seen = Arc::new(Mutex::new(None));
+        let (newer, at, witness) = (decided.clone(), clock.clone(), seen.clone());
+        let (store, renew, name) = (memory.clone(), publisher(&memory), decided.name.clone());
+        memory.hook(StoreOp::Get, "projection", move || {
+            at.store(3_100, Ordering::SeqCst);
+            assert_eq!(causal_poll(&newer, &at).unwrap(), 2);
+            *witness.lock().unwrap() = Some(Witness {
+                reader: newer.clone(),
+                projection: newer.current_at(0, 3_100).unwrap(),
+            });
+            renew
+                .renew_pending(T, &pending, || 2_000, |_| Ok(()))
+                .unwrap();
+            at.store(3_200, Ordering::SeqCst);
+            assert_eq!(causal_poll(&newer, &at).unwrap(), 2);
+            store.set_raw(&name, &first);
+        });
+        assert_eq!(code(causal_poll(&decided, &clock)), "projection_regressed");
+        let witness = seen.lock().unwrap().take().unwrap();
+        assert!(witness.confirm_at(99 + S_CTL).is_ok());
+        assert_eq!(code(witness.confirm_at(100 + S_CTL)), "projection_stale");
+        assert!(decided.current_at(0, 3_199 + S_CTL).is_ok());
+    }
+
+    /// ITEM-006: an earlier pending witness is kept only while a response it
+    /// admitted is outstanding: renewals no request was decided with are not
+    /// retained, and a dropped decision is forgotten by the next poll, even
+    /// one that fails.
+    #[test]
+    fn renewals_no_response_holds_are_not_retained() {
+        let memory = world(false, 0x1234);
+        let pending = pending("backend-t", 0x1234);
+        let p = publisher(&memory);
+        p.publish(T, Some(&pending), || 1_000).unwrap();
+        let decided = Arc::new(causal(&memory));
+        let kept = || decided.state.lock().unwrap().renewed.len();
+        assert_eq!(decided.poll_at(0, 100).unwrap(), 2);
+        for at in 1..=5 {
+            p.renew_pending(T, &pending, || 1_000 + 1_000 * at, |_| Ok(()))
+                .unwrap();
+            assert_eq!(decided.poll_at(0, 100 + at).unwrap(), 2);
+        }
+        assert_eq!(kept(), 0);
+        let held = Witness {
+            reader: decided.clone(),
+            projection: decided.current_at(0, 200).unwrap(),
+        };
+        let projection = Arc::downgrade(&held.projection);
+        p.renew_pending(T, &pending, || 7_000, |_| Ok(())).unwrap();
+        assert_eq!(decided.poll_at(0, 300).unwrap(), 2);
+        assert_eq!(kept(), 1);
+        assert!(held.confirm_at(400).is_ok());
+        drop(held);
+        memory.fault(StoreOp::Get, "projection", Fault::Refuse, 0, 1);
+        assert_eq!(code(decided.poll_at(0, 500)), "projection_unavailable");
+        assert_eq!(kept(), 0);
+        assert!(projection.upgrade().is_none());
+    }
+
+    /// ITEM-006: every poll, of an unchanged revision too, forgets a renewed
+    /// witness once expired, even while a response still holds it; another
+    /// admission forgets every one, and no late read brings one back.
+    #[test]
+    fn every_poll_forgets_expired_renewed_witnesses() {
+        let memory = world(false, 0x1234);
+        let pending = pending("backend-t", 0x1234);
+        let p = publisher(&memory);
+        p.publish(T, Some(&pending), || 1_000).unwrap();
+        let decided = Arc::new(causal(&memory));
+        let kept = || decided.state.lock().unwrap().renewed.len();
+        let witness = |at| Witness {
+            reader: decided.clone(),
+            projection: decided.current_at(0, at).unwrap(),
+        };
+        assert_eq!(decided.poll_at(0, 100).unwrap(), 2);
+        let held = witness(200);
+        p.renew_pending(T, &pending, || 2_000, |_| Ok(())).unwrap();
+        assert_eq!(decided.poll_at(0, 300).unwrap(), 2);
+        assert_eq!(kept(), 1);
+        assert!(held.confirm_at(99 + S_CTL).is_ok());
+        assert_eq!(decided.poll_at(0, 100 + S_CTL).unwrap(), 2);
+        assert_eq!(kept(), 0);
+        assert_eq!(code(held.confirm_at(100 + S_CTL)), "projection_stale");
+        let late = memory.raw(&decided.name).unwrap();
+        let held = witness(200 + S_CTL);
+        p.renew_pending(T, &pending, || 3_000, |_| Ok(())).unwrap();
+        assert_eq!(decided.poll_at(0, 210 + S_CTL).unwrap(), 2);
+        assert_eq!(kept(), 1);
+        let mut other = pending.clone();
+        other.validator = "aaaaaaaaaaaa".into();
+        p.publish(T, Some(&other), || 4_000).unwrap();
+        assert_eq!(decided.poll_at(0, 220 + S_CTL).unwrap(), 2);
+        assert_eq!(kept(), 0);
+        memory.set_raw(&decided.name, &late);
+        assert_eq!(
+            code(decided.poll_at(0, 230 + S_CTL)),
+            "projection_regressed"
+        );
+        assert_eq!(kept(), 0);
+        assert_eq!(code(held.confirm_at(240 + S_CTL)), "projection_stale");
     }
 
     /// ITEM-006: a witness withdrawn (seen or not), replaced by any other

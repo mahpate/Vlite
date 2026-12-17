@@ -1022,7 +1022,8 @@ async fn ready_echoes_a_causal_admission_only_while_its_witness_holds() {
 #[tokio::test]
 async fn a_withdrawn_replaced_or_unclocked_witness_refuses_the_read() {
     use freshness_clock::fake;
-    let cases: [(fn(&Control), &str); 4] = [
+    type Act = fn(&Control);
+    let cases: [(Act, &str); 4] = [
         (
             |control| {
                 let refused = control.publish(None).err().unwrap();
