@@ -401,7 +401,7 @@ impl Trust {
     }
 
     /// A projection view over `reader`, which the test polls itself.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn for_projection_test(
         verifier: Verifier,
         reader: Arc<Reader>,

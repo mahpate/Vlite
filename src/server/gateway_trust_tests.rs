@@ -776,329 +776,328 @@ async fn a_projection_backend_serves_only_the_pending_validator_read_only() {
     trust.stop();
 }
 
-/// design-tenant-provisioning ITEM-006 (PRD 3.4): a causal pending
-/// projection backend on this thread's fake clock (booted here) and the
-/// pending validator's envelope.
+/// design-tenant-provisioning ITEM-006 (PRD 3.4) through the real `observe`
+/// middleware, on the fake freshness clock (Linux only). `cfg(test)` directly
+/// above `mod` marks it as test code for the route inventory
+/// (`tests/api_reference.py`).
 #[cfg(target_os = "linux")]
-struct Causal {
-    service: Service,
-    control: Control,
-    token: String,
-}
+#[cfg(test)]
+mod linux {
+    use super::*;
 
-/// The causal backend's control projection, which only the test polls.
-#[cfg(target_os = "linux")]
-#[derive(Clone)]
-struct Control {
-    reader: Arc<tenant_provisioning::projection::Reader>,
-    memory: Arc<Memory>,
-    pending: tenant_provisioning::projection::Pending,
-}
-
-#[cfg(target_os = "linux")]
-fn causal(ops: &[credentials::Op]) -> Causal {
-    use tenant_provisioning::projection::tests as fixture;
-    freshness_clock::fake::boot();
-    let mut service = service();
-    let lineage = service.lineage.unwrap();
-    let memory = fixture::world(false, lineage);
-    let pending = fixture::pending(AUDIENCE, lineage);
-    fixture::publisher(&memory)
-        .publish(fixture::T, Some(&pending), now)
-        .unwrap();
-    let reader = fixture::causal_on_fake_clock(&memory);
-    assert_eq!(reader.poll().unwrap(), 2);
-    let key = env::signer("k1", 1);
-    service.trust = Some(Arc::new(Trust::for_projection_test(
-        verifier(&[&key], 2),
-        reader.clone(),
-        AUDIENCE,
-    )));
-    let token = key
-        .sign(&claims_for(
-            fixture::VALIDATOR,
-            Some(fixture::T),
-            lineage,
-            ops,
-            2,
-        ))
-        .unwrap();
-    Causal {
-        service,
-        control: Control {
-            reader,
-            memory,
-            pending,
-        },
-        token,
+    /// design-tenant-provisioning ITEM-006 (PRD 3.4): a causal pending
+    /// projection backend on this thread's fake clock (booted here) and the
+    /// pending validator's envelope.
+    struct Causal {
+        service: Service,
+        control: Control,
+        token: String,
     }
-}
 
-#[cfg(target_os = "linux")]
-impl Control {
-    /// Publishes a new witness admitting `pending` from the same source,
-    /// which the reader polls 1 ms later.
-    fn publish(
-        &self,
-        pending: Option<&tenant_provisioning::projection::Pending>,
-    ) -> Result<u64, ApiError> {
+    /// The causal backend's control projection, which only the test polls.
+    #[derive(Clone)]
+    struct Control {
+        reader: Arc<tenant_provisioning::projection::Reader>,
+        memory: Arc<Memory>,
+        pending: tenant_provisioning::projection::Pending,
+    }
+
+    fn causal(ops: &[credentials::Op]) -> Causal {
         use tenant_provisioning::projection::tests as fixture;
-        fixture::publisher(&self.memory)
-            .publish(fixture::T, pending, now)
+        freshness_clock::fake::boot();
+        let mut service = service();
+        let lineage = service.lineage.unwrap();
+        let memory = fixture::world(false, lineage);
+        let pending = fixture::pending(AUDIENCE, lineage);
+        fixture::publisher(&memory)
+            .publish(fixture::T, Some(&pending), now)
             .unwrap();
-        freshness_clock::fake::run(1);
-        self.reader.poll()
-    }
-
-    /// The same admission renewed and seen 1 ms later.
-    fn renew(&self) {
-        assert_eq!(self.publish(Some(&self.pending)).unwrap(), 2);
-    }
-}
-
-/// One request through the real `observe` middleware to `handler`.
-#[cfg(target_os = "linux")]
-async fn observed(
-    service: Service,
-    route: &str,
-    handler: axum::routing::MethodRouter,
-    method: &str,
-    uri: &str,
-    token: Option<&str>,
-) -> Response {
-    let observe = axum::middleware::from_fn_with_state(service, super::observe);
-    let app = axum::Router::new().route(route, handler).layer(observe);
-    let mut request = Request::builder().method(method).uri(uri);
-    if let Some(token) = token {
-        request = request.header(principal_envelope::HEADER, token);
-    }
-    app.oneshot(request.body(Body::empty()).unwrap())
-        .await
-        .unwrap()
-}
-
-/// The handler's answer, unchanged.
-#[cfg(target_os = "linux")]
-async fn assert_served(response: Response, status: StatusCode) {
-    assert_eq!(response.status(), status);
-    assert_eq!(response.headers()["etag"], "\"old\"");
-    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
-        .await
-        .unwrap();
-    assert_eq!(&bytes[..], b"result");
-}
-
-/// The fail-closed projection 503 that replaced the handler's answer.
-#[cfg(target_os = "linux")]
-async fn assert_refused(response: Response, code: &str) {
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{code}");
-    let headers = response.headers();
-    assert!(!headers.contains_key("etag"));
-    assert_eq!(headers["cache-control"], "no-store");
-    assert!(headers.contains_key("x-request-id"));
-    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
-        .await
-        .unwrap();
-    let body: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(body["error"]["code"], code);
-}
-
-/// ITEM-006: the validator's read (GET or a search POST) admitted by a
-/// causal pending witness is refused when that witness expires before it
-/// completes, at exactly its deadline, even though a renewal the reader saw
-/// meanwhile still admits new requests.
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn a_causal_witness_expiring_during_a_read_refuses_its_result_despite_a_renewal() {
-    use credentials::Op;
-    use tenant_provisioning::projection::tests::S_CTL;
-    let collections = ("GET", "/v1/collections", "/v1/collections", &[Op::Read][..]);
-    let search = (
-        "POST",
-        "/v1/collections/{collection}/search",
-        "/v1/collections/c/search",
-        &[Op::Read, Op::Search][..],
-    );
-    for ((method, route, uri, ops), status) in [
-        (collections, StatusCode::OK),
-        (collections, StatusCode::NOT_FOUND),
-        (collections, StatusCode::NOT_MODIFIED),
-        (search, StatusCode::OK),
-    ] {
-        let backend = causal(ops);
-        let control = backend.control.clone();
-        let handler = move || async move {
-            // Admitted at 0, renewed at 1, complete at the deadline.
-            control.renew();
-            freshness_clock::fake::run(S_CTL - 1);
-            assert!(control.reader.current().is_ok());
-            (status, [("etag", "\"old\"")], "result")
-        };
-        let handler = if method == "GET" {
-            get(handler)
-        } else {
-            post(handler)
-        };
-        let response = observed(
-            backend.service,
-            route,
-            handler,
-            method,
-            uri,
-            Some(&backend.token),
-        )
-        .await;
-        assert_refused(response, "projection_stale").await;
-    }
-}
-
-/// ITEM-006: a same-admission renewal during a read does not refuse it
-/// while its own witness holds.
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn a_renewal_during_a_read_keeps_it_served_within_its_own_budget() {
-    use tenant_provisioning::projection::tests::S_CTL;
-    for status in [
-        StatusCode::OK,
-        StatusCode::NOT_FOUND,
-        StatusCode::NOT_MODIFIED,
-    ] {
-        let backend = causal(&[credentials::Op::Read]);
-        let control = backend.control.clone();
-        let handler = get(move || async move {
-            control.renew();
-            freshness_clock::fake::run(S_CTL - 2);
-            (status, [("etag", "\"old\"")], "result")
-        });
-        let response = observed(
-            backend.service,
-            "/v1/collections",
-            handler,
-            "GET",
-            "/v1/collections",
-            Some(&backend.token),
-        )
-        .await;
-        assert_served(response, status).await;
-    }
-}
-
-/// ITEM-006: `/ready` echoes a causal pending admission only while the
-/// witness it echoes holds, a renewal meanwhile notwithstanding.
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn ready_echoes_a_causal_admission_only_while_its_witness_holds() {
-    use tenant_provisioning::projection::tests::{OP, S_CTL};
-    for (late, served) in [(S_CTL - 2, true), (S_CTL - 1, false)] {
-        let backend = causal(&[]);
-        let (control, service) = (backend.control.clone(), backend.service.clone());
-        let handler = get(move || async move {
-            let response = super::ready(State(service)).await.into_response();
-            control.renew();
-            freshness_clock::fake::run(late);
-            response
-        });
-        let response = observed(backend.service, "/ready", handler, "GET", "/ready", None).await;
-        if !served {
-            assert_refused(response, "projection_stale").await;
-            continue;
+        let reader = fixture::causal_on_fake_clock(&memory);
+        assert_eq!(reader.poll().unwrap(), 2);
+        let key = env::signer("k1", 1);
+        service.trust = Some(Arc::new(Trust::for_projection_test(
+            verifier(&[&key], 2),
+            reader.clone(),
+            AUDIENCE,
+        )));
+        let token = key
+            .sign(&claims_for(
+                fixture::VALIDATOR,
+                Some(fixture::T),
+                lineage,
+                ops,
+                2,
+            ))
+            .unwrap();
+        Causal {
+            service,
+            control: Control {
+                reader,
+                memory,
+                pending,
+            },
+            token,
         }
-        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    impl Control {
+        /// Publishes a new witness admitting `pending` from the same source,
+        /// which the reader polls 1 ms later.
+        fn publish(
+            &self,
+            pending: Option<&tenant_provisioning::projection::Pending>,
+        ) -> Result<u64, ApiError> {
+            use tenant_provisioning::projection::tests as fixture;
+            fixture::publisher(&self.memory)
+                .publish(fixture::T, pending, now)
+                .unwrap();
+            freshness_clock::fake::run(1);
+            self.reader.poll()
+        }
+
+        /// The same admission renewed and seen 1 ms later.
+        fn renew(&self) {
+            assert_eq!(self.publish(Some(&self.pending)).unwrap(), 2);
+        }
+    }
+
+    /// One request through the real `observe` middleware to `handler`.
+    async fn observed(
+        service: Service,
+        route: &str,
+        handler: axum::routing::MethodRouter,
+        method: &str,
+        uri: &str,
+        token: Option<&str>,
+    ) -> Response {
+        let observe = axum::middleware::from_fn_with_state(service, crate::server::observe);
+        let app = axum::Router::new().route(route, handler).layer(observe);
+        let mut request = Request::builder().method(method).uri(uri);
+        if let Some(token) = token {
+            request = request.header(principal_envelope::HEADER, token);
+        }
+        app.oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+
+    /// The handler's answer, unchanged.
+    async fn assert_served(response: Response, status: StatusCode) {
+        assert_eq!(response.status(), status);
+        assert_eq!(response.headers()["etag"], "\"old\"");
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert_eq!(&bytes[..], b"result");
+    }
+
+    /// The fail-closed projection 503 that replaced the handler's answer.
+    async fn assert_refused(response: Response, code: &str) {
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{code}");
+        let headers = response.headers();
+        assert!(!headers.contains_key("etag"));
+        assert_eq!(headers["cache-control"], "no-store");
+        assert!(headers.contains_key("x-request-id"));
         let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
             .await
             .unwrap();
         let body: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(
-            (&body["admission"], &body["operation_id"]),
-            (&json!("pending"), &json!(OP))
+        assert_eq!(body["error"]["code"], code);
+    }
+
+    /// ITEM-006: the validator's read (GET or a search POST) admitted by a
+    /// causal pending witness is refused when that witness expires before it
+    /// completes, at exactly its deadline, even though a renewal the reader saw
+    /// meanwhile still admits new requests.
+    #[tokio::test]
+    async fn a_causal_witness_expiring_during_a_read_refuses_its_result_despite_a_renewal() {
+        use credentials::Op;
+        use tenant_provisioning::projection::tests::S_CTL;
+        let collections = ("GET", "/v1/collections", "/v1/collections", &[Op::Read][..]);
+        let search = (
+            "POST",
+            "/v1/collections/{collection}/search",
+            "/v1/collections/c/search",
+            &[Op::Read, Op::Search][..],
         );
+        for ((method, route, uri, ops), status) in [
+            (collections, StatusCode::OK),
+            (collections, StatusCode::NOT_FOUND),
+            (collections, StatusCode::NOT_MODIFIED),
+            (search, StatusCode::OK),
+        ] {
+            let backend = causal(ops);
+            let control = backend.control.clone();
+            let handler = move || async move {
+                // Admitted at 0, renewed at 1, complete at the deadline.
+                control.renew();
+                freshness_clock::fake::run(S_CTL - 1);
+                assert!(control.reader.current().is_ok());
+                (status, [("etag", "\"old\"")], "result")
+            };
+            let handler = if method == "GET" {
+                get(handler)
+            } else {
+                post(handler)
+            };
+            let response = observed(
+                backend.service,
+                route,
+                handler,
+                method,
+                uri,
+                Some(&backend.token),
+            )
+            .await;
+            assert_refused(response, "projection_stale").await;
+        }
     }
-}
 
-/// ITEM-006: a read is refused when the witness that admitted it is
-/// withdrawn or replaced before it completes, or when the clock cannot be
-/// read or went backwards by then.
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn a_withdrawn_replaced_or_unclocked_witness_refuses_the_read() {
-    use freshness_clock::fake;
-    type Act = fn(&Control);
-    let cases: [(Act, &str); 4] = [
-        (
-            |control| {
-                let refused = control.publish(None).err().unwrap();
-                assert_eq!(refused.code, "projection_freshness_unproven");
-            },
-            "projection_freshness_unproven",
-        ),
-        (
-            |control| {
-                let mut other = control.pending.clone();
-                other.validator = "aaaaaaaaaaaa".into();
-                assert_eq!(control.publish(Some(&other)).unwrap(), 2);
-            },
-            "projection_stale",
-        ),
-        (|_| fake::break_clock(), "projection_clock_unavailable"),
-        (
-            |control| {
-                fake::run(5);
-                assert_eq!(control.reader.poll().unwrap(), 2);
-                fake::boot();
-            },
-            "projection_clock_regressed",
-        ),
-    ];
-    for (act, code) in cases {
-        let backend = causal(&[credentials::Op::Read]);
-        let control = backend.control.clone();
-        let handler = get(move || async move {
-            act(&control);
-            (StatusCode::OK, [("etag", "\"old\"")], "result")
-        });
-        let response = observed(
-            backend.service,
-            "/v1/collections",
-            handler,
-            "GET",
-            "/v1/collections",
-            Some(&backend.token),
-        )
-        .await;
-        assert_refused(response, code).await;
+    /// ITEM-006: a same-admission renewal during a read does not refuse it
+    /// while its own witness holds.
+    #[tokio::test]
+    async fn a_renewal_during_a_read_keeps_it_served_within_its_own_budget() {
+        use tenant_provisioning::projection::tests::S_CTL;
+        for status in [
+            StatusCode::OK,
+            StatusCode::NOT_FOUND,
+            StatusCode::NOT_MODIFIED,
+        ] {
+            let backend = causal(&[credentials::Op::Read]);
+            let control = backend.control.clone();
+            let handler = get(move || async move {
+                control.renew();
+                freshness_clock::fake::run(S_CTL - 2);
+                (status, [("etag", "\"old\"")], "result")
+            });
+            let response = observed(
+                backend.service,
+                "/v1/collections",
+                handler,
+                "GET",
+                "/v1/collections",
+                Some(&backend.token),
+            )
+            .await;
+            assert_served(response, status).await;
+        }
     }
-}
 
-/// ITEM-006 changes no mutation acknowledgement, public path or earlier
-/// failure, even past the witness's deadline.
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn mutations_public_paths_and_failures_are_not_rechecked() {
-    use tenant_provisioning::projection::tests::S_CTL;
-    for (method, path, status) in [
-        ("POST", "/v1/auth/logout", StatusCode::OK),
-        ("GET", "/health", StatusCode::OK),
-        ("GET", "/v1/collections", StatusCode::CONFLICT),
-    ] {
-        let backend = causal(&[credentials::Op::Read]);
-        let handler = move || async move {
-            freshness_clock::fake::run(S_CTL);
-            (status, [("etag", "\"old\"")], "result")
-        };
-        let handler = if method == "GET" {
-            get(handler)
-        } else {
-            post(handler)
-        };
-        let response = observed(
-            backend.service,
-            path,
-            handler,
-            method,
-            path,
-            Some(&backend.token),
-        )
-        .await;
-        assert_served(response, status).await;
+    /// ITEM-006: `/ready` echoes a causal pending admission only while the
+    /// witness it echoes holds, a renewal meanwhile notwithstanding.
+    #[tokio::test]
+    async fn ready_echoes_a_causal_admission_only_while_its_witness_holds() {
+        use tenant_provisioning::projection::tests::{OP, S_CTL};
+        for (late, served) in [(S_CTL - 2, true), (S_CTL - 1, false)] {
+            let backend = causal(&[]);
+            let (control, service) = (backend.control.clone(), backend.service.clone());
+            let handler = get(move || async move {
+                let response = crate::server::ready(State(service)).await.into_response();
+                control.renew();
+                freshness_clock::fake::run(late);
+                response
+            });
+            let response =
+                observed(backend.service, "/ready", handler, "GET", "/ready", None).await;
+            if !served {
+                assert_refused(response, "projection_stale").await;
+                continue;
+            }
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                (&body["admission"], &body["operation_id"]),
+                (&json!("pending"), &json!(OP))
+            );
+        }
+    }
+
+    /// ITEM-006: a read is refused when the witness that admitted it is
+    /// withdrawn or replaced before it completes, or when the clock cannot be
+    /// read or went backwards by then.
+    #[tokio::test]
+    async fn a_withdrawn_replaced_or_unclocked_witness_refuses_the_read() {
+        use freshness_clock::fake;
+        type Act = fn(&Control);
+        let cases: [(Act, &str); 4] = [
+            (
+                |control| {
+                    let refused = control.publish(None).err().unwrap();
+                    assert_eq!(refused.code, "projection_freshness_unproven");
+                },
+                "projection_freshness_unproven",
+            ),
+            (
+                |control| {
+                    let mut other = control.pending.clone();
+                    other.validator = "aaaaaaaaaaaa".into();
+                    assert_eq!(control.publish(Some(&other)).unwrap(), 2);
+                },
+                "projection_stale",
+            ),
+            (|_| fake::break_clock(), "projection_clock_unavailable"),
+            (
+                |control| {
+                    fake::run(5);
+                    assert_eq!(control.reader.poll().unwrap(), 2);
+                    fake::boot();
+                },
+                "projection_clock_regressed",
+            ),
+        ];
+        for (act, code) in cases {
+            let backend = causal(&[credentials::Op::Read]);
+            let control = backend.control.clone();
+            let handler = get(move || async move {
+                act(&control);
+                (StatusCode::OK, [("etag", "\"old\"")], "result")
+            });
+            let response = observed(
+                backend.service,
+                "/v1/collections",
+                handler,
+                "GET",
+                "/v1/collections",
+                Some(&backend.token),
+            )
+            .await;
+            assert_refused(response, code).await;
+        }
+    }
+
+    /// ITEM-006 changes no mutation acknowledgement, public path or earlier
+    /// failure, even past the witness's deadline.
+    #[tokio::test]
+    async fn mutations_public_paths_and_failures_are_not_rechecked() {
+        use tenant_provisioning::projection::tests::S_CTL;
+        for (method, path, status) in [
+            ("POST", "/v1/auth/logout", StatusCode::OK),
+            ("GET", "/health", StatusCode::OK),
+            ("GET", "/v1/collections", StatusCode::CONFLICT),
+        ] {
+            let backend = causal(&[credentials::Op::Read]);
+            let handler = move || async move {
+                freshness_clock::fake::run(S_CTL);
+                (status, [("etag", "\"old\"")], "result")
+            };
+            let handler = if method == "GET" {
+                get(handler)
+            } else {
+                post(handler)
+            };
+            let response = observed(
+                backend.service,
+                path,
+                handler,
+                method,
+                path,
+                Some(&backend.token),
+            )
+            .await;
+            assert_served(response, status).await;
+        }
     }
 }
