@@ -114,6 +114,40 @@ Assert-Refused 'writer and observation name alias' {
     $a.Mappings[1].name = $a.Mappings[2].name
     $a.Mappings[1].id = $a.Mappings[2].id
 }
+foreach ($name in 'maintenance-nfs', 'a', 'bad--name', 'trailing-', ('a' * 33)) {
+    Assert-Refused "non-fixture writer mapping $name" {
+        param($a)
+        $a.WriterStorageName = $name
+        $a.Mappings[1] = New-Mapping $name $a.WriterShareName 'ReadWrite'
+    }
+}
+foreach ($index in 0, 1, 2) {
+    Assert-Refused "protected export at index $index" {
+        param($a)
+        $key = @('LedgerShareName', 'WriterShareName', 'ObservationShareName')[$index]
+        $a[$key] = 'maintenance-qualification'
+        $a.Mappings[$index].properties.nfsAzureFile.shareName = '/syntheticfiles/maintenance-qualification'
+    }
+}
+Assert-Refused 'explicitly missing collector' { param($a) $a.CollectorMapping = $null }
+Assert-Refused 'read-only collector' {
+    param($a)
+    $a.CollectorMapping = New-Mapping 'synthetic-ha-collector' $a.LedgerShareName 'ReadOnly'
+}
+Assert-Refused 'collector mapped to writer data' {
+    param($a)
+    $a.CollectorMapping = New-Mapping 'synthetic-ha-collector' $a.WriterShareName 'ReadWrite'
+}
+Assert-Refused 'collector alias of writer mapping' {
+    param($a)
+    $a.WriterStorageName = 'synthetic-ha-collector'
+    $a.Mappings[1] = New-Mapping $a.WriterStorageName $a.WriterShareName 'ReadWrite'
+    $a.CollectorMapping = New-Mapping $a.WriterStorageName $a.LedgerShareName 'ReadWrite'
+}
+Assert-Refused 'collector array' {
+    param($a)
+    $a.CollectorMapping = , (New-Mapping 'synthetic-ha-collector' $a.LedgerShareName 'ReadWrite')
+}
 
 $expected = '{"status":"ObservationStorageMappingsValidated","mappingCount":3,"qualified":false}'
 $native = Test-VLiteHaObservationStorage @recording
@@ -123,4 +157,9 @@ $recording.Mappings = $raw.Mappings
 $recording.Mappings[0].type = 'Microsoft.App/managedenvironments/storages'
 $converted = Test-VLiteHaObservationStorage @recording
 Assert ((ConvertTo-Json -Compress -InputObject $converted) -ceq $expected) 'Default JSON objects should also be accepted.'
+$recording.WriterStorageName = '1-writer'
+$recording.Mappings[1] = New-Mapping $recording.WriterStorageName $recording.WriterShareName 'ReadWrite'
+$recording.CollectorMapping = New-Mapping 'synthetic-ha-collector' $recording.LedgerShareName 'ReadWrite'
+$paired = Test-VLiteHaObservationStorage @recording
+Assert ((ConvertTo-Json -Compress -InputObject $paired) -ceq '{"status":"ObservationStorageMappingsValidated","mappingCount":4,"qualified":false}') 'The collector must have its own writable alias of the read-only export.'
 'Standalone observation storage tests passed.'

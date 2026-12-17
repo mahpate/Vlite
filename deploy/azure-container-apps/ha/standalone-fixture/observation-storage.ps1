@@ -34,18 +34,20 @@ function Test-VLiteHaObservationStorage {
     Checks correspondence of three caller-supplied ARM NFS storage readbacks offline.
     .DESCRIPTION
     Mappings is an array of exactly the explicitly requested writer, observation,
-    and launch-ledger storage children, in any order. The summary is not evidence
-    of collection, effective mounts, or qualification.
+    and launch-ledger storage children, in any order. Pass the collector's
+    separate ReadWrite alias of the launch ledger as -CollectorMapping.
+    The summary is not evidence of collection, effective mounts, or qualification.
     #>
     param($EnvironmentId, $DeploymentId, $StorageAccount, $WriterStorageName,
-        $WriterShareName, $ObservationShareName, $LedgerShareName, $Mappings)
+        $WriterShareName, $ObservationShareName, $LedgerShareName, $Mappings, $CollectorMapping)
 
     $subscription = '[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}'
     if ($EnvironmentId -isnot [string] -or
         $EnvironmentId -cnotmatch "\A/subscriptions/$subscription/resourceGroups/[a-zA-Z0-9_.()-]{1,90}/providers/Microsoft\.App/managedEnvironments/[a-z0-9-]{2,60}\z" -or
         $DeploymentId -isnot [string] -or
         $StorageAccount -isnot [string] -or $StorageAccount -cnotmatch '\A[a-z0-9]{3,24}\z' -or
-        $WriterStorageName -isnot [string] -or $WriterStorageName -cnotmatch '\A[a-z][a-z0-9-]{0,62}\z' -or
+        $WriterStorageName -isnot [string] -or $WriterStorageName -cnotmatch '\A[a-z0-9](?:[a-z0-9]|-(?!-)){0,30}[a-z0-9]\z' -or
+        $WriterStorageName -ceq 'maintenance-nfs' -or
         $Mappings -isnot [array] -or $Mappings.Rank -ne 1 -or $Mappings.Length -ne 3) {
         Stop-VLiteHaObservationStorage
     }
@@ -53,7 +55,7 @@ function Test-VLiteHaObservationStorage {
     $shares = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($share in $WriterShareName, $ObservationShareName, $LedgerShareName) {
         if ($share -isnot [string] -or $share -cnotmatch '\A[a-z0-9](?:[a-z0-9]|-(?!-)){1,61}[a-z0-9]\z' -or
-            -not $shares.Add($share)) {
+            $share -ceq 'maintenance-qualification' -or -not $shares.Add($share)) {
             Stop-VLiteHaObservationStorage
         }
     }
@@ -73,6 +75,18 @@ function Test-VLiteHaObservationStorage {
     $remaining.Add($observationName, @{ share = $ObservationShareName; mode = 'ReadWrite' })
     $remaining.Add($ledgerName, @{ share = $LedgerShareName; mode = 'ReadOnly' })
     $server = "$StorageAccount.file.core.windows.net"
+
+    if ($PSBoundParameters.ContainsKey('CollectorMapping')) {
+        $collectorName = "$DeploymentId-collector"
+        $collector = ConvertTo-VLiteObservationStorageObject $CollectorMapping
+        if ($collectorName.Length -gt 32 -or $remaining.ContainsKey($collectorName) -or
+            $collector['name'] -isnot [string] -or
+            -not [string]::Equals($collector['name'], $collectorName, [StringComparison]::Ordinal)) {
+            Stop-VLiteHaObservationStorage
+        }
+        $remaining.Add($collectorName, @{ share = $LedgerShareName; mode = 'ReadWrite' })
+        $Mappings = @($Mappings) + , $collector
+    }
 
     foreach ($mapping in $Mappings) {
         $row = ConvertTo-VLiteObservationStorageObject $mapping
@@ -100,5 +114,5 @@ function Test-VLiteHaObservationStorage {
         [void] $remaining.Remove($name)
     }
 
-    return [ordered]@{ status = 'ObservationStorageMappingsValidated'; mappingCount = 3; qualified = $false }
+    return [ordered]@{ status = 'ObservationStorageMappingsValidated'; mappingCount = $Mappings.Length; qualified = $false }
 }
