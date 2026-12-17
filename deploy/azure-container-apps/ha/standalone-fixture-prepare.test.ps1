@@ -133,6 +133,28 @@ try {
         Assert (-not [IO.File]::ReadAllText((Join-Path $strict.Dir "$role.json")).Contains('reader_only_qualification')) "Policy leaked to $role."
         Assert (-not [IO.File]::ReadAllText((Join-Path $strict.Dir "$role.json")).Contains('--require-reader-only-qualification')) "Gateway-only argument leaked to $role."
     }
+    $observed = Invoke-Prepare 'observed' @{ ReaderOnlyQualification = $true; Encrypted = $true; ObservationStorageName = 'ha-sa-46b476-obs' }
+    foreach ($role in $roles) {
+        $manifest = Read-Manifest $observed.Dir $role
+        $container = Get-Container $manifest
+        $ordinary = Get-Container (Read-Manifest $strict.Dir $role)
+        $receipts = @($manifest.properties.template.volumes | Where-Object name -CEQ 'cutover-receipts')
+        if ($role -in 'writer', 'gateway') {
+            Assert (($container.command -join ' ') -ceq '/usr/bin/python3 -I -B /usr/local/bin/observe_process.py') "$role parent not pinned."
+            Assert (($container.args -join ' ') -ceq ($ordinary.args -join ' ')) "$role server arguments changed."
+            Assert ($receipts.Count -eq 1 -and $receipts[0].storageType -ceq 'NfsAzureFile' -and
+                $receipts[0].storageName -ceq 'ha-sa-46b476-obs') "$role receipt storage is wrong."
+            $mounts = @($container.volumeMounts | Where-Object volumeName -CEQ 'cutover-receipts')
+            Assert ($mounts.Count -eq 1 -and $mounts[0].mountPath -ceq '/measurement/cutover') "$role does not mount evidence."
+        } else {
+            Assert ($receipts.Count -eq 0 -and ($container.command -join ' ') -ceq ($ordinary.command -join ' ')) "Parent leaked to $role."
+        }
+    }
+    Assert-Throws { Invoke-Prepare 'no-strict' @{ ObservationStorageName = 'ha-sa-46b476-obs' } } 'requires.*ReaderOnlyQualification'
+    foreach ($invalid in @('ha-sa-test-nfs', 'maintenance-nfs', '', 'ha-sa-foreign-obs')) {
+        Assert-Throws { Invoke-Prepare 'foreign' @{ ReaderOnlyQualification = $true; ObservationStorageName = $invalid } } 'observation storage'
+        Assert (-not (Test-Path -LiteralPath (Join-Path $root 'foreign'))) 'Invalid observer mapping wrote private files.'
+    }
 
     # Encrypted render with a non-default generation: one key, three carriers, secretRef only.
     $encConfig = New-FixtureConfig 'enc' 3

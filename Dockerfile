@@ -91,6 +91,14 @@ FROM runtime AS api
 ENTRYPOINT ["/usr/local/bin/vlite-server"]
 CMD ["/data/vectors.vlite", "--create-if-missing", "3", "--bind", "0.0.0.0:8080", "--allow-remote"]
 
+FROM api AS cutover-measure
+USER root
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends python3 \
+    && rm -rf /var/lib/apt/lists/*
+COPY deploy/azure-container-apps/ha/standalone-fixture/observe_process.py /usr/local/bin/observe_process.py
+USER 10001:10001
+
 FROM source AS gateway-measure-build
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \

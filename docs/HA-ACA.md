@@ -2426,6 +2426,13 @@ policy locally, use `local-topology.py --reader-only-qualification`. The
 continuous probes and explicit reader rounds reject missing, ambiguous or
 out-of-bound confirmation ages on reader results.
 
+For direct process timing and whole-stream fallback counts, use the
+[synthetic process receipt procedure](../deploy/azure-container-apps/ha/standalone-fixture/README.md#synthetic-process-receipts)
+with the `cutover-measure` image and a separate observation share. Check
+every launch against independently established inventory and bound the
+clock differences before counting reads in a writer gap. Missing shutdown
+evidence or a gateway drain timeout cannot be counted as zero fallbacks.
+
 Gateway reads that follow a write may reach a reader that has not yet applied
 it. The reader staleness limit bounds time since confirmation of the archive
 head, **not** time since a writer commit. An unchanged head can be confirmed

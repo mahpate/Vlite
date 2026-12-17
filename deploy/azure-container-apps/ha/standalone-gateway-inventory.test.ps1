@@ -88,6 +88,20 @@ $attested = Test-VLiteHaStandaloneGatewayInventory @recording -ConfigurationAtte
 Assert ($attested.status -ceq 'InventoryValidatedConfigurationAttested' -and $attested.configurationAttestedByCaller -and
     -not $attested.fleetFallbackCounterProven -and -not $attested.qualified) 'Attestation must not imply qualification or fleet counters.'
 Assert ((ConvertTo-Json $attested) -cnotmatch 'synthetic-secret-never-print') 'Result disclosed a secret.'
+$instrumented = Copy-Recording $recording
+$instrumented.ObservationStorageName = 'synthetic-ha-obs'
+foreach ($template in @($instrumented.Render.properties.template, $instrumented.App.properties.template,
+        $instrumented.Revisions.value[0].properties.template)) {
+    $template.containers[0].command = @('/usr/bin/python3', '-I', '-B', '/usr/local/bin/observe_process.py')
+    $template.volumes += @{ name = 'cutover-receipts'; storageType = 'NfsAzureFile'; storageName = 'synthetic-ha-obs' }
+    $template.containers[0].volumeMounts += @{ volumeName = 'cutover-receipts'; mountPath = '/measurement/cutover' }
+}
+$observed = Test-VLiteHaStandaloneGatewayInventory @instrumented
+Assert (-not $observed.qualified -and -not $observed.fleetFallbackCounterProven) 'An observed launch cannot establish complete coverage.'
+Assert-Refused 'observer not explicitly selected' { param($a) $a.Remove('ObservationStorageName') } $instrumented
+Assert-Refused 'observer command changed' { param($a) $a.Revisions.value[0].properties.template.containers[0].command = @('/usr/local/bin/vlite-server') } $instrumented
+Assert-Refused 'unknown storage' { param($a) $a.App.properties.template.volumes[-1].storageName = 'other' } $instrumented
+Assert-Refused 'unobserved strict launch' { param($a) $a.ObservationStorageName = 'synthetic-ha-obs' }
 $json = ConvertTo-Json -InputObject $recording -Depth 100
 $raw = ConvertFrom-Json -InputObject $json
 $rawArgs = @{}

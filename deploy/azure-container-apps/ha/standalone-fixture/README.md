@@ -164,6 +164,48 @@ execution, one restart and ready recovery. Its intervals bound the observed
 transitions; they are not process exit/launch timestamps or a qualification
 verdict.
 
+### Synthetic process receipts
+
+From the repository root, build `docker build --target cutover-measure .`
+and pin the resulting registry digest. Only this qualification stage adds
+Python to the API image. Mount a separate empty NFS share, not a second
+mapping of the writer share. Pre-create `writer` and `gateway` directories
+writable by UID 10001. Check mount identity, write access and directory
+fsync from the actual environment. Supply `-ReaderOnlyQualification
+-ObservationStorageName <DeploymentId>-obs` to `prepare.ps1` and the same
+`-ObservationStorageName` to `Test-VLiteHaStandaloneGatewayInventory`.
+The writer and gateway run `/usr/bin/python3 -I -B
+/usr/local/bin/observe_process.py` with their original server arguments.
+The reader and bootstrap Jobs do not mount the receipt store.
+
+Collect `/measurement/cutover/<role>/*.jsonl` after **all** processes have
+stopped. The parent syncs a registration before spawning, times the launch
+and records the exit after consuming the whole stderr stream. It does not
+store arguments, configuration or raw stderr. Do not use log tails or the
+presence of a file to infer a clean gateway lifetime.
+
+In `observe_process.py`, call `reconcile(directory, expected, roster)` per
+role. Supply the pinned `deployment`, `app`, `role`, `revision`, integer
+`generation` and `server_sha256` (executable, not image) and an independent
+map of replica names to launch counts, including restarts. More than 4,096
+launches, missing, extra or incomplete receipts, and gateway drain timeouts
+cannot qualify. Require zero gateway fallbacks and check that the roster
+covers every traffic-bearing lifetime, including short-lived replicas.
+
+For each finalized operation call `writer_gap(report, operation_id, start_ns,
+end_ns, offsets)` with the reconciled writer report, journal ID, observation
+window and independent per-launch `[minimum, maximum]` offsets **added** to
+local monotonic nanoseconds to obtain sampler time. These bounds must cover
+the whole process lifetime. Use `[0, 0]` only in a verified common clock
+domain. Count requests strictly after `exit_upper_ns` and completed before
+`restart_lower_ns` for the enforced hold. A refused attempt ends that hold
+but is not a serving successor. Confirm service separately with the actual
+authority and reader data. Shared files cannot independently prove fleet
+membership, clock correspondence or authenticity. A consistent report
+still says `qualified: false`.
+
+### Continuous read criteria
+
 The retrying phases above can't show whether reads stayed reader-served
 *during* maintenance. A local container run had 81/81 reader reads before and after
 maintenance, but 133 HTTP 502s across it. With the flag, the runner samples

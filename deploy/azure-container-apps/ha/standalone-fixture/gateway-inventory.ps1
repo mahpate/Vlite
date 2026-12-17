@@ -5,6 +5,7 @@
 # inventories. Completeness and contemporaneity of these observations are caller
 # responsibilities. No secret values are returned or included in errors.
 . (Join-Path $PSScriptRoot '..\templates.ps1')
+. (Join-Path $PSScriptRoot 'process-observation.ps1')
 
 function ConvertTo-VLiteGatewayInventoryObject($Value) {
     if ($Value -is [Collections.IDictionary] -or
@@ -101,7 +102,7 @@ function Assert-VLiteGatewayInventoryTemplate($Actual, $Expected, [string]$Image
 }
 
 function Assert-VLiteGatewayInventoryCore {
-    param($App, $Revisions, $ReplicaInventories, $Render, $Config, $ExpectedImage, $ExpectedRevision, $ExpectedFqdn, $ConfigurationAttested)
+    param($App, $Revisions, $ReplicaInventories, $Render, $Config, $ExpectedImage, $ExpectedRevision, $ExpectedFqdn, $ConfigurationAttested, $ObservationStorageName)
     if ($Config -isnot [hashtable] -or $Render -isnot [Collections.IDictionary] -or
         $App -isnot [Collections.IDictionary] -or $ReplicaInventories -isnot [Collections.IList] -or
         $ExpectedImage -isnot [string] -or $ExpectedImage -cnotmatch '\A[a-z0-9][a-z0-9.-]*(?::[0-9]+)?/[a-z0-9][a-z0-9._/-]*@sha256:[0-9a-f]{64}\z' -or
@@ -126,6 +127,10 @@ function Assert-VLiteGatewayInventoryCore {
     # Assert-VLiteHaConfigDocument, including the non-default read policy.
     $generated = New-VLiteHaGatewayTemplate -Config $Config -EnvironmentId $Render.properties.managedEnvironmentId `
         -Secrets $secrets -Revision $suffix -ReaderOnlyQualification
+    if ($null -ne $ObservationStorageName) {
+        Assert-VLiteObservationStorage $Config $ObservationStorageName
+        Add-VLiteProcessObservation $generated.properties.template $ObservationStorageName
+    }
     if (-not (Test-VLiteGatewayInventoryEqual $Config.Image $ExpectedImage) -or
         -not (Test-VLiteGatewayInventoryEqual $Render $generated)) { throw 'render binding' }
 
@@ -244,7 +249,7 @@ function Test-VLiteHaStandaloneGatewayInventory {
     param(
         $App, $Revisions, $ReplicaInventories, $Render, $Config,
         $ExpectedImage, $ExpectedRevision, $ExpectedFqdn,
-        $ConfigurationAttested = $false
+        $ConfigurationAttested = $false, $ObservationStorageName
     )
     try {
         Assert-VLiteGatewayInventoryCore -App (ConvertTo-VLiteGatewayInventoryObject $App) `
@@ -252,7 +257,7 @@ function Test-VLiteHaStandaloneGatewayInventory {
             -ReplicaInventories (ConvertTo-VLiteGatewayInventoryObject $ReplicaInventories) `
             -Render (ConvertTo-VLiteGatewayInventoryObject $Render) -Config (ConvertTo-VLiteGatewayInventoryObject $Config) `
             -ExpectedImage $ExpectedImage -ExpectedRevision $ExpectedRevision `
-            -ExpectedFqdn $ExpectedFqdn -ConfigurationAttested $ConfigurationAttested
+            -ExpectedFqdn $ExpectedFqdn -ConfigurationAttested $ConfigurationAttested -ObservationStorageName $ObservationStorageName
     } catch {
         throw 'gateway_inventory_refused: invalid, incomplete, or contradictory evidence; details withheld.'
     }

@@ -21,6 +21,7 @@
 # scheduled Job run the encrypted-v1 planned cut; key custody is unchanged.
 # Absent or $false renders as before; any other value is refused before output.
 # -ReaderOnlyQualification: disable writer fallback on this synthetic gateway only.
+# -ObservationStorageName: use the cutover-measure image with a separate receipt share.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Image,
@@ -36,6 +37,7 @@ param(
     [Parameter(Mandatory)][string]$NfsStorageName,
     [switch]$Encrypted,
     [switch]$ReaderOnlyQualification,
+    [string]$ObservationStorageName,
     [string]$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..\..')).Path,
     [string]$ConfigPath = (Join-Path $PSScriptRoot 'config.psd1')
 )
@@ -45,6 +47,7 @@ $fixtureArgs = @{} + $PSBoundParameters
 $fixtureArgs.ConfigPath = $ConfigPath
 $fixtureScriptRoot = $PSScriptRoot
 . (Join-Path $RepoRoot 'deploy\azure-container-apps\ha\deploy.ps1')
+. (Join-Path $fixtureScriptRoot 'process-observation.ps1')
 $Image = $fixtureArgs.Image; $Location = $fixtureArgs.Location; $SubnetId = $fixtureArgs.SubnetId
 $EnvironmentDomain = $fixtureArgs.EnvironmentDomain; $SigningKeyFile = $fixtureArgs.SigningKeyFile
 $PublicKeyBundleFile = $fixtureArgs.PublicKeyBundleFile; $OutDir = $fixtureArgs.OutDir; $ConfigPath = $fixtureArgs.ConfigPath
@@ -92,6 +95,10 @@ $config.Location = $Location
 $config.SubnetId = $SubnetId
 $config.ShareName = $NfsShareName
 $config.WriterStorageName = $NfsStorageName
+if ($fixtureArgs.ContainsKey('ObservationStorageName')) {
+    if (-not $ReaderOnlyQualification) { throw 'Process observation requires -ReaderOnlyQualification.' }
+    Assert-VLiteObservationStorage $config $ObservationStorageName
+}
 if ($Encrypted) { $config.WriterEncrypted = $true }
 foreach ($protected in @('asendme-rg', 'asendmeops96997023', 'vlite-app')) {
     if (@($config.Values + $fixture.Values | Where-Object { $_ -is [string] -and $_ -ceq $protected }).Count) {
@@ -200,6 +207,9 @@ foreach ($role in @('writer', 'reader', 'gateway')) {
     $template.tags.vliteHaQualification = 'nonproduction-unqualified-writer-storage'
     $template.tags.vliteHaFixture = 'standalone-aca'
     if ($Encrypted -and $role -ne 'gateway') { Add-FixtureEncryptionKey $template }
+    if ($ObservationStorageName -and $role -in 'writer', 'gateway') {
+        Add-VLiteProcessObservation $template.properties.template $ObservationStorageName
+    }
     $manifests[$role] = $template
     Write-VLiteHaPrivateJson (Join-Path $OutDir "$role.json") $template
 }
@@ -306,6 +316,7 @@ $summary = [ordered]@{
     nfs = [ordered]@{ storage = $config.WriterStorageName; account = $config.StorageAccount; share = $config.ShareName }
 }
 # Value-free key custody only; the key itself stays in the three manifests.
+if ($ObservationStorageName) { $summary.observationStorageName = $ObservationStorageName }
 if ($Encrypted) {
     $summary.encryption = [ordered]@{ secret = $keySecret; variable = 'VLITE_ENCRYPTION_KEY_HEX'; roles = @('writer', 'reader', 'boot-init') }
 }
