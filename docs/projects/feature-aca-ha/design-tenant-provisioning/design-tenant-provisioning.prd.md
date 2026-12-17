@@ -6705,3 +6705,71 @@ fixture README for the protocol. Live console argument delivery, exact
 replica continuity, physical NFS isolation and full encrypted ACA replay
 remain unproven. This does not change production admission or qualify
 automatic failover.
+
+### 2026-12-17: encrypted HTTPS replay and operator binding (ITEM-010, still open)
+
+The `fd939290` collector ran against the strict gateway through a local
+TLS forwarder with hostname verification and a rehearsal-only trust root.
+Independent replay of the original Docker/Azurite exports established:
+
+| Run | Manual reads | Scheduled reads | Reads past the freshness bound during confirmed writer absence |
+|---|---:|---:|---:|
+| Main-process restart `154da431` | 231/231 | 236/236 | 59 + 58 |
+| Replacement replica `dfdb6738` | 239/239 | 261/261 | 69 + 67 |
+
+All 967 collector reads matched, including 253 wholly inside the late
+interval. The four confirmed holds ranged from 21.695 to 23.703 seconds.
+The two closed gateway lifetimes recorded no fallback. The separate parent
+populations (938 serial probes, 978 overlapping reads and 162 ordinary
+reader-round reads) are not part of that denominator. All 73 owned
+containers were removed. Original gzip SHA-256:
+
+- `154da431`: `91790d5e3dadad910e461598e9c9bd05a5fe65dc385dec8751a014863c846c2c`.
+- `dfdb6738`: `4f247e7ccec77b4aefcd06b871afdfc615891ab963e6853d5ccf5eb73e1c886d`.
+
+The PowerShell operator transferred both original archives through
+**synthetic** ARM and console responses. The offline CLI independently
+reproduced the hold times and late counts using the externally pinned
+operator records. The records retain the exact projected plan text rather
+than reserializing parsed JSON, which would lose the projected byte pin.
+See the fixture README for the target continuity and retention protocol.
+
+The test ACR digests match the local image IDs because both identify OCI
+indexes, not configuration blobs. Digest-addressed ACR reads identified one
+Linux amd64 manifest per index: `ea7dd8b6` for the collector and `bbeeacbb`
+for measurement. The digest-pinned local runtimes matched the original
+helper checksums and native server SHA-256
+`3fa67a72a9727af1686280c7957f5c2f45cfc31bcaaec5c8930cc810b682c136`.
+These results do not establish a live ACA transfer, storage isolation,
+durability, writer exclusion or production failover.
+
+### 2026-12-17: authenticated ACA collector status (ITEM-010, still open)
+
+The ingress-disabled collector for run `ed37e6dc` used the existing
+managed identity and the `fd939290` collector image. ARM confirmed five
+mappings over four fresh RootSquash exports. The first comparison refused
+the provider's ID casing, display region and defaults. The corrected
+comparator matched that retained snapshot and a fresh one. Both had an
+empty delegated identity list, null service and termination defaults and
+a null suffix on the revision with the expected full name and ID. The app
+suffix remains required. Extra identities, service bindings and restarts
+are refused. Independent snapshot SHA-256 values, in order:
+
+- `d3f6431ee402cf8003a19b8ca5fc9a7ccb7542641aa286864431de9bcb0317ab`
+- `07c8dc74d3cacf27b6d99aa7139f81f0f6477fcfe0414b15221e1fae42d388c5`
+
+Two authenticated `status` commands returned `ready` on the same pinned
+replica and container with zero observed restarts. This exercised the
+read-only plan and controller checks, empty mount checks, exclusive claim
+and replica-local mailbox. The application was removed before all five
+mappings and four shares; the ten protected resources, retained Job and
+original storage fingerprint matched after cleanup.
+
+The renderer now checks exact deployment keys on object-shaped pins.
+The operator rejects wrong-case role and phase names before authentication,
+and malformed pins and cycles produce the fixed offline refusal. Both
+original encrypted archives reproduced the same verdicts after transfer
+through synthetic responses. The live collector had **no workloads or
+issued reader token**. No maintenance signal or archive transfer was
+attempted there. Full encrypted ACA replay and continuing former-writer
+exclusion remain open; production admission is unchanged.

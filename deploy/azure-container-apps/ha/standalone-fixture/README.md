@@ -469,6 +469,67 @@ of 100 ms or more and stops before an hour of BOOTTIME. Replay checks
 summary bounds and coverage, not the authenticity of the clocks or the
 completeness of platform observations.
 
+**ACA operator (PowerShell 7.4+, synthetic only).** Dot-source
+`collector-operator.ps1`. `New-VLiteHaCollectorApp` renders the single
+ingress-disabled collector; it does not deploy it. Use the installation's
+session ID, environment and existing registry identity in the same resource
+group, an immutable ACR digest and the independently prepared plan. The
+controller is projected as LF UTF-8 even from a CRLF checkout. The plan is
+projected byte-for-byte as UTF-8, including any trailing whitespace.
+The render contains the reader credential. Keep it private and independent
+of the live ARM readback. Do not print, log or commit it.
+
+```powershell
+$expected = New-VLiteHaCollectorApp -DeploymentId $deployment -SessionId $session `
+    -Location $region -EnvironmentId $environment -RegistryIdentityId $identity `
+    -Image $image -PlanJson $planJson -ReaderToken $readerToken
+# After deployment and verification of all five mappings:
+$collector = @{SubscriptionId=$subscription; ResourceGroup=$group; ExpectedApp=$expected; Run=$run}
+$first = Invoke-VLiteHaCollectorCommand @collector -Arguments @('status')
+$collector.Target = $first.target
+$ack = Invoke-VLiteHaCollectorCommand @collector -Arguments @(
+    'begin-manual', $floor, $operation, $requestedRevision)
+```
+
+The first status must be `ready`. Reuse **that** target for every subsequent
+call, including status reads. Pass arguments as strings. Follow the phase
+table above; `submitted` is not proof that sampling has started. Do not
+retry a signal after an uncertain result. The operator checks the app,
+all revisions and replicas before and after each command or complete
+transfer. It requires one healthy revision and one ready collector with
+no restarts. Matching endpoint, creation time, container ID, environment,
+identity and pins at both ends cannot prove uninterrupted ownership.
+
+The inventory comparison accepts ACA display regions such as `West US 2`
+for `westus2`, the observed `containerapps` app ID segment and
+`resourcegroups` identity key segment. A null **revision** suffix is
+accepted only after checking the full revision name and ID. The **app**
+must still specify its suffix. A collector-only ACA run returned `ready`
+twice on the same pinned target. It sent no maintenance commands and
+did not exercise live export.
+
+```powershell
+# After closed, using independent observations and journals, not collector values:
+$saved = Invoke-VLiteHaCollectorCommand @collector -ExportDirectory $newAbsolutePath `
+    -Snapshots $snapshots -Records $records
+# Preserve $saved.operatorSha256 independently of both files.
+python -B .\collector_replay.py $newAbsolutePath $saved.operatorSha256
+if ($LASTEXITCODE -ne 0) { throw 'Collector replay failed' }
+```
+
+Use a previously absent directory under a trusted operator-only parent.
+Use exactly `writer` and `gateway` for the snapshot arrays and `manual`
+and `scheduled` for the record objects. These keys are case-sensitive.
+On success the operator has flushed and rehashed `closed.json.gz` and
+`operator.json`. The latter binds the former's SHA-256, the target, exact
+`planJson`, chronological role snapshots and both operation records. Discard
+partial output on failure. The offline CLI verifies the external digest
+before parsing the record, checks the projected plan against the target,
+and calls `replay_export`. It prints only `passed`, `qualified`, `hold_ns`
+and `past_bound_valid_samples` for each cycle. Success requires both cycles
+to pass with `qualified: false`. Neither a successful transfer nor replay
+proves that the operator collected authentic and complete evidence.
+
 **Overlapping read replay.** Retain the actual `CutoverSampler.samples`
 after joining all lanes. The bounded topology summary alone is insufficient.
 On the witness host use the same monotonic clock for all four GET lanes

@@ -257,6 +257,26 @@ function ConvertFrom-VLiteHaReadyProbeFrames($Frames, $Plan, [string]$Replica) {
     }
 }
 
+function Get-VLiteHaCollectionExecToken($Transport, [string]$AppPath) {
+    $query = "?api-version=$($script:VLiteHaSecretObservationApiVersion)"
+    try { $tokenResponse = & $Transport.ExecToken "$AppPath/getAuthToken$query" } catch {
+        throw 'secret_projection_collection_unavailable: ACA exec auth failed; details are withheld.'
+    }
+    $token = $null
+    if ($null -ne $tokenResponse -and $tokenResponse.StatusCode -is [int] -and
+        $tokenResponse.StatusCode -eq 200 -and $tokenResponse.Body -is [string] -and
+        [Text.Encoding]::UTF8.GetByteCount($tokenResponse.Body) -le $script:VLiteHaCollectionArmMaxBytes) {
+        try {
+            $tokenDocument = ConvertFrom-VLiteHaCollectionJson $tokenResponse.Body 'secret_projection_collection_unavailable: ACA exec auth response was not valid unique-key JSON.'
+            if ($tokenDocument.properties -is [Collections.IDictionary]) { $token = $tokenDocument.properties.token }
+        } catch { $token = $null }
+    }
+    if ($token -isnot [string] -or [string]::IsNullOrWhiteSpace($token)) {
+        throw 'secret_projection_collection_unavailable: ACA exec auth returned no token.'
+    }
+    $token
+}
+
 function Invoke-VLiteHaSecretProjectionCollection {
     param(
         [Parameter(Mandatory)][string]$StateDirectory,
@@ -292,21 +312,7 @@ function Invoke-VLiteHaSecretProjectionCollection {
     $appPath = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/containerApps/$($Plan.binding.appName)"
     $before = Get-VLiteHaCollectionSnapshot $Transport $appPath $Plan $query $ExpectedImage
 
-    try { $tokenResponse = & $Transport.ExecToken "$appPath/getAuthToken$query" } catch {
-        throw 'secret_projection_collection_unavailable: ACA exec auth failed; details are withheld.'
-    }
-    $token = $null
-    if ($null -ne $tokenResponse -and $tokenResponse.StatusCode -is [int] -and
-        $tokenResponse.StatusCode -eq 200 -and $tokenResponse.Body -is [string] -and
-        [Text.Encoding]::UTF8.GetByteCount($tokenResponse.Body) -le $script:VLiteHaCollectionArmMaxBytes) {
-        try {
-            $tokenDocument = ConvertFrom-VLiteHaCollectionJson $tokenResponse.Body 'secret_projection_collection_unavailable: ACA exec auth response was not valid unique-key JSON.'
-            if ($tokenDocument.properties -is [Collections.IDictionary]) { $token = $tokenDocument.properties.token }
-        } catch { $token = $null }
-    }
-    if ($token -isnot [string] -or [string]::IsNullOrWhiteSpace($token)) {
-        throw 'secret_projection_collection_unavailable: ACA exec auth returned no token.'
-    }
+    $token = Get-VLiteHaCollectionExecToken $Transport $appPath
 
     $digest = $null
     try {
@@ -430,11 +436,16 @@ function New-VLiteHaSecretProjectionCollectionTransport {
                 $buffer = [byte[]]::new(8192)
                 $message = [IO.MemoryStream]::new()
                 $total = 0
+                $partial = $false
                 while ($true) {
                     $received = $socket.ReceiveAsync([ArraySegment[byte]]::new($buffer), $cancel.Token).GetAwaiter().GetResult()
-                    if ($received.MessageType -eq [Net.WebSockets.WebSocketMessageType]::Close) { break }
+                    if ($received.MessageType -eq [Net.WebSockets.WebSocketMessageType]::Close) {
+                        if ($partial) { throw 'incomplete exec message' }
+                        break
+                    }
+                    $partial = -not $received.EndOfMessage
                     $total += $received.Count
-                    if ($total -gt $limits.Exec -or $frames.Count -gt 256) { throw 'exec output exceeds the bound' }
+                    if ($total -gt $limits.Exec -or $frames.Count -ge 256) { throw 'exec output exceeds the bound' }
                     $message.Write($buffer, 0, $received.Count)
                     if ($received.EndOfMessage) { $frames.Add($message.ToArray()); $message.SetLength(0) }
                 }

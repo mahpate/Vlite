@@ -2,8 +2,11 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import stat
+import sys
 import tempfile
 import zlib
 
@@ -121,6 +124,9 @@ def replay_export(*, archive, sha256, plan, snapshots, records):
     from collect import MAX_BYTES, gateway_url, sequence_floor
 
     try:
+        # gateway_url and check_expected call .items() on the pin maps; refuse other JSON shapes first.
+        if not isinstance(plan, dict) or not all(isinstance(pin, dict) for pin in _role_map(plan["pins"]).values()):
+            raise ValueError
         gateway_url(plan)
         if (not isinstance(archive, bytes) or len(archive) > MAX_BYTES
                 or hashlib.sha256(archive).hexdigest() != sha256):
@@ -130,7 +136,8 @@ def replay_export(*, archive, sha256, plan, snapshots, records):
         if len(raw) > MAX_BYTES or not decoder.eof or decoder.unused_data:
             raise ValueError
         doc = json.loads(raw.decode("ascii"), object_pairs_hook=unique)
-        if (doc["qualified"] is not False or not all(_same_json(doc[k], v) for k, v in plan.items())
+        if (not isinstance(doc, dict) or not isinstance(doc["cycles"], dict) or not isinstance(records, dict)
+                or doc["qualified"] is not False or not all(_same_json(doc[k], v) for k, v in plan.items())
                 or set(doc["cycles"]) != {"manual", "scheduled"} or set(records) != set(doc["cycles"])):
             raise ValueError
         with tempfile.TemporaryDirectory() as private:
@@ -143,8 +150,9 @@ def replay_export(*, archive, sha256, plan, snapshots, records):
         verdicts = {}
         previous_sequence = 0
         for epoch, phase in enumerate(("manual", "scheduled"), 1):
-            cycle = doc["cycles"][phase]
-            record = records[phase]
+            cycle, record = doc["cycles"][phase], records[phase]
+            if not isinstance(cycle, dict) or not isinstance(record, dict) or not isinstance(record["journal"], dict):
+                raise ValueError
             journal = record["journal"]
             sequence = cycle.pop("candidate_sequence")
             if (not _same_json(cycle["high_water"], record["high_water"]) or cycle["high_water"][0] != epoch
@@ -169,3 +177,74 @@ def replay_export(*, archive, sha256, plan, snapshots, records):
     except (IndexError, KeyError, OSError, OverflowError, RecursionError, TypeError, ValueError, zlib.error):
         pass
     raise ValueError("invalid collector export")
+
+
+def _read_bounded(path, limit):
+    """Read one bounded regular file that is neither a symbolic link nor hard-linked elsewhere."""
+    named = os.lstat(path)
+    if not stat.S_ISREG(named.st_mode):
+        raise ValueError
+    # A replacement FIFO must not block the identity check on Unix.
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    with open(fd, "rb") as stream:
+        opened = os.fstat(fd)
+        if (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino) or opened.st_nlink != 1:
+            raise ValueError
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError
+    return data
+
+
+def _constant(name):
+    raise ValueError
+
+
+def main(args):
+    """python collector_replay.py DIRECTORY OPERATOR_SHA256
+
+    OPERATOR_SHA256 is the independently held lowercase SHA-256 of the exact
+    DIRECTORY/operator.json bytes: a UTF-8 JSON object with exactly sha256 (of
+    DIRECTORY/closed.json.gz), planJson, snapshots, records and target (the
+    independent collector identity with run equal to plan.run and qualified
+    false). Prints only the bounded fields of both verdicts and returns 0 when
+    both passed unqualified; otherwise prints a fixed refusal and returns 1.
+    """
+    try:
+        from collect import MAX_BYTES
+
+        directory, digest = args
+        raw = _read_bounded(Path(directory, "operator.json"), MAX_BYTES)
+        if hashlib.sha256(raw).hexdigest() != digest:
+            raise ValueError
+        operator = json.loads(raw.decode("utf-8"), object_pairs_hook=unique, parse_constant=_constant)
+        if not isinstance(operator, dict) or set(operator) != {"sha256", "planJson", "snapshots", "records", "target"}:
+            raise ValueError
+        projected, target = operator["planJson"], operator["target"]
+        if (not isinstance(projected, str) or not isinstance(target, dict)
+                or hashlib.sha256(projected.encode()).hexdigest() != target["planSha256"]):
+            raise ValueError
+        plan = json.loads(projected, object_pairs_hook=unique, parse_constant=_constant)
+        if (not isinstance(plan, dict) or target.get("run") != plan.get("run")
+                or target["app"] != plan["pins"]["writer"]["deployment"] + "-collector"
+                or target.get("qualified") is not False):
+            raise ValueError
+        verdicts = replay_export(archive=_read_bounded(Path(directory, "closed.json.gz"), MAX_BYTES),
+                                 sha256=operator["sha256"], plan=plan, snapshots=operator["snapshots"],
+                                 records=operator["records"])
+        summary = {phase: {key: verdicts[phase][key] for key in
+                           ("passed", "qualified", "hold_ns", "past_bound_valid_samples")}
+                   for phase in ("manual", "scheduled")}
+        if not all(v["passed"] is True and v["qualified"] is False for v in summary.values()):
+            raise ValueError
+        print(json.dumps(summary, separators=(",", ":")))
+        return 0
+    except (IndexError, KeyError, OSError, OverflowError, RecursionError, TypeError, ValueError):
+        pass
+    print("collector replay refused", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
