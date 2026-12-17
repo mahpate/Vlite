@@ -6597,9 +6597,9 @@ zero) and vice versa for the upper bound. Sort endpoints independently.
 
 | Interval | Nearest-rank p95 (s) | Maximum (s) |
 |---|---:|---:|
-| Commit to published head | 55.527-55.789 | 55.659-55.907 |
-| Published head to reader visibility | 0.030-0.466 | 0.037-0.473 |
-| Commit to reader visibility | 55.648-55.864 | 55.654-55.887 |
+| Commit to published head | 55.527-55.789 | 55.659-55.908 |
+| Published head to reader visibility | 0.029-0.466 | 0.036-0.473 |
+| Commit to reader visibility | 55.647-55.865 | 55.653-55.887 |
 
 Most of the delay preceded the head change. These are overlapping
 observation bounds, not additive durations. The head is not a timestamp
@@ -6607,3 +6607,24 @@ for the upload itself, and serving includes discovery, restore, apply
 and 200 ms sentinel polling. Two publications on one host do not establish
 a production bound. The workload did not change policy or qualify a gate.
 Result SHA-256 `4703eaf4bd4832f73761fa22ed161ba14f2343943e076b737f136288e309da2a`.
+
+### 2026-12-17: installed inventory and collector packaging (ITEM-010)
+
+The installed snapshot check now binds both main and init compute to
+the independently generated render, allowing only the paired documented
+ephemeral storage default. At the observed 0.25 vCPU this is `1Gi` on
+both, not a main-only exception. Other CPU sizes are synthetic cases.
+The comparison uses the actual dictionary keys and count even when
+entries have those names. The writer matches custody names ordinally.
+Both object and dictionary cases passed in the standalone PowerShell
+suites on Windows and Linux. Snapshot agreement still does not verify
+secret contents, seed execution or continuing membership.
+
+The Python trust store in the original process-observer image had no
+CA roots. At `2792a2d4` a separate `cutover-collector` child stage loads
+142 roots from the existing builder bundle, with hostname and certificate
+verification required. All four Python modules matched the LF checkout.
+The collector, observed app and ordinary API had the same native server
+SHA-256 `3fa67a72a9727af1686280c7957f5c2f45cfc31bcaaec5c8930cc810b682c136`.
+Only the collector includes the sampler; the API has no Python. These
+are local non-root image checks, not a registry pin or a live ACA run.

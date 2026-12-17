@@ -12,7 +12,8 @@ function ConvertTo-VLiteGatewayInventoryObject($Value) {
         ($null -ne $Value -and $Value.GetType() -eq [Management.Automation.PSCustomObject])) {
         $result = @{}
         if ($Value -is [Collections.IDictionary]) {
-            foreach ($key in $Value.Keys) {
+            # PSBase: an entry named Keys or Count must not stand in for the dictionary's own members.
+            foreach ($key in $Value.PSBase.Keys) {
                 if ($key -isnot [string] -or $result.ContainsKey($key)) { throw 'duplicate key' }
                 $result[$key] = ConvertTo-VLiteGatewayInventoryObject $Value[$key]
             }
@@ -41,10 +42,10 @@ function Test-VLiteGatewayInventoryEqual($Actual, $Expected) {
         return ($Actual -is [int] -or $Actual -is [long]) -and $Actual -eq $Expected
     }
     if ($Expected -is [Collections.IDictionary]) {
-        if ($Actual -isnot [Collections.IDictionary] -or $Actual.Count -ne $Expected.Count) { return $false }
-        foreach ($key in $Expected.Keys) {
+        if ($Actual -isnot [Collections.IDictionary] -or $Actual.PSBase.Count -ne $Expected.PSBase.Count) { return $false }
+        foreach ($key in $Expected.PSBase.Keys) {
             # Do not let case-insensitive PowerShell dictionaries relax the contract.
-            $matches = @($Actual.Keys | Where-Object { $_ -is [string] -and [string]::Equals($_, $key, [StringComparison]::Ordinal) })
+            $matches = @($Actual.PSBase.Keys | Where-Object { $_ -is [string] -and [string]::Equals($_, $key, [StringComparison]::Ordinal) })
             if ($matches.Count -ne 1 -or -not (Test-VLiteGatewayInventoryEqual $Actual[$matches[0]] $Expected[$key])) { return $false }
         }
         return $true
@@ -84,6 +85,20 @@ function Test-VLiteStandaloneSessionId($Value) {
     return $Value -is [string] -and $Value -cmatch '\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z'
 }
 
+# ACA's documented ephemeralStorage default for resources stated without one,
+# as delivery.rs ephemeral_default: 0.25 vCPU 1Gi, 0.5 2Gi, 1 4Gi, more 8Gi.
+# Any other cpu, or stated storage, has none.
+function Add-VLiteEphemeralDefault($Resources) {
+    if ($Resources -isnot [Collections.IDictionary] -or $Resources.Contains('ephemeralStorage') -or
+        $Resources['cpu'] -isnot [double]) { throw 'resource binding' }
+    $cpu = $Resources['cpu']
+    $size = if ($cpu -eq 0.25) { '1Gi' } elseif ($cpu -eq 0.5) { '2Gi' } elseif ($cpu -eq 1.0) { '4Gi' } elseif ($cpu -gt 1.0) { '8Gi' }
+    if ($null -eq $size) { throw 'resource binding' }
+    $result = ConvertTo-VLiteGatewayInventoryObject $Resources
+    $result['ephemeralStorage'] = $size
+    return , $result
+}
+
 # Init containers are refused unless the caller explicitly selects the installed
 # writer, which must carry exactly its one generated seed-install init container.
 function Assert-VLiteGatewayInventoryTemplate($Actual, $Expected, [string]$Image, [switch]$InstalledSeedInit) {
@@ -93,8 +108,22 @@ function Assert-VLiteGatewayInventoryTemplate($Actual, $Expected, [string]$Image
     }
     if ($InstalledSeedInit) {
         if ($Expected.initContainers -isnot [Collections.IList] -or $Expected.initContainers.Count -ne 1 -or
-            $Actual.initContainers -isnot [Collections.IList] -or $Actual.initContainers.Count -ne 1 -or
-            -not (Test-VLiteGatewayInventoryEqual $Actual.initContainers $Expected.initContainers)) { throw 'init binding' }
+            $Actual.initContainers -isnot [Collections.IList] -or $Actual.initContainers.Count -ne 1) { throw 'init binding' }
+        # The main resources bind too. As delivery.rs init_bound, readback may add
+        # the default only as a pair: on the main and on every init, each at the
+        # size for its own stated cpu; every other field and value is exact.
+        $resources = $Expected.containers[0].resources
+        $init = $Expected.initContainers
+        if (-not (Test-VLiteGatewayInventoryEqual $Actual.containers[0].resources $resources)) {
+            $resources = Add-VLiteEphemeralDefault $resources
+            $init = @(foreach ($c in $Expected.initContainers) {
+                    $copy = ConvertTo-VLiteGatewayInventoryObject $c
+                    $copy['resources'] = Add-VLiteEphemeralDefault $c['resources']
+                    $copy
+                })
+        }
+        if (-not (Test-VLiteGatewayInventoryEqual $Actual.containers[0].resources $resources) -or
+            -not (Test-VLiteGatewayInventoryEqual $Actual.initContainers $init)) { throw 'init binding' }
     } elseif ($null -ne $Actual.initContainers -and
         ($Actual.initContainers -isnot [Collections.IList] -or $Actual.initContainers.Count -ne 0)) {
         throw 'container shape'
@@ -194,7 +223,7 @@ function Assert-VLiteGatewayInventoryCore {
         ($null -eq $traffic[0].revisionName -and $traffic[0].latestRevision -cne $true)) { throw 'traffic' }
     Assert-VLiteGatewayInventoryTemplate $p.template $generated.properties.template $ExpectedImage
     $appSecrets = $p.configuration.secrets
-    if ($appSecrets -isnot [Collections.IList] -or $appSecrets.Count -ne $secrets.Count) { throw 'secret names' }
+    if ($appSecrets -isnot [Collections.IList] -or $appSecrets.Count -ne $secrets.PSBase.Count) { throw 'secret names' }
     $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($s in $appSecrets) {
         if ($s -isnot [Collections.IDictionary] -or $s.name -isnot [string] -or -not $names.Add($s.name)) { throw 'secret names' }

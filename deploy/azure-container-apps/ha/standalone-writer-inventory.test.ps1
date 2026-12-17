@@ -377,6 +377,193 @@ try {
         foreach ($t in Get-InstalledTemplates $a) { $t.containers[0].volumeMounts += @{ volumeName = 'seed-install'; mountPath = '/run/vlite-seed' } }
     } $installed
 
+    # Main resources bind in explicit mode: as rendered, or with ACA's documented ephemeralStorage
+    # default (delivery.rs ephemeral_default and init_bound) reported as a pair on the main and the
+    # seed-install init container, at the size for their stated cpu, in each template independently.
+    function Set-Ephemeral($t, $Main, $Init) {
+        $t.containers[0].resources.ephemeralStorage = $Main
+        $t.initContainers[0].resources.ephemeralStorage = $Init
+    }
+    function Set-InstalledCpu($a, [double]$Cpu, [string]$Memory) {
+        $a.Config.WriterCpu = $Cpu; $a.Config.WriterMemory = $Memory
+        foreach ($t in Get-InstalledTemplates $a) {
+            foreach ($c in $t.containers[0], $t.initContainers[0]) { $c.resources.cpu = $Cpu; $c.resources.memory = $Memory }
+        }
+    }
+    function ConvertTo-ObjectForm($a) {
+        foreach ($name in 'App', 'Revisions', 'ReplicaInventories', 'Render') {
+            $a[$name] = ConvertFrom-Json -InputObject (ConvertTo-Json -InputObject $a[$name] -Depth 100) -NoEnumerate
+        }
+    }
+    function Assert-InstalledAccepted([string]$Label, [scriptblock]$Change, $Source = $script:installed) {
+        $a = Copy-Recording $Source
+        & $Change $a
+        Assert ((Test-VLiteHaStandaloneWriterInventory @a).status -ceq 'InstalledWriterSnapshotMatchesRender') "Expected acceptance: $Label"
+        ConvertTo-ObjectForm $a
+        Assert ((Test-VLiteHaStandaloneWriterInventory @a).status -ceq 'InstalledWriterSnapshotMatchesRender') "Expected object acceptance: $Label"
+    }
+    function Assert-RefusedForms([string]$Label, [scriptblock]$Change, $Source = $script:installed) {
+        Assert-Refused $Label $Change $Source
+        $a = Copy-Recording $Source
+        & $Change $a
+        ConvertTo-ObjectForm $a
+        $errorText = $null
+        try { Test-VLiteHaStandaloneWriterInventory @a | Out-Null } catch { $errorText = $_.Exception.Message }
+        Assert ($errorText -ceq $refusal) "Expected safe object refusal: $Label"
+    }
+    Assert-InstalledAccepted 'app ephemeral pair' { param($a) Set-Ephemeral $a.App.properties.template '1Gi' '1Gi' }
+    Assert-InstalledAccepted 'revision ephemeral pair' { param($a) Set-Ephemeral $a.Revisions.value[0].properties.template '1Gi' '1Gi' }
+    Assert-InstalledAccepted 'app and revision ephemeral pair' {
+        param($a)
+        foreach ($t in $a.App.properties.template, $a.Revisions.value[0].properties.template) { Set-Ephemeral $t '1Gi' '1Gi' }
+    }
+    foreach ($pair in @(@(0.5, '1Gi', '2Gi'), @(1.0, '2Gi', '4Gi'), @(1.25, '2.5Gi', '8Gi'), @(2.0, '4Gi', '8Gi'))) {
+        $cpu, $memory, $storage = $pair
+        Assert-InstalledAccepted "cpu $cpu" { param($a) Set-InstalledCpu $a $cpu $memory }
+        Assert-InstalledAccepted "cpu $cpu ephemeral pair" {
+            param($a)
+            Set-InstalledCpu $a $cpu $memory
+            foreach ($t in $a.App.properties.template, $a.Revisions.value[0].properties.template) { Set-Ephemeral $t $storage $storage }
+        }
+        Assert-Refused "cpu $cpu with the 0.25 vCPU size" {
+            param($a)
+            Set-InstalledCpu $a $cpu $memory; Set-Ephemeral $a.App.properties.template '1Gi' '1Gi'
+        } $installed
+        Assert-Refused "cpu $cpu main-only ephemeral" {
+            param($a)
+            Set-InstalledCpu $a $cpu $memory; $a.App.properties.template.containers[0].resources.ephemeralStorage = $storage
+        } $installed
+    }
+    # 0.75 vCPU has no documented default: only the rendered resources bind.
+    Assert-InstalledAccepted 'cpu 0.75' { param($a) Set-InstalledCpu $a 0.75 '1.5Gi' }
+    foreach ($storage in '1Gi', '2Gi', '4Gi', '8Gi') {
+        Assert-Refused "cpu 0.75 ephemeral pair $storage" { param($a) Set-InstalledCpu $a 0.75 '1.5Gi'; Set-Ephemeral $a.App.properties.template $storage $storage } $installed
+    }
+    $resourceDrifts = [ordered]@{
+        'main-only ephemeral' = { param($t) $t.containers[0].resources.ephemeralStorage = '1Gi' }
+        'ephemeral size' = { param($t) Set-Ephemeral $t '2Gi' '2Gi' }
+        'ephemeral text case' = { param($t) Set-Ephemeral $t '1gi' '1gi' }
+        'ephemeral spacing' = { param($t) Set-Ephemeral $t '1Gi ' '1Gi ' }
+        'ephemeral number' = { param($t) Set-Ephemeral $t 1 1 }
+        'ephemeral null' = { param($t) Set-Ephemeral $t $null $null }
+        'ephemeral list' = { param($t) Set-Ephemeral $t @('1Gi') @('1Gi') }
+        'ephemeral main size' = { param($t) Set-Ephemeral $t '2Gi' '1Gi' }
+        'ephemeral init size' = { param($t) Set-Ephemeral $t '1Gi' '2Gi' }
+        'ephemeral init null' = { param($t) Set-Ephemeral $t '1Gi' $null }
+        'ephemeral key case' = { param($t) foreach ($c in $t.containers[0], $t.initContainers[0]) { $c.resources['EphemeralStorage'] = '1Gi' } }
+        'main cpu' = { param($t) $t.containers[0].resources.cpu = 0.5 }
+        'main cpu with pair' = { param($t) $t.containers[0].resources.cpu = 0.5; Set-Ephemeral $t '2Gi' '1Gi' }
+        'cpu with pair' = { param($t) foreach ($c in $t.containers[0], $t.initContainers[0]) { $c.resources.cpu = 0.5 }; Set-Ephemeral $t '2Gi' '2Gi' }
+        'main cpu text' = { param($t) $t.containers[0].resources.cpu = '0.25' }
+        'main memory' = { param($t) $t.containers[0].resources.memory = '1Gi' }
+        'main memory with pair' = { param($t) $t.containers[0].resources.memory = '1Gi'; Set-Ephemeral $t '1Gi' '1Gi' }
+        'main memory missing with pair' = { param($t) $t.containers[0].resources.Remove('memory'); Set-Ephemeral $t '1Gi' '1Gi' }
+        'main resources missing' = { param($t) $t.containers[0].Remove('resources') }
+        'main resources null' = { param($t) $t.containers[0].resources = $null }
+        'main resources empty' = { param($t) $t.containers[0].resources = @{} }
+        'main resources ephemeral only' = { param($t) $t.containers[0].resources = @{ ephemeralStorage = '1Gi' }; $t.initContainers[0].resources.ephemeralStorage = '1Gi' }
+        'unrelated main default' = { param($t) $t.containers[0].resources.gpu = 0 }
+        'unrelated main default with pair' = { param($t) Set-Ephemeral $t '1Gi' '1Gi'; $t.containers[0].resources.gpu = 0 }
+        'unrelated init default with pair' = { param($t) Set-Ephemeral $t '1Gi' '1Gi'; $t.initContainers[0].resources.gpu = 0 }
+        'pair with init drift' = { param($t) Set-Ephemeral $t '1Gi' '1Gi'; $t.initContainers[0].args[3] = $otherOperation }
+        'pair with init extra field' = { param($t) Set-Ephemeral $t '1Gi' '1Gi'; $t.initContainers[0].probes = @() }
+        'main ephemeral without init' = { param($t) $t.containers[0].resources.ephemeralStorage = '1Gi'; $t.Remove('initContainers') }
+    }
+    foreach ($label in $resourceDrifts.Keys) {
+        $drift = $resourceDrifts[$label]
+        Assert-Refused "$label (app)" { param($a) & $drift $a.App.properties.template } $installed
+        Assert-Refused "$label (revision)" { param($a) & $drift $a.Revisions.value[0].properties.template } $installed
+        Assert-Refused "$label (consistent)" { param($a) foreach ($t in Get-InstalledTemplates $a) { & $drift $t } } $installed
+    }
+    Assert-Refused 'render ephemeral pair' { param($a) Set-Ephemeral $a.Render.properties.template '1Gi' '1Gi' } $installed
+    Assert-Refused 'render main ephemeral' { param($a) $a.Render.properties.template.containers[0].resources.ephemeralStorage = '1Gi' } $installed
+    # The generic mode keeps comparing only the main container fields it always compared.
+    $genericDefault = Copy-Recording $recording
+    foreach ($t in $genericDefault.App.properties.template, $genericDefault.Revisions.value[0].properties.template) {
+        $t.containers[0].resources.ephemeralStorage = '1Gi'
+    }
+    Assert ((Test-VLiteHaStandaloneWriterInventory @genericDefault).status -ceq 'WriterSnapshotMatchesRender') 'The generic mode must keep its main-container contract.'
+
+    # Dictionary entries named Keys, Count or PSBase never hide an added field, in hashtable or
+    # PSCustomObject form, in the render, the app or the active revision.
+    $shadows = [ordered]@{
+        'Keys' = { param($d) $names = @($d.PSBase.Keys); $d['owner'] = 'synthetic'; $d['Keys'] = $names }
+        'Count' = { param($d) $n = $d.PSBase.Count; $d['owner'] = 'synthetic'; $d['Count'] = $n }
+        'Keys and Count' = { param($d) $names = @($d.PSBase.Keys); $n = $d.PSBase.Count; $d['owner'] = 'synthetic'; $d['Keys'] = $names; $d['Count'] = $n }
+    }
+    $shadowTargets = [ordered]@{
+        'init container' = { param($t) $t.initContainers[0] }
+        'init resources' = { param($t) $t.initContainers[0].resources }
+        'init key reference' = { param($t) $t.initContainers[0].env[0] }
+        'main resources' = { param($t) $t.containers[0].resources }
+        'bundle volume' = { param($t) @($t.volumes | Where-Object name -CEQ 'seed-install')[0] }
+        'bundle projection' = { param($t) @($t.volumes | Where-Object name -CEQ 'seed-install')[0].secrets[0] }
+    }
+    foreach ($shadow in $shadows.PSBase.Keys) {
+        $hide = $shadows[$shadow]
+        foreach ($target in $shadowTargets.Keys) {
+            $select = $shadowTargets[$target]
+            Assert-RefusedForms "$target hidden by $shadow (render)" { param($a) & $hide (& $select $a.Render.properties.template) }
+            Assert-RefusedForms "$target hidden by $shadow (app)" { param($a) & $hide (& $select $a.App.properties.template) }
+            Assert-RefusedForms "$target hidden by $shadow (revision)" { param($a) & $hide (& $select $a.Revisions.value[0].properties.template) }
+        }
+        Assert-RefusedForms "tags hidden by $shadow (render)" { param($a) & $hide $a.Render.tags }
+        Assert-RefusedForms "tags hidden by $shadow (app)" { param($a) & $hide $a.App.tags }
+        Assert-RefusedForms "tags hidden by $shadow (consistent)" { param($a) & $hide $a.Render.tags; & $hide $a.App.tags }
+        Assert-RefusedForms "generic tags hidden by $shadow" { param($a) & $hide $a.Render.tags; & $hide $a.App.tags } $recording
+    }
+    Assert-RefusedForms 'render key secret with Count' { param($a) @($a.Render.properties.configuration.secrets | Where-Object name -CEQ $keyName)[0]['Count'] = 2 }
+    Assert-RefusedForms 'render bundle secret with Count' { param($a) @($a.Render.properties.configuration.secrets | Where-Object name -CEQ $bundleName)[0]['Count'] = 2 }
+    Assert-RefusedForms 'generic render key secret with Count' {
+        param($a) @($a.Render.properties.configuration.secrets | Where-Object name -CEQ 'encryption-key-g1')[0]['Count'] = 2
+    } $recording
+    # A render secret named Count cannot pass as the builder's secret count.
+    foreach ($n in 0..6) {
+        foreach ($source in $installed, $recording) {
+            Assert-Refused "secret named Count ($n)" {
+                param($a)
+                $a.Render.properties.configuration.secrets += @{ name = 'Count'; value = "$n" }
+                $a.App.properties.configuration.secrets += @{ name = 'Count' }
+            } $source
+        }
+    }
+    Assert-Refused 'generic dictionary tags hidden by Keys and Count' {
+        param($a)
+        $d = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+        foreach ($k in $a.App.tags.PSBase.Keys) { $d[$k] = $a.App.tags[$k] }
+        & $shadows['Keys and Count'] $d
+        $a.App.tags = $d
+    } $installed
+    # ConvertFrom-Json reserves PSBase; a hashtable entry of that name is an ordinary added field.
+    Assert-Refused 'init PSBase entry' { param($a) $i = $a.App.properties.template.initContainers[0]; $i['PSBase'] = @{ Count = $i.PSBase.Count } } $installed
+    Assert-Refused 'tags PSBase entry' { param($a) foreach ($t in $a.Render.tags, $a.App.tags) { $t['PSBase'] = @{ Count = $t.PSBase.Count } } } $installed
+    Assert-Refused 'wrapped tags hidden by Keys and Count' { param($a) & $shadows['Keys and Count'] $a.App.tags; $a.App.tags = [psobject]$a.App.tags } $installed
+    Assert-Refused 'wrapped init hidden by Keys and Count' {
+        param($a)
+        $t = $a.App.properties.template
+        & $shadows['Keys and Count'] $t.initContainers[0]
+        $t.initContainers = @([psobject]$t.initContainers[0])
+    } $installed
+
+    # Custody names compare ordinally: a culture-equal variant (soft hyphen) is never custody.
+    $softKey = $keyName.Insert(1, "`u{ad}")
+    Assert-Refused 'culture-equal key name' { param($a) Rename-InstalledSecret $a $keyName $softKey } $installed
+    Assert-Refused 'culture-equal bundle name' { param($a) Rename-InstalledSecret $a $bundleName $bundleName.Insert(1, "`u{ad}") } $installed
+    Assert-Refused 'culture-equal extra key' {
+        param($a)
+        $a.Render.properties.configuration.secrets += @{ name = $softKey; value = $key }
+        $a.App.properties.configuration.secrets += @{ name = $softKey }
+    } $installed
+    $variant = Copy-Recording $installed.Render
+    $variant.properties.configuration.secrets += @{ name = $softKey; value = $key }
+    $suffix = $installed.ExpectedRevision.Substring("$($config.WriterName)--".Length)
+    $softCustody = $false
+    try {
+        New-VLiteWriterInventoryExpected (ConvertTo-VLiteGatewayInventoryObject $variant) (ConvertTo-VLiteGatewayInventoryObject $installed.Config) `
+            $suffix $obs $starts (New-VLiteWriterInstalledBinding $operation $session) | Out-Null
+    } catch { $softCustody = $true }
+    Assert $softCustody 'A culture-equal custody name must not be extracted as custody.'
+
     # Application, revision, replica, role and issuer context stay bound in explicit mode.
     Assert-Refused 'installed identity' { param($a) $a.App.identity.userAssignedIdentities = @{ other = @{} } } $installed
     Assert-Refused 'installed issuer audience' { param($a) $a.Config.WriterAudience = 'other-audience' } $installed

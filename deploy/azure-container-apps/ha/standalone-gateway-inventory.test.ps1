@@ -317,4 +317,55 @@ foreach ($bad in @($session.ToUpperInvariant(), "$session`n", $session.Replace('
     Assert-Refused 'malformed session tag' { param($a) foreach ($m in $a.Render, $a.App) { $m.tags['vlite-session'] = $bad }; $a.ExpectedSessionId = $bad } $sessionRecording
 }
 
+# Tag entries named Keys or Count never hide an added tag, in hashtable or PSCustomObject form,
+# for the base render, prepare.ps1's fixture tags, and the session binding.
+function Assert-RefusedForms([string]$Label, [scriptblock]$Change, $Source) {
+    Assert-Refused $Label $Change $Source
+    $a = Copy-Recording $Source
+    & $Change $a
+    foreach ($name in 'App', 'Revisions', 'ReplicaInventories', 'Render') {
+        $a[$name] = ConvertFrom-Json -InputObject (ConvertTo-Json -InputObject $a[$name] -Depth 100) -NoEnumerate
+    }
+    $errorText = $null
+    try { Test-VLiteHaStandaloneGatewayInventory @a | Out-Null } catch { $errorText = $_.Exception.Message }
+    Assert ($errorText -ceq 'gateway_inventory_refused: invalid, incomplete, or contradictory evidence; details withheld.') "Expected safe object refusal: $Label"
+}
+$script:fixtureRecording = Copy-Recording $recording
+foreach ($m in $fixtureRecording.Render, $fixtureRecording.App) { Set-VLiteStandaloneFixtureTags $m }
+$fixture = Test-VLiteHaStandaloneGatewayInventory @fixtureRecording
+Assert ($fixture.status -ceq 'PartialConfigurationUnverified' -and -not $fixture.Contains('sessionTagBound')) 'The fixture-tagged gateway must validate.'
+$shadows = [ordered]@{
+    'Keys' = { param($d) $names = @($d.PSBase.Keys); $d['owner'] = 'synthetic'; $d['Keys'] = $names }
+    'Count' = { param($d) $n = $d.PSBase.Count; $d['owner'] = 'synthetic'; $d['Count'] = $n }
+    'Keys and Count' = { param($d) $names = @($d.PSBase.Keys); $n = $d.PSBase.Count; $d['owner'] = 'synthetic'; $d['Keys'] = $names; $d['Count'] = $n }
+}
+foreach ($shadow in $shadows.PSBase.Keys) {
+    $hide = $shadows[$shadow]
+    Assert-RefusedForms "base render tags hidden by $shadow" { param($a) & $hide $a.Render.tags } $recording
+    Assert-RefusedForms "base tags hidden by $shadow" { param($a) & $hide $a.Render.tags; & $hide $a.App.tags } $recording
+    Assert-RefusedForms "fixture render tags hidden by $shadow" { param($a) & $hide $a.Render.tags } $fixtureRecording
+    Assert-RefusedForms "fixture app tags hidden by $shadow" { param($a) & $hide $a.App.tags } $fixtureRecording
+    Assert-RefusedForms "fixture tags hidden by $shadow" { param($a) & $hide $a.Render.tags; & $hide $a.App.tags } $fixtureRecording
+    Assert-RefusedForms "session render tags hidden by $shadow" { param($a) & $hide $a.Render.tags } $sessionRecording
+    Assert-RefusedForms "session app tags hidden by $shadow" { param($a) & $hide $a.App.tags } $sessionRecording
+    Assert-RefusedForms "session tags hidden by $shadow" { param($a) & $hide $a.Render.tags; & $hide $a.App.tags } $sessionRecording
+}
+Assert-Refused 'base tags PSBase entry' { param($a) $a.Render.tags['PSBase'] = @{ Count = $a.Render.tags.PSBase.Count } }
+Assert-Refused 'session generic dictionary tags hidden by Keys and Count' {
+    param($a)
+    $d = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+    foreach ($k in $a.App.tags.PSBase.Keys) { $d[$k] = $a.App.tags[$k] }
+    & $shadows['Keys and Count'] $d
+    $a.App.tags = $d
+} $sessionRecording
+Assert-Refused 'session wrapped tags hidden by Keys and Count' { param($a) & $shadows['Keys and Count'] $a.App.tags; $a.App.tags = [psobject]$a.App.tags } $sessionRecording
+# A render secret named Count cannot pass as the builder's secret count.
+foreach ($n in 0..6) {
+    Assert-Refused "secret named Count ($n)" {
+        param($a)
+        $a.Render.properties.configuration.secrets += @{ name = 'Count'; value = "$n" }
+        $a.App.properties.configuration.secrets += @{ name = 'Count' }
+    }
+}
+
 'standalone gateway inventory: synthetic offline tests passed'

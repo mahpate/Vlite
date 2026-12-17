@@ -30,15 +30,18 @@ function New-VLiteWriterInstalledBinding($OperationId, $SessionId) {
 function New-VLiteWriterInventoryExpected($Render, [hashtable]$Config, [string]$Suffix, [string]$Observation, [string]$Ledger, $Installed) {
     $g = "g$([int]$Config.SecretGeneration)"
     $keySecret = if ($null -ne $Installed) { $Installed.keyName } else { "encryption-key-$g" }
-    $custody = @($keySecret) + @(if ($null -ne $Installed) { $Installed.bundleName })
+    # Custody names match ordinally: a culture-equal variant is an ordinary secret.
+    $custody = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $custody.Add($keySecret) | Out-Null
+    if ($null -ne $Installed) { $custody.Add($Installed.bundleName) | Out-Null }
     if ($Render.properties.configuration.secrets -isnot [Collections.IList]) { throw 'render secrets' }
     $secrets = @{}
     $extracted = @{}
     foreach ($secret in $Render.properties.configuration.secrets) {
         # Both tables compare names case-insensitively, so no name may shadow another.
-        if ($secret -isnot [Collections.IDictionary] -or $secret.Count -ne 2 -or $secret.name -isnot [string] -or
+        if ($secret -isnot [Collections.IDictionary] -or $secret.PSBase.Count -ne 2 -or $secret.name -isnot [string] -or
             $secret.value -isnot [string] -or $secrets.ContainsKey($secret.name) -or $extracted.ContainsKey($secret.name)) { throw 'render secrets' }
-        if ($custody -ccontains $secret.name) { $extracted[$secret.name] = $secret.value; continue }
+        if ($custody.Contains($secret.name)) { $extracted[$secret.name] = $secret.value; continue }
         $secrets[$secret.name] = $secret.value
     }
     $key = $extracted[$keySecret]
@@ -63,7 +66,9 @@ function New-VLiteWriterInventoryExpected($Render, [hashtable]$Config, [string]$
     if ($null -ne $Installed) {
         # tenant-installer-profile.ps1's seed-install contract: session tag; the
         # bundle projected only into one init container pinned to the main image,
-        # sharing the main resources, operation-bound key and data mount.
+        # sharing the main resources, operation-bound key and data mount. The
+        # template check binds the main resources and admits only ACA's paired
+        # ephemeralStorage default (Assert-VLiteGatewayInventoryTemplate).
         $template = $expected.properties.template
         $data = @($container.volumeMounts | Where-Object { Test-VLiteGatewayInventoryEqual $_.mountPath '/data' })
         if ($data.Count -ne 1 -or -not (Test-VLiteGatewayInventoryEqual $data[0].volumeName 'vlite-data') -or
@@ -198,7 +203,11 @@ function Test-VLiteHaStandaloneWriterInventory {
     writer.json after the installed transform: tags exactly the generated ones
     plus vlite-session; the operation-bound key in place of encryption-key-g1;
     the operation-bound bundle (1..64 KiB) projected only into exactly one pinned
-    seed-install init container in the app and active revision. Replicas may list
+    seed-install init container in the app and active revision. There the main
+    resources must also equal the render's, except that ACA's documented
+    ephemeralStorage default may be reported on both the main and init container
+    together, each at the size for its stated cpu (0.25 vCPU 1Gi, 0.5 2Gi, 1 4Gi,
+    more 8Gi; none otherwise), as the Rust custody check. Replicas may list
     that init container by name only. This does not prove secret contents, bundle
     bytes, or that seed-install ran or succeeded.
     #>

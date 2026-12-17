@@ -164,6 +164,13 @@ that init container mounts the bundle; it shares the key reference and
 data mount with the writer. A replica may report that init by name.
 Without those parameters the ordinary writer still rejects init containers.
 
+The installed writer's main and init resources must match the independent
+render in both the app and its active revision. For the fixture's 0.25 vCPU
+and `0.5Gi` memory, ACA can add `ephemeralStorage: 1Gi` to **both**
+containers in a template that omitted it. One-sided additions, CPU or
+memory drift and unrelated defaults fail. Keys such as `Count` and `Keys`
+are data, not substitutes for the dictionary's size or entries.
+
 Pass the same `-ExpectedSessionId` to the gateway checker when using a
 session-tagged gateway. Both roles require the exact fixture tags and
 matching `vlite-session` in this mode. A gateway with no expected session
