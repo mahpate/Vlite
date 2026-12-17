@@ -773,10 +773,10 @@ None of the three items is Done. ITEM-006 and ITEM-007 are partial; ITEM-008 is 
 
     The projection never contains a credential, a credential hash or another tenant's data. Publishing writes nothing to the control state, so the public gateway, which routes from the directory, never sees a pending tenant.
   - **Monotonic publication.**
-    - Publication is a compare-and-swap. It refuses a regression of the source, the read start or the revision (`projection_regressed`), a lost race (`projection_conflict` or `projection_indeterminate`) and an unbound pending admission (`projection_pending_unbound`).
+    - Publication pins the projection ETag or absence **before** starting the source read. It refuses a regression of the source, the read start or the revision (`projection_regressed`), a lost compare-and-swap (`projection_conflict`) and an unbound pending admission (`projection_pending_unbound`).
     - Other source content at the same generation `A` (a fork, or a restore replayed to the same number) is also `projection_regressed`. The publisher refuses to publish it, and a backend refuses a new revision that carries it while keeping the witness it already accepted. This matches `control_state::Poller`, which refuses a changed object whose generation did not increase (`control_state_regressed`). The source digest is SHA-256 of the re-serialized snapshot. So if a binary upgrade ever changes that serialization, publication refuses until `A` advances. That failure is safe but costs liveness, and any control-state update clears it.
-    - The publisher keeps no cache, so a restarted or resumed worker can publish only from a new source read.
-    - Nothing is written on any refusal.
+    - Every new attempt reads the source afresh. A paused attempt retains its original predecessor and read start. All Pending publications recheck the source ETag after validation (`projection_source_changed` on mismatch).
+    - A failed precondition writes nothing. An indeterminate PUT (`projection_indeterminate`) may have committed and must be reconciled before retry.
   - **Freshness at the backend** (`Reader`).
     - A witness is accepted only with a `ClockProof`. Without one, every decision returns 503 `projection_freshness_unproven` (OD-005), a poll refuses before reading the projection at all, and `ClockProof` has no production constructor. No configured number, flag, file, fixture or caller assertion is accepted as clock evidence.
     - The remaining validity, `deadline - wall - uncertainty`, is anchored to the monotonic clock when a revision is first accepted. Rereading the same witness never extends it, so a stalled publisher expires at its original deadline (`projection_stale`) however healthy the projection reads are.
@@ -788,10 +788,10 @@ None of the three items is Done. ITEM-006 and ITEM-007 are partial; ITEM-008 is 
     - Backend trust reads either the full feed or the projection (`View::Full` or `View::Projection`) for admission, quota and readiness generation.
     - Pending admission allows only the bound validator credential for the operation's audience and lineage, and only with a read-only grant (`Grant::allows_only` with Read, Search and GraphRead, in `src/server/credentials.rs`). Since 2026-11-26 the admitted grant must also be an API credential (not a `user:` session principal) whose own lineage equals the pending lineage; see the follow-up below. Anything else returns `pending_validation_read_only`, `forbidden_scope` or `envelope_invalid`.
     - A suspended tenant is refused (`tenant_suspended`).
-    - `/ready` reports the source generation but never the admission.
+    - `/ready` reports the source generation and, for Pending validation, echoes `admission: "pending"` and `operation_id`.
   - **Configuration and startup opt-in (follow-up).**
     - `--gateway-trust-file` accepts `control_projection: {store: {target_file, object, shared_key_file?}, tenant}` *instead of* `control_state`. Exactly one is required (both or neither: `gateway_trust_invalid`), so a projection backend has no shared full-feed fallback. Both members refuse unknown fields; the tenant must be 32 lowercase hex and the object a valid relative name. A legacy trust file is unchanged, and the default is off.
-    - `GatewayTrust::start` connects the configured coordination store (an offline client build) and constructs the real `Reader` without a clock proof, because no approved proof source exists (OD-005). The first poll therefore refuses `projection_freshness_unproven` before any projection read, and the binary exits before it opens the database. No production configuration can reach a serving projection backend.
+    - `GatewayTrust::start` connects the configured coordination store and constructs the real `Reader` without a clock proof (OD-005). It polls before opening the database. Only an accepted Pending projection starts this way; a routed projection refuses `projection_freshness_unproven`.
     - With a proof (test-only, through `GatewayTrust::start_projection_on`), the same `start_projection` path performs one accepted read, raises the verifier minimum to its source generation, and starts a `control-projection-poll` thread. The thread raises the minimum on every new witness and logs `control_projection_poll_failed` with its code on refusal. `stop` joins it.
     - `control_state::PollThread` is the poll loop shared by `Feed` and `Reader`; `Feed`'s behaviour is unchanged.
     - Public gateway exposure is unchanged.
@@ -7037,3 +7037,29 @@ scalar or null. The original recordings and resource lifecycles did not
 change. Gateway configuration remains `PartialConfigurationUnverified`;
 no mounted-byte attestation, continuous fleet coverage or production
 capacity follows from template correspondence. ITEM-010 remains open.
+
+### 2026-12-17: Concurrent Pending publication (ITEM-006/010)
+
+Previously, a publisher could start reading the source, pause, and take a
+concurrent withdrawal as its predecessor when both publishers saw the
+same generation and millisecond. It then overwrote the withdrawal. With
+`64c0bd16` the conditional write uses the original predecessor or absence.
+The losing publisher returns `projection_conflict`; the winning bytes
+and revision remain unchanged. Cancelling inside explicit validation now
+returns `projection_source_changed` without publishing. Both regressions
+cover initial absence and an existing witness. The generated-profile and
+encrypted Pending installer exercises passed with Docker and Azurite
+(recorded ARM transport, not a live deployment).
+
+The source and projection remain separate objects: a source change after
+the last GET is not fenced by the projection PUT. A single successor also
+cannot prove Active freshness. A publisher can read the predecessor and
+source, pause while a backend first observes that predecessor, then win
+the conditional write. The source read predates the backend's observation.
+Two advances would bound the later read only on an uninterrupted chain
+of ordered publishers. Even a chain ID cannot exclude restoring an older
+revision and later reinstating a previously published higher revision of
+that same chain. Mixed publisher versions, rollback, elapsed-clock
+continuity through VM pauses, restart and the time through actual use
+would all need independent treatment. This ordering change does not
+replace section 3.4, qualify OD-005 or enable Active admission.

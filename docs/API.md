@@ -1269,14 +1269,16 @@ The example values are local test inputs, not recommendations. `audience` has
 `poll_interval_ms` must be positive and below `s_ctl_ms`; `max_lifetime_ms`
 must be positive.
 
-Experimental and not usable yet: instead of `control_state`, a trust file can
-name one tenant's control projection,
+For Pending validation only, a trust file can replace `control_state` with
+one tenant's control projection,
 `"control_projection": {"store": {"target_file": "target.json", "object": "gateway/projection-<tenant>.json"}, "tenant": "<32 lowercase hex>"}`.
 Exactly one of the two is required. Such a backend decides only from that
-tenant's projection and never falls back to the shared control state. It has
-no qualified clock evidence for the projection's freshness, and no field of
-the trust file can supply one, so its start is refused with
-`projection_freshness_unproven` before the database is opened.
+tenant's projection and never falls back to the shared control state.
+Startup requires a readable, valid Pending witness. Only the operation's
+bound read-only validator can use it. `/ready` echoes `admission: "pending"`
+and `operation_id`; it does not indicate customer readiness. A routed
+projection still refuses startup with `projection_freshness_unproven`:
+no trust-file field can supply the required clock proof.
 
 ### Gateway configuration
 
@@ -1747,6 +1749,13 @@ Status (including list entries) reports `observed.release_pending: true`
 only when the cancellation is sealed but the operation still holds its own
 cancelled, unreceipted reservation. A fresh `cancel` using the current
 generation tokens can finish that release. This flag is not an Azure status.
+
+For `ready`, 409 `projection_source_changed` (control state changed during
+validation) and 409 `projection_conflict` (a competing projection write)
+mean **this check** did not publish its Pending admission. For 503
+`projection_indeterminate` the write may have succeeded. Check the operation
+status first; reconcile an unknown write against the stored projection
+before retrying. Do not retry a cancelled or withdrawn operation.
 
 **Transfers (DD-009, command line only).** List and status can return
 operations of kind `transfer`, which move a managed target's writer

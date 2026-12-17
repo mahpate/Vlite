@@ -1065,6 +1065,16 @@ does not establish serving freshness.
 Without that object the route answers 409
 `tenant_deployments_ready_not_configured`.
 
+**If publication races another change**, select **Check status** first.
+`projection_source_changed` means the control state changed during
+validation. `projection_conflict` means the projection changed before
+the conditional write. Neither publishes a new admission from this check;
+an earlier or concurrent admission may still exist. For
+`projection_indeterminate`, have the operator read back the tenant's
+projection and reconcile it with the expected operation and current
+reservation before trying readiness again. Do not retry after cancellation
+or withdrawal, or repeat writer-key delivery to resolve a readiness error.
+
 Operation records live under `<prefix>tenant-operations/` beside the
 control-state object. Routes, bodies and errors are listed in the
 [API reference](API.md#managed-tenant-deployments-intent-only-opt-in-off-by-default).
