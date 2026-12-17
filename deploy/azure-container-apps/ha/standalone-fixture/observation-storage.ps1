@@ -1,0 +1,101 @@
+#Requires -Version 7.4
+. (Join-Path $PSScriptRoot 'process-observation.ps1')
+
+function Stop-VLiteHaObservationStorage {
+    throw 'observation_storage_refused: invalid, incomplete, or contradictory mappings; details withheld.'
+}
+
+function ConvertTo-VLiteObservationStorageObject($Value) {
+    $result = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+    $keys = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    if ($Value -is [Collections.IDictionary]) {
+        foreach ($entry in $Value.GetEnumerator()) {
+            if ($entry.Key -isnot [string] -or $entry.Key -match '\p{Cf}' -or -not $keys.Add($entry.Key)) {
+                Stop-VLiteHaObservationStorage
+            }
+            $result.Add($entry.Key, $entry.Value)
+        }
+    } elseif ($null -ne $Value -and $Value.GetType() -eq [Management.Automation.PSCustomObject]) {
+        foreach ($property in $Value.PSObject.Properties) {
+            if ($property.Name -match '\p{Cf}' -or -not $keys.Add($property.Name)) {
+                Stop-VLiteHaObservationStorage
+            }
+            $result.Add($property.Name, $property.Value)
+        }
+    } else {
+        Stop-VLiteHaObservationStorage
+    }
+    return , $result
+}
+
+function Test-VLiteHaObservationStorage {
+    <#
+    .SYNOPSIS
+    Checks correspondence of three caller-supplied ARM NFS storage readbacks offline.
+    .DESCRIPTION
+    Mappings is an array of exactly the explicitly requested writer, observation,
+    and launch-ledger storage children, in any order. The summary is not evidence
+    of collection, effective mounts, or qualification.
+    #>
+    param($EnvironmentId, $DeploymentId, $StorageAccount, $WriterStorageName,
+        $WriterShareName, $ObservationShareName, $LedgerShareName, $Mappings)
+
+    $subscription = '[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}'
+    if ($EnvironmentId -isnot [string] -or
+        $EnvironmentId -cnotmatch "\A/subscriptions/$subscription/resourceGroups/[a-zA-Z0-9_.()-]{1,90}/providers/Microsoft\.App/managedEnvironments/[a-z0-9-]{2,60}\z" -or
+        $DeploymentId -isnot [string] -or
+        $StorageAccount -isnot [string] -or $StorageAccount -cnotmatch '\A[a-z0-9]{3,24}\z' -or
+        $WriterStorageName -isnot [string] -or $WriterStorageName -cnotmatch '\A[a-z][a-z0-9-]{0,62}\z' -or
+        $Mappings -isnot [array] -or $Mappings.Rank -ne 1 -or $Mappings.Length -ne 3) {
+        Stop-VLiteHaObservationStorage
+    }
+
+    $shares = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($share in $WriterShareName, $ObservationShareName, $LedgerShareName) {
+        if ($share -isnot [string] -or $share -cnotmatch '\A[a-z0-9](?:[a-z0-9]|-(?!-)){1,61}[a-z0-9]\z' -or
+            -not $shares.Add($share)) {
+            Stop-VLiteHaObservationStorage
+        }
+    }
+
+    $observationName = "$DeploymentId-obs"
+    $ledgerName = "$DeploymentId-starts"
+    $config = @{ DeploymentId = $DeploymentId; WriterStorageName = $WriterStorageName }
+    try {
+        Assert-VLiteObservationStorage $config $observationName
+        Assert-VLiteLaunchLedgerStorage $config $ledgerName
+    } catch [System.Management.Automation.RuntimeException] {
+        Stop-VLiteHaObservationStorage
+    }
+
+    $remaining = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+    $remaining.Add($WriterStorageName, @{ share = $WriterShareName; mode = 'ReadWrite' })
+    $remaining.Add($observationName, @{ share = $ObservationShareName; mode = 'ReadWrite' })
+    $remaining.Add($ledgerName, @{ share = $LedgerShareName; mode = 'ReadOnly' })
+    $server = "$StorageAccount.file.core.windows.net"
+
+    foreach ($mapping in $Mappings) {
+        $row = ConvertTo-VLiteObservationStorageObject $mapping
+        $name = $row['name']
+        if ($name -isnot [string] -or -not $remaining.ContainsKey($name) -or
+            $row['id'] -isnot [string] -or
+            -not [string]::Equals($row['id'], "$EnvironmentId/storages/$name", [StringComparison]::Ordinal)) {
+            Stop-VLiteHaObservationStorage
+        }
+        $expected = $remaining[$name]
+        $properties = ConvertTo-VLiteObservationStorageObject $row['properties']
+        if ($properties.PSBase.Count -ne 1 -or -not $properties.ContainsKey('nfsAzureFile')) {
+            Stop-VLiteHaObservationStorage
+        }
+        $nfs = ConvertTo-VLiteObservationStorageObject $properties['nfsAzureFile']
+        $fields = @{ server = $server; shareName = "/$StorageAccount/$($expected.share)"; accessMode = $expected.mode }
+        foreach ($field in $fields.Keys) {
+            if ($nfs[$field] -isnot [string] -or -not [string]::Equals($nfs[$field], $fields[$field], [StringComparison]::Ordinal)) {
+                Stop-VLiteHaObservationStorage
+            }
+        }
+        [void] $remaining.Remove($name)
+    }
+
+    return [ordered]@{ status = 'ObservationStorageMappingsValidated'; mappingCount = 3; qualified = $false }
+}
