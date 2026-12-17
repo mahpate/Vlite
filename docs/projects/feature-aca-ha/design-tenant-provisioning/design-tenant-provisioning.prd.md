@@ -6794,3 +6794,16 @@ Retained rehearsal receipt SHA-256:
 `0904c669b72fbade46d0f1bd85a0716b7a12c956d8bd534f9144c20d033aa1ff`.
 This does not demonstrate live routing, scheduled maintenance, complete
 fleet evidence, storage durability or automatic failover.
+
+### 2026-12-17: writer registry readback pair (ITEM-010, still open)
+
+An ACA ARM app recording of the generated writer carried `username` and
+`passwordSecretRef`, both exactly empty strings, on its one
+managed-identity registry and was otherwise exact; the writer inventory's
+exact registry comparison refused it. The app readback may now carry that
+pair, together and both empty, in the generic and installed variants. The
+render and the expectation rebuilt from it are unchanged. Either field
+alone, null, nonempty, mistyped or miscapitalized fields, extra fields,
+and any other identity, server or registry count are still refused.
+Coverage is offline and synthetic; the live evidence was not replayed
+here and no qualification is inferred. Production admission is unchanged.

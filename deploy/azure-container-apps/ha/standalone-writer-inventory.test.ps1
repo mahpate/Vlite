@@ -498,6 +498,69 @@ try {
     }
     Assert ((Test-VLiteHaStandaloneWriterInventory @genericDefault).status -ceq 'WriterSnapshotMatchesRender') 'The generic mode must keep its main-container contract.'
 
+    # A live ACA app readback added username and passwordSecretRef, both exactly empty strings, to
+    # the one generated managed-identity registry. Only that pair, in the app alone, is admitted.
+    function Set-RegistryCredentialPair($c, $User, $Password) {
+        $r = $c.registries[0]
+        $c.registries = @([ordered]@{ server = $r.server; username = $User; passwordSecretRef = $Password; identity = $r.identity })
+    }
+    $registryVariants = @(@('generic', $recording, 'WriterSnapshotMatchesRender'), @('installed', $installed, 'InstalledWriterSnapshotMatchesRender'))
+    foreach ($variant in $registryVariants) {
+        $name, $source, $status = $variant
+        $paired = Copy-Recording $source
+        Set-RegistryCredentialPair $paired.App.properties.configuration '' ''
+        foreach ($form in 'dictionary', 'object') {
+            if ($form -ceq 'object') { ConvertTo-ObjectForm $paired }
+            $before = ConvertTo-Json $paired -Depth 100
+            Assert ((Test-VLiteHaStandaloneWriterInventory @paired).status -ceq $status) "Expected the empty registry pair ($name, $form)."
+            Assert ((ConvertTo-Json $paired -Depth 100) -ceq $before) "The registry check altered its inputs ($name, $form)."
+        }
+    }
+    $registryDrifts = [ordered]@{
+        'username only' = { param($c) $c.registries[0].username = '' }
+        'password only' = { param($c) $c.registries[0].passwordSecretRef = '' }
+        'null pair' = { param($c) Set-RegistryCredentialPair $c $null $null }
+        'null username' = { param($c) Set-RegistryCredentialPair $c $null '' }
+        'null password' = { param($c) Set-RegistryCredentialPair $c '' $null }
+        'username value' = { param($c) Set-RegistryCredentialPair $c 'synthetic' '' }
+        'password reference' = { param($c) Set-RegistryCredentialPair $c '' 'encryption-key-g1' }
+        'credential pair' = { param($c) Set-RegistryCredentialPair $c 'synthetic' 'synthetic' }
+        'whitespace username' = { param($c) Set-RegistryCredentialPair $c ' ' '' }
+        'whitespace password' = { param($c) Set-RegistryCredentialPair $c '' ' ' }
+        'numeric username' = { param($c) Set-RegistryCredentialPair $c 0 '' }
+        'boolean password' = { param($c) Set-RegistryCredentialPair $c '' $false }
+        'list username' = { param($c) Set-RegistryCredentialPair $c @('') '' }
+        'dictionary password' = { param($c) Set-RegistryCredentialPair $c '' @{} }
+        'username key case' = { param($c) Set-RegistryCredentialPair $c '' ''; $r = $c.registries[0]; $r.Remove('username'); $r['Username'] = '' }
+        'password key case' = { param($c) Set-RegistryCredentialPair $c '' ''; $r = $c.registries[0]; $r.Remove('passwordSecretRef'); $r['PasswordSecretRef'] = '' }
+        'extra field' = { param($c) Set-RegistryCredentialPair $c '' ''; $c.registries[0].owner = '' }
+        'extra field without pair' = { param($c) $c.registries[0].owner = '' }
+        'extra field hidden by Count' = { param($c) Set-RegistryCredentialPair $c '' ''; $c.registries[0].owner = ''; $c.registries[0]['Count'] = 4 }
+        'pair identity' = { param($c) Set-RegistryCredentialPair $c '' ''; $c.registries[0].identity += '-other' }
+        'pair identity case' = { param($c) Set-RegistryCredentialPair $c '' ''; $c.registries[0].identity = $c.registries[0].identity.ToUpperInvariant() }
+        'pair missing identity' = { param($c) Set-RegistryCredentialPair $c '' ''; $c.registries[0].Remove('identity') }
+        'pair server' = { param($c) Set-RegistryCredentialPair $c '' ''; $c.registries[0].server = 'other.example.invalid' }
+        'pair server case' = { param($c) Set-RegistryCredentialPair $c '' ''; $c.registries[0].server = $c.registries[0].server.ToUpperInvariant() }
+        'pair missing server' = { param($c) Set-RegistryCredentialPair $c '' ''; $c.registries[0].Remove('server') }
+        'two pairs' = { param($c) Set-RegistryCredentialPair $c '' ''; $c.registries = @($c.registries[0], $c.registries[0]) }
+        'pair and generated' = { param($c) $g = $c.registries[0]; Set-RegistryCredentialPair $c '' ''; $c.registries = @($g, $c.registries[0]) }
+        'pair scalar' = { param($c) Set-RegistryCredentialPair $c '' ''; $c.registries = $c.registries[0] }
+        'no registries' = { param($c) $c.registries = @() }
+    }
+    foreach ($variant in $registryVariants) {
+        $name, $source, $status = $variant
+        foreach ($label in $registryDrifts.Keys) {
+            $drift = $registryDrifts[$label]
+            Assert-RefusedForms "registry $label ($name)" { param($a) & $drift $a.App.properties.configuration } $source
+        }
+        # The render, and the expectation rebuilt from it, keep the generated registry exactly.
+        Assert-RefusedForms "render registry pair ($name)" { param($a) Set-RegistryCredentialPair $a.Render.properties.configuration '' '' } $source
+        Assert-RefusedForms "render and app registry pair ($name)" {
+            param($a)
+            foreach ($c in $a.Render.properties.configuration, $a.App.properties.configuration) { Set-RegistryCredentialPair $c '' '' }
+        } $source
+    }
+
     # Dictionary entries named Keys, Count or PSBase never hide an added field, in hashtable or
     # PSCustomObject form, in the render, the app or the active revision.
     $shadows = [ordered]@{

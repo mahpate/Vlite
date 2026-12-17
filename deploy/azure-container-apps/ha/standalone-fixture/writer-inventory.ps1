@@ -89,6 +89,18 @@ function New-VLiteWriterInventoryExpected($Render, [hashtable]$Config, [string]$
     return $expected
 }
 
+# ACA's ARM readback can add the unused credential pair to the one generated
+# managed-identity registry, both exactly empty strings. Only that pair is admitted;
+# the expectation is not modified.
+function Test-VLiteWriterRegistryReadback($Actual, $Expected) {
+    if (Test-VLiteGatewayInventoryEqual $Actual $Expected) { return $true }
+    if ($Expected -isnot [Collections.IList] -or $Expected.Count -ne 1) { return $false }
+    $server = $Expected[0].server; $identity = $Expected[0].identity
+    if ($server -isnot [string] -or $identity -isnot [string] -or
+        -not (Test-VLiteGatewayInventoryEqual $Expected[0] @{ server = $server; identity = $identity })) { return $false }
+    return Test-VLiteGatewayInventoryEqual $Actual @(@{ server = $server; identity = $identity; username = ''; passwordSecretRef = '' })
+}
+
 function Assert-VLiteWriterInventoryCore {
     param($App, $Revisions, $ReplicaInventories, $Render, $Config, $ExpectedImage, $ExpectedRevision, $ObservationStorageName, $LaunchLedgerStorageName, $Installed)
     if ($Config -isnot [hashtable] -or $Render -isnot [Collections.IDictionary] -or
@@ -123,7 +135,7 @@ function Assert-VLiteWriterInventoryCore {
         -not (Test-VLiteGatewayInventoryEqual $p.latestReadyRevisionName $ExpectedRevision) -or
         $p.configuration -isnot [Collections.IDictionary] -or
         -not (Test-VLiteGatewayInventoryEqual $p.configuration.activeRevisionsMode 'Single')) { throw 'app binding' }
-    if (-not (Test-VLiteGatewayInventoryEqual $p.configuration.registries $generated.properties.configuration.registries)) {
+    if (-not (Test-VLiteWriterRegistryReadback $p.configuration.registries $generated.properties.configuration.registries)) {
         throw 'registry binding'
     }
     $envId = if ($null -ne $p.managedEnvironmentId) { $p.managedEnvironmentId } else { $p.environmentId }
@@ -200,8 +212,10 @@ function Test-VLiteHaStandaloneWriterInventory {
     Config is its driver.psd1. The expected manifest is rebuilt from Config and
     the render's secrets and must equal Render. Supply all revision and replica
     list envelopes as for the gateway. Only the latest ready revision may be
-    active, with one ready replica. Does not prove a complete inventory, the
-    absence of other writers, or qualification. Throws one value-free error.
+    active, with one ready replica. The app's one registry may also carry ACA's
+    username and passwordSecretRef together, both exactly empty strings. Does
+    not prove a complete inventory, the absence of other writers, or
+    qualification. Throws one value-free error.
     Supplying ExpectedOperationId (32 lowercase hex) or ExpectedSessionId
     (canonical lowercase UUID) selects the installed seed-install variant and
     requires both, independently of the recording. Render is then that same
