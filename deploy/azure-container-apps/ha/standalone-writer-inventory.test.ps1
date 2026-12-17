@@ -491,12 +491,132 @@ try {
     }
     Assert-Refused 'render ephemeral pair' { param($a) Set-Ephemeral $a.Render.properties.template '1Gi' '1Gi' } $installed
     Assert-Refused 'render main ephemeral' { param($a) $a.Render.properties.template.containers[0].resources.ephemeralStorage = '1Gi' } $installed
-    # The generic mode keeps comparing only the main container fields it always compared.
+    # Outside explicit mode there is no init container, and the main resources bind alone: as
+    # rendered, or with only ACA's documented ephemeralStorage default for the rendered cpu added,
+    # in each template independently. Live readback reports it on the app, not the active revision.
     $genericDefault = Copy-Recording $recording
     foreach ($t in $genericDefault.App.properties.template, $genericDefault.Revisions.value[0].properties.template) {
         $t.containers[0].resources.ephemeralStorage = '1Gi'
     }
-    Assert ((Test-VLiteHaStandaloneWriterInventory @genericDefault).status -ceq 'WriterSnapshotMatchesRender') 'The generic mode must keep its main-container contract.'
+    Assert ((Test-VLiteHaStandaloneWriterInventory @genericDefault).status -ceq 'WriterSnapshotMatchesRender') 'The generic mode must admit the documented main default.'
+    function Assert-WriterAccepted([string]$Label, [scriptblock]$Change, $Source, [string]$Status) {
+        $a = Copy-Recording $Source
+        & $Change $a
+        Assert ((Test-VLiteHaStandaloneWriterInventory @a).status -ceq $Status) "Expected acceptance: $Label"
+        ConvertTo-ObjectForm $a
+        Assert ((Test-VLiteHaStandaloneWriterInventory @a).status -ceq $Status) "Expected object acceptance: $Label"
+    }
+    $writerTemplates = [ordered]@{
+        app = { param($a) $a.App.properties.template }
+        revision = { param($a) $a.Revisions.value[0].properties.template }
+        both = { param($a) $a.App.properties.template; $a.Revisions.value[0].properties.template }
+    }
+    $mainResourceDrifts = [ordered]@{
+        'resources missing' = { param($t) $t.containers[0].Remove('resources') }
+        'resources null' = { param($t) $t.containers[0].resources = $null }
+        'resources empty' = { param($t) $t.containers[0].resources = @{} }
+        'resources list' = { param($t) $t.containers[0].resources = @($t.containers[0].resources) }
+        'resources key case' = { param($t) $c = $t.containers[0]; $r = $c.resources; $c.Remove('resources'); $c['Resources'] = $r }
+        'cpu' = { param($t) $t.containers[0].resources.cpu = 0.5 }
+        'cpu with its default' = { param($t) $r = $t.containers[0].resources; $r.cpu = 0.5; $r.ephemeralStorage = '2Gi' }
+        'cpu text' = { param($t) $t.containers[0].resources.cpu = '0.25' }
+        'cpu missing' = { param($t) $t.containers[0].resources.Remove('cpu') }
+        'cpu key case' = { param($t) $r = $t.containers[0].resources; $r.Remove('cpu'); $r['CPU'] = 0.25 }
+        'memory' = { param($t) $t.containers[0].resources.memory = '1Gi' }
+        'memory text case' = { param($t) $t.containers[0].resources.memory = '0.5gi' }
+        'memory missing with default' = { param($t) $r = $t.containers[0].resources; $r.Remove('memory'); $r.ephemeralStorage = '1Gi' }
+        'ephemeral size' = { param($t) $t.containers[0].resources.ephemeralStorage = '2Gi' }
+        'ephemeral text case' = { param($t) $t.containers[0].resources.ephemeralStorage = '1gi' }
+        'ephemeral spacing' = { param($t) $t.containers[0].resources.ephemeralStorage = '1Gi ' }
+        'ephemeral empty' = { param($t) $t.containers[0].resources.ephemeralStorage = '' }
+        'ephemeral number' = { param($t) $t.containers[0].resources.ephemeralStorage = 1 }
+        'ephemeral null' = { param($t) $t.containers[0].resources.ephemeralStorage = $null }
+        'ephemeral list' = { param($t) $t.containers[0].resources.ephemeralStorage = @('1Gi') }
+        'ephemeral key case' = { param($t) $t.containers[0].resources['EphemeralStorage'] = '1Gi' }
+        'ephemeral only' = { param($t) $t.containers[0].resources = @{ ephemeralStorage = '1Gi' } }
+        'extra resource' = { param($t) $t.containers[0].resources.gpu = 0 }
+        'extra resource with default' = { param($t) $r = $t.containers[0].resources; $r.ephemeralStorage = '1Gi'; $r.gpu = 0 }
+    }
+    foreach ($where in $writerTemplates.Keys) {
+        $select = $writerTemplates[$where]
+        Assert-WriterAccepted "generic ephemeral default ($where)" {
+            param($a) foreach ($t in & $select $a) { $t.containers[0].resources.ephemeralStorage = '1Gi' }
+        } $recording 'WriterSnapshotMatchesRender'
+        foreach ($label in $mainResourceDrifts.Keys) {
+            $drift = $mainResourceDrifts[$label]
+            Assert-RefusedForms "generic $label ($where)" { param($a) foreach ($t in & $select $a) { & $drift $t } } $recording
+        }
+    }
+    Assert-RefusedForms 'generic render ephemeral default' { param($a) $a.Render.properties.template.containers[0].resources.ephemeralStorage = '1Gi' } $recording
+    # The default is the size for the stated cpu, and 0.75 vCPU has none.
+    function Set-GenericCpu($a, [double]$Cpu, [string]$Memory) {
+        $a.Config.WriterCpu = $Cpu; $a.Config.WriterMemory = $Memory
+        foreach ($t in Get-InstalledTemplates $a) { $t.containers[0].resources.cpu = $Cpu; $t.containers[0].resources.memory = $Memory }
+    }
+    Assert-WriterAccepted 'generic cpu 0.5 default' {
+        param($a) Set-GenericCpu $a 0.5 '1Gi'; $a.App.properties.template.containers[0].resources.ephemeralStorage = '2Gi'
+    } $recording 'WriterSnapshotMatchesRender'
+    Assert-RefusedForms 'generic cpu 0.5 with the 0.25 vCPU size' {
+        param($a) Set-GenericCpu $a 0.5 '1Gi'; $a.App.properties.template.containers[0].resources.ephemeralStorage = '1Gi'
+    } $recording
+    Assert-WriterAccepted 'generic cpu 0.75' { param($a) Set-GenericCpu $a 0.75 '1.5Gi' } $recording 'WriterSnapshotMatchesRender'
+    foreach ($storage in '1Gi', '2Gi', '4Gi', '8Gi') {
+        Assert-RefusedForms "generic cpu 0.75 ephemeral $storage" {
+            param($a) Set-GenericCpu $a 0.75 '1.5Gi'; $a.Revisions.value[0].properties.template.containers[0].resources.ephemeralStorage = $storage
+        } $recording
+    }
+
+    # Scale binds whole in both modes: the replica limits, the rendered empty rule list and no
+    # other field. ACA reads that empty list back as an explicit null under the exact key, in the
+    # app and the active revision; an omitted, renamed, malformed or non-empty list never passes.
+    $writerModes = @(@('generic', $recording, 'WriterSnapshotMatchesRender'), @('installed', $installed, 'InstalledWriterSnapshotMatchesRender'))
+    $writerScaleDrifts = [ordered]@{
+        'rules missing' = { param($t) $t.scale.Remove('rules') }
+        'null rules key case' = { param($t) $t.scale.Remove('rules'); $t.scale['Rules'] = $null }
+        'empty rules key case' = { param($t) $t.scale.Remove('rules'); $t.scale['Rules'] = @() }
+        'rule' = { param($t) $t.scale.rules = @(@{ name = 'writer-http'; http = @{ metadata = @{ concurrentRequests = '1' } } }) }
+        'null rule' = { param($t) $t.scale.rules = @($null) }
+        'empty rule' = { param($t) $t.scale.rules = @(@{}) }
+        'rules text' = { param($t) $t.scale.rules = '' }
+        'rules number' = { param($t) $t.scale.rules = 0 }
+        'rules false' = { param($t) $t.scale.rules = $false }
+        'rules dictionary' = { param($t) $t.scale.rules = @{} }
+        'cooldown' = { param($t) $t.scale.cooldownPeriod = 300 }
+        'null rules with cooldown' = { param($t) $t.scale.rules = $null; $t.scale.cooldownPeriod = 300 }
+        'null rules with polling' = { param($t) $t.scale.rules = $null; $t.scale.pollingInterval = 30 }
+        'null rules with null field' = { param($t) $t.scale.rules = $null; $t.scale.pollingInterval = $null }
+        'null rules with maximum' = { param($t) $t.scale.rules = $null; $t.scale.maxReplicas = 2 }
+        'null rules with maximum text' = { param($t) $t.scale.rules = $null; $t.scale.maxReplicas = '1' }
+        'null rules without maximum' = { param($t) $t.scale.rules = $null; $t.scale.Remove('maxReplicas') }
+        'scale null' = { param($t) $t.scale = $null }
+        'scale missing' = { param($t) $t.Remove('scale') }
+        'scale key case' = { param($t) $s = $t.scale; $t.Remove('scale'); $t['Scale'] = $s }
+        'scale list' = { param($t) $t.scale = @($t.scale) }
+    }
+    foreach ($mode in $writerModes) {
+        $name, $source, $status = $mode
+        foreach ($where in $writerTemplates.Keys) {
+            $select = $writerTemplates[$where]
+            Assert-WriterAccepted "null scale rules ($name, $where)" { param($a) foreach ($t in & $select $a) { $t.scale.rules = $null } } $source $status
+            foreach ($label in $writerScaleDrifts.Keys) {
+                $drift = $writerScaleDrifts[$label]
+                Assert-RefusedForms "scale $label ($name, $where)" { param($a) foreach ($t in & $select $a) { & $drift $t } } $source
+            }
+        }
+        Assert-RefusedForms "render null scale rules ($name)" { param($a) $a.Render.properties.template.scale.rules = $null } $source
+        Assert-RefusedForms "render and templates null scale rules ($name)" { param($a) foreach ($t in Get-InstalledTemplates $a) { $t.scale.rules = $null } } $source
+    }
+    # The observed live shape: the main default on the app alone, null rules on the app and revision.
+    Assert-WriterAccepted 'generic live readback' {
+        param($a)
+        $a.App.properties.template.containers[0].resources.ephemeralStorage = '1Gi'
+        foreach ($t in $a.App.properties.template, $a.Revisions.value[0].properties.template) { $t.scale.rules = $null }
+    } $recording 'WriterSnapshotMatchesRender'
+    Assert-WriterAccepted 'installed readback' {
+        param($a)
+        Set-Ephemeral $a.App.properties.template '1Gi' '1Gi'
+        foreach ($t in $a.App.properties.template, $a.Revisions.value[0].properties.template) { $t.scale.rules = $null }
+    } $installed 'InstalledWriterSnapshotMatchesRender'
 
     # A live ACA app readback added username and passwordSecretRef, both exactly empty strings, to
     # the one generated managed-identity registry. Only that pair, in the app alone, is admitted.
@@ -573,6 +693,7 @@ try {
         'init resources' = { param($t) $t.initContainers[0].resources }
         'init key reference' = { param($t) $t.initContainers[0].env[0] }
         'main resources' = { param($t) $t.containers[0].resources }
+        'scale' = { param($t) $t.scale }
         'bundle volume' = { param($t) @($t.volumes | Where-Object name -CEQ 'seed-install')[0] }
         'bundle projection' = { param($t) @($t.volumes | Where-Object name -CEQ 'seed-install')[0].secrets[0] }
     }
@@ -588,6 +709,11 @@ try {
         Assert-RefusedForms "tags hidden by $shadow (app)" { param($a) & $hide $a.App.tags }
         Assert-RefusedForms "tags hidden by $shadow (consistent)" { param($a) & $hide $a.Render.tags; & $hide $a.App.tags }
         Assert-RefusedForms "generic tags hidden by $shadow" { param($a) & $hide $a.Render.tags; & $hide $a.App.tags } $recording
+        foreach ($where in $writerTemplates.Keys) {
+            $select = $writerTemplates[$where]
+            Assert-RefusedForms "generic main resources hidden by $shadow ($where)" { param($a) foreach ($t in & $select $a) { & $hide $t.containers[0].resources } } $recording
+            Assert-RefusedForms "generic scale hidden by $shadow ($where)" { param($a) foreach ($t in & $select $a) { & $hide $t.scale } } $recording
+        }
     }
     Assert-RefusedForms 'render key secret with Count' { param($a) @($a.Render.properties.configuration.secrets | Where-Object name -CEQ $keyName)[0]['Count'] = 2 }
     Assert-RefusedForms 'render bundle secret with Count' { param($a) @($a.Render.properties.configuration.secrets | Where-Object name -CEQ $bundleName)[0]['Count'] = 2 }

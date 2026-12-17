@@ -368,4 +368,118 @@ foreach ($n in 0..6) {
     }
 }
 
+# Main resources bind in each template on its own: exactly as rendered, or with only ACA's
+# documented ephemeralStorage default for the rendered cpu added (0.25 vCPU: 1Gi). Live
+# readback reports that default on the app and not on the active revision.
+$gatewayTemplates = [ordered]@{
+    app = { param($a) $a.App.properties.template }
+    revision = { param($a) $a.Revisions.value[0].properties.template }
+    both = { param($a) $a.App.properties.template; $a.Revisions.value[0].properties.template }
+}
+function Assert-Accepted([string]$Label, [scriptblock]$Change, $Source) {
+    $a = Copy-Recording $Source
+    & $Change $a
+    Assert ((Test-VLiteHaStandaloneGatewayInventory @a).status -ceq 'PartialConfigurationUnverified') "Expected acceptance: $Label"
+    foreach ($name in 'App', 'Revisions', 'ReplicaInventories', 'Render') {
+        $a[$name] = ConvertFrom-Json -InputObject (ConvertTo-Json -InputObject $a[$name] -Depth 100) -NoEnumerate
+    }
+    Assert ((Test-VLiteHaStandaloneGatewayInventory @a).status -ceq 'PartialConfigurationUnverified') "Expected object acceptance: $Label"
+}
+Assert-Accepted 'live app ephemeral default' { param($a) $a.App.properties.template.containers[0].resources.ephemeralStorage = '1Gi' } $provider
+foreach ($where in $gatewayTemplates.Keys) {
+    $select = $gatewayTemplates[$where]
+    Assert-Accepted "ephemeral default ($where)" { param($a) foreach ($t in & $select $a) { $t.containers[0].resources.ephemeralStorage = '1Gi' } } $recording
+}
+$gatewayResourceDrifts = [ordered]@{
+    'resources missing' = { param($t) $t.containers[0].Remove('resources') }
+    'resources null' = { param($t) $t.containers[0].resources = $null }
+    'resources empty' = { param($t) $t.containers[0].resources = @{} }
+    'resources list' = { param($t) $t.containers[0].resources = @($t.containers[0].resources) }
+    'resources key case' = { param($t) $c = $t.containers[0]; $r = $c.resources; $c.Remove('resources'); $c['Resources'] = $r }
+    'cpu' = { param($t) $t.containers[0].resources.cpu = 0.5 }
+    'cpu with its default' = { param($t) $r = $t.containers[0].resources; $r.cpu = 0.5; $r.ephemeralStorage = '2Gi' }
+    'cpu text' = { param($t) $t.containers[0].resources.cpu = '0.25' }
+    'cpu missing' = { param($t) $t.containers[0].resources.Remove('cpu') }
+    'cpu key case' = { param($t) $r = $t.containers[0].resources; $r.Remove('cpu'); $r['CPU'] = 0.25 }
+    'memory' = { param($t) $t.containers[0].resources.memory = '1Gi' }
+    'memory text case' = { param($t) $t.containers[0].resources.memory = '0.5gi' }
+    'memory missing with default' = { param($t) $r = $t.containers[0].resources; $r.Remove('memory'); $r.ephemeralStorage = '1Gi' }
+    'ephemeral size' = { param($t) $t.containers[0].resources.ephemeralStorage = '2Gi' }
+    'ephemeral text case' = { param($t) $t.containers[0].resources.ephemeralStorage = '1gi' }
+    'ephemeral spacing' = { param($t) $t.containers[0].resources.ephemeralStorage = '1Gi ' }
+    'ephemeral empty' = { param($t) $t.containers[0].resources.ephemeralStorage = '' }
+    'ephemeral number' = { param($t) $t.containers[0].resources.ephemeralStorage = 1 }
+    'ephemeral null' = { param($t) $t.containers[0].resources.ephemeralStorage = $null }
+    'ephemeral list' = { param($t) $t.containers[0].resources.ephemeralStorage = @('1Gi') }
+    'ephemeral key case' = { param($t) $t.containers[0].resources['EphemeralStorage'] = '1Gi' }
+    'ephemeral only' = { param($t) $t.containers[0].resources = @{ ephemeralStorage = '1Gi' } }
+    'extra resource' = { param($t) $t.containers[0].resources.gpu = 0 }
+    'extra resource with default' = { param($t) $r = $t.containers[0].resources; $r.ephemeralStorage = '1Gi'; $r.gpu = 0 }
+}
+# Scale binds whole in each template: the replica limits, exactly the rendered HTTP rule with its
+# name and concurrentRequests threshold, and no other field.
+$gatewayScaleDrifts = [ordered]@{
+    'scale threshold' = { param($t) $t.scale.rules[0].http.metadata.concurrentRequests = '6' }
+    'scale threshold number' = { param($t) $t.scale.rules[0].http.metadata.concurrentRequests = 5 }
+    'scale threshold spacing' = { param($t) $t.scale.rules[0].http.metadata.concurrentRequests = ' 5' }
+    'scale threshold missing' = { param($t) $t.scale.rules[0].http.metadata.Remove('concurrentRequests') }
+    'scale threshold key case' = { param($t) $m = $t.scale.rules[0].http.metadata; $m.Remove('concurrentRequests'); $m['ConcurrentRequests'] = '5' }
+    'scale metadata field' = { param($t) $t.scale.rules[0].http.metadata.owner = '5' }
+    'scale metadata null' = { param($t) $t.scale.rules[0].http.metadata = $null }
+    'scale rule name' = { param($t) $t.scale.rules[0].name = 'gateway-http-2' }
+    'scale rule name case' = { param($t) $t.scale.rules[0].name = 'Gateway-http' }
+    'scale rule type' = { param($t) $r = $t.scale.rules[0]; $r.tcp = $r.http; $r.Remove('http') }
+    'scale rule second type' = { param($t) $r = $t.scale.rules[0]; $r.tcp = Copy-Recording $r.http }
+    'scale rule auth' = { param($t) $t.scale.rules[0].http.auth = @() }
+    'scale extra rule' = { param($t) $r = Copy-Recording $t.scale.rules[0]; $r.name = 'gateway-http-2'; $t.scale.rules += $r }
+    'scale duplicate rule' = { param($t) $t.scale.rules = @($t.scale.rules[0], $t.scale.rules[0]) }
+    'scale rules missing' = { param($t) $t.scale.Remove('rules') }
+    'scale rules null' = { param($t) $t.scale.rules = $null }
+    'scale rules empty' = { param($t) $t.scale.rules = @() }
+    'scale rules scalar' = { param($t) $t.scale.rules = $t.scale.rules[0] }
+    'scale rules key case' = { param($t) $r = $t.scale.rules; $t.scale.Remove('rules'); $t.scale['Rules'] = $r }
+    'scale cooldown' = { param($t) $t.scale.cooldownPeriod = 300 }
+    'scale polling' = { param($t) $t.scale.pollingInterval = 30 }
+    'scale null field' = { param($t) $t.scale.pollingInterval = $null }
+    'scale minimum' = { param($t) $t.scale.minReplicas = 1 }
+    'scale minimum text' = { param($t) $t.scale.minReplicas = '2' }
+    'scale null' = { param($t) $t.scale = $null }
+    'scale missing' = { param($t) $t.Remove('scale') }
+    'scale key case' = { param($t) $s = $t.scale; $t.Remove('scale'); $t['Scale'] = $s }
+}
+foreach ($where in $gatewayTemplates.Keys) {
+    $select = $gatewayTemplates[$where]
+    foreach ($drifts in $gatewayResourceDrifts, $gatewayScaleDrifts) {
+        foreach ($label in $drifts.Keys) {
+            $drift = $drifts[$label]
+            Assert-RefusedForms "$label ($where)" { param($a) foreach ($t in & $select $a) { & $drift $t } } $recording
+        }
+    }
+}
+Assert-Refused 'render ephemeral default' { param($a) $a.Render.properties.template.containers[0].resources.ephemeralStorage = '1Gi' }
+Assert-Refused 'render scale threshold' { param($a) $a.Render.properties.template.scale.rules[0].http.metadata.concurrentRequests = '6' }
+Assert-Refused 'render and templates scale threshold' {
+    param($a)
+    foreach ($t in $a.Render.properties.template, $a.App.properties.template, $a.Revisions.value[0].properties.template) {
+        $t.scale.rules[0].http.metadata.concurrentRequests = '6'
+    }
+}
+# Entries named Keys or Count never hide an added resource or scale field.
+$gatewayShadowTargets = [ordered]@{
+    'main resources' = { param($t) $t.containers[0].resources }
+    'scale' = { param($t) $t.scale }
+    'scale rule' = { param($t) $t.scale.rules[0] }
+    'scale rule metadata' = { param($t) $t.scale.rules[0].http.metadata }
+}
+foreach ($shadow in $shadows.PSBase.Keys) {
+    $hide = $shadows[$shadow]
+    foreach ($target in $gatewayShadowTargets.Keys) {
+        $pick = $gatewayShadowTargets[$target]
+        foreach ($where in $gatewayTemplates.Keys) {
+            $select = $gatewayTemplates[$where]
+            Assert-RefusedForms "$target hidden by $shadow ($where)" { param($a) foreach ($t in & $select $a) { & $hide (& $pick $t) } } $recording
+        }
+    }
+}
+
 'standalone gateway inventory: synthetic offline tests passed'

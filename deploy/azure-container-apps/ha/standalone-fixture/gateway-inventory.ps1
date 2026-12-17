@@ -124,9 +124,22 @@ function Assert-VLiteGatewayInventoryTemplate($Actual, $Expected, [string]$Image
         }
         if (-not (Test-VLiteGatewayInventoryEqual $Actual.containers[0].resources $resources) -or
             -not (Test-VLiteGatewayInventoryEqual $Actual.initContainers $init)) { throw 'init binding' }
-    } elseif ($null -ne $Actual.initContainers -and
-        ($Actual.initContainers -isnot [Collections.IList] -or $Actual.initContainers.Count -ne 0)) {
-        throw 'container shape'
+    } else {
+        if ($null -ne $Actual.initContainers -and
+            ($Actual.initContainers -isnot [Collections.IList] -or $Actual.initContainers.Count -ne 0)) {
+            throw 'container shape'
+        }
+        # Without an init container the main resources bind alone: exactly as rendered,
+        # or with only ACA's documented ephemeralStorage default for the rendered cpu
+        # added, in each template independently (live readback adds it on the app, not
+        # on the active revision). The key itself is matched ordinally.
+        $main = $Actual.containers[0]
+        $resources = $Expected.containers[0].resources
+        if ([Array]::IndexOf(@($main.PSBase.Keys), 'resources') -lt 0 -or
+            (-not (Test-VLiteGatewayInventoryEqual $main.resources $resources) -and
+             -not (Test-VLiteGatewayInventoryEqual $main.resources (Add-VLiteEphemeralDefault $resources)))) {
+            throw 'resource binding'
+        }
     }
     $a = $Actual.containers[0]; $e = $Expected.containers[0]
     foreach ($field in @('name', 'image', 'command', 'args', 'env', 'volumeMounts')) {
@@ -137,9 +150,17 @@ function Assert-VLiteGatewayInventoryTemplate($Actual, $Expected, [string]$Image
     foreach ($probe in $e.probes) {
         if (@($a.probes | Where-Object { Test-VLiteGatewayInventoryEqual $_ $probe }).Count -ne 1) { throw 'probe binding' }
     }
-    foreach ($field in 'minReplicas', 'maxReplicas') {
-        if (-not (Test-VLiteGatewayInventoryEqual $Actual.scale[$field] $Expected.scale[$field])) { throw 'scale binding' }
+    # Scale binds whole: replica limits, every rule name, type and threshold, and no
+    # other field. Where no rule is rendered, ACA reads the empty list back as an
+    # explicit null; only that null, under the exact key, stands for it.
+    if ([Array]::IndexOf(@($Actual.PSBase.Keys), 'scale') -lt 0) { throw 'scale binding' }
+    $scale = $Expected.scale
+    if ($scale.rules -is [Collections.IList] -and $scale.rules.Count -eq 0 -and $Actual.scale -is [Collections.IDictionary] -and
+        [Array]::IndexOf(@($Actual.scale.PSBase.Keys), 'rules') -ge 0 -and $null -eq $Actual.scale['rules']) {
+        $scale = ConvertTo-VLiteGatewayInventoryObject $scale
+        $scale['rules'] = $null
     }
+    if (-not (Test-VLiteGatewayInventoryEqual $Actual.scale $scale)) { throw 'scale binding' }
     if (-not (Test-VLiteGatewayInventoryEqual $a.image $Image) -or
         -not (Test-VLiteGatewayInventoryEqual $Actual.volumes $Expected.volumes)) { throw 'projection binding' }
 }

@@ -136,6 +136,14 @@ dictionary directly as `@snapshot` to `Test-VLiteHaStandaloneGatewayInventory`
 in `gateway-inventory.ps1`, with `-Render`, `-Config`, `-ExpectedImage`,
 `-ExpectedRevision` and `-ExpectedFqdn`. ACA may return `Http` for `http`
 and reorder the three probes; each probe must still match exactly once.
+The main container's resources must match the render in the app and in the
+active revision, each judged on its own. ACA may add only `ephemeralStorage`
+at its documented default for the rendered CPU: `1Gi` for the fixture's
+0.25 vCPU and `0.5Gi` (live readback shows it on the app, not the revision).
+Any other size, CPU or memory drift, or extra field fails. Scale must equal
+the render exactly in both: the replica limits and the one `gateway-http`
+rule with its rendered `concurrentRequests` threshold. Extra, renamed or
+missing rules, metadata or scale fields fail.
 The active revision must be healthy and running within the rendered replica
 limits; `RunningAtMaxScale` requires exactly the configured maximum.
 This checks one inventory, not
@@ -155,7 +163,13 @@ one ready writer replica. Inactive revisions must have empty replica
 lists. Its `minimumLaunches` includes observed restarts. The app must
 return the rendered `revisionSuffix`. On the active revision, an explicit
 null is acceptable only after the full revision name and resource ID
-match. A missing field or a different suffix is rejected. For a render
+match. A missing field or a different suffix is rejected. Outside installed
+mode the writer's main resources follow the gateway's rule. In both modes
+scale must equal the render, which has the replica limits, no rule and no
+other field. ACA reads the rendered empty `rules` list back as an explicit
+`null` in the app and the active revision. Only that `null`, under the
+exact `rules` key, is accepted in place of `[]`; a missing, renamed,
+malformed or non-empty rule list fails. For a render
 from `prepare.ps1 -HoldAfterWriterExit`, also pass `-HoldAfterWriterExit`.
 The result then carries `holdAfterWriterExit: true`, which is the caller's
 opt-in and does not prove that any hold ran.
