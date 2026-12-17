@@ -1015,7 +1015,10 @@ mod linux {
         let lock = d.seed_lock(&op).unwrap();
         std::thread::scope(|scope| {
             let guard = lock.lock().unwrap();
-            let waiting = scope.spawn(|| seed_reserved_installer(&d, None, CLI_ACTOR, &intent));
+            let waiting = scope.spawn(|| {
+                model_overlay(dir.path());
+                seed_reserved_installer(&d, None, CLI_ACTOR, &intent)
+            });
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             while Arc::strong_count(&lock) == 1 {
                 assert!(!waiting.is_finished() && std::time::Instant::now() < deadline);

@@ -85,8 +85,16 @@ function Assert-VLiteGatewayInventoryTemplate($Actual, $Expected, [string]$Image
         throw 'container shape'
     }
     $a = $Actual.containers[0]; $e = $Expected.containers[0]
-    foreach ($field in @('name', 'image', 'command', 'args', 'env', 'volumeMounts', 'probes')) {
+    foreach ($field in @('name', 'image', 'command', 'args', 'env', 'volumeMounts')) {
         if (-not (Test-VLiteGatewayInventoryEqual $a[$field] $e[$field])) { throw 'container binding' }
+    }
+    # ACA can reorder probes. Require each distinct generated probe exactly once.
+    if ($a.probes -isnot [Collections.IList] -or $a.probes.Count -ne $e.probes.Count) { throw 'probe count' }
+    foreach ($probe in $e.probes) {
+        if (@($a.probes | Where-Object { Test-VLiteGatewayInventoryEqual $_ $probe }).Count -ne 1) { throw 'probe binding' }
+    }
+    foreach ($field in 'minReplicas', 'maxReplicas') {
+        if (-not (Test-VLiteGatewayInventoryEqual $Actual.scale[$field] $Expected.scale[$field])) { throw 'scale binding' }
     }
     if (-not (Test-VLiteGatewayInventoryEqual $a.image $Image) -or
         -not (Test-VLiteGatewayInventoryEqual $Actual.volumes $Expected.volumes)) { throw 'projection binding' }
@@ -140,6 +148,8 @@ function Assert-VLiteGatewayInventoryCore {
     }
     $ingress = $p.configuration.ingress
     foreach ($field in @('external', 'targetPort', 'transport', 'allowInsecure')) {
+        if ($field -eq 'transport' -and (Test-VLiteGatewayInventoryEqual $ingress.transport 'Http') -and
+            (Test-VLiteGatewayInventoryEqual $generated.properties.configuration.ingress.transport 'http')) { continue }
         if (-not (Test-VLiteGatewayInventoryEqual $ingress[$field] $generated.properties.configuration.ingress[$field])) { throw 'ingress binding' }
     }
     if ($null -ne $ingress.additionalPortMappings -and
@@ -176,9 +186,11 @@ function Assert-VLiteGatewayInventoryCore {
         $rp = $revision.properties
         if ($rp.active) { $activeCount++ }
         if ($revision.name.Equals($ExpectedRevision, [StringComparison]::Ordinal)) {
-            if (-not $rp.active -or $rp.replicas -lt 2 -or
+            $scale = $generated.properties.template.scale
+            $atMax = (Test-VLiteGatewayInventoryEqual $rp.runningState 'RunningAtMaxScale') -and $rp.replicas -eq $scale.maxReplicas
+            if (-not $rp.active -or $rp.replicas -lt $scale.minReplicas -or $rp.replicas -gt $scale.maxReplicas -or
                 -not (Test-VLiteGatewayInventoryEqual $rp.healthState 'Healthy') -or
-                -not (Test-VLiteGatewayInventoryEqual $rp.runningState 'Running') -or
+                (-not $atMax -and -not (Test-VLiteGatewayInventoryEqual $rp.runningState 'Running')) -or
                 -not (Test-VLiteGatewayInventoryEqual $rp.provisioningState 'Provisioned')) { throw 'revision readiness' }
             Assert-VLiteGatewayInventoryTemplate $rp.template $generated.properties.template $ExpectedImage
         } elseif ($rp.active -or $rp.replicas -ne 0) { throw 'other revision' }

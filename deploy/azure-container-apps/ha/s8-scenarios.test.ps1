@@ -226,7 +226,7 @@ try {
     }
     # Ruling A: prepare_image reads the authority (a missing record is writer_authority_missing),
     # then checks the profile, the claim and the base. The gates before the read are w0's own
-    # configuration: the policy, budget and memory-binding gates, which body admission checks; since
+    # configuration: the policy, budget, memory-binding and authority-binding gates, which body admission checks; since
     # keyed HA archive convergence (70557662), the encrypted-database gate, which S8-03's plaintext w0
     # never reaches (derived below); and, since C2d part 1 (decision 24(d)), the capacity flag and
     # file, its platform check and its ledger open. Readiness section 8's generator writes that file
@@ -240,19 +240,20 @@ try {
     $prepareExits = Get-SourceExits $prepare 1 ((Get-SourceLines $prepare @('return Err(image::base_missing());'))[0] + 1)
     Assert (($prepareExits -join "`n") -ceq (@('return Err(base_refusal(', 'None => return Err(NEEDS_POLICY.into()),',
         'Some(policy) if policy.disposable_writer.is_none() => return Err(NEEDS_BUDGET.into()),', 'return Err(memory_bindings_unsupported());',
-        'return Err(base_refusal(', 'None => return Err(NEEDS_CAPACITY.into()),', 'Some(path) => CapacityFile::load(path)?,',
+        'return Err(base_refusal(', 'return Err(base_refusal(', 'None => return Err(NEEDS_CAPACITY.into()),', 'Some(path) => CapacityFile::load(path)?,',
         'let root = image::validate_root(root)?;', '})?;', '})?;', '})?;', 'check_profile(record, Some(WriterProfile::DisposableV1))?;', 'return Err(',
         'return Err(image::base_missing());') -join "`n")) "prepare_image's gates up to the base check changed: re-derive S8-03's refusals:`n$($prepareExits -join "`n")"
-    # 70557662: the second base_refusal is the encrypted-database gate, exactly: right after the
-    # memory-binding gate and before the capacity file, a disposable writer given a database key
-    # refuses writer_authority_base_unverified, because the restore permit's replay is keyless.
+    # The disposable profile rejects an authority binding and a database key before loading
+    # capacity. The exact w0 command checked below supplies neither.
     $gateAt = Get-SourceLines $prepare @('if self.memory_bindings {', 'let capacity = match &self.capacity_file {')
     $gate = @(if ($gateAt[0] -ge 0 -and $gateAt[1] -gt $gateAt[0]) { $prepare[$gateAt[0]..($gateAt[1] - 1)] | Where-Object { -not $_.StartsWith('//') } })
     Assert (($gate -join "`n") -ceq (@('if self.memory_bindings {', 'return Err(memory_bindings_unsupported());', '}',
+        'if self.binding.is_some() {', 'return Err(base_refusal(', '"writer_authority_binding_mismatch",',
+        '"a disposable writer does not support --authority-binding",', '));', '}',
         'if self.encryption_key.is_some() {', 'return Err(base_refusal(', '"writer_authority_base_unverified",',
-        '"a disposable writer image cannot hold an encrypted database",', '));', '}') -join "`n")) "prepare_image no longer refuses a database key with writer_authority_base_unverified, alone, between the memory-binding gate and the capacity file: re-derive S8-03's refusals:`n$($gate -join "`n")"
+        '"a disposable writer image cannot hold an encrypted database",', '));', '}') -join "`n")) "prepare_image's authority-binding or database-key gate changed: re-derive S8-03's refusals:`n$($gate -join "`n")"
     $readAt = (Get-SourceLines $prepare @('let observed = self.store.read()'))[0]
-    Assert ($readAt -gt 0 -and ((Get-SourceCodes ($prepare[0..($readAt - 1)])) -join ',') -ceq 'writer_authority_base_unverified,writer_authority_conflict') "prepare_image's codes before the authority read are no longer the conflict's and the encrypted-database gate's: re-derive S8-03's refusals"
+    Assert ($readAt -gt 0 -and ((Get-SourceCodes ($prepare[0..($readAt - 1)])) -join ',') -ceq 'writer_authority_base_unverified,writer_authority_binding_mismatch,writer_authority_conflict') "prepare_image's codes before the authority read changed: re-derive S8-03's refusals"
     Assert ((Get-RustFunction 'src/server/writer_authority.rs' 'fn base_refusal(') -ccontains 'format!("{}: {}", error.code, error.message)') 'A base refusal no longer starts with its code'
     # S8-03's w0 is plaintext, so that gate never fires there and its first refusal is still the
     # read's. Its key is the binary's: startup hands prepare_image config's key alone, the only
@@ -266,6 +267,9 @@ try {
         Select-String -SimpleMatch -CaseSensitive 'self.encryption_key =')
     Assert ($keyWrites.Count -eq 1) "The writer authority's key has $($keyWrites.Count) assignments, not set_encryption_key's alone: re-derive S8-03's plaintext w0"
     $serverConfig = Get-RustFunction 'src/bin/vlite-server.rs' 'fn config() -> Result<Config, Box<dyn Error>> {'
+    Assert (Test-SourceOrder $serverConfig @('let mut authority_binding: Option<String> = None;', '"--authority-binding" if authority_binding.is_none() => {',
+        'authority_binding = Some(value);', 'if writer_profile == WriterProfile::DisposableV1 && authority_binding.is_some() {',
+        '"invalid_arguments: --authority-binding is not supported with --writer-profile disposable-v1"', 'let config = Config {', 'authority_binding,')) 'Disposable startup no longer rejects a configured authority binding: re-derive S8-03''s refusals'
     Assert (Test-SourceOrder $serverConfig @('Some("--encryption-key-file") if encryption_key_file.is_none() => {', 'let env_key = std::env::var_os("VLITE_ENCRYPTION_KEY");',
         'let env_hex = std::env::var_os("VLITE_ENCRYPTION_KEY_HEX");', 'let encryption_key = if let Some(path) = encryption_key_file {', '} else if let Some(hex) = env_hex {',
         '} else if let Some(passphrase) = env_key {', 'let config = Config {', 'encryption_key,')) 'The server''s database key no longer comes only from --encryption-key-file, VLITE_ENCRYPTION_KEY or VLITE_ENCRYPTION_KEY_HEX: re-derive S8-03''s plaintext w0'
@@ -368,13 +372,13 @@ try {
     $startable = Get-RustFunction 'src/server/tenant_provisioning/worker/readers.rs' 'fn startable('
     Assert ($startable -ccontains 'let (snapshot, _) = objects.read().map_err(blocked)?;') 'startable no longer reads the published control state'
     Assert (((Get-SourceCodes $startable) -join ',') -ceq 'actuator_fence_unproven,operation_not_provisionable,profile_unsupported') "startable's gates changed: $((Get-SourceCodes $startable) -join ',')"
-    # (3) run checks the tenant's archive binding right after startable, before reader_inputs::dispatch
+    # (3) run checks the tenant's archive binding right after startable, before reader_inputs::dispatch_change
     # and aca::preflight, which run reaches through its proofs (556355a4) whether fixed or resolved
     # per profile.
     $proofsPreflight = Get-RustFunction 'src/server/tenant_provisioning/worker.rs' '    pub(super) fn preflight('
     Assert ($proofsPreflight -ccontains 'None => aca::preflight(' -and @($proofsPreflight | Where-Object { $_.Contains('aca::preflight(') }).Count -eq 2) 'The proofs'' preflight is no longer aca::preflight, fixed or resolved per profile: re-derive S8-09-set-readers'
     $runAnchors = @('= startable(objects, ops, loaded, attempt)?;', 'let reader = archive_target::for_reader(ops, intent).map_err(blocked)?;',
-        'reader_inputs::dispatch(', 'let preflighted = proofs.preflight(resolved.profile).map_err(blocked)?;')
+        'reader_inputs::dispatch_change(', 'let preflighted = proofs.preflight(resolved.profile).map_err(blocked)?;')
     $runBody = Get-RustFunction 'src/server/tenant_provisioning/worker/readers.rs' 'pub(super) fn run('
     $runLines = Get-SourceLines $runBody $runAnchors
     Assert ((Test-SourceOrder $runBody $runAnchors) -and $runLines[1] -eq $runLines[0] + 1) 'readers::run no longer checks the archive binding right after startable, before dispatch and preflight: re-derive S8-09-set-readers'

@@ -5,8 +5,8 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'standalone-fixture\gateway-snapshot.ps1')
 function Assert($Condition, [string]$Message) { if (-not $Condition) { throw $Message } }
 function Copy-Recording($Value) { return , (ConvertFrom-Json -AsHashtable -InputObject (ConvertTo-Json -InputObject $Value -Depth 100)) }
-function Assert-Refused([string]$Label, [scriptblock]$Change) {
-    $args = Copy-Recording $script:recording
+function Assert-Refused([string]$Label, [scriptblock]$Change, $Source = $script:recording) {
+    $args = Copy-Recording $Source
     & $Change $args
     $errorText = $null
     try { Test-VLiteHaStandaloneGatewayInventory @args | Out-Null } catch { $errorText = $_.Exception.Message }
@@ -98,6 +98,31 @@ $latest.App.properties.configuration.ingress.traffic = @(@{ latestRevision = $tr
 $latest.App.properties.environmentId = $latest.App.properties.managedEnvironmentId
 $latest.App.properties.Remove('managedEnvironmentId')
 Assert ((Test-VLiteHaStandaloneGatewayInventory @latest).status -ceq 'PartialConfigurationUnverified') 'Latest traffic and environmentId readback should be accepted.'
+$provider = Copy-Recording $recording
+$provider.App.properties.configuration.ingress.transport = 'Http'
+foreach ($template in @($provider.App.properties.template, $provider.Revisions.value[0].properties.template)) {
+    [array]::Reverse($template.containers[0].probes)
+}
+$provider.Revisions.value[0].properties.runningState = 'RunningAtMaxScale'
+$provider.Revisions.value[0].properties.replicas = 4
+foreach ($n in 3, 4) {
+    $replica = Copy-Recording $replicas[0]
+    $replica.name = "$revisionName-replica$n"
+    $replica.id = "$revisionId/replicas/$($replica.name)"
+    $provider.ReplicaInventories[0].inventory.value += $replica
+}
+Assert ((Test-VLiteHaStandaloneGatewayInventory @provider).status -ceq 'PartialConfigurationUnverified') 'Expected ACA HTTP, reordered probes and healthy maximum scale.'
+Assert-Refused 'unready at maximum' { param($a) $a.ReplicaInventories[0].inventory.value[3].properties.containers[0].ready = $false } $provider
+Assert-Refused 'unhealthy at maximum' { param($a) $a.Revisions.value[0].properties.healthState = 'Degraded' } $provider
+Assert-Refused 'unknown state at maximum' { param($a) $a.Revisions.value[0].properties.runningState = 'Scaling' } $provider
+Assert-Refused 'above maximum' {
+    param($a)
+    $a.Revisions.value[0].properties.replicas = 5
+    $extra = Copy-Recording $a.ReplicaInventories[0].inventory.value[0]
+    $extra.name += 'extra'; $extra.id += 'extra'
+    $a.ReplicaInventories[0].inventory.value += $extra
+} $provider
+Assert-Refused 'changed reordered probe' { param($a) $a.Revisions.value[0].properties.template.containers[0].probes[0].failureThreshold = 99 } $provider
 $old = Copy-Recording $recording
 $oldName = "$($config.GatewayName)--old"
 $oldId = "$appId/revisions/$oldName"
@@ -143,6 +168,13 @@ Assert-Refused 'projection change' { param($a) $a.Revisions.value[0].properties.
 Assert-Refused 'render change' { param($a) $a.Render.properties.template.scale.minReplicas = 1 }
 Assert-Refused 'mount change' { param($a) $a.App.properties.template.containers[0].volumeMounts[0].mountPath = '/other' }
 Assert-Refused 'probe change' { param($a) $a.App.properties.template.containers[0].probes[1].httpGet.path = '/health' }
+Assert-Refused 'duplicate probe' { param($a) $p = $a.Revisions.value[0].properties.template.containers[0].probes; $p[0] = $p[1] }
+Assert-Refused 'missing probe' { param($a) $c = $a.App.properties.template.containers[0]; $c.probes = $c.probes[0..1] }
+Assert-Refused 'malformed probe list' { param($a) $a.App.properties.template.containers[0].probes = 'Startup' }
+Assert-Refused 'transport drift' { param($a) $a.App.properties.configuration.ingress.transport = 'Http2' }
+Assert-Refused 'non-ordinal HTTP' { param($a) $a.App.properties.configuration.ingress.transport = "Ht`u{ad}tp" }
+Assert-Refused 'false max scale' { param($a) $a.Revisions.value[0].properties.runningState = 'RunningAtMaxScale' }
+Assert-Refused 'replica limit drift' { param($a) $a.Revisions.value[0].properties.template.scale.maxReplicas = 3 }
 Assert-Refused 'ingress change' { param($a) $a.App.properties.configuration.ingress.targetPort = 9999 }
 Assert-Refused 'role change' { param($a) $a.App.tags.vliteHaRole = 'writer' }
 Assert-Refused 'launch change' { param($a) $a.App.properties.template.containers[0].args[0] = 'writer' }

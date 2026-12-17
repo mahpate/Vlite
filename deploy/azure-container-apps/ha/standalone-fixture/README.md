@@ -107,7 +107,11 @@ empty revisions), then the app again. A continuation link or app drift
 invalidates the sample. Keep the raw results private. Pass the returned
 dictionary directly as `@snapshot` to `Test-VLiteHaStandaloneGatewayInventory`
 in `gateway-inventory.ps1`, with `-Render`, `-Config`, `-ExpectedImage`,
-`-ExpectedRevision` and `-ExpectedFqdn`. This checks one inventory, not
+`-ExpectedRevision` and `-ExpectedFqdn`. ACA may return `Http` for `http`
+and reorder the three probes; each probe must still match exactly once.
+The active revision must be healthy and running within the rendered replica
+limits; `RunningAtMaxScale` requires exactly the configured maximum.
+This checks one inventory, not
 membership between samples. `-ConfigurationAttested` is a caller assertion,
 not independent evidence of mounted bytes or a qualification result.
 
