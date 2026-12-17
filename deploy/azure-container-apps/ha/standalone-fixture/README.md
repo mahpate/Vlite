@@ -400,13 +400,14 @@ synchronized. Exit code 1 does not prove a planned cut. A `SIGTERM` or
 `SIGINT` before or during the wait stops it, and the observer returns 1. The
 wait is interruptible, bounded on `CLOCK_BOOTTIME` and checked at least
 once per second. Receipts and replay are unchanged. Registration and permits
-for the incoming writer are never deferred. 55 s is 5 s below the earliest
-kill that three 30 s liveness failures allow. That is not a timing
+for the incoming writer are never deferred. Three failed liveness probes
+at 30 s intervals would nominally span 60 s. That is not a timing
 guarantee, and ACA may still stop or restart the replica earlier. Not for
 production. Pass `-HoldAfterWriterExit` to both `writer-inventory.ps1` and
 `installed-render.ps1`. Each refuses the flag without the switch and the
 switch without the flag in the render, app or active revision. The opt-in
 is never inferred from a manifest.
+
 On the sampler host, create `witness = WriterWitness(receipt_root)` on
 the same mount. Call `witness.publish()` **before** creating the writer.
 Keep calling `collect()` and `publish()` serially on that witness during

@@ -6871,9 +6871,9 @@ here and no qualification is inferred. Production admission is unchanged.
 
 ### 2026-12-17: synthetic writer hold after exit (ITEM-010, still open)
 
-A synthetic Azure run showed a 10.453 s gap on the first scheduled
-attempt. It then showed a manual early restart with unparsed stderr
-before the operator deactivated the run. `prepare.ps1
+A synthetic Azure run showed an early manual restart with an unparsed
+event before the operator deactivated the revision. The subsequent
+scheduled cut had a 10.453 s gap to the first restart attempt. `prepare.ps1
 -HoldAfterWriterExit` now adds an opt-in hold to the encrypted standalone
 reader-only qualification. It requires `-Encrypted
 -ReaderOnlyQualification -ObservationStorageName -LaunchLedgerStorageName
@@ -6881,9 +6881,9 @@ reader-only qualification. It requires `-Encrypted
 Only the writer observer receives `--require-launch-ledger
 --causal-writer --hold-after-writer-exit`, in that order.
 
-After the native child exits, that observer waits a fixed 55 s. This is
-5 s below the earliest kill that three healthy 30 s liveness failures
-allow. All of these must hold first:
+After the native child exits, the observer waits a fixed 55 s. Three
+consecutive failed liveness probes at 30 s intervals would nominally span
+60 s from the first failure. All of these must hold before the wait:
 
 - the exit code is 1;
 - there was exactly one start, one shutdown and no unparsed line;
@@ -6910,7 +6910,7 @@ The writer inventory and installed renderer take an explicit
 generated and actual writer commands when it is set, and its absence
 when it is not; the manifest never selects the mode. Coverage is offline
 and synthetic: Linux signal and lifecycle tests plus PowerShell render
-and inventory tests. No Azure run was made. The hold does not guarantee
+and inventory tests. Those tests did not run on Azure. The hold does not guarantee
 timing, since ACA may still stop or restart the replica earlier, and it
 does not prove planned maintenance or qualification. Production is
 unchanged.
