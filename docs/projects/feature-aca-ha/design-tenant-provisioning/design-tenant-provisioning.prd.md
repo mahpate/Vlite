@@ -6368,9 +6368,33 @@ revisions. Only one ready writer replica is accepted; its minimum launch
 count is one plus the observed restart count. Writer replay compares
 these chronological lower bounds against a closed causal ledger and
 witness, including when the writer replica changes. Missing a replica
-between samples cannot remove it from the independent roster. The gateway checker now
-also handles the two fixed tags that `prepare.ps1` adds to the base
+between samples cannot remove it from the independent roster. The gateway
+checker also handles the two fixed tags that `prepare.ps1` adds to the base
 template. Windows and Linux exercised both roles from one real fixture
 render against synthetic ARM recordings. This does not attest secret
 contents, establish absence between samples or qualify an installed
 writer, automatic promotion or production storage.
+
+### 2026-12-17: ACA permit timing split (ITEM-010, test only)
+
+`ha-lp-46b476m-collect-r50ixra` and `ha-lp-46b476m-check-pbizpum`
+succeeded with 119 seconds of provider overlap. ARM retained
+`lookupcache=positive` on the checker's read-only permit volume only.
+None of the four mounts listed that option in Linux mountinfo; the
+effective lookup mode is **unconfirmed**. Consumer permission wait plus
+spawn was still 28.923785479, 28.947526866 and 30.047917960 seconds.
+
+On the collector's own clock, 303-310 ms elapsed from challenge
+publication to observing a completed grant, then 28.84-30.07 seconds
+to observing the launch. The latter includes observation delay, not
+just file visibility. Both parts sum to the launch uncertainty for
+each of three registrations. The largest collector loop gap was
+265.242891 ms over 799 challenges. Both non-root Python probes agreed
+on receipt digest `1288ccad1d58a04be3916023ab6cf3f85e55cdf821fe4033ff06a27f13412638`.
+No VLite process ran in these Jobs.
+
+Both Jobs, all three mappings and both active disposable shares were
+removed; the shares remain soft-deleted. Independent inventory matched
+the ten protected resources and retained storage fingerprint. The
+35-entry manifest SHA-256 is
+`27872f2a7c4a023054332d34796c26bb160df1e04728814fb6b3ce89ec5795a9`.

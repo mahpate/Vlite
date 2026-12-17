@@ -249,8 +249,10 @@ return `qualified=false`: they do not establish effective mount permissions,
 rule out other mappings or prove collector isolation.
 
 The parent requires a read-only mount with `--require-launch-ledger`.
-It writes a new registration per attempt and checks for the exact same
-bytes under the same filename on the permit mount every 50 ms. It refuses
+It writes a new registration per attempt and lists the permit directory
+every 50 ms to avoid caching a negative lookup before the collector
+publishes the name. Once listed, the file must contain the exact same
+registration bytes. The parent refuses
 missing, mismatched or late permission (60 seconds, including Linux
 kernel-reported suspend). The launch lower bound precedes this wait.
 Report the additional startup latency separately from the writer hold.

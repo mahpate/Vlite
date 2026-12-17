@@ -212,6 +212,30 @@ print('{"event":"server_shutdown"}', file=sys.stderr)
         with self.assertRaisesRegex(ValueError, "incomplete process receipt"):
             observer.reconcile(receipts, expected, roster, ledger=ledger)
 
+    def test_permit_discovery_does_not_cache_a_negative_lookup_before_the_grant(self):
+        permits, receipts = self.root / "starts", self.root / "gateway"
+        permits.mkdir()
+        receipts.mkdir()
+        expected = dict(observer.binding(self.args, self.env), server_sha256="b" * 64)
+        replica = expected.pop("replica")
+        ledger = observer.LaunchLedger(permits, expected)
+        original_stat = Path.stat
+        negative = set()
+
+        def cached_stat(path, *args, **kwargs):
+            if path.parent == permits and path.suffix == ".jsonl":
+                if path in negative or path.name not in observer.os.listdir(permits):
+                    negative.add(path)
+                    raise FileNotFoundError(2, "cached miss")
+            return original_stat(path, *args, **kwargs)
+
+        with patch.object(Path, "stat", cached_stat), \
+                patch.object(observer.time, "sleep", side_effect=lambda _: ledger.collect(receipts)), \
+                patch.object(observer.time, "clock_gettime", side_effect=[0, 1, 2, 60]):
+            self.assertEqual(0, observer.observe(receipts, dict(expected, replica=replica),
+                                                 [sys.executable, "-c", "pass"], permits=permits))
+        self.assertEqual({replica: 1}, ledger.close())
+
     def test_ledger_refuses_permission_that_arrives_after_the_deadline(self):
         permits, receipts = self.root / "starts", self.root / "gateway"
         permits.mkdir()

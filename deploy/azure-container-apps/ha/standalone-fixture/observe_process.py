@@ -143,7 +143,8 @@ def observe(directory, identity, command, *, causal=False, permits=None):
             if permits is not None:
                 permit = permits / (launch + ".jsonl")
                 deadline = time.clock_gettime(time.CLOCK_BOOTTIME) + 60
-                while not permit.exists():
+                # Avoid an NFS negative lookup before the collector publishes the name.
+                while permit.name not in os.listdir(permits):
                     if pending is not None:
                         return 128 + pending
                     if time.clock_gettime(time.CLOCK_BOOTTIME) >= deadline:
