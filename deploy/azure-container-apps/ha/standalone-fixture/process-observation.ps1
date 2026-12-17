@@ -31,3 +31,32 @@ function Add-VLiteProcessObservation($Template, $Name, $LedgerName) {
         $container.volumeMounts += @{ volumeName = 'cutover-starts'; mountPath = '/measurement/starts' }
     }
 }
+
+# ITEM-010, synthetic only: pin the strict gateway to the exact UTF-8 bytes (no BOM,
+# never reserialized) of its own rendered gateway-config secret, which ACA projects
+# as /run/vlite/gateway.json. Binds no key, bundle or target bytes and proves no
+# execution. Refusals are value-free and leave the template unchanged.
+function Add-VLiteGatewayConfigPin($Template, $ConfigJson) {
+    $pinName = 'VLITE_GATEWAY_CONFIG_SHA256'
+    $strict = @('gateway', '--config', '/run/vlite/gateway.json', '--require-reader-only-qualification')
+    $container = $Template.containers[0]
+    if ($ConfigJson -isnot [string] -or $ConfigJson.Length -eq 0 -or $container -isnot [Collections.IDictionary] -or
+        $container.args -isnot [Collections.IList] -or $container.args.Count -ne $strict.Count -or $container.env -isnot [Collections.IList]) {
+        throw 'Gateway configuration pin requires the strict gateway and its configuration document.'
+    }
+    for ($i = 0; $i -lt $strict.Count; $i++) {
+        if ($container.args[$i] -isnot [string] -or -not [string]::Equals($container.args[$i], $strict[$i], [StringComparison]::Ordinal)) {
+            throw 'Gateway configuration pin requires the strict gateway and its configuration document.'
+        }
+    }
+    foreach ($entry in $container.env) {
+        if ($entry -isnot [Collections.IDictionary] -or ($entry.name -is [string] -and [string]::Equals($entry.name, $pinName, [StringComparison]::OrdinalIgnoreCase))) {
+            throw 'Gateway configuration pin requires the strict gateway and its configuration document.'
+        }
+    }
+    try { $bytes = [Text.UTF8Encoding]::new($false, $true).GetBytes($ConfigJson) }
+    catch { throw 'Gateway configuration pin requires the strict gateway and its configuration document.' }
+    $digest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+    $container.args = @($container.args) + '--require-gateway-config-pin'
+    $container.env = @($container.env) + @(@{ name = $pinName; value = $digest })
+}

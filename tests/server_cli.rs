@@ -1772,18 +1772,23 @@ fn reader_serves_an_existing_file_read_only_and_never_writes_it() {
 /// material.
 #[test]
 fn gateway_commands_validate_configuration_and_keep_keys_out_of_output() {
+    use sha2::{Digest, Sha256};
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
-    let run = |args: &[&std::ffi::OsStr], admin_dir: bool| {
+    let run_with = |args: &[&std::ffi::OsStr], admin_dir: bool, pin: Option<&std::ffi::OsStr>| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_vlite-server"));
         command
             .args(args)
             .env_remove("VLITE_AUTH_TOKEN_FILE")
             .env_remove("VLITE_ADMIN_DIR")
             .env_remove("VLITE_PROVIDERS_FILE")
+            .env_remove("VLITE_GATEWAY_CONFIG_SHA256")
             .env("VLITE_AUTH_TOKEN", TOKEN);
         if admin_dir {
             command.env("VLITE_ADMIN_DIR", root.join("admin"));
+        }
+        if let Some(pin) = pin {
+            command.env("VLITE_GATEWAY_CONFIG_SHA256", pin);
         }
         let output = command.output().unwrap();
         (
@@ -1792,6 +1797,7 @@ fn gateway_commands_validate_configuration_and_keep_keys_out_of_output() {
             String::from_utf8(output.stderr).unwrap(),
         )
     };
+    let run = |args: &[&std::ffi::OsStr], admin_dir: bool| run_with(args, admin_dir, None);
     let os = |text: &'static str| -> &std::ffi::OsStr { text.as_ref() };
 
     // Key generation: a secret seed file and a public bundle; neither key is
@@ -1884,6 +1890,133 @@ fn gateway_commands_validate_configuration_and_keep_keys_out_of_output() {
             !ok && stdout.is_empty() && stderr.contains("invalid_arguments"),
             "{stderr}"
         );
+    }
+    // ITEM-010: a synthetic, ledger-observed launch may add one distinct
+    // trailing flag after the strict one. It then requires a plain
+    // VLITE_GATEWAY_CONFIG_SHA256: the lowercase hex SHA-256 of the exact
+    // configuration bytes read, compared before they are parsed or any file
+    // they name is opened. The variable is refused without the flag, every
+    // pin refusal is one fixed message, and no digest is ever printed.
+    let pin_flag = os("--require-gateway-config-pin");
+    let pinned = [gateway[0], gateway[1], gateway[2], require, pin_flag];
+    let mut qualified = base.clone();
+    qualified["read_policy"] = json!("reader_only_qualification");
+    let exact = qualified.to_string();
+    std::fs::write(&config, &exact).unwrap();
+    let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+    let digest = sha(exact.as_bytes());
+    let (_, _, strict_error) = run(&strict, false);
+    let (ok, stdout, stderr) = run_with(&pinned, false, Some(digest.as_ref()));
+    assert!(!ok && !stdout.contains("LISTENING") && !stderr.contains(&digest));
+    assert_eq!(stderr, strict_error);
+    let refused = |args: &[&std::ffi::OsStr], pin: Option<&std::ffi::OsStr>| {
+        let (ok, stdout, stderr) = run_with(args, false, pin);
+        assert!(!ok && stdout.is_empty(), "{stdout}");
+        assert!(!stderr.contains(&digest), "{stderr}");
+        assert!(!stderr.contains(&digest.to_ascii_uppercase()), "{stderr}");
+        assert!(!stderr.contains(seed.trim()), "{stderr}");
+        stderr
+    };
+    let mut flipped = digest.clone().into_bytes();
+    flipped[63] = if flipped[63] == b'0' { b'1' } else { b'0' };
+    let flipped = String::from_utf8(flipped).unwrap();
+    let malformed = [
+        String::new(),
+        digest[..63].to_owned(),
+        format!("{digest}0"),
+        digest.to_ascii_uppercase(),
+        flipped,
+        format!("{digest}\n"),
+        format!(" {digest}"),
+        format!("sha256:{digest}"),
+        "g".repeat(64),
+    ];
+    let mut messages = vec![refused(&pinned, None)];
+    for pin in &malformed {
+        messages.push(refused(&pinned, Some(pin.as_ref())));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let non_unicode = std::ffi::OsStr::from_bytes(b"\xff");
+        messages.push(refused(&pinned, Some(non_unicode)));
+        messages.push(refused(&strict, Some(non_unicode)));
+    }
+    // A pin set where the launch did not ask for one is never ignored.
+    for args in [&gateway[..], &strict[..]] {
+        messages.push(refused(args, Some(digest.as_ref())));
+        messages.push(refused(args, Some("".as_ref())));
+    }
+    // One changed byte, even a trailing newline JSON accepts, is refused; the
+    // pin of the bytes actually read launches like the unpinned strict form.
+    for changed in [
+        format!("{exact}\n"),
+        exact.replacen("\"max_in_flight\":8", "\"max_in_flight\":9", 1),
+    ] {
+        assert_ne!(changed, exact);
+        std::fs::write(&config, &changed).unwrap();
+        let stderr = refused(&pinned, Some(digest.as_ref()));
+        assert!(!stderr.contains(&sha(changed.as_bytes())), "{stderr}");
+        messages.push(stderr);
+        let own = sha(changed.as_bytes());
+        let (_, _, stderr) = run_with(&pinned, false, Some(own.as_ref()));
+        assert_eq!(stderr, strict_error);
+    }
+    // Checked before parsing, and before any file the configuration names
+    // is opened: a mismatch wins over unparsable bytes or a missing key.
+    let mut missing_key = qualified.clone();
+    missing_key["signing_key_file"] = json!(root.join("missing.key"));
+    for (bytes, later) in [
+        ("{not json".to_owned(), "gateway_config_invalid"),
+        (missing_key.to_string(), "signing key"),
+    ] {
+        std::fs::write(&config, &bytes).unwrap();
+        messages.push(refused(&pinned, Some(digest.as_ref())));
+        let own = sha(bytes.as_bytes());
+        let stderr = refused(&pinned, Some(own.as_ref()));
+        assert!(
+            stderr.contains(later) && !stderr.contains("VLITE_GATEWAY_CONFIG_SHA256"),
+            "{stderr}"
+        );
+    }
+    assert!(
+        messages[0].contains("gateway_config_invalid")
+            && messages[0].contains("VLITE_GATEWAY_CONFIG_SHA256"),
+        "{}",
+        messages[0]
+    );
+    assert!(messages.iter().all(|message| message == &messages[0]));
+    // Only the exact ordered form is accepted.
+    std::fs::write(&config, &exact).unwrap();
+    for args in [
+        vec![gateway[0], gateway[1], gateway[2], pin_flag],
+        vec![gateway[0], gateway[1], gateway[2], pin_flag, require],
+        vec![
+            gateway[0], gateway[1], gateway[2], require, pin_flag, pin_flag,
+        ],
+        vec![
+            gateway[0], gateway[1], gateway[2], require, require, pin_flag,
+        ],
+        vec![gateway[0], gateway[1], pin_flag, require],
+        vec![gateway[0], gateway[1], pin_flag],
+        vec![gateway[0], pin_flag, gateway[1], gateway[2], require],
+        vec![
+            gateway[0],
+            gateway[1],
+            gateway[2],
+            require,
+            os("--require-gateway-config-pin=true"),
+        ],
+        vec![
+            gateway[0],
+            gateway[1],
+            gateway[2],
+            require,
+            os("--Require-Gateway-Config-Pin"),
+        ],
+    ] {
+        let stderr = refused(&args, Some(digest.as_ref()));
+        assert!(stderr.contains("invalid_arguments"), "{stderr}");
     }
     let mutate = |change: &dyn Fn(&mut Value)| {
         let mut value = base.clone();

@@ -13,6 +13,9 @@
 # fixed, value-free error. -HoldAfterWriterExit states that the manifests come
 # from prepare.ps1 -HoldAfterWriterExit; the writer command must then carry the
 # hold flag, and without it must not. The manifests never select the mode.
+# -PinGatewayConfig likewise states prepare.ps1 -PinGatewayConfig: the gateway must
+# then carry exactly the pin of its own unchanged gateway-config bytes, and without
+# it must not. The pin binds no key, bundle or target and proves no execution.
 . (Join-Path $PSScriptRoot 'writer-inventory.ps1')
 . (Join-Path $PSScriptRoot 'bootstrap-job.ps1')
 
@@ -78,7 +81,8 @@ function ConvertTo-VLiteInstalledRenderRole($Manifest, [string]$Role, $Binding, 
 
 function New-VLiteHaInstalledRender {
     [CmdletBinding()]
-    param($Config, $Manifests, $SessionId, $OperationId, $EncryptionKeyHex, $BundleJson, $InstalledBootstrap, [switch]$HoldAfterWriterExit)
+    param($Config, $Manifests, $SessionId, $OperationId, $EncryptionKeyHex, $BundleJson, $InstalledBootstrap, [switch]$HoldAfterWriterExit,
+        [switch]$PinGatewayConfig)
     $ErrorActionPreference = 'Stop'
     try {
         # Supplied values: shape only, never contents.
@@ -161,6 +165,7 @@ function New-VLiteHaInstalledRender {
             -ReaderOnlyQualification
         Set-VLiteStandaloneFixtureTags $gateway
         Add-VLiteProcessObservation $gateway.properties.template $observation $ledger
+        if ($PinGatewayConfig) { Add-VLiteGatewayConfigPin $gateway.properties.template $gatewaySecrets['gateway-config-g1'] }
         if (-not (Test-VLiteGatewayInventoryEqual $in.gateway $gateway)) { throw 'gateway' }
 
         # Bootstrap Jobs: one <prefix>-init/<prefix>-route pair sharing the

@@ -228,6 +228,63 @@ try {
     foreach ($role in 'reader', 'gateway', 'boot-init', 'boot-route') {
         Assert (-not [IO.File]::ReadAllText((Join-Path $holding.Dir "$role.json")).Contains('hold-after')) "The writer hold leaked to $role."
     }
+    # ITEM-010 opt-in synthetic gateway configuration pin: only with a strict, observed,
+    # ledger-gated render, refused before any output otherwise. Only the gateway changes:
+    # its arguments end with the flag and its environment gains the plain lowercase SHA-256
+    # of the exact UTF-8 bytes of its own, unchanged gateway-config secret. No output,
+    # summary or other file holds the digest.
+    $pinFlag = '--require-gateway-config-pin'; $pinName = 'VLITE_GATEWAY_CONFIG_SHA256'
+    function Format-Env($List) {
+        @(foreach ($entry in @($List)) { (@($entry.Keys | Sort-Object -CaseSensitive | ForEach-Object { "$_=$($entry[$_])" }) -join ';') }) -join '|'
+    }
+    Assert (-not (Read-Manifest $gated.Dir 'fixture').Contains('pinGatewayConfig')) 'The default gated summary must not pin.'
+    foreach ($name in $files) {
+        $text = [IO.File]::ReadAllText((Join-Path $gated.Dir $name))
+        Assert (-not $text.Contains('gateway-config-pin') -and -not $text.Contains($pinName)) "The default gated $name pins."
+    }
+    foreach ($missing in @('ReaderOnlyQualification', 'ObservationStorageName', 'LaunchLedgerStorageName')) {
+        $invalid = $ledger.Clone()
+        $invalid.Remove($missing)
+        $invalid.PinGatewayConfig = $true
+        Assert-Throws { Invoke-Prepare 'invalid-pin' $invalid } 'Gateway configuration pin requires'
+        Assert (-not (Test-Path -LiteralPath (Join-Path $root 'invalid-pin'))) "A pin without -$missing wrote private files."
+    }
+    Assert-Throws { Invoke-Prepare 'invalid-pin' @{ PinGatewayConfig = $true } } 'Gateway configuration pin requires'
+    Assert (-not (Test-Path -LiteralPath (Join-Path $root 'invalid-pin'))) 'A bare pin wrote private files.'
+    $unpinned = Invoke-Prepare 'pin-false' ($ledger + @{ PinGatewayConfig = $false })
+    Assert (-not [IO.File]::ReadAllText((Join-Path $unpinned.Dir 'gateway.json')).Contains($pinName)) 'An explicit false switch is the default.'
+    $pinned = Invoke-Prepare 'pinned' ($ledger + @{ PinGatewayConfig = $true })
+    $document = @((Read-Manifest $pinned.Dir 'gateway').properties.configuration.secrets | Where-Object name -CEQ 'gateway-config-g1')
+    $gatedDocument = @((Read-Manifest $gated.Dir 'gateway').properties.configuration.secrets | Where-Object name -CEQ 'gateway-config-g1')
+    Assert ($document.Count -eq 1 -and $document[0].value -is [string] -and $gatedDocument.Count -eq 1 -and
+        $document[0].value -ceq $gatedDocument[0].value) 'The pin changed the gateway configuration document.'
+    # Independently of the renderer: the projected gateway.json bytes, UTF-8 without a BOM.
+    $digest = (Get-FileHash -Algorithm SHA256 -InputStream ([IO.MemoryStream]::new([Text.Encoding]::UTF8.GetBytes($document[0].value)))).Hash.ToLowerInvariant()
+    $pinSummary = Read-Manifest $pinned.Dir 'fixture'
+    Assert ($pinSummary.pinGatewayConfig -is [bool] -and $pinSummary.pinGatewayConfig -and
+        $pinSummary.launchLedgerStorageName -ceq $ledger.LaunchLedgerStorageName) 'Missing gateway pin summary.'
+    foreach ($role in $roles) {
+        $container = Get-Container (Read-Manifest $pinned.Dir $role)
+        $default = Get-Container (Read-Manifest $gated.Dir $role)
+        $expectedArgs = @($default.args); $expectedEnv = @($default.env)
+        if ($role -eq 'gateway') { $expectedArgs += $pinFlag; $expectedEnv += @{ name = $pinName; value = $digest } }
+        Assert (($container.command -join ' ') -ceq ($default.command -join ' ') -and ($container.args -join ' ') -ceq ($expectedArgs -join ' ') -and
+            (Format-Env $container.env) -ceq (Format-Env $expectedEnv)) "Incorrect pinned $role launch."
+    }
+    Assert (((Get-Container (Read-Manifest $pinned.Dir 'gateway')).args -join ' ') -ceq
+        "gateway --config /run/vlite/gateway.json --require-reader-only-qualification $pinFlag") 'Unexpected pinned gateway arguments.'
+    foreach ($name in $files) {
+        $text = [IO.File]::ReadAllText((Join-Path $pinned.Dir $name))
+        $count = Get-KeyCount $text $digest
+        Assert ($count -eq [int]($name -ceq 'gateway.json')) "The pinned $name holds the digest $count time(s)."
+        if ($name -cne 'gateway.json') { Assert (-not $text.Contains($pinFlag) -and -not $text.Contains($pinName)) "The pin leaked to $name." }
+    }
+    Assert ((Get-KeyCount $pinned.Output $digest) -eq 0) 'The pinned render output discloses the digest.'
+    # Encryption and causal writer are not prerequisites.
+    $minimal = Invoke-Prepare 'pinned-minimal' @{ ReaderOnlyQualification = $true; PinGatewayConfig = $true
+        ObservationStorageName = $ledger.ObservationStorageName; LaunchLedgerStorageName = $ledger.LaunchLedgerStorageName }
+    Assert (((Get-Container (Read-Manifest $minimal.Dir 'gateway')).args -join ' ') -ceq
+        "gateway --config /run/vlite/gateway.json --require-reader-only-qualification $pinFlag") 'A minimal pinned render failed.'
 
     # Encrypted render with a non-default generation: one key, three carriers, secretRef only.
     $encConfig = New-FixtureConfig 'enc' 3

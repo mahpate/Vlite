@@ -171,7 +171,7 @@ function Assert-VLiteGatewayInventoryTemplate($Actual, $Expected, [string]$Image
 }
 
 function Assert-VLiteGatewayInventoryCore {
-    param($App, $Revisions, $ReplicaInventories, $Render, $Config, $ExpectedImage, $ExpectedRevision, $ExpectedFqdn, $ConfigurationAttested, $ObservationStorageName, $LaunchLedgerStorageName, $ExpectedSessionId)
+    param($App, $Revisions, $ReplicaInventories, $Render, $Config, $ExpectedImage, $ExpectedRevision, $ExpectedFqdn, $ConfigurationAttested, $ObservationStorageName, $LaunchLedgerStorageName, $ExpectedSessionId, [switch]$PinGatewayConfig)
     $sessionBound = $PSBoundParameters.ContainsKey('ExpectedSessionId')
     if (($sessionBound -and -not (Test-VLiteStandaloneSessionId $ExpectedSessionId)) -or
         $Config -isnot [hashtable] -or $Render -isnot [Collections.IDictionary] -or
@@ -211,6 +211,11 @@ function Assert-VLiteGatewayInventoryCore {
     if ($null -ne $ObservationStorageName) {
         Assert-VLiteObservationStorage $Config $ObservationStorageName
         Add-VLiteProcessObservation $generated.properties.template $ObservationStorageName $LaunchLedgerStorageName
+    }
+    # The caller's -PinGatewayConfig alone selects the pin over the render's own bytes.
+    if ($PinGatewayConfig) {
+        if ($null -eq $ObservationStorageName -or $null -eq $LaunchLedgerStorageName) { throw 'pin mode' }
+        Add-VLiteGatewayConfigPin $generated.properties.template $secrets["gateway-config-g$([int]$Config.SecretGeneration)"]
     }
     if (-not (Test-VLiteGatewayInventoryEqual $Config.Image $ExpectedImage) -or
         -not (Test-VLiteGatewayInventoryEqual $Render $generated)) { throw 'render binding' }
@@ -361,12 +366,19 @@ function Test-VLiteHaStandaloneGatewayInventory {
     role, deployment and both fixture tags plus vlite-session equal to it. Without
     it, any vlite-session tag is refused. sessionTagBound reports only that tag
     equality, not who installed the gateway or when.
+    -PinGatewayConfig (synthetic, ledger-gated observed render only) is the caller's
+    selection, never inferred from the recording: the render, app and active
+    revision must each end the strict arguments with --require-gateway-config-pin
+    and carry VLITE_GATEWAY_CONFIG_SHA256 equal to the lowercase SHA-256 of the
+    exact UTF-8 bytes of the render's own gateway-config secret. It binds only
+    those configuration bytes and proves neither execution nor qualification.
     #>
     [CmdletBinding()]
     param(
         $App, $Revisions, $ReplicaInventories, $Render, $Config,
         $ExpectedImage, $ExpectedRevision, $ExpectedFqdn,
-        $ConfigurationAttested = $false, $ObservationStorageName, $LaunchLedgerStorageName, $ExpectedSessionId
+        $ConfigurationAttested = $false, $ObservationStorageName, $LaunchLedgerStorageName, $ExpectedSessionId,
+        [switch]$PinGatewayConfig
     )
     try {
         if ($PSBoundParameters.ContainsKey('LaunchLedgerStorageName')) {
@@ -381,7 +393,7 @@ function Test-VLiteHaStandaloneGatewayInventory {
             -Render (ConvertTo-VLiteGatewayInventoryObject $Render) -Config (ConvertTo-VLiteGatewayInventoryObject $Config) `
             -ExpectedImage $ExpectedImage -ExpectedRevision $ExpectedRevision `
             -ExpectedFqdn $ExpectedFqdn -ConfigurationAttested $ConfigurationAttested -ObservationStorageName $ObservationStorageName `
-            -LaunchLedgerStorageName $LaunchLedgerStorageName
+            -LaunchLedgerStorageName $LaunchLedgerStorageName -PinGatewayConfig:$PinGatewayConfig
     } catch {
         throw 'gateway_inventory_refused: invalid, incomplete, or contradictory evidence; details withheld.'
     }

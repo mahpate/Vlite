@@ -488,6 +488,95 @@ try {
     Assert-Refused 'hold flag in writer arguments' {
         param($a) Use-HoldRender $a; $a.HoldAfterWriterExit = $true; $a.Manifests.writer.properties.template.containers[0].args += $hold
     }
+
+    # ITEM-010 opt-in synthetic gateway configuration pin: selected only by -PinGatewayConfig,
+    # never inferred from the manifests. The installed gateway keeps the trailing flag and the
+    # plain SHA-256 of its own unchanged gateway-config bytes; no other role changes.
+    $pinFlag = '--require-gateway-config-pin'; $pinName = 'VLITE_GATEWAY_CONFIG_SHA256'
+    $pinOut = Join-Path $root 'pin-render'
+    & $prepare -Image ('vlitehaq121346b476.azurecr.io/vlite-s8@sha256:' + ('ab' * 32)) -Location 'westus2' `
+        -SubnetId '/subscriptions/82506e98-9fdb-41f5-ab67-031005041a26/resourceGroups/vlite-ha-delivery-1212-46b476/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/test-subnet' `
+        -EnvironmentDomain 'example.westus2.azurecontainerapps.io' -SigningKeyFile $signing -PublicKeyBundleFile $publicKeys `
+        -OutDir $pinOut -NfsShareName 'ha-sa-test-share' -NfsStorageName 'ha-sa-test-nfs' -ConfigPath $configPath `
+        -Encrypted -ReaderOnlyQualification -CausalWriter -ObservationStorageName $obs -LaunchLedgerStorageName $starts -PinGatewayConfig *>&1 | Out-Null
+    $pinConfig = Import-PowerShellDataFile -LiteralPath (Join-Path $pinOut 'driver.psd1')
+    $pinManifests = [ordered]@{}
+    foreach ($role in $roles) {
+        $pinManifests[$role] = [IO.File]::ReadAllText((Join-Path $pinOut "$role.json")) | ConvertFrom-Json -AsHashtable
+    }
+    $pinDocument = @($pinManifests.gateway.properties.configuration.secrets | Where-Object name -CEQ 'gateway-config-g1')[0].value
+    $pinValue = (Get-FileHash -Algorithm SHA256 -InputStream ([IO.MemoryStream]::new([Text.Encoding]::UTF8.GetBytes($pinDocument)))).Hash.ToLowerInvariant()
+    $pinContainer = $pinManifests.gateway.properties.template.containers[0]
+    Assert ((@($pinContainer.args) -join ' ') -ceq ((@($manifests.gateway.properties.template.containers[0].args) + $pinFlag) -join ' ') -and
+        $pinContainer.env[-1].Count -eq 2 -and $pinContainer.env[-1].name -ceq $pinName -and $pinContainer.env[-1].value -ceq $pinValue) 'Unexpected prepared pinned gateway.'
+    $pinCall = @{} + $call
+    $pinCall.Config = $pinConfig; $pinCall.Manifests = $pinManifests
+    $pinnedInstalled = New-VLiteHaInstalledRender @pinCall -PinGatewayConfig
+    Assert ((@($pinnedInstalled.Keys) -join ',') -ceq ($roles -join ',')) 'The pinned result must hold exactly the five roles in order.'
+    foreach ($role in $roles) {
+        $seedRole = $role -cin 'writer', 'boot-init'
+        $bootstrapArg = @{}
+        if ($role -ceq 'boot-init') { $bootstrapArg.Bootstrap = $installedBootstrap }
+        $roleExpected = ConvertTo-ExpectedInstalled $pinManifests[$role] -Seed:$seedRole @bootstrapArg
+        Assert (Test-VLiteGatewayInventoryEqual $pinnedInstalled[$role] $roleExpected) "The installed pinned $role differs from the installed contract."
+        Assert ((ConvertTo-Json $pinnedInstalled[$role] -Depth 100).Contains($pinName) -eq ($role -ceq 'gateway')) "The pin leaked to the installed $role."
+    }
+    Assert (-not (ConvertTo-Json $result -Depth 100).Contains($pinName)) 'The default installed render must not pin.'
+    Assert (-not (ConvertTo-Json (New-VLiteHaInstalledRender @explicitDefault -PinGatewayConfig:$false) -Depth 100).Contains($pinName)) 'An explicit false pin switch is the default.'
+    function Use-PinRender($a) {
+        $a.Config = ConvertTo-VLiteGatewayInventoryObject $pinConfig
+        $a.Manifests = [ordered]@{}
+        foreach ($role in $roles) { $a.Manifests[$role] = Copy-Recording $pinManifests[$role] }
+    }
+    $otherPin = $pinValue.Substring(0, 63) + $(if ($pinValue[63] -ceq '0') { '1' } else { '0' })
+    Assert-Refused 'pinned manifests without the switch' { param($a) Use-PinRender $a }
+    Assert-Refused 'pinned manifests with a false switch' { param($a) Use-PinRender $a; $a.PinGatewayConfig = $false }
+    Assert-Refused 'pin switch on default manifests' { param($a) $a.PinGatewayConfig = $true }
+    Assert-Refused 'gateway pin drift' { param($a) Use-PinRender $a; $a.PinGatewayConfig = $true; $a.Manifests.gateway.properties.template.containers[0].env[-1].value = $otherPin }
+    Assert-Refused 'gateway pin flag missing' {
+        param($a) Use-PinRender $a; $a.PinGatewayConfig = $true; $c = $a.Manifests.gateway.properties.template.containers[0]; $c.args = @($c.args[0..3])
+    }
+    Assert-Refused 'gateway pin entry missing' {
+        param($a) Use-PinRender $a; $a.PinGatewayConfig = $true; $c = $a.Manifests.gateway.properties.template.containers[0]; $c.env = @($c.env[0..($c.env.Count - 2)])
+    }
+    Assert-Refused 'pin on the writer' {
+        param($a) Use-PinRender $a; $a.PinGatewayConfig = $true; $c = $a.Manifests.writer.properties.template.containers[0]
+        $c.env += @{ name = $pinName; value = $pinValue }
+    }
+    # The gateway inventory accepts the installed pinned gateway only when selected.
+    $gw = $pinnedInstalled.gateway
+    $pinGwName = "$($pinConfig.GatewayName)--$($pinnedInstalled.writer.properties.template.revisionSuffix)"
+    $gwApp = Copy-Recording $gw
+    $gwId = "/subscriptions/$($pinConfig.SubscriptionId)/resourceGroups/$($pinConfig.ResourceGroup)/providers/Microsoft.App/containerApps/$($pinConfig.GatewayName)"
+    $gwApp.id = $gwId
+    $gwApp.properties.provisioningState = 'Succeeded'
+    $gwApp.properties.latestRevisionName = $pinGwName
+    $gwApp.properties.latestReadyRevisionName = $pinGwName
+    $gwApp.properties.configuration.ingress.fqdn = 'gateway.example.invalid'
+    $gwApp.properties.configuration.secrets = @($gw.properties.configuration.secrets | ForEach-Object { @{ name = $_.name } })
+    $gwRevision = Copy-Recording $revision
+    $gwRevision.name = $pinGwName
+    $gwRevision.id = "$gwId/revisions/$pinGwName"
+    $gwRevision.properties.template = Copy-Recording $gw.properties.template
+    $gwRevision.properties.replicas = 2
+    $members = @(foreach ($i in 1, 2) {
+            $member = Copy-Recording $replica
+            $member.name = "$pinGwName-sample$i"
+            $member.id = "$($gwRevision.id)/replicas/$($member.name)"
+            $member
+        })
+    $pinInventory = @{
+        App = $gwApp; Revisions = @{ value = @($gwRevision) }
+        ReplicaInventories = @(@{ revisionName = $pinGwName; inventory = @{ value = $members } }); Render = $gw; Config = $pinConfig
+        ExpectedImage = $pinConfig.Image; ExpectedRevision = $pinGwName; ExpectedFqdn = 'gateway.example.invalid'
+        ObservationStorageName = $obs; LaunchLedgerStorageName = $starts; ExpectedSessionId = $session
+    }
+    $pinnedGateway = Test-VLiteHaStandaloneGatewayInventory @pinInventory -PinGatewayConfig
+    Assert ($pinnedGateway.sessionTagBound -eq $true -and $pinnedGateway.minimumLaunches.Count -eq 2 -and $pinnedGateway.qualified -eq $false -and
+        (ConvertTo-Json $pinnedGateway).IndexOf($pinValue, [StringComparison]::OrdinalIgnoreCase) -lt 0) 'The gateway inventory does not accept the installed pinned gateway.'
+    $unselected = $null
+    try { Test-VLiteHaStandaloneGatewayInventory @pinInventory | Out-Null } catch { $unselected = $_.Exception.Message }
+    Assert ($unselected -ceq 'gateway_inventory_refused: invalid, incomplete, or contradictory evidence; details withheld.') 'An unselected pin must be refused.'
     Assert ((Get-InputState) -ceq $inputState) 'The refusal cases changed the inputs.'
 } finally {
     # Remove exactly this run's directory and prove it is gone: a leftover would hold key material.

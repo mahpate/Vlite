@@ -53,6 +53,15 @@
 //! `reader_only_qualification`: authenticated backend reads require an opted-in
 //! reader on a distinct origin and never fall back to the writer. Absent or
 //! `normal` preserves the usual single writer fallback.
+//!
+//! ITEM-010, synthetic ledger-observed launches only: a distinct trailing
+//! `--require-gateway-config-pin`, accepted only directly after
+//! `--require-reader-only-qualification`, requires `VLITE_GATEWAY_CONFIG_SHA256`
+//! to be the lowercase hex SHA-256 of the configuration file's exact bytes,
+//! compared on the bytes read before they are parsed. It binds the
+//! configuration file only, never the key, bundle or target files it names,
+//! and proves nothing about execution. The variable without the flag is
+//! refused, and no digest is logged or echoed.
 
 use super::control_state::{self, Feed, Snapshot, Source};
 use super::gateway::{self, Operation, RouteRefusal};
@@ -72,8 +81,11 @@ use std::sync::PoisonError;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-const GATEWAY_USAGE: &str =
-    "vlite-server gateway --config <json> [--require-reader-only-qualification]";
+const GATEWAY_USAGE: &str = "vlite-server gateway --config <json> [--require-reader-only-qualification [--require-gateway-config-pin]]";
+/// ITEM-010, synthetic ledger-observed launches only: the lowercase hex
+/// SHA-256 of the configuration file's exact bytes. Required by
+/// `--require-gateway-config-pin` and refused without it.
+const CONFIG_PIN_ENV: &str = "VLITE_GATEWAY_CONFIG_SHA256";
 const KEYGEN_USAGE: &str = "vlite-server gateway-keygen --kid <kid> --generation <n> --signing-key-out <new-file> --public-bundle-out <new-file>";
 const CONTROL_USAGE: &str = "vlite-server control-state publish|update --target-file <json> --object <name> [--shared-key-file <path>] --admin-dir <dir> [--directory-file <json>] [update only, at most one of: --revoke-credential <id> | --suspend-tenant <id> | --resume-tenant <id> | --reimport-if-generation <n>]";
 /// A signing seed file is 43 base64url characters; allow whitespace.
@@ -146,6 +158,31 @@ fn invalid(detail: impl std::fmt::Display) -> String {
     format!("gateway_config_invalid: {detail}")
 }
 
+/// One fixed refusal for every pin failure; it never echoes a value.
+fn config_pin_refused() -> String {
+    invalid(format_args!(
+        "{CONFIG_PIN_ENV} must be set exactly when --require-gateway-config-pin is, \
+         to the lowercase hex SHA-256 of the configuration file's exact bytes"
+    ))
+}
+
+/// The pin a `--require-gateway-config-pin` launch requires: 64 lowercase
+/// hex digits. Present without the flag, it is refused, never ignored.
+fn config_pin(value: Option<OsString>, required: bool) -> Result<Option<String>, String> {
+    match (value.map(OsString::into_string), required) {
+        (None, false) => Ok(None),
+        (Some(Ok(pin)), true)
+            if pin.len() == 64
+                && pin
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)) =>
+        {
+            Ok(Some(pin))
+        }
+        _ => Err(config_pin_refused()),
+    }
+}
+
 /// A validated gateway configuration with its signer and dashboard
 /// sessions; nothing contacted.
 pub(super) struct Settings {
@@ -155,7 +192,16 @@ pub(super) struct Settings {
 }
 
 pub(super) fn read_config(path: &Path) -> Result<Settings, String> {
+    read_pinned_config(path, None)
+}
+
+/// With a `pin`, the bounded bytes read are hashed and compared before they
+/// are parsed or any file they name is opened; those same bytes are parsed.
+fn read_pinned_config(path: &Path, pin: Option<&str>) -> Result<Settings, String> {
     let bytes = read_bounded(path, MAX_CONFIG_BYTES, "gateway config").map_err(invalid)?;
+    if pin.is_some_and(|pin| hex(&Sha256::digest(&bytes)) != pin) {
+        return Err(config_pin_refused());
+    }
     let file: GatewayFile = serde_json::from_slice(&bytes).map_err(invalid)?;
     file.control_state.validate().map_err(invalid)?;
     for (name, value) in [
@@ -240,13 +286,22 @@ pub async fn run_gateway(
     shutdown: impl Future<Output = std::io::Result<()>> + Send,
 ) -> Result<(), String> {
     const REQUIRE: &str = "--require-reader-only-qualification";
-    let (path, require_reader_only) = match args.as_slice() {
-        [flag, path] if flag == "--config" && path != REQUIRE => (PathBuf::from(path), false),
-        [flag, path, policy] if flag == "--config" && path != REQUIRE && policy == REQUIRE => {
-            (PathBuf::from(path), true)
+    // ITEM-010: only directly after the strict flag, so an older binary
+    // refuses the launch instead of ignoring the pin variable.
+    const PIN: &str = "--require-gateway-config-pin";
+    let config =
+        |flag: &OsString, path: &OsString| flag == "--config" && path != REQUIRE && path != PIN;
+    let (path, require_reader_only, require_pin) = match args.as_slice() {
+        [flag, path] if config(flag, path) => (PathBuf::from(path), false, false),
+        [flag, path, policy] if config(flag, path) && policy == REQUIRE => {
+            (PathBuf::from(path), true, false)
+        }
+        [flag, path, policy, pin] if config(flag, path) && policy == REQUIRE && pin == PIN => {
+            (PathBuf::from(path), true, true)
         }
         _ => return Err(format!("invalid_arguments: usage: {GATEWAY_USAGE}")),
     };
+    let pin = config_pin(std::env::var_os(CONFIG_PIN_ENV), require_pin)?;
     let secret_projection = super::secret_projection::SecretProjection::from_env()?;
     if let Some(projection) = &secret_projection {
         projection.require_role("gateway")?;
@@ -255,7 +310,7 @@ pub async fn run_gateway(
         file,
         signer,
         dashboard,
-    } = read_config(&path)?;
+    } = read_pinned_config(&path, pin.as_deref())?;
     if require_reader_only && file.read_policy != ReadPolicy::ReaderOnlyQualification {
         return Err(invalid(
             "this launch requires read_policy reader_only_qualification",

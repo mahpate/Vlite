@@ -142,6 +142,99 @@ Assert-Refused 'wrong ledger path' { param($a) $a.Render.properties.template.con
 foreach ($bad in @('', $null, @('synthetic-ha-starts'), 'synthetic-ha-obs', "synthetic-ha-starts`u{200d}")) {
     Assert-Refused 'invalid ledger name' { param($a) $a.LaunchLedgerStorageName = $bad } $gated
 }
+# ITEM-010 opt-in gateway configuration pin, selected only by -PinGatewayConfig and never
+# inferred from the recording, over a ledger-gated observed render only. The render, app
+# and active revision must then each carry exactly the trailing flag and the plain
+# lowercase SHA-256 of the exact UTF-8 bytes of the render's own gateway-config secret.
+$pinFlag = '--require-gateway-config-pin'; $pinName = 'VLITE_GATEWAY_CONFIG_SHA256'
+function Get-Sha256Hex([string]$Text) {
+    (Get-FileHash -Algorithm SHA256 -InputStream ([IO.MemoryStream]::new([Text.Encoding]::UTF8.GetBytes($Text)))).Hash.ToLowerInvariant()
+}
+function Add-Pin($Recording, [string]$Value) {
+    foreach ($template in @($Recording.Render.properties.template, $Recording.App.properties.template, $Recording.Revisions.value[0].properties.template)) {
+        $template.containers[0].args += $pinFlag
+        $template.containers[0].env += @{ name = $pinName; value = $Value }
+    }
+}
+$pinValue = Get-Sha256Hex $secrets['gateway-config-g1']
+$otherPin = $pinValue.Substring(0, 63) + $(if ($pinValue[63] -ceq '0') { '1' } else { '0' })
+$pinnedRecording = Copy-Recording $gated
+Add-Pin $pinnedRecording $pinValue
+$pinnedRecording.PinGatewayConfig = $true
+$pinned = Test-VLiteHaStandaloneGatewayInventory @pinnedRecording
+Assert ($pinned.status -ceq 'PartialConfigurationUnverified' -and -not $pinned.qualified -and -not $pinned.fleetFallbackCounterProven -and
+    $pinned.minimumLaunches["$revisionName-replica2"] -eq 3 -and (@($pinned.Keys) -join ',') -ceq (@($result.Keys) -join ',')) 'A pinned gated recording must validate unqualified.'
+$pinnedAttested = Test-VLiteHaStandaloneGatewayInventory @pinnedRecording -ConfigurationAttested $true
+Assert ($pinnedAttested.status -ceq 'InventoryValidatedConfigurationAttested' -and -not $pinnedAttested.qualified) 'A pin must not imply qualification.'
+Assert ((ConvertTo-Json @($pinned, $pinnedAttested) -Depth 10).IndexOf($pinValue, [StringComparison]::OrdinalIgnoreCase) -lt 0) 'The result disclosed the pin.'
+$pinnedRaw = ConvertFrom-Json -InputObject (ConvertTo-Json -InputObject $pinnedRecording -Depth 100)
+$pinnedRawArgs = @{}
+foreach ($property in $pinnedRaw.PSObject.Properties) { $pinnedRawArgs[$property.Name] = $property.Value }
+Assert ((Test-VLiteHaStandaloneGatewayInventory @pinnedRawArgs).minimumLaunches.Count -eq 2) 'A raw pinned recording should be accepted.'
+# The pin covers the projected bytes as rendered, never a reserialization: equivalent
+# but differently formatted configuration bytes need their own digest.
+$reformatted = Copy-Recording $gated
+$pretty = ConvertTo-Json -Depth 20 (ConvertFrom-Json $secrets['gateway-config-g1'])
+Assert ($pretty -cne $secrets['gateway-config-g1']) 'The reformatted configuration must differ in bytes.'
+@($reformatted.Render.properties.configuration.secrets | Where-Object name -CEQ 'gateway-config-g1')[0].value = $pretty
+Assert ((Test-VLiteHaStandaloneGatewayInventory @reformatted).minimumLaunches.Count -eq 2) 'Equivalent formatting is an unpinned render.'
+Add-Pin $reformatted (Get-Sha256Hex $pretty)
+$reformatted.PinGatewayConfig = $true
+Assert ((Test-VLiteHaStandaloneGatewayInventory @reformatted).minimumLaunches.Count -eq 2) 'A reformatted pinned render binds its own bytes.'
+Assert-Refused 'pin of the compact bytes over reformatted bytes' {
+    param($a) foreach ($t in @($a.Render, $a.App, $a.Revisions.value[0])) { $t.properties.template.containers[0].env[-1].value = $pinValue }
+} $reformatted
+Assert-Refused 'pinned recording without the switch' { param($a) $a.Remove('PinGatewayConfig') } $pinnedRecording
+Assert-Refused 'pinned recording with a false switch' { param($a) $a.PinGatewayConfig = $false } $pinnedRecording
+Assert-Refused 'switch on the unpinned recording' { param($a) $a.PinGatewayConfig = $true } $gated
+Assert-Refused 'pin without a launch ledger' { param($a) Add-Pin $a $pinValue; $a.PinGatewayConfig = $true } $instrumented
+Assert-Refused 'pin without observation' { param($a) Add-Pin $a $pinValue; $a.PinGatewayConfig = $true } $recording
+Assert-Refused 'consistent stale pin' { param($a) foreach ($t in @($a.Render, $a.App, $a.Revisions.value[0])) { $t.properties.template.containers[0].env[-1].value = $otherPin } } $pinnedRecording
+foreach ($target in 'Render', 'App', 'Revision') {
+    $select = [scriptblock]::Create($(if ($target -ceq 'Revision') { 'param($a) $a.Revisions.value[0].properties.template.containers[0]' } else { "param(`$a) `$a.$target.properties.template.containers[0]" }))
+    foreach ($case in @(
+            @{ Label = 'pin value drift'; Change = { param($c) $c.env[-1].value = $otherPin } },
+            @{ Label = 'uppercase pin'; Change = { param($c) $c.env[-1].value = $pinValue.ToUpperInvariant() } },
+            @{ Label = 'non-scalar pin'; Change = { param($c) $c.env[-1].value = @($pinValue) } },
+            @{ Label = 'pin from a secret'; Change = { param($c) $c.env[-1] = @{ name = $pinName; secretRef = 'gateway-config-g1' } } },
+            @{ Label = 'extra pin field'; Change = { param($c) $c.env[-1].secretRef = 'gateway-config-g1' } },
+            @{ Label = 'mis-cased pin name'; Change = { param($c) $c.env[-1].name = $pinName.ToLowerInvariant() } },
+            @{ Label = 'extra pin entry'; Change = { param($c) $c.env += @{ name = $pinName; value = $pinValue } } },
+            @{ Label = 'missing pin entry'; Change = { param($c) $c.env = @($c.env[0..($c.env.Count - 2)]) } },
+            @{ Label = 'missing pin flag'; Change = { param($c) $c.args = @($c.args[0..3]) } },
+            @{ Label = 'duplicate pin flag'; Change = { param($c) $c.args += $pinFlag } },
+            @{ Label = 'mis-cased pin flag'; Change = { param($c) $c.args[4] = '--Require-Gateway-Config-Pin' } },
+            @{ Label = 'misordered pin flag'; Change = { param($c) $c.args[3] = $pinFlag; $c.args[4] = '--require-reader-only-qualification' } })) {
+        Assert-Refused "$target $($case.Label)" { param($a) & $case.Change (& $select $a) } $pinnedRecording
+    }
+}
+# The one shared helper: exact raw UTF-8 bytes (independent vectors), the strict gateway once.
+$strictArgs = @('gateway', '--config', '/run/vlite/gateway.json', '--require-reader-only-qualification')
+function New-StrictTemplate { return , @{ containers = @(@{ args = @($strictArgs); env = @(@{ name = 'VLITE_HA_PROJECTION_X'; value = 'x' }) }) } }
+foreach ($vector in @(
+        @{ Text = 'abc'; Digest = 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad' },
+        @{ Text = "$([char]0xe9)`n"; Digest = 'edd3a863872a04239eb29ad4bc12fc892b3d4ae57cc7e786a3697816f8e141c2' })) {
+    $t = New-StrictTemplate
+    Add-VLiteGatewayConfigPin $t $vector.Text
+    $c = $t.containers[0]
+    Assert (($c.args -join ' ') -ceq "$($strictArgs -join ' ') $pinFlag" -and $c.env.Count -eq 2 -and $c.env[0].name -ceq 'VLITE_HA_PROJECTION_X' -and
+        $c.env[1].Count -eq 2 -and $c.env[1].name -ceq $pinName -and $c.env[1].value -ceq $vector.Digest) 'The helper must pin the exact UTF-8 bytes once.'
+}
+foreach ($case in @(
+        @{ Label = 'null configuration'; Json = $null }, @{ Label = 'empty configuration'; Json = '' },
+        @{ Label = 'non-string configuration'; Json = 7 }, @{ Label = 'array configuration'; Json = @('abc') },
+        @{ Label = 'lone surrogate'; Json = "$([char]0xd800)" },
+        @{ Label = 'unstrict gateway'; Json = 'abc'; Change = { param($c) $c.args = @($strictArgs[0..2]) } },
+        @{ Label = 'already pinned'; Json = 'abc'; Change = { param($c) $c.args = $strictArgs + $pinFlag } },
+        @{ Label = 'mis-cased strict flag'; Json = 'abc'; Change = { param($c) $c.args = @($strictArgs[0..2]) + '--Require-Reader-Only-Qualification' } },
+        @{ Label = 'existing pin variable'; Json = 'abc'; Change = { param($c) $c.env += @{ name = $pinName.ToLowerInvariant(); value = 'x' } } })) {
+    $t = New-StrictTemplate
+    if ($case.Change) { & $case.Change $t.containers[0] }
+    $before = ConvertTo-Json $t -Depth 10 -Compress
+    $failure = $null
+    try { Add-VLiteGatewayConfigPin $t $case.Json } catch { $failure = $_.Exception.Message }
+    Assert ($null -ne $failure -and $failure -cnotmatch '[0-9a-fA-F]{64}' -and (ConvertTo-Json $t -Depth 10 -Compress) -ceq $before) "The helper must refuse unchanged: $($case.Label)"
+}
 $json = ConvertTo-Json -InputObject $recording -Depth 100
 $raw = ConvertFrom-Json -InputObject $json
 $rawArgs = @{}

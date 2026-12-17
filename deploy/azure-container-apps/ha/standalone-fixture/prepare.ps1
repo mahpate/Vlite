@@ -28,6 +28,12 @@
 # writer's native child exits 1 with one clean lifecycle and its exit receipt is
 # synchronized, the writer's observer stays alive for a fixed 55 s unless stopped.
 # No timing guarantee: ACA may still stop or restart the replica earlier.
+# -PinGatewayConfig (opt-in, synthetic only; needs -ReaderOnlyQualification
+# -ObservationStorageName -LaunchLedgerStorageName): the gateway alone also gets a
+# trailing --require-gateway-config-pin and a plain VLITE_GATEWAY_CONFIG_SHA256, the
+# lowercase SHA-256 of the exact UTF-8 bytes of its own gateway-config secret. The
+# native gateway then refuses any other configuration bytes before parsing. It binds
+# only those bytes (no key, bundle or target) and proves no execution or qualification.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Image,
@@ -47,6 +53,7 @@ param(
     $LaunchLedgerStorageName,
     [switch]$CausalWriter,
     [switch]$HoldAfterWriterExit,
+    [switch]$PinGatewayConfig,
     [string]$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..\..')).Path,
     [string]$ConfigPath = (Join-Path $PSScriptRoot 'config.psd1')
 )
@@ -64,10 +71,14 @@ $PublicKeyBundleFile = $fixtureArgs.PublicKeyBundleFile; $OutDir = $fixtureArgs.
 $NfsShareName = $fixtureArgs.NfsShareName; $NfsStorageName = $fixtureArgs.NfsStorageName
 $Encrypted = $fixtureArgs.ContainsKey('Encrypted') -and $fixtureArgs.Encrypted.IsPresent
 $HoldAfterWriterExit = $fixtureArgs.ContainsKey('HoldAfterWriterExit') -and $fixtureArgs.HoldAfterWriterExit.IsPresent
+$PinGatewayConfig = $fixtureArgs.ContainsKey('PinGatewayConfig') -and $fixtureArgs.PinGatewayConfig.IsPresent
 $ErrorActionPreference = 'Stop'
 if ($HoldAfterWriterExit -and -not ($Encrypted -and $ReaderOnlyQualification -and $ObservationStorageName -and
         $LaunchLedgerStorageName -and $CausalWriter)) {
     throw 'Writer hold after exit requires -Encrypted -ReaderOnlyQualification -ObservationStorageName -LaunchLedgerStorageName -CausalWriter.'
+}
+if ($PinGatewayConfig -and -not ($ReaderOnlyQualification -and $ObservationStorageName -and $LaunchLedgerStorageName)) {
+    throw 'Gateway configuration pin requires -ReaderOnlyQualification -ObservationStorageName -LaunchLedgerStorageName.'
 }
 
 if ($EnvironmentDomain -cnotmatch '^[a-z0-9-]+(?:\.[a-z0-9-]+)+\z') { throw 'EnvironmentDomain must be the environment defaultDomain.' }
@@ -213,6 +224,7 @@ foreach ($role in @('writer', 'reader', 'gateway')) {
         Add-VLiteProcessObservation $template.properties.template $ObservationStorageName $LaunchLedgerStorageName
         if ($CausalWriter -and $role -eq 'writer') { $template.properties.template.containers[0].command += '--causal-writer' }
         if ($HoldAfterWriterExit -and $role -eq 'writer') { $template.properties.template.containers[0].command += '--hold-after-writer-exit' }
+        if ($PinGatewayConfig -and $role -eq 'gateway') { Add-VLiteGatewayConfigPin $template.properties.template $roleSecrets["gateway-config-$g"] }
     }
     $manifests[$role] = $template
     Write-VLiteHaPrivateJson (Join-Path $OutDir "$role.json") $template
@@ -276,6 +288,7 @@ if ($ObservationStorageName) { $summary.observationStorageName = $ObservationSto
 if ($LaunchLedgerStorageName) { $summary.launchLedgerStorageName = $LaunchLedgerStorageName }
 if ($CausalWriter) { $summary.causalWriter = $true }
 if ($HoldAfterWriterExit) { $summary.holdAfterWriterExit = $true }
+if ($PinGatewayConfig) { $summary.pinGatewayConfig = $true }
 if ($Encrypted) {
     $summary.encryption = [ordered]@{ secret = $keySecret; variable = 'VLITE_ENCRYPTION_KEY_HEX'; roles = @('writer', 'reader', 'boot-init') }
 }

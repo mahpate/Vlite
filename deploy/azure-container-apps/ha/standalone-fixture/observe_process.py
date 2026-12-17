@@ -27,7 +27,9 @@ def binding(args, env):
     deployment = env["VLITE_HA_PROJECTION_DEPLOYMENT_ID"]
     role = env["VLITE_HA_PROJECTION_ROLE"]
     generation = env["VLITE_HA_PROJECTION_GENERATION"]
-    gateway = args == ["gateway", "--config", "/run/vlite/gateway.json", "--require-reader-only-qualification"]
+    strict = ["gateway", "--config", "/run/vlite/gateway.json", "--require-reader-only-qualification"]
+    # ITEM-010: the native gateway's own pin flag, only directly after the strict one.
+    gateway = args in (strict, [*strict, "--require-gateway-config-pin"])
     writer = args[:3] == ["/data/vectors.vlite", "--serve-mode", "writer"]
     if not ((role == "gateway" and gateway) or (role == "writer" and writer)):
         raise ValueError("unexpected fixture command")

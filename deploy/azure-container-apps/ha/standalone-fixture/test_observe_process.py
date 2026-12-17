@@ -364,6 +364,18 @@ print('{"event":"server_shutdown"}', file=sys.stderr)
             with self.subTest(generation=generation), self.assertRaises(ValueError):
                 observer.binding(self.args, {**self.env, "VLITE_HA_PROJECTION_GENERATION": generation})
 
+    def test_gateway_config_pin_only_as_the_ordered_trailing_gateway_flag(self):
+        pin = "--require-gateway-config-pin"
+        pinned = [*self.args, pin]
+        self.assertEqual(observer.binding(self.args, self.env), observer.binding(pinned, self.env))
+        with self.assertRaises(ValueError):
+            observer.binding(pinned, {**self.env, "VLITE_HA_PROJECTION_ROLE": "writer"})
+        for args in ([*self.args[:-1], pin], [*self.args[:-1], pin, self.args[-1]], [*pinned, pin],
+                     [*self.args, self.args[-1], pin], [*self.args, pin + "=true"],
+                     [*self.args, pin.upper()], [*self.args, " " + pin], [*self.args[:-1], pin, pin]):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                observer.binding(args, self.env)
+
     def test_writer_gap_uses_conservative_clock_bounds_and_first_attempt(self):
         def process(name, before, after, started=1):
             return dict(launch=name, before_launch=dict(monotonic_ns=before),
