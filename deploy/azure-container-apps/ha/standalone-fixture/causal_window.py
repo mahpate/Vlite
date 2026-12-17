@@ -37,13 +37,6 @@ def _ns(t):
     return math.floor(exact) - pad, math.ceil(exact) + pad
 
 
-def _seconds(ns, toward):
-    t = ns / NS
-    if Fraction(t) != Fraction(ns, NS) and (Fraction(t) > Fraction(ns, NS)) != (toward > 0):
-        t = math.nextafter(t, toward)
-    return t
-
-
 def _time(value):
     return type(value) in (int, float) and 0 < value < 2**64 / NS
 
@@ -81,6 +74,7 @@ def _journal(journal, operation_id, predecessor, floor_sequence):
     if (not all(isinstance(f, dict) and _u64(f.get("sequence")) and _u64(f.get("bytes")) for f in facts)
             or journal.get("schema") != "vlite.maintenance-journal/1" or journal.get("step") != "finalized"
             or journal.get("outcome") != "compacted" or journal.get("operation_id") != operation_id
+            or not topology.planned_revision(journal)
             or not _u64(journal.get("frozen_epoch")) or journal["frozen_epoch"] != predecessor + 1
             or type(journal.get("reclaimed_bytes")) is not int):
         raise ValueError("journal does not finalize a compacted successor for this operation")
@@ -154,13 +148,15 @@ def evaluate_causal_window(*, writer_report, gateway_report, operation_id, origi
     hold_ns = restart_lower - exit_upper
     bound = exit_upper + topology.READER_STALENESS_MS * 10**6
     epochs = {predecessor, successor}
-    past_bound = sum(1 for s in samples if topology.cutover_valid(s, epochs)
+    past_bound = sum(1 for s in samples if topology.cutover_valid(s, {predecessor}) and s["sequence"] == candidate
                      and _ns(s["t0"])[0] > bound and _ns(s["t1"])[1] < restart_lower)
     baseline = samples[0]["t1"] < cycle_start and topology.cutover_converged(samples[0], predecessor, floor_sequence)
-    marks = [("exit", _seconds(exit_upper, math.inf))]
+    # Subtract exact witness times in the shared evaluator; separately rounding the
+    # endpoints inward can shorten a hold of exactly 20 seconds by one float step.
+    marks = [("exit", Fraction(exit_upper, NS))]
     if refused:
-        marks.append(("launch", _seconds(restart_lower, -math.inf)))
-    marks.append(("launch", _seconds(gap["successor_lower_ns"], -math.inf)))
+        marks.append(("launch", Fraction(restart_lower, NS)))
+    marks.append(("launch", Fraction(gap["successor_lower_ns"], NS)))
     strict = topology.evaluate_cutover(
         samples, origin=origin, cycle_start=cycle_start, observed_end=observed_end, wall_end=wall_end,
         floor=(predecessor, floor_sequence), predecessor=predecessor, successor=successor, candidate=candidate,

@@ -167,6 +167,12 @@ class EvaluateCutover(unittest.TestCase):
         self.assertFalse(evidence["passed"])
         self.assertIn("converge", failures(evidence))
 
+    def test_first_successor_completion_cannot_be_after_stop(self):
+        samples = [read(i / 5, hdrs=headers(1, 20)) for i in range(60)]
+        samples.append(read(12, dt=0.2, hdrs=headers(2, 30)))
+        self.assertIn("converge", failures(evaluate(samples)))
+        self.assertTrue(evaluate(samples, observed_end=12.2, wall_end=WALL_ORIGIN + 12.2)["passed"])
+
     def test_a_complete_read_must_precede_freeze(self):
         evidence = evaluate(cycle_start=0.05)
         self.assertFalse(evidence["passed"])
@@ -310,7 +316,7 @@ class EvaluateCutover(unittest.TestCase):
 class PlannedEvidence(unittest.TestCase):
     def proof(self, marks, samples=None):
         if samples is None:
-            samples = [read(i / 5, hdrs=headers(1, 20) if i < 120 else headers(2, 30)) for i in range(131)]
+            samples = [read(i / 5, hdrs=headers(1 if i < 120 else 2, 30)) for i in range(131)]
         return evaluate(samples, planned_cut=True, writer_marks=marks, observed_end=26.1, wall_end=WALL_ORIGIN + 26.1)
 
     def test_qualifies_only_complete_reader_samples_past_unchanged_bound(self):
@@ -960,7 +966,7 @@ class PlannedTopology(unittest.TestCase):
     def test_only_the_matching_compacted_journal_proves_reclaimed_bytes(self):
         operation = "d" * 32
         journal = {"schema": "vlite.maintenance-journal/1", "operation_id": operation,
-                   "step": "finalized", "outcome": "compacted", "frozen_epoch": 3,
+                   "step": "finalized", "outcome": "compacted", "frozen_epoch": 3, "cut_revision": "b" * 32,
                    "source": {"sequence": 18, "bytes": 120000},
                    "candidate": {"sequence": 18, "bytes": 20000}, "reclaimed_bytes": 100000}
         after = {"epoch": 3, "head": {"epoch": 3}, "maintenance": None}
@@ -970,7 +976,8 @@ class PlannedTopology(unittest.TestCase):
                 mock.patch.object(self.topo, "route_epoch", return_value=1), contextlib.redirect_stdout(io.StringIO()):
             for change in ({"reclaimed_bytes": 0}, {"reclaimed_bytes": 100000.5}, {"reclaimed_bytes": 99999},
                            {"outcome": "original"}, {"operation_id": "a" * 32}, {"frozen_epoch": 2},
-                           {"candidate": {"sequence": 19, "bytes": 20000}}, {"source": None}):
+                           {"candidate": {"sequence": 19, "bytes": 20000}}, {"source": None},
+                           {"cut_revision": None}, {"cut_revision": "B" * 32}):
                 with self.subTest(change=change), self.assertRaises(SystemExit):
                     self.topo.journal_checks("scheduled", dict(report, journal={**journal, **change}), 2)
             self.assertEqual(3, self.topo.journal_checks("scheduled", report, 2))

@@ -6628,3 +6628,12 @@ The collector, observed app and ordinary API had the same native server
 SHA-256 `3fa67a72a9727af1686280c7957f5c2f45cfc31bcaaec5c8930cc810b682c136`.
 Only the collector includes the sampler; the API has no Python. These
 are local non-root image checks, not a registry pin or a live ACA run.
+
+The cutover replay now requires a planned `cut_revision` and the exact
+sealed predecessor position on every complete post-bound read in the
+hold. The first converged successor response must finish by the stop
+request; joining in-flight reads cannot turn a timeout into a pass.
+Exact witness times keep a 20 s hold from being rounded below the
+threshold. Replaying the four `09cc53fc` windows with these corrections
+preserved all 260 late reads and the original hold bounds. No new live
+exercise or change to production admission is implied.

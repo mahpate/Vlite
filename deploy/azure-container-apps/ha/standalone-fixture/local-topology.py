@@ -327,6 +327,11 @@ def cutover_converged(sample, successor, candidate):
             and cutover_valid(sample, {successor}) and sample["sequence"] >= candidate)
 
 
+def planned_revision(journal):
+    revision = journal.get("cut_revision")
+    return isinstance(revision, str) and re.fullmatch(r"[0-9a-f]{32}", revision) is not None
+
+
 def cutover_kind(sample, epochs):
     if cutover_valid(sample, epochs):
         return f"reader epoch {sample['epoch']}"
@@ -410,9 +415,10 @@ def evaluate_cutover(samples, *, origin, cycle_start, observed_end, wall_end, fl
         failures.append(f"{early} successor-epoch reads below journal candidate sequence {candidate}")
     if not samples or cycle_start is None or not samples[0]["t1"] < cycle_start:
         failures.append("no complete read before freeze")
-    if not (samples and cutover_converged(samples[-1], successor, candidate)):
-        failures.append(f"reader did not converge to successor epoch {successor} at sequence >= {candidate}")
     converged = min((s["t1"] for s in samples if cutover_converged(s, successor, candidate)), default=None)
+    if (converged is None or observed_end is None or converged > observed_end
+            or not cutover_converged(samples[-1], successor, candidate)):
+        failures.append(f"reader did not converge to successor epoch {successor} at sequence >= {candidate} before stop")
     # Use observed starts, including the final interval to the stop request.
     starts = [s["t0"] for s in samples] + ([observed_end] if observed_end is not None else [])
     gaps = [max(0.0, b - a) for a, b in zip(starts, starts[1:])]
@@ -485,12 +491,15 @@ def evaluate_cutover(samples, *, origin, cycle_start, observed_end, wall_end, fl
         past_bound = 0
         if first_launch is not None and observed_end is not None and first_launch <= observed_end:
             bound = old_exit + READER_STALENESS_MS / 1000
-            past_bound = sum(ok for s, ok in zip(samples, valid) if s["t0"] > bound and s["t1"] < first_launch)
+            late = [s for s, ok in zip(samples, valid) if ok and s["t0"] > bound and s["t1"] < first_launch]
+            past_bound = sum(s["epoch"] == predecessor and s["sequence"] == candidate for s in late)
+            if past_bound != len(late):
+                failures.append("reader did not serve the sealed position during the hold")
         if hold is None or hold < PLANNED_MIN_GAP:
             failures.append(f"planned writer hold must be at least {PLANNED_MIN_GAP}s")
         if not past_bound:
             failures.append(f"no complete valid read past the {READER_STALENESS_MS}ms reader bound during the hold")
-        planned_evidence = {"first_writer_restart_s": rel(first_launch), "writer_hold_s": hold,
+        planned_evidence = {"first_writer_restart_s": rel(first_launch), "writer_hold_s": float(hold) if hold is not None else None,
                             "successor_launch_gap_s": None if launch is None else launch - old_exit,
                             "past_bound_valid_samples": past_bound}
     return {"passed": not failures, "failures": failures[:CUTOVER_FAILURES], "failure_count": len(failures),
@@ -783,6 +792,7 @@ class Topology:
         self.check(f"{label}: no handoff left", "maintenance" in authority and authority["maintenance"] is None)
         if self.planned_cut:
             self.check(f"{label}: no planned cut left", "planned" not in authority and "planned" not in shown)
+            self.check(f"{label}: planned cut revision", planned_revision(journal))
         operation = report.get("operation_id")
         self.check(f"{label}: compacted journal matches operation and successor",
                    journal.get("schema") == "vlite.maintenance-journal/1" and journal.get("outcome") == "compacted"

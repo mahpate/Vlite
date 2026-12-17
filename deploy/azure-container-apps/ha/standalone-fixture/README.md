@@ -407,12 +407,15 @@ verdict = evaluate_causal_window(
 ```
 
 Use the independently recorded operation and preceding reader round,
-not values inferred from a candidate. Reject `ValueError` or a false
+not values inferred from a candidate. The finalized journal must carry
+the planned `cut_revision` (32 lowercase hex digits). Reject `ValueError` or a false
 `passed`. The hold ends at the **first** possible restart, even if
 refused. `past_bound_valid_samples` counts only complete reads strictly
-inside that hold after 10 seconds, allowing for float conversion. Use
+inside that hold after 10 seconds, allowing for float conversion. Every
+such read must serve the sealed predecessor epoch and sequence. Use
 the top-level count and `hold_ns`, not the nested float diagnostics.
-An in-flight GET may complete after the stop request. This check cannot
+An in-flight GET may complete after the stop request, but the first
+converged successor response must complete by that request. This check cannot
 attest provenance, lifetime coverage or clock continuity; even success
 returns `qualified: false`.
 

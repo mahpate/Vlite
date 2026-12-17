@@ -60,7 +60,7 @@ def gateway_report(*fallbacks):
 def journal(**change):
     doc = dict(schema="vlite.maintenance-journal/1", step="finalized", outcome="compacted", operation_id=OP,
                frozen_epoch=2, source=dict(sequence=100, bytes=300_000), candidate=dict(sequence=100, bytes=200_000),
-               reclaimed_bytes=100_000)
+               reclaimed_bytes=100_000, cut_revision="d" * 32)
     doc.update(change)
     return doc
 
@@ -146,6 +146,28 @@ class CausalWindow(unittest.TestCase):
         samples = raw()
         samples[-1]["t1"] = END + 0.4
         self.assertTrue(evaluate(ordered(samples))["passed"])
+        for sample in samples[:-1]:
+            sample["epoch"] = 1
+        self.assert_fails(evaluate(ordered(samples)), STRICT)
+
+    def test_only_sealed_position_can_confirm_past_the_bound(self):
+        for stale_until, expected_reads in ((63, 52), (64, 51), (125, 0)):
+            samples = timeline()
+            for sample in samples[:stale_until]:
+                sample["sequence"] = 19
+            result = evaluate(samples, high_water=(1, 19))
+            with self.subTest(stale_until=stale_until):
+                self.assertEqual(expected_reads, result["past_bound_valid_samples"])
+                self.assertEqual(stale_until == 63, result["passed"])
+
+    def test_requires_a_planned_cut_revision(self):
+        for revision in (None, 0, "F" * 32, "e" * 31, "0" * 32 + "\n", []):
+            with self.subTest(revision=revision), self.assertRaises(ValueError):
+                evaluate(journal=journal(cut_revision=revision))
+        legacy = journal()
+        del legacy["cut_revision"]
+        with self.assertRaises(ValueError):
+            evaluate(journal=legacy)
 
     def test_refused_start_counts_from_the_first_restart_attempt(self):
         # The successor launches 20.5 s after the exit, but a refused start came first.
@@ -178,6 +200,12 @@ class CausalWindow(unittest.TestCase):
         result = evaluate(writer_report=writer_report(launch_ns=EXIT_NS + 20 * NS - 1))
         self.assert_fails(result, HOLD)
         self.assertEqual(20 * NS - 1, result["hold_ns"])
+        report = writer_report(launch_ns=EXIT_NS + 1 + 20 * NS)
+        report["processes"][1]["exit_upper_ns"] += 1
+        result = evaluate(writer_report=report)
+        self.assertTrue(result["passed"], result["failures"])
+        self.assertEqual(20.0, result["strict"]["writer_hold_s"])
+        json.dumps(result, allow_nan=False)
 
     def test_past_bound_reads_are_strictly_inside_with_conservative_rounding(self):
         def count(t0, t1):
