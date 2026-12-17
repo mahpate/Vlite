@@ -454,6 +454,40 @@ Private measurement receipt SHA-256 (small, large):
 `84a678cfb14d65ff86b53f9a4b995f7bde54f08eac67118ce24f56cf030c9a97`,
 `9a636a8fc409c92f2a27d406db5cd130f9046b957a20bac404a9d271bd3eb40d`.
 
+**Encrypted replay on ACA with Azure Files NFS (2026-12-17; MEAS-007
+supplement, not SMB).** Median launch to authenticated readiness fell
+from **4.496 s to 1.582 s** (64.8%) on the smaller workload. The same
+adjacent A and B release binaries and keyed population helper ran in one
+manual Consumption Job (Linux amd64, UID:GID 10001:10001, 1 vCPU, 2 GiB,
+one replica, no retry). B created a fresh encrypted v5 seed locally; the
+helper populated 65,536 records with 1,960-byte payloads. Each ABBA ABBA
+launch used a separate synced copy of the same 134,479,968-byte ciphertext
+on a new RootSquash export. The Job checked the exact writable NFSv4
+mount and export. After file-specific `POSIX_FADV_DONTNEED`, `mincore`
+reported zero of 32,833 pages resident before each launch. This describes
+the client at that instant, not storage service caches. No host-wide
+cache flush was used.
+
+| Binary | Launch to ready range (ms) | Process `syscr` at ready | Mount READ RPC delta per trial | Max `VmHWM` at ready (KiB) |
+|---|---:|---:|---:|---:|
+| A `04e200aa` | 4,451.6-4,541.7 | 131,103 | 1,029 | 156,204 |
+| B `73fb06a3` | 1,494.5-1,617.6 | 48 | 133 | 156,160 |
+
+The timing and authenticated checks were the same as in the local trials.
+B reported 1,486-1,608 ms for `startup_open`. The NFS READ deltas from
+`/proc/self/mountstats` cover launch **through verification and graceful
+shutdown**, before rehashing the file, not only startup or a single PID.
+Every copy matched the original digest after shutdown. The Job, mapping
+and share were retired in that order and the protected inventory and
+retained storage fingerprint matched. This does not measure production
+SMB, image pull or scheduling, HA archive recovery, or a restart SLO.
+GATE-002 remains open.
+
+Private measurement SHA-256: image
+`62e46fc7aee21ad0742ba78bc20cdf52a01af11444f1e5473db31a967bf86d86`,
+observation `9c66bd0bd7126ed3a781e894fce83dc6dd66a0af9e86e232026da882dc8fc7e7`,
+23-file manifest `6741cf9e3921d89b5bea19f8a7e903781bb759b61fd319f30d0324688f52f033`.
+
 **Encrypted archive recovery with one acknowledged write lost (2026-12-17;
 MEAS-003/007, local evidence only).** Unlike ordinary restore above, the
 replacement served the **same lineage and exact archived ciphertext**.
