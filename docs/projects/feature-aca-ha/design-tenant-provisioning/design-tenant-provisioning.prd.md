@@ -5998,6 +5998,55 @@ IDs, retained storage and other registry manifests matched baseline. The
 This exercise did not use the newer dashboard-generated installer or
 strict gateway launch.
 
+### 2026-12-17: bound writer and strict reader-only ACA exercise (ITEM-010, partial)
+
+The isolated `ha-si-46b476g` installation used runtime `3d1c894d`, an
+intended-writer binding and `--require-reader-only-qualification`. Observer
+`0715754d` reconciled the provider's probe order, HTTP spelling and
+maximum-scale state. Before and after **each** cycle it saw the expected
+revision, first with four gateway replicas and then two. These snapshots
+did not attest mounted configuration or observe every process between them.
+
+Manual operation `c3090967cc7242caa04a613e4204d7fa` reclaimed 1,231,853
+bytes at epoch 2, sequence 18. With the revision inactive and zero writer
+replicas, 576 reads completed in the 149.3594065 seconds before activation
+was requested. Of these, 537 started more than ten seconds into the hold.
+The replacement retired the seal and a subsequent write reached sequence 19.
+
+Scheduled execution `ha-si-46b476g-maint-sched-29957790` finalized
+`505913a12885d47a7fe492e367552dab`, reclaiming 1,253,563 bytes at epoch 3,
+sequence 32. After seal retirement the reader served sequence 33. The same
+writer replica was Ready at 00:29:45.8015462 UTC. A Waiting observation
+was bracketed by 00:30:32.5047706 and 00:30:41.0700524; the restart count
+rose from zero to one and Ready returned in the observation bracket
+00:30:49.0376270 to 00:30:56.7481986. The 205 GET starts during the Job
+execution are **not** a count during measured process downtime.
+
+All 2,151 manual and 2,042 scheduled single-attempt reads returned the
+expected reader data (4,193/4,193), but **neither cycle qualified**. The
+serial GETs starting at 00:11:56.699627 and 00:28:45.893950 UTC took
+1.140726 and 1.212647 seconds respectively. Both clocks recorded maximum
+start intervals of 1.141 and 1.213 seconds, above the one-second limit.
+The second gap preceded the scheduled execution but was inside the sampling
+window. Controller observations are not direct process exit/launch marks.
+Bounded log tails cannot supply fleet-wide fallback counters. The evaluator
+at `728ec150` rejects missing counters rather than treating them as equal.
+
+Archive execution `ha-si-46b476g-archive-h8vijfv` verified five encrypted
+objects across epochs 1 through 3. Cleanup removed the schedule, eight
+workloads, four test Blob prefixes, probe, NFS mapping and share, temporary
+image digest and private fixture. All ten protected resources, retained
+storage and 15 other registry manifests matched baseline. The independently
+replayed 128-entry `aca-g-qualification.sha256` manifest has SHA-256
+`cdda474e1ec2a09a3e53b89746b00f084244128e1c527dce59b1bff0ecde15af`.
+
+Separately, the four-lane sampler at `0bdf7617` used the same executable
+locally with Azurite. All 145 manual and 152 scheduled reads qualified,
+including 105 in each writer gap and 55 per gap after ten seconds. Both
+clocks recorded at most 0.201 seconds between starts. There were no retries,
+writer responses, fallback events or position regressions in either order.
+This did not repeat or supersede the live serial observations.
+
 #### Generated encrypted installers and readers: local evidence only
 
 Concurrent authenticated Create submissions use the same encrypted seed.
@@ -6017,6 +6066,12 @@ state provided the activated anchor for reader planning; the original
 tenant stayed unrouted. Signed writer and reader validation continued for
 more than two ten-second windows as Pending revisions advanced. Withdrawal
 returned 503 on both backends. Active admission without clock proof refused.
+The worker now rotates through up to eight candidates per batch, stopping
+after the first second of processing or the last candidate, whichever comes
+first. It finishes the current operation before stopping. Ineligible or
+failed candidates advance the cursor without authorizing later operations.
+The repeated integration supplied the required isolated reader replica name
+and confirmed wrong-key refusal before successful original-key enrollment.
 
 Encrypted scaling verifies the original successful reader create, approval
 and immutable generation and changes only replica bounds. A loopback ARM
