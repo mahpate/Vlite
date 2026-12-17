@@ -219,9 +219,17 @@ results in any order as `-Mappings` to `Test-VLiteHaObservationStorage`.
 Supply `-EnvironmentId`, `-DeploymentId`, `-StorageAccount`,
 `-WriterStorageName`, `-WriterShareName`, `-ObservationShareName` and
 `-LedgerShareName` from the independent deployment plan, **not** from the
-responses. The writer and receipt shares must be ReadWrite and the launch
-share ReadOnly. A match returns `qualified=false`: it cannot establish the
-effective mounts, rule out other mappings or prove collector isolation.
+responses. Use three distinct exports: ReadWrite writer data and receipts,
+and a ReadOnly launch ledger. Neither `maintenance-nfs` nor the retained
+`maintenance-qualification` share is available for this fixture.
+
+To check the collector too, pass its single ARM child GET separately as
+`-CollectorMapping`. It must map `<DeploymentId>-collector` ReadWrite to
+the same export as the applications' ReadOnly `<DeploymentId>-starts`.
+Check `mappingCount=4`: omitting this parameter checks only the three
+application mappings. Unknown parameter names fail binding. Both results
+return `qualified=false`: they do not establish effective mount permissions,
+rule out other mappings or prove collector isolation.
 
 The parent requires a read-only mount with `--require-launch-ledger`.
 It writes a new registration per attempt and checks for the exact same
@@ -280,6 +288,26 @@ the **receipt**, not when the process was last alive. Check service and
 journal correspondence separately. This needs a continuous sampler clock,
 trusted instrumentation and independent roster coverage; it does not
 authenticate shared storage or qualify production clocks.
+
+**Offline replay.** To reconcile after the collector exits, retain each
+role's `ledger.starts` as `{file name: ASCII registration line}` and the
+witness `published` and `observed` maps as JSON, outside the mount. Load
+that JSON with `object_pairs_hook=unique`, then pass
+`LaunchLedger.replay(permit_root / role, expected, grants, causal=...)` and
+`WriterWitness.replay(published, observed)` to `reconcile` with
+independently supplied pins, starts per replica and gateway snapshots. Do
+not reuse the collector's pins, rosters or reports. Ledger replay rejects
+any grant over 8192 bytes before parsing, rechecks each grant as `collect`
+did, then closes over the real permit directory. A
+missing, extra or changed permit or grant is rejected. Witness replay
+requires well-formed, publication-ordered challenges and launch-then-exit
+observations; `reconcile` then matches the real receipts and rejects an
+observation earlier than its own challenge. A replayed ledger is closed,
+and a replayed witness refuses `collect` and `publish` with `ValueError`.
+Results stay `qualified: false`. Replay does not establish the authenticity,
+completeness or provenance of the retained files or rosters. It also does
+not establish a shared clock domain. Gateway launch and exit lines have no
+retained digest.
 
 ### Continuous read criteria
 

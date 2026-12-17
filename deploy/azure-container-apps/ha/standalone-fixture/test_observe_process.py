@@ -3,6 +3,7 @@
 import io
 import json
 from pathlib import Path
+import re
 import select
 import signal
 import subprocess
@@ -503,6 +504,223 @@ signal.pause()
             witness.publish()
             with self.assertRaises(ValueError):
                 witness.publish()
+
+    def retained_run(self):
+        """Three writer and one gateway launch behind live ledgers and a witness, retained as JSON."""
+        pins = dict(writer=dict(deployment="ha-si-test", app="ha-si-w-test", role="writer", generation=1,
+                                revision="ha-si-w-test--g1", server_sha256="d" * 64),
+                    gateway=dict(observer.binding(self.args, self.env), server_sha256="c" * 64))
+        gateway = pins["gateway"].pop("replica")
+        writer = pins["writer"]["revision"] + "-a"
+        rosters = dict(writer={writer: 2, writer + "-b": 1}, gateway={gateway: 1})
+        witness = observer.WriterWitness(self.root)
+        witness.publish()
+        drain = observer.drain
+
+        def observed_drain(stream, is_gateway):
+            if not is_gateway:
+                witness.collect()
+                witness.publish()
+            return drain(stream, is_gateway)
+
+        ledgers, reports = {}, {}
+        for role, event in (("writer", "server_start"), ("gateway", "gateway_started")):
+            receipts, permits, causal = self.root / role, self.root / ("starts-" + role), role == "writer"
+            receipts.mkdir()
+            permits.mkdir()
+            ledger = ledgers[role] = observer.LaunchLedger(permits, pins[role], causal=causal)
+            program = ("import sys; print('{\"event\":\"%s\"}', file=sys.stderr); "
+                       "print('{\"event\":\"server_shutdown\"}', file=sys.stderr)") % event
+            for replica, count in rosters[role].items():
+                for _ in range(count):
+                    with patch.object(observer.time, "sleep", side_effect=lambda _: ledger.collect(receipts)), \
+                            patch.object(observer, "drain", observed_drain):
+                        code = observer.observe(receipts, dict(pins[role], replica=replica),
+                                                [sys.executable, "-c", program], causal=causal, permits=permits)
+                    self.assertEqual(0, code)
+                    if causal:
+                        witness.collect()
+                        witness.publish()
+            self.assertEqual(rosters[role], ledger.close())
+            reports[role] = observer.reconcile(receipts, pins[role], rosters[role], ledger=ledger,
+                                               witness=witness if causal else None,
+                                               snapshots=None if causal else [rosters[role]])
+        proof = json.loads(json.dumps(dict(
+            grants={role: {name: line.decode("ascii") for name, line in ledger.starts.items()}
+                    for role, ledger in ledgers.items()},
+            published=witness.published, observed=witness.observed)), object_pairs_hook=observer.unique)
+        return pins, rosters, proof, reports, witness
+
+    def replay(self, role, pins, rosters, proof):
+        causal = role == "writer"
+        ledger = observer.LaunchLedger.replay(self.root / ("starts-" + role), pins[role], proof["grants"][role],
+                                              causal=causal)
+        witness = observer.WriterWitness.replay(proof["published"], proof["observed"]) if causal else None
+        return observer.reconcile(self.root / role, pins[role], rosters[role], ledger=ledger, witness=witness,
+                                  snapshots=None if causal else [rosters[role]])
+
+    def test_replay_reconciles_json_retained_grants_and_witness_with_the_real_files(self):
+        pins, rosters, proof, reports, witness = self.retained_run()
+        for role in ("writer", "gateway"):
+            with self.subTest(role=role):
+                self.assertEqual(reports[role], self.replay(role, pins, rosters, proof))
+                self.assertFalse(reports[role]["qualified"])
+        replayed = observer.WriterWitness.replay(proof["published"], proof["observed"])
+        self.assertEqual((witness.published, witness.observed), (replayed.published, replayed.observed))
+        for method in ("collect", "publish"):
+            offline = observer.WriterWitness.replay(proof["published"], proof["observed"])
+            with self.subTest(method=method), self.assertRaisesRegex(ValueError, "offline writer witness"):
+                getattr(offline, method)()
+            self.assertEqual((witness.published, witness.observed), (offline.published, offline.observed))
+            self.assertEqual(reports["writer"], observer.reconcile(
+                self.root / "writer", pins["writer"], rosters["writer"], witness=offline,
+                ledger=observer.LaunchLedger.replay(self.root / "starts-writer", pins["writer"],
+                                                    proof["grants"]["writer"], causal=True)))
+        ledger = observer.LaunchLedger.replay(self.root / "starts-writer", pins["writer"], proof["grants"]["writer"],
+                                              causal=True)
+        self.assertTrue(ledger.closed)
+        self.assertEqual(rosters["writer"], ledger.roster)
+        with self.assertRaises(ValueError):
+            ledger.collect(self.root / "writer")
+        with self.assertRaises(ValueError):
+            ledger.close()
+
+    def test_replay_rejects_invalid_tampered_or_contradictory_grants_permits_and_receipts(self):
+        pins, rosters, proof, _, _ = self.retained_run()
+        grants, permits, writer = proof["grants"]["writer"], self.root / "starts-writer", pins["writer"]
+        name, line = next(iter(grants.items()))
+        replica = json.loads(line)["replica"]
+        other = "f" * 32 + ".jsonl"
+
+        def replay(changed=grants, expected=writer, causal=True, folder=permits):
+            return observer.LaunchLedger.replay(folder, expected, changed, causal=causal)
+
+        def renamed(new):
+            return {new if key == name else key: value for key, value in grants.items()}
+
+        for index, changed in enumerate((
+                [], {}, dict(list(grants.items())[1:]), {**grants, other: line}, renamed(other),
+                renamed(name.upper()), renamed(name[:-6]), {**grants, name: line.encode()}, {**grants, name: line[:-1]},
+                {**grants, name: line + line},
+                {**grants, name: line.replace("ha-si-test", "ha-si-t\u00e9st")},
+                {**grants, name: line.replace('"ledger":true', '"ledger":false')},
+                {**grants, name: re.sub(r'"challenge":"[0-9a-f]{32}",', "", line)},
+                {**grants, name: line.replace('{"kind":', '{"kind":"registered","kind":', 1)},
+                {**grants, name: line.replace(f'"replica":"{replica}"', f'"replica":"{replica}-c"')},
+                {**grants, name: line.replace('"wall_ns":', '"wall_ns":1', 1)})):
+            with self.subTest(index=index), self.assertRaises(ValueError):
+                replay(changed)
+        # The receipt_bytes cap applies before parsing; at the cap, close still compares bytes.
+        padded = line[:-1] + " " * (8192 - len(line)) + "\n"
+        with self.assertRaisesRegex(ValueError, "launch permit changed"):
+            replay({**grants, name: padded})
+        with patch.object(observer.json, "loads", side_effect=AssertionError("parsed")), \
+                self.assertRaisesRegex(ValueError, "invalid retained launch grant"):
+            replay({name: padded[:-1] + " \n"})
+        for expected, causal in ((dict(writer, server_sha256="e" * 64), True), (dict(writer, generation=2), True),
+                                 (writer, False), (dict(writer, revision="ha-si-w-test--g2"), True)):
+            with self.subTest(expected=expected, causal=causal), self.assertRaises(ValueError):
+                replay(expected=expected, causal=causal)
+        with self.assertRaises(ValueError):
+            replay(proof["grants"]["gateway"], pins["gateway"], True, self.root / "starts-gateway")
+        # Replay never yields a live ledger, even over an empty permit directory.
+        empty = self.root / "starts-empty"
+        empty.mkdir()
+        for retained in (None, {}):
+            with self.subTest(retained=retained), self.assertRaises(ValueError):
+                replay(retained, folder=empty)
+        self.assertEqual([], list(empty.iterdir()))
+
+        def refused(folder=permits):
+            with self.assertRaises(ValueError):
+                replay(folder=folder)
+
+        saved = (permits / name).read_bytes()
+        (permits / other).write_bytes(saved)
+        refused()
+        (permits / other).unlink()
+        (permits / (name + ".tmp")).write_bytes(saved)
+        refused()
+        (permits / (name + ".tmp")).unlink()
+        (permits / name).write_bytes(saved.replace(b'"wall_ns":', b'"wall_ns":1', 1))
+        refused()
+        (permits / name).unlink()
+        refused()
+        (permits / name).write_bytes(saved)
+        link = self.root / "linked-starts"
+        link.symlink_to(permits, target_is_directory=True)
+        refused(link)
+        self.assertEqual(rosters["writer"], replay().roster)
+
+        gateway = next(iter(rosters["gateway"]))
+        for roster in ({gateway: 2}, {gateway: 1, gateway + "-x": 1}):
+            with self.subTest(roster=roster), self.assertRaises(ValueError):
+                self.replay("gateway", pins, dict(rosters, gateway=roster), proof)
+        receipt = next((self.root / "gateway").iterdir())
+        saved = receipt.read_bytes()
+        receipt.write_bytes(saved.replace(b'"wall_ns":', b'"wall_ns":1', 1))
+        with self.assertRaisesRegex(ValueError, "independent permit"):
+            self.replay("gateway", pins, rosters, proof)
+        receipt.unlink()
+        with self.assertRaises(ValueError):
+            self.replay("gateway", pins, rosters, proof)
+        receipt.write_bytes(saved)
+        self.assertFalse(self.replay("gateway", pins, rosters, proof)["qualified"])
+
+    def test_replay_rejects_invalid_out_of_order_or_mismatched_witness_evidence(self):
+        pins, rosters, proof, _, _ = self.retained_run()
+        published, observed = proof["published"], proof["observed"]
+        token, stem = next(iter(published)), next(iter(observed))
+        launch, end = observed[stem]["launch"], observed[stem]["exit"]
+        rows = list(published.items())
+
+        def renamed(mapping, old, new):
+            return {new if key == old else key: value for key, value in mapping.items()}
+
+        def seen(value):
+            return {**observed, stem: value}
+
+        for index, (changed_published, changed_observed) in enumerate((
+                ([], observed), ({}, observed), (dict(rows[1:] + rows[:1]), observed),
+                *(({**published, token: value}, observed) for value in (True, 0, -1, 1.0, str(published[token]))),
+                (renamed(published, token, token.upper()), observed), (renamed(published, token, token[1:]), observed),
+                (published, []), (published, renamed(observed, stem, stem.upper())),
+                *((published, seen(value)) for value in (
+                    [], {"exit": end}, {"exit": end, "launch": launch}, {"launch": launch, "other": end},
+                    {"launch": launch[:1]}, {"launch": [*launch, 1]}, {"launch": str(launch)},
+                    {"launch": [launch[0].upper(), launch[1]]}, {"launch": [launch[0][1:], launch[1]]},
+                    {"launch": [launch[0], True]}, {"launch": [launch[0], 0]},
+                    {"launch": launch, "exit": [end[0], launch[1] - 1]})))):
+            with self.subTest(index=index), self.assertRaises(ValueError):
+                observer.WriterWitness.replay(changed_published, changed_observed)
+        with patch.object(observer, "MAX_CHALLENGES", len(published) - 1), self.assertRaises(ValueError):
+            observer.WriterWitness.replay(published, observed)
+        with patch.object(observer, "MAX_LAUNCHES", len(observed) - 1), self.assertRaises(ValueError):
+            observer.WriterWitness.replay(published, observed)
+        tampered = json.dumps(published)[:-1] + ', "%s": %d}' % (token, published[token] + 1)
+        with self.assertRaises(ValueError):
+            json.loads(tampered, object_pairs_hook=observer.unique)
+
+        def reconcile(changed_published=published, changed_observed=observed):
+            return self.replay("writer", pins, rosters,
+                               dict(proof, published=changed_published, observed=changed_observed))
+
+        # Well-formed maps that contradict the receipts or the sampler's causal order.
+        for index, (changed_published, changed_observed) in enumerate((
+                (dict(rows[1:]), observed), (published, {k: v for k, v in observed.items() if k != stem}),
+                (published, {**observed, "0" * 32: {}}), (published, seen({"launch": launch})),
+                (published, seen({"launch": launch, "exit": ["0" * 64, end[1]]})),
+                (published, seen({"launch": [launch[0], 1], "exit": end})))):
+            observer.WriterWitness.replay(changed_published, changed_observed)
+            with self.subTest(index=index), self.assertRaises(ValueError):
+                reconcile(changed_published, changed_observed)
+        receipt = self.root / "writer" / (stem + ".jsonl")
+        saved = receipt.read_bytes()
+        receipt.write_bytes(saved.replace(b'"returncode":0', b'"returncode":1'))
+        with self.assertRaises(ValueError):
+            reconcile()
+        receipt.write_bytes(saved)
+        self.assertFalse(reconcile()["qualified"])
 
     def test_termination_is_forwarded_and_parent_waits_for_child(self):
         child = """

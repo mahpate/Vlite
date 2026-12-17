@@ -6318,3 +6318,22 @@ at expiry keeps its original handle and polls Unknown. Kernel-reported
 suspend now consumes the budget even at fixed UTC on Linux. This check
 cannot fence an actuator paused between the last sample and ARM admission.
 It changes neither writer-key delivery nor production qualification.
+
+### 2026-12-17: closed collector replay (ITEM-010, offline)
+
+`LaunchLedger.replay` revalidates the retained registration bytes and
+closes against the actual permit directory. Null grants must not select
+live collection even on an empty directory. `WriterWitness.replay`
+reconstructs ordered sampler challenges and observed receipt-prefix
+digests without permitting collection or publication. Reconciliation
+requires the independent role pins and launch counts, checks the actual
+receipt files and refuses a challenge later than its observation.
+
+Replaying the original installed `696ee1f3` and `e28a0e71` exports with
+Docker-derived membership reproduced both gateway reports (zero fallbacks)
+and all four writer intervals above, including three starts on one replica
+versus three separate replicas. The new replay code was not in the original
+measurement image. Gateway launch and exit records have no independent
+witness digest. Neither replay nor a matching registration authenticates
+the export, establishes fleet completeness or proves clock continuity.
+Both reports remain unqualified.

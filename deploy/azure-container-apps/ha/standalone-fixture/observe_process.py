@@ -217,9 +217,11 @@ def check_registration(row, name, expected):
 class LaunchLedger:
     """One independent collector per role, with exclusive write access to permits."""
 
-    def __init__(self, permits, expected, *, causal=False):
+    def __init__(self, permits, expected, *, causal=False, grants=None):
+        """Live over a fresh permit directory, or offline: recheck retained grants and close."""
         check_expected(expected)
-        if (permits.is_symlink() or not permits.is_dir() or any(permits.iterdir())
+        if (permits.is_symlink() or not permits.is_dir()
+                or (any(permits.iterdir()) if grants is None else not isinstance(grants, dict))
                 or (causal and expected["role"] != "writer")):
             raise ValueError("expected a fresh launch ledger")
         self.permits = permits
@@ -229,6 +231,13 @@ class LaunchLedger:
         self.roster = Counter()
         self.active = True
         self.closed = False
+        if grants is not None:
+            for name, grant in grants.items():
+                # Bound retained input as receipt_bytes bounds live reads, before parsing.
+                if not isinstance(grant, str) or len(grant) > 8192 or not re.fullmatch(r"[0-9a-f]{32}\.jsonl", name):
+                    raise ValueError("invalid retained launch grant")
+                self._grant(Path(name), grant.encode("ascii"))
+            self.close()
 
     def collect(self, directory):
         if not self.active:
@@ -245,19 +254,7 @@ class LaunchLedger:
                 data = receipt_bytes(path)
                 if b"\n" not in data:
                     continue
-                if len(self.starts) >= MAX_LAUNCHES or data.index(b"\n") != len(data) - 1:
-                    raise ValueError("cannot grant a retrospective launch")
-                row = json.loads(data, object_pairs_hook=unique)
-                if not isinstance(row, dict) or row.pop("ledger", None) is not True:
-                    raise ValueError("missing launch request")
-                if self.causal:
-                    nonce = row.pop("challenge", None)
-                    if not isinstance(nonce, str) or not re.fullmatch(r"[0-9a-f]{32}", nonce):
-                        raise ValueError("invalid writer challenge")
-                replica = check_registration(row, path.stem, self.expected)
-                check_clock(row["at"])
-                self.starts[path.name] = data
-                self.roster[replica] += 1
+                self._grant(path, data)
                 temporary = self.permits / (path.name + ".tmp")
                 with temporary.open("xb") as stream:
                     stream.write(data)
@@ -266,6 +263,28 @@ class LaunchLedger:
                 temporary.rename(self.permits / path.name)
                 sync_directory(self.permits)
         self.active = True
+
+    def _grant(self, path, data):
+        if len(self.starts) >= MAX_LAUNCHES or data.index(b"\n") != len(data) - 1:
+            raise ValueError("cannot grant a retrospective launch")
+        row = json.loads(data, object_pairs_hook=unique)
+        if not isinstance(row, dict) or row.pop("ledger", None) is not True:
+            raise ValueError("missing launch request")
+        if self.causal:
+            nonce = row.pop("challenge", None)
+            if not isinstance(nonce, str) or not re.fullmatch(r"[0-9a-f]{32}", nonce):
+                raise ValueError("invalid writer challenge")
+        replica = check_registration(row, path.stem, self.expected)
+        check_clock(row["at"])
+        self.starts[path.name] = data
+        self.roster[replica] += 1
+
+    @classmethod
+    def replay(cls, permits, expected, grants, *, causal=False):
+        """Offline: recheck JSON-loaded grants as collected, then close over the real permits."""
+        if not isinstance(grants, dict):
+            raise ValueError("invalid retained launch grants")
+        return cls(permits, expected, causal=causal, grants=grants)
 
     def close(self):
         if not self.active or not self.starts:
@@ -293,6 +312,31 @@ class WriterWitness:
         self.last_ns = 0
         self.valid = True
 
+    @classmethod
+    def replay(cls, published, observed):
+        """Offline: check JSON-loaded sampler maps. Without a root, collect and publish are refused."""
+        witness = cls(None)
+        if (not isinstance(published, dict) or not 0 < len(published) <= MAX_CHALLENGES
+                or not isinstance(observed, dict) or len(observed) > MAX_LAUNCHES):
+            raise ValueError("invalid retained writer witness")
+        for token, now in published.items():
+            # Publication order is insertion order on one non-decreasing sampler clock.
+            if not re.fullmatch(r"[0-9a-f]{32}", token) or type(now) is not int or now < max(witness.last_ns, 1):
+                raise ValueError("invalid or out-of-order writer challenge")
+            witness.published[token] = witness.last_ns = now
+        for stem, seen in observed.items():
+            if (not re.fullmatch(r"[0-9a-f]{32}", stem) or not isinstance(seen, dict)
+                    or list(seen) not in ([], ["launch"], ["launch", "exit"])):
+                raise ValueError("invalid writer observation")
+            retained = witness.observed[stem] = {}
+            for event, pair in seen.items():
+                if (not isinstance(pair, list) or len(pair) != 2 or not isinstance(pair[0], str)
+                        or not re.fullmatch(r"[0-9a-f]{64}", pair[0]) or type(pair[1]) is not int
+                        or not 0 < retained.get("launch", (None, 1))[1] <= pair[1]):
+                    raise ValueError("invalid or out-of-order writer observation")
+                retained[event] = tuple(pair)
+        return witness
+
     def _now(self):
         now = time.monotonic_ns()
         if now <= 0 or now < self.last_ns:
@@ -303,6 +347,8 @@ class WriterWitness:
     def publish(self):
         # The writer reads the latest available nonce once, never waiting
         # for the sampler. A stale read can only widen the uncertainty.
+        if self.root is None:
+            raise ValueError("offline writer witness cannot publish")
         if not self.valid or len(self.published) >= MAX_CHALLENGES:
             self.valid = False
             raise ValueError("invalid or exhausted writer witness")
@@ -318,6 +364,8 @@ class WriterWitness:
         self.valid = True
 
     def collect(self):
+        if self.root is None:
+            raise ValueError("offline writer witness cannot collect")
         if not self.valid:
             raise ValueError("invalid writer witness")
         self.valid = False
@@ -348,7 +396,8 @@ class WriterWitness:
         for event, row, content in (("launch", registration, prefix), ("exit", exit_row, data)):
             token = row.pop("challenge", None)
             if (not isinstance(token, str) or token not in self.published or event not in seen
-                    or seen[event][0] != hashlib.sha256(content).hexdigest()):
+                    or seen[event][0] != hashlib.sha256(content).hexdigest()
+                    or self.published[token] > seen[event][1]):
                 raise ValueError("missing or inconsistent writer observation")
             lower = "launch_lower_ns" if event == "launch" else "post_wait_lower_ns"
             bounds[lower] = self.published[token]
