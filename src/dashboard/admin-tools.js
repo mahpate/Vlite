@@ -739,7 +739,7 @@
       ];
     for (const name of controls) if (!$(name)) throw new Error(`admin markup is missing control #${name}`);
     const OUTPUTS = { users: "user-result", tenants: "tenant-result", tls: "tls-result", replication: "replication-result", compaction: "compaction-result", cloudBackup: "cloud-backup-result", autoFailover: "auto-failover-result", tenantDeployments: "tenant-deployment-result" };
-    const TARGETS = { ...OUTPUTS, lifecycle: "tenant-result", tdOperation: "tenant-deployment-operation-message", tdCreate: "tenant-deployment-create-message", tdReaders: "tenant-deployment-readers-message", tdRetire: "tenant-deployment-retire-message", tdDelivery: "tenant-deployment-delivery-message" };
+    const TARGETS = { ...OUTPUTS, lifecycle: "tenant-result", tdOperation: "tenant-deployment-operation-message", tdCreate: "tenant-deployment-create-message", tdReaders: "tenant-deployment-readers-message", tdRetire: "tenant-deployment-retire-message", tdDelivery: "tenant-deployment-delivery-message", tdReady: "tenant-deployment-ready-message" };
     let epoch = 0;
     let segment = null;
     // Accounts from the last List users, by ID; Save sends only the fields that differ.
