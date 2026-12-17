@@ -413,6 +413,47 @@ Opt-in only; gateway is a stateless scale-out edge over shared authoritative con
 | MEAS-006 | Fencing check overhead (CAS read per batch) and zombie window. | OD-002 input. |
 | MEAS-007 | Local ephemeral storage headroom per vCPU tier for baseline plus segments plus compaction. | Qualified tenant size ceiling. |
 
+**Encrypted writer replay and restore (2026-12-17; local development evidence only).**
+Buffering removed nearly all small reads but did not consistently improve warm
+local startup. Compare adjacent `04e200aa` (A) and `73fb06a3` (B), built from
+clean checkouts with Rust 1.99.1, `--release --locked --offline --features server`,
+separate targets. For each size the non-root installer created a new encrypted
+v5 database from a fresh synthetic delivery bundle. The operation, lineage,
+database hash and completion marker matched. A keyed library client inserted
+one frame per ID (three-dimensional vectors, 1,960 or 9,600 payload bytes),
+synced and closed. These are synthetic log sizes, not a measurement of the
+production database or a claim that the entire share is one database.
+
+Each trial used a newly copied, hash-checked file on WSL's Linux filesystem
+(warm cache, no eviction). Run order ABBA ABBA per size. Timings run from
+before process creation through the first successful loopback `/ready`
+response after `server_start`, not just `startup_open`. The writer used full
+durability without HA authority, no ANN rebuild, a private key file and
+token authentication. Every trial checked encrypted database metadata,
+record count, first/middle/last IDs, revisions, ETag lineage, vectors and
+decoded payloads, then graceful shutdown and unchanged file digest.
+
+| File bytes / records | Median launch to ready A / B (ms) | Process `syscr` at readiness A / B | Max `VmHWM` at readiness A / B (KiB) | B `open_ms` range |
+|---|---|---|---|---|
+| 134,479,968 / 65,536 | 583.5 / 580.0 | 131,100 / 45 | 161,692 / 163,508 | 542-620 |
+| 1,270,349,920 / 131,072 | 3,793.2 / 3,902.9 | 262,172 / 180 | 1,281,640 / 1,283,516 | 3,741-3,919 |
+
+`syscr` counts process read calls, not SMB requests. Selection reported 0 ms
+in each B trial. Allocated bytes were 134,488,064 and 1,270,358,016 respectively.
+Both missing and incorrect keys were refused. The smaller/larger keyed backups
+were byte-identical to their respective originals (1,659/14,384 ms). Ordinary
+keyed restore took 1,545/13,752 ms and deliberately issued a **new lineage**:
+only lineage and header checksum could differ, with unchanged key ID and
+ciphertext body. Keyed verification and a full record comparison passed;
+the restored images also served via B in 593.5/4,022.2 ms. This is not
+authority-preserving archive recovery. Neither local timing nor four trials
+per binary establish a remote-storage speedup, ACA capacity, power-loss
+durability or a restart SLO. GATE-002 remains open.
+
+Private measurement receipt SHA-256 (small, large):
+`84a678cfb14d65ff86b53f9a4b995f7bde54f08eac67118ce24f56cf030c9a97`,
+`9a636a8fc409c92f2a27d406db5cd130f9046b957a20bac404a9d271bd3eb40d`.
+
 **MEAS-006 in-memory reference (2026-11-19; development evidence, NOT ACA qualification).** `src/server/writer_fence_bench.rs` (pool T29, plan `d87d5968`) has two ignored tests, `writer_fence_gate_measurements` and `writer_fence_detection_measurements`. With `VLITE_MEAS006=1` and no storage target, `cargo test --locked --features server --lib writer_fence_bench -- --ignored --nocapture` runs both against a fake authority store without network I/O. Three settings tune it: `VLITE_MEAS006_SAMPLES` (1–100,000 in memory, default 2,000), `VLITE_MEAS006_REPETITIONS` (1–100, default 20) and `VLITE_MEAS006_INTERVAL_MS` (5–5,000, default 50). Out-of-range values fail. Each in-memory result is a `MEAS006 {json}` line labelled `local-fake`.
 
 | Metric (p50 / p95 / max) | Windows pool worker | WSL, Linux |
