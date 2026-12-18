@@ -3488,9 +3488,14 @@ pub(in crate::server) mod tests {
             );
             assert!(!slot("reader-a").exists());
         }
-        let apply =
-            ReaderApply::enroll_with(sets.clone(), config(Some(key.clone())), "replica", 1_000)
-                .unwrap_or_else(|e| panic!("{}: {}", e.code, e.message));
+        let apply = ReaderApply::enroll_clocked(
+            sets.clone(),
+            config(Some(key.clone())),
+            "replica",
+            1_000,
+            Progress::manual_clock(1_000),
+        )
+        .unwrap_or_else(|e| panic!("{}: {}", e.code, e.message));
         let served = Database::open_read_only_encrypted(slot("reader-a"), &key).unwrap();
         assert!(Database::open_read_only(slot("reader-a")).is_err());
         let service = Service::try_new_with_encryption_key(served, key.clone())
@@ -3517,16 +3522,83 @@ pub(in crate::server) mod tests {
                 .unwrap()
                 .map(|record| record.payload.to_vec())
         };
+        // ITEM-003 serving characterization through the real router: an
+        // HNSW graph lives on the served handle, so a swap serves cold ANN.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let call = |uri: &str, body: Option<serde_json::Value>| {
+            let request = Request::builder().uri(uri);
+            let request = match body {
+                Some(body) => request
+                    .method("POST")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string())),
+                None => request.body(Body::empty()),
+            };
+            rt.block_on(async {
+                let response = router(service.clone())
+                    .oneshot(request.unwrap())
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                (status, String::from_utf8_lossy(&bytes).into_owned())
+            })
+        };
+        // The query is nearest to the highest applied id: 4, then 6, then 8.
+        let search = |mode: &str| {
+            let (status, body) = call(
+                "/v1/search",
+                Some(serde_json::json!({"vector": [8.0, 0.25, 1.0], "k": 1, "mode": mode})),
+            );
+            if status != StatusCode::OK {
+                return (status, body);
+            }
+            let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+            (status, body["hits"][0]["id"].as_str().unwrap().to_owned())
+        };
+        let cold = |nearest: &str| {
+            let (status, body) = search("approximate_ready");
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert!(body.contains("index_not_ready"), "{body}");
+            assert_eq!(search("exact"), (StatusCode::OK, nearest.to_owned()));
+            assert_eq!(call("/ready", None).0, StatusCode::OK);
+        };
+        let rewarm = |nearest: &str| {
+            assert_eq!(search("approximate"), (StatusCode::OK, nearest.to_owned()));
+            assert_eq!(
+                search("approximate_ready"),
+                (StatusCode::OK, nearest.to_owned())
+            );
+        };
+        cold("4");
+        rewarm("4");
+        // A same-head confirmation keeps the handle and its warm graph.
+        assert_eq!(apply.step(&service, 1_500), Step::Confirmed);
+        assert_eq!(
+            search("approximate_ready"),
+            (StatusCode::OK, "4".to_owned())
+        );
         // Follow: an archived checkpoint is applied under the key.
         written(5..=6);
         env.runtime.archive_now(&h).unwrap();
         assert_eq!(apply.step(&service, 2_000), Step::Swapped);
         assert_eq!(get(6).as_deref(), Some(ENCRYPTED_MARKER));
+        // The swap installs a new handle without the warm graph: ready-only
+        // ANN is refused while exact and readiness serve the new data.
+        cold("6");
+        rewarm("6");
         // Rollover: a new encrypted baseline set replaces the followed one.
         written(7..=8);
         env.runtime.run_now(&h).unwrap();
         assert_eq!(apply.step(&service, 3_000), Step::Swapped);
         assert_eq!(get(8).as_deref(), Some(ENCRYPTED_MARKER));
+        cold("8");
+        rewarm("8");
         for name in ["reader-a", "reader-b"] {
             let bytes = std::fs::read(slot(name)).unwrap();
             assert!(
