@@ -354,7 +354,16 @@ $mutantTable = [ordered]@{
     reportTargetIdentity = @('-not (Test-VLiteS8CampaignIdentity $target $Identity) -or', '$false -or')
     reportStoreId = @('$target[''authority_store_id''] -isnot [string] -or $target[''authority_store_id''] -cnotmatch ''\A[\x21-\x7e]{1,512}\z'' -or', '$target[''authority_store_id''] -isnot [string] -or')
     reportPrefix = @('-not (Test-VLiteS8CampaignPrefix $target[''authority_prefix'']) -or', '$false -or')
-    reportGeneration = @('-not [string]::Equals([string]$target[''lifecycle_generation''], ''1'', [StringComparison]::Ordinal) -or', '$false -or')
+    reportGenerationType = @('$target[''lifecycle_generation''] -isnot [string] -or -not', '-not')
+    reportGeneration = @('-not [string]::Equals($target[''lifecycle_generation''], ''1'', [StringComparison]::Ordinal) -or', '$false -or')
+    # R-AUDIT-F6: the nested report is exactly the loss report, as the bootstrap's report_from writes it.
+    reportLossMembers = @('$script:VLiteS8CampaignLossReportMembers = @(''archive_status'', ', '$script:VLiteS8CampaignLossReportMembers = @(')
+    reportMembers = @('-not [string]::Equals((Get-VLiteS8SortedKeys $report), ($script:VLiteS8CampaignLossReportMembers -join '',''), [StringComparison]::Ordinal) -or', '$false -or')
+    reportArchiveStatus = @('$null -ne $report[''archive_status''] -or ', '')
+    reportArchivedAt = @('$null -ne $report[''archived_unix_ms''] -or ', '')
+    reportObservation = @('$null -ne $report[''observation''] -or', '$false -or')
+    reportLoss = @('-not [string]::Equals((ConvertTo-VLiteS8Canonical $report[''loss'']), ''{"kind":"unknown"}'', [StringComparison]::Ordinal) -or', '$false -or')
+    reportLossCase = @('''{"kind":"unknown"}'', [StringComparison]::Ordinal)', '''{"kind":"unknown"}'', [StringComparison]::OrdinalIgnoreCase)')
     reportId = @('-not [string]::Equals([string]$report[''report_id''], [string]$ack[''report_id''], [StringComparison]::Ordinal) -or', '$false -or')
     reportEpochType = @('($report[''epoch''] -isnot [int] -and $report[''epoch''] -isnot [long]) -or', '$false -or')
     reportEpoch = @('[long]$report[''epoch''] -ne 1 -or', '[long]$report[''epoch''] -lt 1 -or')
@@ -778,6 +787,11 @@ $sourceMutants = [ordered]@{
     seedNonzeroDrift = @('src/server/tenant_provisioning/seed/no_readers_authorization.rs', "    if seed.lineage == 0 || cloud::lineage_hex(seed.lineage) != origin.lineage {`n",
         "    if cloud::lineage_hex(seed.lineage) != origin.lineage {`n")
     seedHexDrift = @('src/server/cloud_backup.rs', "    format!(""{lineage:016x}"")`n", "    format!(""{lineage:x}"")`n")
+    # R-AUDIT-F6: the bootstrap's report reads an archive status, or a loss serializes untagged; section 13b's pins kill each.
+    reportBootstrapDrift = @('src/server/tenant_provisioning/transfer.rs', "    let report = failover::report_from(&observed, None, None)`n",
+        "    let report = failover::report_from(&observed, archive_status.as_ref(), None)`n")
+    lossTagDrift = @('src/server/failover.rs', "#[serde(tag = ""kind"", rename_all = ""snake_case"")]`npub(super) enum Loss {`n",
+        "#[serde(rename_all = ""snake_case"")]`npub(super) enum Loss {`n")
 }
 if ($Mutants) {
     # Each mutant runs the whole suite in a new process of this shell; the comment-only control must survive. A
@@ -2230,6 +2244,9 @@ function Get-RustMembers([string]$Text, [string]$Signature) {
 }
 $lossReportMembers = 'archive_status,archived,archived_unix_ms,epoch,lineage,loss,observation,phase,report_id,revision,scope_id,writer_id_prefix'
 Same (Get-RustMembers $failoverSource 'pub(super) struct LossReport {') $lossReportMembers 'the loss report''s members'
+Same ($script:VLiteS8CampaignLossReportMembers -join ',') $lossReportMembers 'transfer-report''s report is closed to the loss report''s members'
+Assert $failoverSource.Contains(("#[serde(tag = ""kind"", rename_all = ""snake_case"")]`npub(super) enum Loss {`n" +
+    "    Known { commits: u64 },`n    Unknown,`n}`n")) 'an unknown loss is {"kind":"unknown"}, and only a known loss carries commits'
 $lossReport = Get-RustBody $failoverSource 'pub(super) struct LossReport {'
 Assert ($lossReport.Contains("    pub epoch: u64,`n") -and $lossReport.Contains("    pub revision: String,`n")) 'its epoch is a number and its revision text'
 Assert (Read-Source 'src/server/authority.rs').Contains("            || !hex_id(&self.revision, 32)`n") 'a revision is 32 lowercase hex'
@@ -2249,6 +2266,7 @@ if ($adminSource.Contains('DRV_WORK_MARKER')) {
     Same (Get-RustMembers $transferSource "struct ReportAcknowledgement<'a> {") 'expected_epoch,expected_revision,report_id' 'ReportAcknowledgement''s members'
     Assert ($transferSource.Contains("    expected_epoch: DecimalU64,`n") -and $transferSource.Contains("    lifecycle_generation: DecimalU64,`n")) 'the acknowledged epoch and the generation are decimal text'
     Assert $transferSource.Contains("    report: Option<&'a failover::LossReport>,`n") 'the line''s report is the loss report'
+    Assert $transferSource.Contains("    let report = failover::report_from(&observed, None, None)`n") 'the bootstrap''s report reads no archive status and no observation, so its loss is unknown'
     # outcome_of's literals, each once (it returns unknown from two arms).
     $outcomes = [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
     foreach ($match in [regex]::Matches((Get-RustBody $adminSource 'fn outcome_of('), '"([a-z]+)"')) { $null = $outcomes.Add($match.Groups[1].Value) }
@@ -2501,7 +2519,8 @@ Same (Get-SeedDigest (New-SeedProduct $oneBytes -Lineage '0000000000000001') $te
 function New-ReportValue {
     return [ordered]@{ acknowledgement = [ordered]@{ expected_epoch = '1'; expected_revision = $reportRevision; report_id = $reportId }; code = $null
         profile = 'disposable-v1'
-        # The loss report as failover.rs serializes it (section 13b pins its members): the seed's record at E=1.
+        # The loss report as failover.rs serializes it (section 13b pins its members): the seed's record at E=1, diagnostic-free
+        # as the bootstrap's report_from writes it (no archive status, no observation, an unknown loss).
         report = [ordered]@{ archive_status = $null
             archived = [ordered]@{ chain_sha256 = ('5' * 64); epoch = 1; index_sha256 = $null; manifest_sha256 = ('6' * 64); sequence = 3; set_id = 'set-0001' }
             archived_unix_ms = $null; epoch = 1; lineage = $identity.lineage; loss = [ordered]@{ kind = 'unknown' }; observation = $null; phase = 'serving'
@@ -2554,6 +2573,8 @@ foreach ($case in @(
         @({ param($v) $v.target.authority_prefix = 'a//' }, 'a prefix with an empty component'),
         @({ param($v) $v.target.authority_prefix = 7 }, 'a prefix that is not text'),
         @({ param($v) $v.target.lifecycle_generation = '2' }, 'lifecycle generation 2'),
+        @({ param($v) $v.target.lifecycle_generation = 1 }, 'lifecycle generation 1 as a number'),
+        @({ param($v) $v.target.lifecycle_generation = @('1') }, 'lifecycle generation 1 in an array'),
         @({ param($v) $v.target = $null }, 'no target'),
         @({ param($v) $v.report.report_id = ('9' * 64) }, 'a report that is not the acknowledgement''s'),
         @({ param($v) $v.report.epoch = 2 }, 'a report at E=2'),
@@ -2561,6 +2582,19 @@ foreach ($case in @(
         @({ param($v) $v.report.revision = ('9' * 32) }, 'a report revision that is not the acknowledgement''s'),
         @({ param($v) $v.report.scope_id = 'scope-2' }, 'a report of another scope'),
         @({ param($v) $v.report.lineage = 'fedcba9876543210' }, 'a report of another lineage'),
+        # R-AUDIT-F6: exactly the loss report's members, diagnostic-free as the bootstrap's report_from(observed, None, None) writes it.
+        @({ param($v) $v.report.Remove('observation') }, 'a report with no observation member, which reads as null'),
+        @({ param($v) $v.report.extra = $null }, 'a report member beside the loss report''s twelve'),
+        @({ param($v) $v.report.archive_status = [ordered]@{ failures = 0; last_checkpoint_sequence = 3; last_checkpoint_unix_ms = 1; last_error_code = $null; unpublished_commits = $null } },
+            'a report that read an archive status'),
+        @({ param($v) $v.report.archived_unix_ms = 1 }, 'a report with an archive time'),
+        @({ param($v) $v.report.observation = [ordered]@{ observed_unix_ms = 1; sequence = 3 } }, 'a report that observed the writer'),
+        @({ param($v) $v.report.loss = [ordered]@{ commits = 0; kind = 'known' } }, 'a known loss'),
+        @({ param($v) $v.report.loss.kind = 'Unknown' }, 'an unknown loss in another case'),
+        @({ param($v) $v.report.loss.kind = @('unknown') }, 'a loss kind in an array'),
+        @({ param($v) $v.report.loss.commits = 0 }, 'an unknown loss with commits'),
+        @({ param($v) $v.report.loss = 'unknown' }, 'a loss that is not an object'),
+        @({ param($v) $v.report.loss = $null }, 'no loss'),
         @({ param($v) $v.report = $null }, 'no report'),
         @({ param($v) $v.schema = 'vlite.dd009-transfer-report/2' }, 'another schema under the marker'),
         @({ param($v) $v.report.phase = ('servi' + [char]0xE9 + 'g') }, 'a character beyond printable ASCII, where no other rule reads it'),

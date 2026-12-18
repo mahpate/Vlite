@@ -917,6 +917,9 @@ $script:VLiteS8CampaignLineMax = 16384
 $script:VLiteS8CampaignReportMarker = 'vlite.dd009-transfer-report/1'
 $script:VLiteS8CampaignReportMembers = @('acknowledgement', 'code', 'profile', 'report', 'schema', 'target', 'tenant', 'tenant_id')
 $script:VLiteS8CampaignReportTarget = @('authority_prefix', 'authority_store_id', 'installation_id', 'lifecycle_generation', 'lineage', 'scope_id')
+# The line's report: failover.rs's LossReport, its members sorted as serialized (its report_id is never empty here).
+$script:VLiteS8CampaignLossReportMembers = @('archive_status', 'archived', 'archived_unix_ms', 'epoch', 'lineage', 'loss', 'observation', 'phase', 'report_id',
+    'revision', 'scope_id', 'writer_id_prefix')
 $script:VLiteS8CampaignWorkMarker = 'vlite.dd009-drv-work/1'
 $script:VLiteS8CampaignWorkMembers = @('attempt', 'code', 'operation_id', 'outcome', 'schema', 'tenant_id', 'transfer')
 $script:VLiteS8CampaignWorkTransfer = @('ended', 'epoch', 'journal_recorded', 'phase_two_operation_id', 'receipt_digest', 'suffix_pending')
@@ -1057,9 +1060,11 @@ function Get-VLiteS8CampaignSeedReceiptDigest($Product, [string]$TenantId, $Iden
 
 function ConvertFrom-VLiteS8CampaignReport($Line, [string]$TenantId, $Identity) {
     # transfer-report's line (amendment A) for the bootstrap transfer: exactly its members; no code; the disposable-v1
-    # profile; this tenant, neither routed nor reserved; the run identity at epoch 1 and lifecycle generation 1; and an
-    # acknowledgement that is the loss report's own ID, epoch and revision. Returns the acknowledgement and the six target
-    # fields, as xfer's request copies them.
+    # profile; this tenant, neither routed nor reserved; the run identity at epoch 1 and lifecycle generation 1, as the
+    # decimal text DecimalU64 writes; and an acknowledgement that is the loss report's own ID, epoch and revision. The
+    # report is exactly the loss report's members, diagnostic-free as transfer.rs's reported() writes it (report_from with
+    # no archive status and no observation): no archive status or archive time, no observation, and an unknown loss.
+    # Returns the acknowledgement and the six target fields, as xfer's request copies them.
     $value = ConvertFrom-VLiteS8CampaignLine $Line $script:VLiteS8CampaignReportMarker $script:VLiteS8CampaignReportMembers
     $ack = $null; $target = $null; $report = $null; $tenant = $null
     if ($null -ne $value) { $ack = $value['acknowledgement']; $target = $value['target']; $report = $value['report']; $tenant = $value['tenant'] }
@@ -1077,8 +1082,12 @@ function ConvertFrom-VLiteS8CampaignReport($Line, [string]$TenantId, $Identity) 
         -not (Test-VLiteS8CampaignIdentity $target $Identity) -or
         $target['authority_store_id'] -isnot [string] -or $target['authority_store_id'] -cnotmatch '\A[\x21-\x7e]{1,512}\z' -or
         -not (Test-VLiteS8CampaignPrefix $target['authority_prefix']) -or
-        -not [string]::Equals([string]$target['lifecycle_generation'], '1', [StringComparison]::Ordinal) -or
-        $report -isnot [Collections.IDictionary] -or -not [string]::Equals([string]$report['report_id'], [string]$ack['report_id'], [StringComparison]::Ordinal) -or
+        $target['lifecycle_generation'] -isnot [string] -or -not [string]::Equals($target['lifecycle_generation'], '1', [StringComparison]::Ordinal) -or
+        $report -isnot [Collections.IDictionary] -or
+        -not [string]::Equals((Get-VLiteS8SortedKeys $report), ($script:VLiteS8CampaignLossReportMembers -join ','), [StringComparison]::Ordinal) -or
+        $null -ne $report['archive_status'] -or $null -ne $report['archived_unix_ms'] -or $null -ne $report['observation'] -or
+        -not [string]::Equals((ConvertTo-VLiteS8Canonical $report['loss']), '{"kind":"unknown"}', [StringComparison]::Ordinal) -or
+        -not [string]::Equals([string]$report['report_id'], [string]$ack['report_id'], [StringComparison]::Ordinal) -or
         ($report['epoch'] -isnot [int] -and $report['epoch'] -isnot [long]) -or [long]$report['epoch'] -ne 1 -or
         -not [string]::Equals([string]$report['revision'], [string]$ack['expected_revision'], [StringComparison]::Ordinal) -or
         -not [string]::Equals([string]$report['scope_id'], [string]$target['scope_id'], [StringComparison]::Ordinal) -or
