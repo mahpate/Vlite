@@ -1655,9 +1655,11 @@ command runs at a time per admin directory. A second one answers
 directory. A standalone server does not take that lock, so do not run the
 command while a server uses the directory. Each gateway and
 backend picks up a new generation at its next successful poll; a backend then
-refuses envelopes minted from an older generation. Until every gateway has
-polled, some requests can therefore get 401 `envelope_stale`; callers may
-retry them.
+refuses envelopes minted from an older generation. A gateway can recover
+once from that explicit refusal as described above. A second 401
+`envelope_stale` reaches the caller. This differs from a generation change
+the gateway itself sees before dispatch, which returns 503
+`control_state_stale` rather than redirecting a buffered request.
 
 **Directory file.** A JSON array of at most 1 MiB with one record per tenant;
 unknown fields are refused (422 `directory_invalid`):

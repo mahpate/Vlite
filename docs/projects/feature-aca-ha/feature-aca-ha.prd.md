@@ -1248,6 +1248,31 @@ To reproduce:
 - *Deferred.* Login, the dashboard, super-admin operations and memory-binding propagation do not go through a gateway. `/ready` fails when the snapshot is older than S_ctl but reports only the generation, not the snapshot age.
 - *Not run.* Keys come from files; ACA app-secret volume delivery (OD-009) and any ACA run are NOT RUN. MEAS-004/005/007 and GATE-003 remain open.
 
+**ITEM-014/017: dispatch after a control-state change (2026-12-18,
+local).** In two fresh encrypted Azurite fixtures, a client held back
+the second vector PUT's body until it saw HTTP 100 Continue and a
+directory update removed the reader route. The gateway and both backends
+had advanced from generation 3 to 4 before the client released the body.
+The update did not revoke the writer grant. At `14f3b2c4` the backend
+refused the old envelope, one refresh succeeded, the PUT returned 204
+and the reader later saw all three records at revisions 2, 3 and 4.
+At `c98b95f6` the gateway returned 503 `control_state_stale` without
+refreshing or replaying the PUT. After restoring routing at generation 5,
+the third PUT succeeded; the published head reached 3 and the reader
+returned the first and third records at revisions 2 and 3, and 404 for
+the second. Neither run used a writer fallback.
+
+The local guard applies even to unrelated generation changes. A fresh
+confirmation of the same generation is sufficient. This checks admission
+before dispatch, not atomicity with the network send or a distributed
+clock guarantee. Both `gateway_azurite` process tests passed, including
+unchanged-tenant recovery from a backend's pre-execution refusal.
+GATE-003 remains open. Private driver SHA-256:
+`fb621335997272e70e1a2e6d4aa85e7664aab90bb5a60eb9a471b23b5a4298fb`;
+baseline and corrected result SHA-256, respectively:
+`1fbb67b728a0d4fafd55f5a7496d942bc60ceeb713e2b4c3514a481609b9ec5f`,
+`bfd6dd51f03187935a1b8549dce5ea75d6cbc4804afd84100262605b68ea6b28`.
+
 ### EPIC-005: Reader fleet (archive consumption and reader routing) - 8 person-days
 **Requirements**: FR-010, FR-011, FR-016, C-02/C-04. **Dependencies**: EPIC-000, EPIC-001 decision, EPIC-002, EPIC-004. **Deliverable**: reader apps apply verified history by the chosen strategy, report position/age, self-gate readiness on staleness; gateway routes eligible reads when a tenant opts in; freshness-required reads stay on the writer.
 
