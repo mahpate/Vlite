@@ -432,6 +432,13 @@ Deletion was not resubmitted. MEAS-006 remains unqualified and must not be
 blindly rerun. The separate MEAS-004 fixture-repair pilot may proceed after
 its own clean-source, ownership, empty-fixture and zero-live-group preflight.
 
+Later MEAS-006 result: the
+[2026-11-24 evidence review](../../../docs/projects/feature-aca-ha/design-tenant-provisioning/design-tenant-provisioning.prd.md#isolated-azure-qualification-preflight-2026-11-24)
+recovered the successful `m6lf22a` job at `57fc5ee5`. The harness failed
+while waiting for deletion; the subsequent read-only check confirmed the
+group was gone. The result covers writer checks and transfer detection,
+not late acknowledgements, clock skew or SLOs.
+
 The subsequent MEAS-004 pilot `m4fix21b`, from clean `5f080c61`, stopped at
 `ValidateFixture` / `FixtureLineage`. It never reached the fixture-image build,
 publish or driver, and produced no measurement evidence. The private fixture

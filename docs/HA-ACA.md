@@ -62,10 +62,11 @@ transfer; second-transfer S8 rows are BLOCKED / NOT EXECUTED.
   capacity, overhead or SLO evidence; see the
   [measurement record](../deploy/azure-container-apps/ha/measure.md).
 - **Control-state changes (MEAS-005):** Not measured on ACA.
-- **Writer fencing (MEAS-006):** In-memory and local Blob emulator runs
-  exercised the writer checks. Both ACA attempts reached log collection
-  without a usable result; the cause is unknown. Neither fencing latency on ACA nor a bound
-  on how long a stale writer can acknowledge writes has been established.
+- **Writer fencing (MEAS-006):** After earlier collection failures, ACA
+  job `m6lf22a` measured writer check costs and transfer detection. The
+  harness timed out waiting for cleanup; a later check confirmed deletion.
+  This did not measure clock skew or bound how long a former writer can
+  still acknowledge writes.
 - **Reader sizing (MEAS-007):** Temporary ACA jobs measured resources during
   reader apply, index rebuild and compaction on test data. These were not
   serving workloads and do not establish a supported tenant size.
