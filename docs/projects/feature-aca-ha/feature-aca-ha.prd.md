@@ -539,6 +539,42 @@ Private receipt SHA-256 (regular, near limit, key control):
 `7097ed79b041cca103a655b086d8c093f1a0e3cb5659e778ecbb312c9847b415`,
 `cdcda49628db340626c74ed63a7af6de1d873e1da0f6121993f2c0ca48779cd9`.
 
+**Constrained encrypted recovery (2026-12-18; MEAS-003/007, local negative
+control).** At `ba4077a3` the same known-loss transfer ran on eight fresh
+lineages. Only the replacement and its small sampler ran inside the
+non-root Linux cgroup. Each attempt checked `memory.max` and zero swap
+against cgroup v2. The original writer, installer and Azurite were outside
+that limit. The harness retried once in the same directory only after an
+OOM with the original transfer result still intact.
+
+| Baseline bytes | Memory | Fresh lineages recovered | Retry results | Cgroup peak across attempts (bytes) |
+|---|---|---|---|---|
+| 134,479,968 | 512 MiB | 2/2 | Not needed | 536,870,912 both |
+| 134,479,968 | 1 GiB | 2/2 | Not needed | 600,485,888 to 753,414,144 |
+| 1,056,702,560 | 512 MiB | 0/2 | 2 OOM kills | 536,870,912 to 537,190,400 |
+| 1,056,702,560 | 1 GiB | 0/2 | 2 OOM kills | 1,073,741,824 to 1,073,774,592 |
+
+All four successes verified the archived ciphertext, lineage, missing
+acknowledged commit, epoch-2 serving head and following write. Both 512 MiB
+successes reached the limit. Cgroup peaks include the sampler
+and charged file cache; they are not native RSS. Peaks slightly above
+`memory.max` are as recorded, not clipped.
+
+All eight near-limit attempts ended with a kernel `oom_kill` increment,
+Docker OOM status, native signal 9 and exit 137 before any restore, open or
+ready event was observed. Authority remained unchanged at epoch 2,
+`recovering`, with the original base and neither writer nor head. Each
+retry began with the previous download and lock intact and added a separate
+1,056,702,560-byte download with the same SHA-256 and another lock. Maximum
+sampled local allocation doubled from 1,056,722,944 to 2,113,445,888 bytes.
+These private test directories were removed after measurement. This does
+not establish abandonment of any real installation's staging or pins.
+Neither memory tier is qualified by this experiment.
+
+Private evidence: SHA-256 of the eight lowercase receipt SHA-256 values
+in lexical filename order, each followed by LF:
+`024ee31d779a6512db6fb2a48d0c58d597b526bd67237dec96fb598d25f235ef`.
+
 **MEAS-006 in-memory reference (2026-11-19; development evidence, NOT ACA qualification).** `src/server/writer_fence_bench.rs` (pool T29, plan `d87d5968`) has two ignored tests, `writer_fence_gate_measurements` and `writer_fence_detection_measurements`. With `VLITE_MEAS006=1` and no storage target, `cargo test --locked --features server --lib writer_fence_bench -- --ignored --nocapture` runs both against a fake authority store without network I/O. Three settings tune it: `VLITE_MEAS006_SAMPLES` (1–100,000 in memory, default 2,000), `VLITE_MEAS006_REPETITIONS` (1–100, default 20) and `VLITE_MEAS006_INTERVAL_MS` (5–5,000, default 50). Out-of-range values fail. Each in-memory result is a `MEAS006 {json}` line labelled `local-fake`.
 
 | Metric (p50 / p95 / max) | Windows pool worker | WSL, Linux |

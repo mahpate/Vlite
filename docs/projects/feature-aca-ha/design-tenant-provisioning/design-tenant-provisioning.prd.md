@@ -7123,3 +7123,27 @@ ledger. The Windows and Linux fixture tests check the template and
 inventory paths separately. Neither this rehearsal nor a template match
 establishes the loaded signing material, a complete serving fleet or
 GATE-003. The earlier ACA snapshots remain `PartialConfigurationUnverified`.
+
+### 2026-12-18: Pinned gateway and encrypted recovery controls (ITEM-006/010)
+
+Using release images from `ba4077a3`, two installed, encrypted Docker
+rehearsals exercised the exact configuration pin with a launch ledger
+and an independent HTTPS collector. One restarted the main process and
+the other replaced the replica. Manual and scheduled windows passed in
+both runs: 1,647/1,647 correct reads, 1,131 wholly within the observed
+writer gaps, 931 of those beyond 10 seconds and no gateway fallback.
+The observer deliberately delayed exit after the writer stopped. The
+four journals finalized and the harness removed 107 owned containers.
+These are synthetic controls, not unplanned failover or production proof.
+
+The separate W-AUTH guard at `263c4646` pins the HTTP envelope branch
+that retains the Pending witness, the shared authentication helper and
+the gRPC call site. It changes only the source-contract test, not the
+runtime in either image.
+
+The feature PRD's constrained recovery study at `ba4077a3` found that
+all four near-limit encrypted legacy replacements and all four retries
+were OOM-killed before claim. The retry left two full baseline downloads.
+The archive size check, best-effort legacy free-space check and DD-009
+disk reservation are distinct; none admits a writer on memory. This
+experiment does not change the S8 envelope or qualify GATE-002.

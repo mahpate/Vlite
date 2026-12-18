@@ -483,8 +483,9 @@ database it pins and downloads the base, verifies the HA manifest, scope,
 lineage and immutable index/chain, and replays exactly to `base.sequence`.
 It syncs the staged file, moves an existing database aside using a no-replace
 rename to `<database>.superseded-epoch<base.epoch>`, installs the restored
-file and syncs its parent directory. The operation pin is released and staging
-removed on success or failure.
+file and syncs its parent directory. On a normal return, including a reported
+restore error, the writer attempts to release its operation pin and remove
+its private staging directory. A pin release error is reported.
 On Linux, this restore refuses a directly mounted SMB/CIFS parent, or a parent
 whose filesystem type cannot be determined, with `writer_authority_unavailable`:
 the Linux SMB client cannot guarantee no replacement against another client.
@@ -512,6 +513,24 @@ tenant routing and a read/write check before admitting traffic;
 enabled (`null` otherwise) and is unavailable on a gateway-trusted backend,
 where `authority show` reports the authority state instead; neither alone is
 proof of recovery correctness.
+
+**If a legacy replacement is killed during recovery:** stop automated
+restarts and keep traffic off the replacement. Check the termination
+reason and memory events, then read `authority show` again. A kill can
+leave a pin and a full download under `.vlite-cloud-restore-*` beside the
+database. A new start creates its own staging directory; it neither reuses
+the old download nor runs the offline restore command's cleanup. Account
+for retained bytes as well as the next attempt's working space. The 1 GiB
+archive ceiling is **not** a memory budget. Measure recovery, open and
+initial archive publication together before retrying.
+
+If the same epoch is still `recovering` with the expected base and no
+writer, reconcile the interrupted attempt and prove exclusive ownership
+before starting a properly sized replacement. Do not repeat the transfer.
+If authority changed or is unreadable, resolve ownership first. Preserve
+staging and pins for investigation; a free lock, elapsed time or a missing
+replica alone does not establish that removal is safe. This is not a
+cleanup procedure for `disposable-v1` attempts.
 
 **Back out:** before execute, cancel without changing authority, and resume
 the old writer only after proving no handoff occurred and sole ownership
