@@ -29,7 +29,7 @@
 #                   until -ReaderTimeoutSeconds (the reader tails the archive).
 # -LocalQualification allows a loopback http gateway (local-topology.py only).
 # Writes <StateDir>\<Phase>-<Round>.json and throws on the first failed check. A request with no usable
-# response (reset, 30 s timeout, refused redirect) is that failed check, 'gateway transport', never credited
+# response (reset, 30 s connect/header or stalled-body timeout, refused redirect) is that failed check, 'gateway transport', never credited
 # nor retried by this script (any resend inside .NET's HTTP stack is beneath it and not counted here); the
 # file's transport_failure keeps only its request ordinal, method, fixture path, the count of
 # completed checks and whether a mutation was sent whose outcome is unknown.
@@ -58,6 +58,9 @@ $checks = [Collections.Generic.List[object]]::new()
 
 # One session per assertion round only reuses connections: Call sets the Authorization of that one request on it
 # and scrubs headers and cookies around every request, so no credential carries over; redirects are refused.
+# From PowerShell 7.4 TimeoutSec bounds only connecting and the headers, so a body stalled after them is
+# bounded by a 30 s OperationTimeoutSeconds between reads where the cmdlet has it.
+$operationTimeout = (Get-Command Microsoft.PowerShell.Utility\Invoke-WebRequest).Parameters.ContainsKey('OperationTimeoutSeconds')
 $session = [Microsoft.PowerShell.Commands.WebRequestSession]::new()
 try {
     function Call([string]$Method, [string]$Path, [string]$Token, [string]$Body) {
@@ -66,6 +69,7 @@ try {
         foreach ($cookie in $session.Cookies.GetAllCookies()) { $cookie.Expired = $true }
         if ($Token) { $session.Headers['Authorization'] = "Bearer $Token" }
         $request = @{ Method = $Method; Uri = "$GatewayUrl$Path"; WebSession = $session; MaximumRedirection = 0; SkipHttpErrorCheck = $true; TimeoutSec = 30 }
+        if ($operationTimeout) { $request.OperationTimeoutSeconds = 30 }
         if ($Body) { $request.Body = $Body; $request.ContentType = 'application/json' }
         try { $response = Invoke-WebRequest @request }
         catch {
