@@ -1652,7 +1652,10 @@ Repeating a revoke, suspend or resume after that is safe: the change is
 idempotent and publishes another generation. Only one `control-state`
 command runs at a time per admin directory. A second one answers
 `admin_dir_busy`, which comes from the `control-state.lock` file in that
-directory. A standalone server does not take that lock, so do not run the
+directory. Tenant deployment commands share this lock. A server configured
+for tenant deployments holds it for the runtime's lifetime. The owner
+explicitly unlocks it on normal exit; do not delete the lock file to
+resolve contention. A standalone server does not take that lock, so do not run the
 command while a server uses the directory. Each gateway and
 backend picks up a new generation at its next successful poll; a backend then
 refuses envelopes minted from an older generation. A gateway can recover

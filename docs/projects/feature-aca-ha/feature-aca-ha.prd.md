@@ -677,6 +677,22 @@ receipts aggregated as above):
 - `17c52d2f6b371894b585494e8525da27007aa0c838cba0b79c98b27c56b48765`
 - `e1fdcf273a479704606716ff43ff77acd613e16c88797afca67a36412e4b935f`
 
+**ITEM-010 follow-up (2026-12-18, Linux, local allocation checks).**
+On the same 24 MiB encrypted v5 payload fixture, both reader `verify_copy`
+and writer `inspect_detail_with_key` went from 34,614,515 to 9,972,907
+peak heap bytes per call on the measuring thread. Both still lock the
+source and validate the replay. Inspection reports an incomplete tail
+without changing the file; reader verification refuses it and checks
+the CRC of a complete copy. The comparisons use full replay as their
+reference, including wrong-key and damaged-file cases.
+
+Only ordinary authenticated v5 records can discard payloads after
+validation. Graph vector entries keep theirs, and plaintext and logs
+with additional format flags still use full replay. Serving still needs
+the records: reader `open_copy` and verification followed by open both
+peaked at 34,614,515 bytes. These are not process or container peaks,
+startup timings or a change to the capacity conclusions above.
+
 **MEAS-006 in-memory reference (2026-11-19; development evidence, NOT ACA qualification).** `src/server/writer_fence_bench.rs` (pool T29, plan `d87d5968`) has two ignored tests, `writer_fence_gate_measurements` and `writer_fence_detection_measurements`. With `VLITE_MEAS006=1` and no storage target, `cargo test --locked --features server --lib writer_fence_bench -- --ignored --nocapture` runs both against a fake authority store without network I/O. Three settings tune it: `VLITE_MEAS006_SAMPLES` (1–100,000 in memory, default 2,000), `VLITE_MEAS006_REPETITIONS` (1–100, default 20) and `VLITE_MEAS006_INTERVAL_MS` (5–5,000, default 50). Out-of-range values fail. Each in-memory result is a `MEAS006 {json}` line labelled `local-fake`.
 
 | Metric (p50 / p95 / max) | Windows pool worker | WSL, Linux |

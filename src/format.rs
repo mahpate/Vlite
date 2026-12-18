@@ -1838,7 +1838,6 @@ pub(crate) fn load_known<R: Read + Seek>(file: &mut R, cipher: Option<&Cipher>) 
 /// What full replay of a log reports about it, without its records: the
 /// result of a check that needs only counts (ITEM-010), so no `Loaded`
 /// whose payloads replay dropped is ever handed out.
-#[cfg_attr(not(feature = "server"), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Summary {
     pub version: u32,
@@ -1874,7 +1873,6 @@ impl Summary {
 /// checks, errors and skip report. Replay of an ordinary encrypted v5 log
 /// drops each record's payload once its frame passed every check, so the
 /// payloads are never all held at once; every other log is replayed whole.
-#[cfg_attr(not(feature = "server"), allow(dead_code))]
 pub(crate) fn summarize_with<R: Read + Seek>(
     file: &mut R,
     key: Option<&EncryptionKey>,
