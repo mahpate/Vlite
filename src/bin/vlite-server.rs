@@ -1263,6 +1263,9 @@ async fn run() -> Result<i32, Box<dyn Error>> {
         None => None,
     };
     let mut recovery = managed.as_ref().and_then(Managed::recovery_reason);
+    // An authority-enabled writer's one open, already attempted in its
+    // startup's blocking recovery task.
+    let mut authority_opened = None;
     if let Some(mut startup) = authority.take() {
         let safe = (|| -> Result<(), Box<dyn Error>> {
             let selected = config
@@ -1294,29 +1297,35 @@ async fn run() -> Result<i32, Box<dyn Error>> {
         } else {
             "writer_authority_base_restored"
         };
+        // The normal open runs on the same blocking thread as the restore, so
+        // the allocator can reuse the restore's freed memory for the open.
+        let mut opening = config;
         let prepared = tokio::task::spawn_blocking(move || {
             let report = match &image {
                 Some(root) => Some(startup.prepare_image(root)?),
                 None => startup.prepare_database(&path)?,
             };
-            Ok::<_, String>((startup, report))
+            // The attempt's database, and its private backup-state as the
+            // archive runtime directory (decision 22a).
+            if let Some((database, backup_state)) = startup.image_paths() {
+                opening.path = database;
+                opening.archive_runtime_directory = Some(backup_state);
+            }
+            if let Some(mut report) = report {
+                report["event"] = json!(restored_event);
+                vlite::server::log_stderr("info", "authority", report.to_string());
+            }
+            let opened = open(&opening);
+            Ok::<_, String>((startup, opening, opened))
         })
         .await
         .map_err(|_| "internal_error: writer authority recovery stopped unexpectedly".to_owned())
         .and_then(|result| result);
         match prepared {
-            Ok((startup, report)) => {
-                // The attempt's database, and its private backup-state as the
-                // archive runtime directory (decision 22a).
-                if let Some((database, backup_state)) = startup.image_paths() {
-                    config.path = database;
-                    config.archive_runtime_directory = Some(backup_state);
-                }
+            Ok((startup, opening, opened)) => {
+                config = opening;
                 authority = Some(startup);
-                if let Some(mut report) = report {
-                    report["event"] = json!(restored_event);
-                    vlite::server::log_stderr("info", "authority", report.to_string());
-                }
+                authority_opened = Some(opened);
             }
             Err(error) => {
                 stop_apply(apply.take()).await;
@@ -1328,7 +1337,7 @@ async fn run() -> Result<i32, Box<dyn Error>> {
     let opened = if recovery.is_some() {
         None
     } else {
-        match open(&config) {
+        match authority_opened.unwrap_or_else(|| open(&config)) {
             Ok(opened) => Some(opened),
             Err(error) if managed.as_ref().is_some_and(Managed::has_selection) => {
                 vlite::server::log_stderr(
