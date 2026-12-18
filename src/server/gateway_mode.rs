@@ -1816,16 +1816,25 @@ mod tests {
         headers: HeaderMap,
         delay: Duration,
     ) -> Upstream {
+        upstream_after(status, headers, move || tokio::time::sleep(delay)).await
+    }
+
+    async fn upstream_after<F: Future + Send>(
+        status: StatusCode,
+        headers: HeaderMap,
+        before_reply: impl Fn() -> F + Clone + Send + Sync + 'static,
+    ) -> Upstream {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let captured = requests.clone();
         let router = Router::new().fallback(move |request: Request| {
             let captured = captured.clone();
             let headers = headers.clone();
+            let before_reply = before_reply.clone();
             async move {
                 let (parts, body) = request.into_parts();
                 let body = axum::body::to_bytes(body, 1024).await.unwrap();
                 captured.lock().unwrap().push((parts.headers, body));
-                tokio::time::sleep(delay).await;
+                before_reply().await;
                 (status, headers, "backend answer")
             }
         });
@@ -2885,55 +2894,88 @@ mod tests {
 
     #[tokio::test]
     async fn gateway_directory_advance_raises_expected_epoch() {
-        assert_directory_change_refused(|mut record| {
-            record.epoch = Some(6);
-            Some(record)
-        })
-        .await;
+        for write in [false, true] {
+            let response = reply_after_directory_change(write, |mut record| {
+                record.epoch = Some(6);
+                Some(record)
+            })
+            .await;
+            assert_epoch_refusal(response, write).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn gateway_same_epoch_refresh_preserves_inflight_write_success() {
+        let response = reply_after_directory_change(true, Some).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["x-vlite-epoch"], "5");
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap(),
+            "backend answer"
+        );
     }
 
     #[tokio::test]
     async fn gateway_directory_removal_or_lineage_change_fails_closed() {
-        assert_directory_change_refused(|_| None).await;
-        assert_directory_change_refused(|mut record| {
-            record.lineage = 0x5678;
-            Some(record)
-        })
-        .await;
+        for write in [false, true] {
+            let removed = reply_after_directory_change(write, |_| None).await;
+            assert_epoch_refusal(removed, write).await;
+            let replaced = reply_after_directory_change(write, |mut record| {
+                record.lineage = 0x5678;
+                Some(record)
+            })
+            .await;
+            assert_epoch_refusal(replaced, write).await;
+        }
     }
 
-    async fn assert_directory_change_refused(
+    async fn reply_after_directory_change(
+        write: bool,
         change: impl FnOnce(control_state::Route) -> Option<control_state::Route>,
-    ) {
-        let writer = upstream(
-            StatusCode::OK,
-            map(&[("x-vlite-epoch", "5")]),
-            Duration::from_millis(200),
-        )
+    ) -> Response {
+        let received = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let writer = upstream_after(StatusCode::OK, map(&[("x-vlite-epoch", "5")]), {
+            let received = received.clone();
+            let release = release.clone();
+            move || {
+                received.notify_one();
+                release.clone().notified_owned()
+            }
+        })
         .await;
         let mut record = control_state::Route::dedicated_for_test(TENANT, 5);
         record.writer = writer.endpoint.clone();
         let (mut gateway, token, objects) = gateway_with_route(record.clone());
-        Arc::get_mut(&mut gateway).unwrap().upstream_timeout = Duration::from_secs(2);
-        let directory: Vec<_> = change(record).into_iter().collect();
+        // A gateway timeout also returns write_outcome_unknown. Fail the test first.
+        Arc::get_mut(&mut gateway).unwrap().upstream_timeout = Duration::from_secs(30);
+        let next = change(record);
         let update = async {
-            tokio::time::timeout(Duration::from_secs(1), async {
-                while writer.requests.lock().unwrap().is_empty() {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
+            received.notified().await;
+            assert_eq!(gateway.feed.current().unwrap().generation(), 1);
             objects
                 .update(admin::now_ms() as u64, |snapshot| {
-                    Ok(snapshot.clone().with_directory(directory.clone()))
+                    Ok(snapshot
+                        .clone()
+                        .with_directory(next.clone().into_iter().collect()))
                 })
                 .unwrap();
-            gateway.feed.poll_once().unwrap();
+            assert_eq!(gateway.feed.poll_once().unwrap(), 2);
+            assert_eq!(
+                gateway.feed.current().unwrap().record_for(TENANT),
+                next.as_ref()
+            );
+            release.notify_one();
         };
-        let (response, ()) = tokio::join!(routed_request(gateway.clone(), &token, false), update);
-        assert_epoch_refusal(response, false).await;
+        let (response, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(routed_request(gateway.clone(), &token, write), update)
+        })
+        .await
+        .expect("one response after the gateway confirms the new directory");
         assert_eq!(writer.requests.lock().unwrap().len(), 1);
+        response
     }
 
     #[tokio::test]

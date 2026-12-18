@@ -53,6 +53,7 @@ These pass today. They prove the building blocks; the running processes are tier
 | A real process drains both listeners on the stop signal | `grpc_listener_reports_health_and_both_listeners_drain_on_signal` | `tests/server_cli.rs` |
 | Operation classification matches routes and authorization (TEST-002) | `server::gateway::` tests | `src/server/gateway.rs` |
 | Routing rules: every tenant request targets its writer; a minted envelope verifies only at its target; only unsent writes are retried; older-epoch responses are refused; directory records are validated and survive a re-import | `server::gateway::tests::routing::` tests, `directory_round_trips_and_survives_a_reimport`, `invalid_directory_records_are_refused` | `src/server/gateway.rs`, `src/server/control_state.rs` |
+| Hold a successful response until the gateway observes a higher epoch, removal or lineage change. Suppress the old success and stamp: 503 `backend_epoch_stale` for reads, 502 `write_outcome_unknown` for writes, one dispatch. A same-epoch refresh preserves write success. This checks the observed directory, not exclusion of the old writer. | `gateway_directory_advance_raises_expected_epoch`, `gateway_directory_removal_or_lineage_change_fails_closed`, `gateway_same_epoch_refresh_preserves_inflight_write_success` | `src/server/gateway_mode.rs` |
 
 ## Tier (b) execution
 
