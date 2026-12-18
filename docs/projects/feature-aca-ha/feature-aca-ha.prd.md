@@ -1271,6 +1271,29 @@ The two receipts, in increasing record count, have SHA-256
 and `057fc211c5aefe3e2e3287cb508cd6bfc7e6ef93ab4c151fcfe13281a4f74983`.
 Target-tier serving, concurrent load, rollover and ANN headroom remain open.
 
+**ITEM-019: standby reset under disk pressure (2026-12-18, local only).**
+An HA rollover advanced a plaintext reader from sequence 4 to 5 at
+epoch 1. On an 80 MiB tmpfs, a pressure file left 69,206,016 bytes free.
+Duplicating the 4,195,372-byte serving file required 71,304,236 bytes
+including the 64 MiB margin. At `7ba952ed` the check ran before removing
+the obsolete standby. Five `restore_insufficient_space` retries led to
+503 `reader_stale` until the pressure file was removed. With the same
+probe and pressure at `8aef9fd8`, the reader first removed the standby,
+then measured free space. Both slots matched the writer, with no retries.
+Authenticated reads of ID 33 stayed at sequence 5 and confirmation age
+fell from 3,415 to 738 ms while the pressure file was still present.
+
+A separate control at `8aef9fd8` left only 65,011,712 bytes free before
+removal and 69,210,112 after it. The serving file survived five retries.
+Readiness and the read both returned 503 `reader_stale` after expiry.
+Freeing the pressure file allowed the same process to rebuild both copies
+and serve sequence 5 at age 636 ms without an authority change. These
+Linux debug builds used loopback Azurite, not ACA storage. Receipt SHA-256:
+
+- Before: `44e554219c2170d39db082e1297d458a2af7a3a615c3eb76b25663418839a563`.
+- After: `0e585af57b804d18c53f33732baa8c523effbf82cc48285c497179def09b8620`.
+- Insufficient after removal: `9f53462d528d8fc23d541639e8bd74019789476a5e9e066642c0282e6b59d862`.
+
 **ITEM-003: search across a serving swap (2026-12-18, local only).**
 Two fresh encrypted topologies at `c53002d5` used the default gateway
 fallback policy, one signed reader route, one writer and loopback Azurite.

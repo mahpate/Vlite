@@ -784,6 +784,13 @@ before duplicating a database it checks for one more copy plus 64 MiB.
 These checks use the space available at each step, not a sum of all
 steps. They skip an unavailable measurement and do not reserve space.
 
+When rebuilding the standby after an HA rollover, the reader removes
+only the disposable standby database before measuring free space. It
+keeps the serving copy and its pin. If space is still short, the reader
+retries without renewing freshness. Both `/ready` and direct reads can
+return 503 `reader_stale` until a successful follow confirms the head.
+Free space outside the follower slots; do not delete either slot by hand.
+
 For ACA, compare those needs with the
 [ephemeral storage shared by the whole replica](https://learn.microsoft.com/azure/container-apps/storage-mounts#ephemeral-storage),
 including container files and `EmptyDir` volumes. For example, 0.5 vCPU
