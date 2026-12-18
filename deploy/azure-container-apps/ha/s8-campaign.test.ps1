@@ -337,9 +337,12 @@ $mutantTable = [ordered]@{
     intentRef = @(('-not [string]::Equals((ConvertTo-VLiteS8Canonical $named[''seed_receipt'']), (ConvertTo-VLiteS8Canonical ([ordered]@{ etag = $receipt[''etag'']; name = $receipt[''name'']; sha256 = $digest })),' + "`n" + '            [StringComparison]::Ordinal)) {'), '$false) {')
     intentRefEtag = @('etag = $receipt[''etag'']; name', 'etag = $named[''seed_receipt''][''etag'']; name')
     # transfer-report's line.
-    reportCode = @('$null -ne $value[''code''] -or -not [string]::Equals([string]$value[''profile'']', '-not [string]::Equals([string]$value[''profile'']')
-    reportProfile = @('-not [string]::Equals([string]$value[''profile''], ''disposable-v1'', [StringComparison]::Ordinal) -or', '$false -or')
-    reportTenantId = @(('-not [string]::Equals([string]$value[''tenant_id''], $TenantId, [StringComparison]::Ordinal) -or' + "`n" + '        $tenant -isnot [Collections.IDictionary]'), ('$false -or' + "`n" + '        $tenant -isnot [Collections.IDictionary]'))
+    reportCode = @('$null -ne $value[''code''] -or $value[''schema''] -isnot [string] -or', '$value[''schema''] -isnot [string] -or')
+    reportSchemaType = @('$value[''schema''] -isnot [string] -or', '$false -or')
+    reportProfileType = @('$value[''profile''] -isnot [string] -or -not', '-not')
+    reportProfile = @('-not [string]::Equals($value[''profile''], ''disposable-v1'', [StringComparison]::Ordinal) -or', '$false -or')
+    reportTenantIdType = @('$value[''tenant_id''] -isnot [string] -or -not', '-not')
+    reportTenantId = @(('-not [string]::Equals($value[''tenant_id''], $TenantId, [StringComparison]::Ordinal) -or' + "`n" + '        $tenant -isnot [Collections.IDictionary]'), ('$false -or' + "`n" + '        $tenant -isnot [Collections.IDictionary]'))
     reportTenantKeys = @('-not [string]::Equals((Get-VLiteS8SortedKeys $tenant), ''reserved,routed'', [StringComparison]::Ordinal) -or', '$false -or')
     reportReservedType = @('$tenant[''reserved''] -isnot [bool] -or $tenant[''reserved''] -or', '$tenant[''reserved''] -or')
     reportReserved = @('$tenant[''reserved''] -isnot [bool] -or $tenant[''reserved''] -or', '$tenant[''reserved''] -isnot [bool] -or')
@@ -359,17 +362,22 @@ $mutantTable = [ordered]@{
     # R-AUDIT-F6: the nested report is exactly the loss report, as the bootstrap's report_from writes it.
     reportLossMembers = @('$script:VLiteS8CampaignLossReportMembers = @(''archive_status'', ', '$script:VLiteS8CampaignLossReportMembers = @(')
     reportMembers = @('-not [string]::Equals((Get-VLiteS8SortedKeys $report), ($script:VLiteS8CampaignLossReportMembers -join '',''), [StringComparison]::Ordinal) -or', '$false -or')
+    reportMemberCount = @('$report.PSBase.Count -ne $script:VLiteS8CampaignLossReportMembers.Count -or', '$false -or')
     reportArchiveStatus = @('$null -ne $report[''archive_status''] -or ', '')
     reportArchivedAt = @('$null -ne $report[''archived_unix_ms''] -or ', '')
     reportObservation = @('$null -ne $report[''observation''] -or', '$false -or')
     reportLoss = @('-not [string]::Equals((ConvertTo-VLiteS8Canonical $report[''loss'']), ''{"kind":"unknown"}'', [StringComparison]::Ordinal) -or', '$false -or')
     reportLossCase = @('''{"kind":"unknown"}'', [StringComparison]::Ordinal)', '''{"kind":"unknown"}'', [StringComparison]::OrdinalIgnoreCase)')
-    reportId = @('-not [string]::Equals([string]$report[''report_id''], [string]$ack[''report_id''], [StringComparison]::Ordinal) -or', '$false -or')
+    reportIdType = @('$report[''report_id''] -isnot [string] -or -not', '-not')
+    reportId = @('-not [string]::Equals($report[''report_id''], $ack[''report_id''], [StringComparison]::Ordinal) -or', '$false -or')
     reportEpochType = @('($report[''epoch''] -isnot [int] -and $report[''epoch''] -isnot [long]) -or', '$false -or')
     reportEpoch = @('[long]$report[''epoch''] -ne 1 -or', '[long]$report[''epoch''] -lt 1 -or')
-    reportRevision = @('-not [string]::Equals([string]$report[''revision''], [string]$ack[''expected_revision''], [StringComparison]::Ordinal) -or', '$false -or')
-    reportScope = @('-not [string]::Equals([string]$report[''scope_id''], [string]$target[''scope_id''], [StringComparison]::Ordinal) -or', '$false -or')
-    reportLineage = @('-not [string]::Equals([string]$report[''lineage''], [string]$target[''lineage''], [StringComparison]::Ordinal)) {', '$false) {')
+    reportRevisionType = @('$report[''revision''] -isnot [string] -or -not', '-not')
+    reportRevision = @('-not [string]::Equals($report[''revision''], $ack[''expected_revision''], [StringComparison]::Ordinal) -or', '$false -or')
+    reportScopeType = @('$report[''scope_id''] -isnot [string] -or -not', '-not')
+    reportScope = @('-not [string]::Equals($report[''scope_id''], $target[''scope_id''], [StringComparison]::Ordinal) -or', '$false -or')
+    reportLineageType = @('$report[''lineage''] -isnot [string] -or -not', '-not')
+    reportLineage = @('-not [string]::Equals($report[''lineage''], $target[''lineage''], [StringComparison]::Ordinal)) {', '$false) {')
     # xfer's TransferRequest.
     requestRunIds = @('try { $ids = Get-VLiteS8RunIds ([string]$Plan.runId) } catch { throw ''s8_campaign_refused: transfer request'' }', '$ids = Get-VLiteS8RunIds ([string]$Plan.runId)')
     requestTenant = @('$Plan.tenantId -isnot [string] -or $Plan.tenantId -cnotmatch ''\A[0-9a-f]{32}\z'' -or', '$Plan.tenantId -isnot [string] -or')
@@ -2544,10 +2552,17 @@ Same (ConvertTo-VLiteS8Canonical $report) ('{"acknowledgement":{"expected_epoch"
 foreach ($prefix in @('', 'a.b/c_d-e/')) {
     Same (ConvertFrom-VLiteS8CampaignReport (New-ReportLine ([scriptblock]::Create("param(`$v) `$v.target.authority_prefix = '$prefix'"))) $tenant $identity).target.authority_prefix $prefix "valid_prefix admits '$prefix'"
 }
+# A member's name may hold the join's comma: one member 'archive_status,archived' in place of those two joins as the twelve
+# do, so only the report's member count tells it apart.
+$joinedReport = (New-ReportValue).report
+$joinedReport['archive_status,archived'] = $joinedReport.archived; $joinedReport.Remove('archive_status'); $joinedReport.Remove('archived')
+Same (Get-VLiteS8SortedKeys $joinedReport) $lossReportMembers 'one member ''archive_status,archived'' joins as archive_status and archived do'
 foreach ($case in @(
         @({ param($v) $v.code = 'lifecycle_target_mismatch' }, 'a refusal''s code'),
         @({ param($v) $v.profile = 'legacy' }, 'a legacy profile'),
+        @({ param($v) $v.profile = @('disposable-v1') }, 'the profile in an array'),
         @({ param($v) $v.tenant_id = ('f' * 32) }, 'another tenant'),
+        @({ param($v) $v.tenant_id = @($tenant) }, 'the tenant in an array'),
         @({ param($v) $v.tenant.routed = $true }, 'a routed tenant'),
         @({ param($v) $v.tenant.reserved = $true }, 'a reserved tenant'),
         @({ param($v) $v.tenant.routed = 0 }, 'routed as a number'),
@@ -2577,14 +2592,21 @@ foreach ($case in @(
         @({ param($v) $v.target.lifecycle_generation = @('1') }, 'lifecycle generation 1 in an array'),
         @({ param($v) $v.target = $null }, 'no target'),
         @({ param($v) $v.report.report_id = ('9' * 64) }, 'a report that is not the acknowledgement''s'),
+        @({ param($v) $v.report.report_id = @($reportId) }, 'a report ID in an array'),
         @({ param($v) $v.report.epoch = 2 }, 'a report at E=2'),
         @({ param($v) $v.report.epoch = '1' }, 'a report epoch as text'),
         @({ param($v) $v.report.revision = ('9' * 32) }, 'a report revision that is not the acknowledgement''s'),
+        @({ param($v) $v.report.revision = @($reportRevision) }, 'a report revision in an array'),
         @({ param($v) $v.report.scope_id = 'scope-2' }, 'a report of another scope'),
+        @({ param($v) $v.report.scope_id = @($identity.scopeId) }, 'a report scope in an array'),
         @({ param($v) $v.report.lineage = 'fedcba9876543210' }, 'a report of another lineage'),
+        @({ param($v) $v.report.lineage = @($identity.lineage) }, 'a report lineage in an array'),
         # R-AUDIT-F6: exactly the loss report's members, diagnostic-free as the bootstrap's report_from(observed, None, None) writes it.
         @({ param($v) $v.report.Remove('observation') }, 'a report with no observation member, which reads as null'),
         @({ param($v) $v.report.extra = $null }, 'a report member beside the loss report''s twelve'),
+        @({ param($v) $v.report.Remove('observation'); $v.report.observed = $null }, 'a report of twelve members with another in place of observation'),
+        @({ param($v) $v.report['archive_status,archived'] = $v.report.archived; $v.report.Remove('archive_status'); $v.report.Remove('archived') },
+            'one report member ''archive_status,archived'' in place of archive_status and archived'),
         @({ param($v) $v.report.archive_status = [ordered]@{ failures = 0; last_checkpoint_sequence = 3; last_checkpoint_unix_ms = 1; last_error_code = $null; unpublished_commits = $null } },
             'a report that read an archive status'),
         @({ param($v) $v.report.archived_unix_ms = 1 }, 'a report with an archive time'),
@@ -2597,6 +2619,7 @@ foreach ($case in @(
         @({ param($v) $v.report.loss = $null }, 'no loss'),
         @({ param($v) $v.report = $null }, 'no report'),
         @({ param($v) $v.schema = 'vlite.dd009-transfer-report/2' }, 'another schema under the marker'),
+        @({ param($v) $v.schema = @('vlite.dd009-transfer-report/1') }, 'the schema in an array'),
         @({ param($v) $v.report.phase = ('servi' + [char]0xE9 + 'g') }, 'a character beyond printable ASCII, where no other rule reads it'),
         @({ param($v) $v.extra = 1 }, 'a member beside the line''s eight'))) {
     Refuses { ConvertFrom-VLiteS8CampaignReport (New-ReportLine $case[0]) $tenant $identity } 'transfer report' $case[1]

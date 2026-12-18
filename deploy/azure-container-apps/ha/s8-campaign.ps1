@@ -1062,14 +1062,17 @@ function ConvertFrom-VLiteS8CampaignReport($Line, [string]$TenantId, $Identity) 
     # transfer-report's line (amendment A) for the bootstrap transfer: exactly its members; no code; the disposable-v1
     # profile; this tenant, neither routed nor reserved; the run identity at epoch 1 and lifecycle generation 1, as the
     # decimal text DecimalU64 writes; and an acknowledgement that is the loss report's own ID, epoch and revision. The
-    # report is exactly the loss report's members, diagnostic-free as transfer.rs's reported() writes it (report_from with
-    # no archive status and no observation): no archive status or archive time, no observation, and an unknown loss.
-    # Returns the acknowledgement and the six target fields, as xfer's request copies them.
+    # report is exactly the loss report's members, by count as well as by name (a member's name may hold the join's
+    # comma), diagnostic-free as transfer.rs's reported() writes it (report_from with no archive status and no
+    # observation): no archive status or archive time, no observation, and an unknown loss. Each text member the handler
+    # reads is a JSON string, not an array of one. Returns the acknowledgement and the six target fields, as xfer's
+    # request copies them.
     $value = ConvertFrom-VLiteS8CampaignLine $Line $script:VLiteS8CampaignReportMarker $script:VLiteS8CampaignReportMembers
     $ack = $null; $target = $null; $report = $null; $tenant = $null
     if ($null -ne $value) { $ack = $value['acknowledgement']; $target = $value['target']; $report = $value['report']; $tenant = $value['tenant'] }
-    if ($null -eq $value -or $null -ne $value['code'] -or -not [string]::Equals([string]$value['profile'], 'disposable-v1', [StringComparison]::Ordinal) -or
-        -not [string]::Equals([string]$value['tenant_id'], $TenantId, [StringComparison]::Ordinal) -or
+    if ($null -eq $value -or $null -ne $value['code'] -or $value['schema'] -isnot [string] -or
+        $value['profile'] -isnot [string] -or -not [string]::Equals($value['profile'], 'disposable-v1', [StringComparison]::Ordinal) -or
+        $value['tenant_id'] -isnot [string] -or -not [string]::Equals($value['tenant_id'], $TenantId, [StringComparison]::Ordinal) -or
         $tenant -isnot [Collections.IDictionary] -or -not [string]::Equals((Get-VLiteS8SortedKeys $tenant), 'reserved,routed', [StringComparison]::Ordinal) -or
         $tenant['reserved'] -isnot [bool] -or $tenant['reserved'] -or $tenant['routed'] -isnot [bool] -or $tenant['routed'] -or
         $ack -isnot [Collections.IDictionary] -or
@@ -1085,13 +1088,14 @@ function ConvertFrom-VLiteS8CampaignReport($Line, [string]$TenantId, $Identity) 
         $target['lifecycle_generation'] -isnot [string] -or -not [string]::Equals($target['lifecycle_generation'], '1', [StringComparison]::Ordinal) -or
         $report -isnot [Collections.IDictionary] -or
         -not [string]::Equals((Get-VLiteS8SortedKeys $report), ($script:VLiteS8CampaignLossReportMembers -join ','), [StringComparison]::Ordinal) -or
+        $report.PSBase.Count -ne $script:VLiteS8CampaignLossReportMembers.Count -or
         $null -ne $report['archive_status'] -or $null -ne $report['archived_unix_ms'] -or $null -ne $report['observation'] -or
         -not [string]::Equals((ConvertTo-VLiteS8Canonical $report['loss']), '{"kind":"unknown"}', [StringComparison]::Ordinal) -or
-        -not [string]::Equals([string]$report['report_id'], [string]$ack['report_id'], [StringComparison]::Ordinal) -or
+        $report['report_id'] -isnot [string] -or -not [string]::Equals($report['report_id'], $ack['report_id'], [StringComparison]::Ordinal) -or
         ($report['epoch'] -isnot [int] -and $report['epoch'] -isnot [long]) -or [long]$report['epoch'] -ne 1 -or
-        -not [string]::Equals([string]$report['revision'], [string]$ack['expected_revision'], [StringComparison]::Ordinal) -or
-        -not [string]::Equals([string]$report['scope_id'], [string]$target['scope_id'], [StringComparison]::Ordinal) -or
-        -not [string]::Equals([string]$report['lineage'], [string]$target['lineage'], [StringComparison]::Ordinal)) {
+        $report['revision'] -isnot [string] -or -not [string]::Equals($report['revision'], $ack['expected_revision'], [StringComparison]::Ordinal) -or
+        $report['scope_id'] -isnot [string] -or -not [string]::Equals($report['scope_id'], $target['scope_id'], [StringComparison]::Ordinal) -or
+        $report['lineage'] -isnot [string] -or -not [string]::Equals($report['lineage'], $target['lineage'], [StringComparison]::Ordinal)) {
         throw 's8_campaign_refused: transfer report'
     }
     $copy = [ordered]@{}
