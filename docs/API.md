@@ -1162,6 +1162,11 @@ Before forwarding, the gateway checks, in order:
 7. The body. Bodies over `max_request_bytes` get 413 `payload_too_large`. A
    body whose next piece does not arrive within `upstream_timeout_ms` gets
    408 `request_body_timeout`, and nothing is sent upstream.
+8. Before each send, including a read's fallback to the writer, the gateway
+   checks that its local control state is still fresh and at the generation
+   that admitted this attempt. Otherwise it returns 503 `control_state_stale`
+   without making that send. A poll confirming the same generation is fine;
+   an update even to another tenant can interrupt a buffered request.
 
 More than `max_in_flight` concurrent requests get 503 `overloaded`. Dashboard
 sign-in (`POST /v1/auth/login`) is admitted before that limit and never holds
@@ -1176,7 +1181,7 @@ drops the caller's `Authorization`, `Cookie`, `x-vlite-principal`, `Host`,
 headers and any header that `Connection` names, and it adds its own envelope.
 Responses are streamed back without hop-by-hop or `Set-Cookie` headers; the
 only cookie a gateway sets is its own dashboard session cookie. The
-upstream URL is the record's `writer` origin plus the caller's path and query.
+upstream URL uses the selected writer or reader origin plus the caller's path and query.
 A record endpoint with a path, query, fragment or user name, or a path that
 URL normalization would change, is refused (503 `tenant_route_invalid` or 400
 `invalid_path`). The gateway follows no redirect and uses no proxy.
@@ -1187,7 +1192,11 @@ cuts the response short. The same bound applies to a client that stops
 reading a streamed response: it loses the response (`gateway_client_stalled`)
 and its in-flight slot is released.
 
-**Nothing is retried.**
+**Retries.** In normal mode an eligible read can fall back from a failed
+reader to the writer. The gateway never retries an ambiguous write. Only a
+backend's explicit 401 `envelope_stale` refusal before execution lets the
+gateway refresh control state, repeat authorization and routing, and send
+again once without a second rate-limit charge. A generic 401 does not.
 
 | Upstream failure | Answer |
 | --- | --- |

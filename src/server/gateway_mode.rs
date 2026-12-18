@@ -29,6 +29,10 @@
 //! refusal: refresh control state, reauthorize and remint, exactly once.
 //! A connection failure after a write may have been sent is
 //! `502 write_outcome_unknown` (`gateway::ambiguous_write`).
+//! Before every send, a writer fallback included, the feed must still be
+//! fresh at the generation that admitted the request; otherwise, for example
+//! after a slow request body or reader, it is `503 control_state_stale`
+//! with nothing more sent and nothing reminted.
 //!
 //! Past `drain_timeout_ms` at shutdown every request still running is
 //! cancelled: one not yet sent is `503 draining`, a sent write is
@@ -591,6 +595,21 @@ fn unauthorized(dashboard: bool) -> ApiError {
 }
 
 impl Gateway {
+    /// Before each send, the reader's and a writer fallback alike: the feed
+    /// must still be fresh and at the generation that admitted the request.
+    /// An expired or superseded snapshot is `503 control_state_stale`; the
+    /// request is never reminted from the newer one, so nothing is sent.
+    fn still_admitted(&self, admitted: &Snapshot) -> Result<(), ApiError> {
+        if self.feed.current()?.generation() == admitted.generation() {
+            return Ok(());
+        }
+        Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "control_state_stale",
+            "control state changed since this request was admitted; retry the request",
+        ))
+    }
+
     /// Checks a backend's epoch stamp, in headers already filtered by
     /// `response_headers`, against the higher of the dispatched epoch and the
     /// tenant's current record. A route without an epoch always passes.
@@ -726,7 +745,6 @@ impl Gateway {
         // `login` are always answered here; for the other session routes a
         // request with an Authorization header is an API request and is
         // forwarded as one.
-        let now = admin::now_ms() as u64;
         let cookies = self
             .dashboard
             .as_ref()
@@ -743,10 +761,12 @@ impl Gateway {
                 "/v1/auth/logout" => return sessions.logout(&parts.headers),
                 "/v1/auth/session" => {
                     let snapshot = self.feed.current()?;
+                    let now = admin::now_ms() as u64;
                     return Ok(sessions.session(&parts.headers, &snapshot, now));
                 }
                 "/v1/auth/password" => {
                     let snapshot = self.feed.current()?;
+                    let now = admin::now_ms() as u64;
                     return Ok(sessions.password(&parts.headers, &snapshot, now));
                 }
                 _ => {}
@@ -755,7 +775,10 @@ impl Gateway {
         if classification.public {
             return Err(not_found());
         }
+        // Local time is read after the feed, so it is never older than the
+        // snapshot it is checked against.
         let snapshot = self.feed.current()?;
+        let now = admin::now_ms() as u64;
         let (grant, refresh) = match (tenant_bearer(&parts.headers), cookies) {
             (Some(token), _) => (snapshot.authenticate(token, now)?, None),
             (None, Some(sessions)) if sessions.presented(&parts.headers).is_some() => {
@@ -818,6 +841,7 @@ impl Gateway {
             if *cancel.borrow() {
                 return Err(drain_cancelled("dispatch", target.operation, false));
             }
+            self.still_admitted(&snapshot)?;
             let url = upstream_url(&target.endpoint, &parts.uri)?;
             let envelope = gateway::mint(
                 &self.signer,
@@ -950,6 +974,8 @@ impl Gateway {
                 && delivery.may_retry(target.operation)
                 && let Some(writer) = target.fallback.take()
             {
+                // Refused before it is logged: a refused fallback sends nothing.
+                self.still_admitted(&snapshot)?;
                 log_stderr(
                     "warn",
                     "gateway",
@@ -3295,6 +3321,181 @@ mod tests {
         assert_eq!(error_code(response).await, "draining");
         assert!(writer.requests.lock().unwrap().is_empty());
         drop(body_tx);
+    }
+
+    /// A gateway on a feed with `s_ctl_ms` (nothing polls it in the
+    /// background), routed to `writer` and an opted-in `reader`.
+    fn s_ctl_gateway(
+        writer: &str,
+        reader: &str,
+        s_ctl_ms: u64,
+    ) -> (Arc<Gateway>, String, control_state::Objects) {
+        let mut record = control_state::Route::dedicated_for_test(TENANT, 5);
+        record.writer = writer.to_owned();
+        record.reader = Some(reader.to_owned());
+        record.read_routing = control_state::ReadRouting::Readers;
+        let (mut gateway, token, objects) = gateway_with_route(record);
+        let settings = Arc::get_mut(&mut gateway).unwrap();
+        settings.feed = Arc::new(Feed::new(objects.clone(), s_ctl_ms, 10).unwrap());
+        settings.feed.poll_once().unwrap();
+        settings.upstream_timeout = Duration::from_secs(10);
+        (gateway, token, objects)
+    }
+
+    /// Publishes and polls the next generation, as the poll thread would.
+    fn advance_generation(objects: &control_state::Objects, feed: &Feed) {
+        objects
+            .update(admin::now_ms() as u64, |snapshot| Ok(snapshot.clone()))
+            .unwrap();
+        feed.poll_once().unwrap();
+    }
+
+    async fn wait_until_expired(feed: &Feed) {
+        while feed.current().is_ok() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// A one-piece request body whose first poll, which the gateway makes only
+    /// after it admitted the request on its snapshot, first runs `wait`.
+    fn body_after<F: Future<Output = ()> + Send + 'static>(
+        wait: impl FnOnce() -> F + Send + 'static,
+    ) -> Body {
+        let mut wait = Some(wait);
+        Body::from_stream(tokio_stream::StreamExt::then(
+            tokio_stream::iter([Bytes::from_static(br#"{"limit":3}"#)]),
+            move |piece| {
+                let wait = wait.take().map(|wait| wait());
+                async move {
+                    if let Some(wait) = wait {
+                        wait.await;
+                    }
+                    Ok::<_, std::io::Error>(piece)
+                }
+            },
+        ))
+    }
+
+    async fn stale_refusal(response: Response) -> String {
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"]["code"], "control_state_stale", "{body}");
+        body["error"]["message"].as_str().unwrap().to_owned()
+    }
+
+    #[tokio::test]
+    async fn a_generation_change_during_the_body_wait_refuses_dispatch() {
+        for write in [false, true] {
+            let writer = upstream(StatusCode::OK, reader_headers(), Duration::ZERO).await;
+            let reader = upstream(StatusCode::OK, reader_headers(), Duration::ZERO).await;
+            let (gateway, token, objects) =
+                s_ctl_gateway(&writer.endpoint, &reader.endpoint, 60_000);
+            let feed = gateway.feed.clone();
+            let body = body_after(move || async move { advance_generation(&objects, &feed) });
+            let response = request_with_body(gateway.clone(), &token, write, body).await;
+            assert_eq!(writer.requests.lock().unwrap().len(), 0, "write={write}");
+            assert_eq!(reader.requests.lock().unwrap().len(), 0, "write={write}");
+            let message = stale_refusal(response).await;
+            assert!(message.contains("changed"), "{message}");
+            assert_eq!(gateway.feed.current().unwrap().generation(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn s_ctl_expiry_during_the_body_wait_refuses_dispatch() {
+        for write in [false, true] {
+            let writer = upstream(StatusCode::OK, reader_headers(), Duration::ZERO).await;
+            let reader = upstream(StatusCode::OK, reader_headers(), Duration::ZERO).await;
+            let (gateway, token, _) = s_ctl_gateway(&writer.endpoint, &reader.endpoint, 250);
+            let feed = gateway.feed.clone();
+            let body = body_after(move || async move { wait_until_expired(&feed).await });
+            let response = request_with_body(gateway, &token, write, body).await;
+            assert_eq!(writer.requests.lock().unwrap().len(), 0, "write={write}");
+            assert_eq!(reader.requests.lock().unwrap().len(), 0, "write={write}");
+            stale_refusal(response).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_same_generation_refresh_during_the_body_wait_still_dispatches() {
+        let writer = upstream(
+            StatusCode::CREATED,
+            map(&[("x-vlite-epoch", "5")]),
+            Duration::ZERO,
+        )
+        .await;
+        let reader = upstream(StatusCode::OK, reader_headers(), Duration::ZERO).await;
+        let (gateway, token, _) = s_ctl_gateway(&writer.endpoint, &reader.endpoint, 250);
+        let feed = gateway.feed.clone();
+        // Longer than S_ctl in all, each confirming the same generation.
+        let body = body_after(move || async move {
+            for _ in 0..8 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert_eq!(feed.poll_once().unwrap(), 1);
+            }
+        });
+        let response = request_with_body(gateway, &token, true, body).await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let requests = writer.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].1, r#"{"limit":3}"#);
+    }
+
+    /// The gateway's feed, and the control-state object when the reader
+    /// publishes the next generation instead of waiting out S_ctl.
+    type ReaderWait = Arc<std::sync::OnceLock<(Arc<Feed>, Option<control_state::Objects>)>>;
+
+    /// A reader answering 503, a writer-fallback signal, only after the
+    /// gateway's snapshot expired or was superseded.
+    async fn superseding_reader(during: ReaderWait) -> Upstream {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let captured = requests.clone();
+        let router = Router::new().fallback(move |request: Request| {
+            let captured = captured.clone();
+            let during = during.clone();
+            async move {
+                let (parts, body) = request.into_parts();
+                let body = axum::body::to_bytes(body, 1024).await.unwrap();
+                captured.lock().unwrap().push((parts.headers, body));
+                match during.get().unwrap() {
+                    (feed, Some(objects)) => advance_generation(objects, feed),
+                    (feed, None) => wait_until_expired(feed).await,
+                }
+                (StatusCode::SERVICE_UNAVAILABLE, reader_headers(), "busy")
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        Upstream {
+            endpoint,
+            requests,
+            task,
+        }
+    }
+
+    #[tokio::test]
+    async fn reader_fallback_on_an_expired_or_superseded_snapshot_never_sends_to_the_writer() {
+        for superseded in [false, true] {
+            let writer = upstream(StatusCode::OK, reader_headers(), Duration::ZERO).await;
+            let during = ReaderWait::default();
+            let reader = superseding_reader(during.clone()).await;
+            let (gateway, token, objects) = s_ctl_gateway(
+                &writer.endpoint,
+                &reader.endpoint,
+                if superseded { 60_000 } else { 250 },
+            );
+            let objects = superseded.then_some(objects);
+            assert!(during.set((gateway.feed.clone(), objects)).is_ok());
+            let response = routed_request(gateway, &token, false).await;
+            assert_eq!(reader.requests.lock().unwrap().len(), 1, "{superseded}");
+            assert_eq!(writer.requests.lock().unwrap().len(), 0, "{superseded}");
+            let message = stale_refusal(response).await;
+            assert_eq!(message.contains("changed"), superseded, "{message}");
+        }
     }
 
     #[tokio::test]

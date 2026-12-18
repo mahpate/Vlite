@@ -2004,6 +2004,13 @@ and a revoked/suspended denial. Returned mutation JSON reports `generation`
 and `object`. A regressed generation is refused (`control_state_regressed`),
 not accepted as recovery.
 
+A gateway can also return `control_state_stale` while `/ready` is healthy.
+If the generation changes while the gateway buffers a body or waits for a
+reader, it refuses the next send rather than using the old route. Check
+the current generation and route. This refusal is distinct from
+`write_outcome_unknown`: for an uncertain write, read back the result
+before deciding whether to repeat it.
+
 Each tenant lineage that has published an authority-enabled dedicated route
 keeps its route epoch as a permanent floor. `POST /v1/admin/tenant-deployments`,
 `POST /v1/admin/tenant-deployment-operations/{operation}/{action}` and
