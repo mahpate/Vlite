@@ -2977,7 +2977,11 @@ impl Database {
     }
 
     fn replica_append(&mut self, previous: u64, bytes: &[u8]) -> Result<()> {
-        append_and_sync(&mut self.file, previous, bytes, |file| file.sync_all())?;
+        append_and_sync(&mut self.file, previous, bytes, |file| {
+            #[cfg(test)]
+            let _timer = replica::apply_phases::start(replica::apply_phases::Phase::Sync);
+            file.sync_all()
+        })?;
         Ok(())
     }
 
@@ -2990,7 +2994,11 @@ impl Database {
     ) -> Result<format::Loaded> {
         self.file.seek(SeekFrom::Start(0))?;
         // Open reported the image; the appended commits skip nothing.
-        let loaded = format::reload_with(&mut self.file, key)?;
+        let loaded = {
+            #[cfg(test)]
+            let _timer = replica::apply_phases::start(replica::apply_phases::Phase::Reload);
+            format::reload_with(&mut self.file, key)?
+        };
         if loaded.incomplete_bytes != 0
             || loaded.sequence != expected_last
             || loaded.lineage != self.lineage

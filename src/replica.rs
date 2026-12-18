@@ -13,6 +13,9 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
+pub(crate) mod apply_phases;
+
 /// Replication progress. `lag` is `primary_head - applied_sequence` as of the
 /// newest segment seen; it is zero until a primary head is known.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

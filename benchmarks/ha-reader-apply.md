@@ -424,3 +424,135 @@ cause and records it as observed.
 - Allocated-block disk usage and staging between samples. Cold-cache behaviour.
   Representative (non-synthetic) workloads. Sizes above 100,000 records.
 - The ITEM-003 capacity ceiling and enrollment refusal.
+
+## ITEM-003 follower apply phases (MEAS-001 fsync/replay split)
+
+**Scope: SYNTHETIC_LOCAL_MEASUREMENT_NOT_ACA_SLO, `qualified=false`.** One local
+run of an opt-in, ignored lib test on a shared WSL2 host with synthetic fixtures.
+It used no Azure, network, Blob or production data. It qualifies no strategy for
+ACA and sets no staleness SLO or capacity ceiling. GATE-002 remains open. The
+ITEM-002 text above, including its UNMEASURED fsync/replay entries, is left as the
+historical record of that run.
+
+### Command, source and host
+
+```bash
+# Ubuntu-24.04 (WSL2), fresh target directory, 4 build jobs
+VLITE_MEAS001_APPLY_PHASES=1 CARGO_TARGET_DIR=/root/ha-apply-phases-5fdcab93-item003-target \
+  cargo test --locked --release -j 4 --lib replica::apply_phases::meas001_apply_phase_probe \
+  -- --exact --ignored --nocapture
+```
+
+- Source: base `5fdcab9382dce859be989ed391e9fd4b383d283c` plus the ITEM-003
+  change. That change adds `src/replica/apply_phases.rs`, its `#[cfg(test)]`
+  module declaration in `src/replica.rs`, and two `#[cfg(test)]` hook guards in
+  `src/lib.rs`. The run used that tree before commit; only this report section
+  was added afterwards.
+- Test binary: `/root/ha-apply-phases-5fdcab93-item003-target/release/deps/vlite-3254dad8a4c3744f`,
+  30,934,552 bytes, SHA-256
+  `cc3b24619af33bc17cfb03aab73743608d8b4efe58c9411228ddd0d109d76030`.
+- Run: 2026-12-18 07:38:32Z to 07:40:57Z (including a 2 min 01 s release build).
+  The test itself took 23.25 s. Load average at start was 2.22.
+- Host: WSL2 Ubuntu-24.04, x86_64, Intel Xeon Platinum 8370C, 16 logical CPUs,
+  31 GiB RAM, `rustc 1.99.1 (58cf8f9c3 2026-10-13)`, release profile,
+  `debug_assertions=false`. Fixture files were in `tempfile` under `/tmp` (ext4 on
+  the WSL virtual disk). The host was shared, and the page cache was warm and
+  uncontrolled.
+
+### What is timed
+
+- `sync_all_ns` is the `sync_all` inside `Database::replica_append`, after the
+  segment bytes are written.
+- `reload_with_ns` is the `format::reload_with` inside `Database::replica_reload`:
+  the full-file replay, which re-reads the header and decrypts and replays every
+  frame. It excludes the seek before it and the lineage/sequence checks after it.
+- `inclusive_apply_ns` is the whole `ReplicaFollower::apply` or `apply_owned`
+  call. Both run the real engine path; the probe does not reimplement either.
+- The residual is derived as inclusive − sync − reload. It is not measured. It
+  covers admission and header checks, the `write_all`, dropping the old in-memory
+  state (before the replay for `apply_owned`, at install for `apply`), and install.
+
+The hooks are thread-local guards compiled only under `cfg(test)`. They record
+only while the probe thread has armed them, and an unarmed hook takes no
+timestamp. Non-test builds contain no hook code. Two non-ignored unit tests
+check that:
+
+- each appended segment records exactly one sync and one replay through both
+  entry points, including one rejected during replay, whose rollback-truncate sync
+  is not counted;
+- empty, replayed, gapped, foreign-lineage and wrong-header segments record no
+  sample, and no measurement carries samples from an earlier apply.
+
+### Fixture
+
+| Parameter | Value |
+|---|---|
+| Format | V5 single file, **encrypted** (`CreateOptions::encryption`, fixed test key, not printed), one collection |
+| Records | splitmix64 vectors in [0,1), 64 dimensions, 64-byte payload (the ITEM-002 generators). Baseline `write_batch` of 1,000 records per commit, Full durability |
+| Baseline | the primary's first `export_log(0)` segment, bootstrapped with `ReplicaFollower::create`. Every sample uses a fresh copy of the same baseline, written and `sync_all`ed before `ReplicaFollower::open` |
+| Tail | 1,000 single-mutation Full commits. For k = i/3: update ID 2k, delete ID 2k+1, insert ID records+k (334 updates, 333 deletes, 333 inserts), shipped as one `export_log` segment |
+| Sizes | 1,000, 10,000 and 100,000 baseline records |
+| Repetitions | 5 per size. `apply` then `apply_owned` on even reps, reversed on odd reps |
+| HNSW | after the reps, one full `build_hnsw` (m 16, ef_construction 64, seed 42) on the last follower, reopened and promoted. Queries use k 1, ef 512 |
+
+### Results (ms, median with min–max over 5 reps; converted from raw ns below)
+
+| Records | Variant | inclusive apply | `sync_all` | `reload_with` | residual (derived) |
+|---:|---|---:|---:|---:|---:|
+| 1,000 | `apply` | 6.2 (6.0–7.2) | 2.1 (2.0–2.6) | 3.7 (3.5–4.1) | 0.4 (0.4–0.5) |
+| 1,000 | `apply_owned` | 6.5 (6.2–6.8) | 2.4 (2.0–2.7) | 3.7 (3.6–3.8) | 0.5 (0.4–0.5) |
+| 10,000 | `apply` | 18.9 (17.7–21.3) | 2.4 (2.4–2.7) | 13.8 (13.1–16.7) | 2.4 (1.9–2.7) |
+| 10,000 | `apply_owned` | 18.0 (17.1–18.3) | 2.6 (2.3–2.6) | 13.4 (12.9–13.5) | 2.1 (1.9–2.4) |
+| 100,000 | `apply` | 151.2 (144.2–167.0) | 2.6 (2.5–3.0) | 128.6 (123.4–139.1) | 19.0 (18.2–24.9) |
+| 100,000 | `apply_owned` | 143.4 (140.9–145.3) | 2.7 (2.5–2.8) | 115.5 (113.4–116.1) | 25.1 (24.6–26.6) |
+
+| Records | Baseline bytes | Tail frame bytes | Final bytes | Baseline → final sequence | Live records | Full `build_hnsw` ms (one run) | Query IDs |
+|---:|---:|---:|---:|---:|---:|---:|---|
+| 1,000 | 336,176 | 293,440 | 629,616 | 1 → 1,001 | 1,000 | 1,087.3 | 0, 833, 1,332 |
+| 10,000 | 3,360,896 | 293,440 | 3,654,336 | 10 → 1,010 | 10,000 | 1,702.1 | 0, 5,333, 10,332 |
+| 100,000 | 33,608,096 | 293,440 | 33,901,536 | 100 → 1,100 | 100,000 | 8,114.8 | 0, 50,333, 100,332 |
+
+Observed in this run, without causal claims:
+
+- `sync_all` of the same 293,440-byte append stayed at about 2–3 ms at every size.
+- `reload_with` grew with file size. Its median was about 73–74% of the median
+  inclusive apply at 10,000 records and 80–85% at 100,000 records.
+- The full HNSW rebuild was 54–57× the median inclusive apply at 100,000 records.
+
+These figures are not comparable to the ITEM-002 table: that run was unencrypted
+on Windows and timed different intervals.
+
+### Verification
+
+Every sample passed these checks before the JSON was printed:
+
+- `ReplicaStatus` lineage, applied sequence and primary head matched, with lag 0.
+- The live count matched the in-memory model, and every model ID's vector and
+  payload matched. Together these mean no deleted ID was present.
+- After close, the follower file was byte-for-byte the baseline followed by the
+  tail frames.
+- The same status and content checks passed again after reopen.
+
+After each rebuild, each query ID's exact top-1 was itself, and the
+`search_approximate_ready` top-1 equalled the exact result. The query IDs were
+an updated, an untouched and an inserted ID.
+
+### Raw output
+
+```text
+MEAS001_APPLY_PHASES {"arch":"x86_64","debug_assertions":false,"fixture":"encrypted V5 single-file disk follower; ITEM-002 splitmix64 vectors, 64 dims, 64-byte payload; baseline write_batch 1,000/commit, Full durability; tail of single-mutation Full commits cycling update/delete/insert","hnsw":{"ef_construction":64,"m":16,"query_ef":512,"seed":42},"measurement":"MEAS-001 ITEM-003 follower apply phases","os":"linux","qualified":false,"reps":5,"results":[{"baseline_bytes":336176,"baseline_records":1000,"baseline_sequence":1,"final_bytes":629616,"final_sequence":1001,"hnsw_query_ids":[0,833,1332],"hnsw_rebuild_ns":1087263649,"live_records":1000,"samples":[{"inclusive_apply_ns":7214607,"reload_with_ns":4079704,"rep":0,"sync_all_ns":2593703,"variant":"apply"},{"inclusive_apply_ns":6846807,"reload_with_ns":3753804,"rep":0,"sync_all_ns":2576002,"variant":"apply_owned"},{"inclusive_apply_ns":6820907,"reload_with_ns":3674104,"rep":1,"sync_all_ns":2698902,"variant":"apply_owned"},{"inclusive_apply_ns":6309806,"reload_with_ns":3663203,"rep":1,"sync_all_ns":2231203,"variant":"apply"},{"inclusive_apply_ns":5960706,"reload_with_ns":3473504,"rep":2,"sync_all_ns":2062002,"variant":"apply"},{"inclusive_apply_ns":6179906,"reload_with_ns":3696803,"rep":2,"sync_all_ns":2038601,"variant":"apply_owned"},{"inclusive_apply_ns":6485906,"reload_with_ns":3676904,"rep":3,"sync_all_ns":2352202,"variant":"apply_owned"},{"inclusive_apply_ns":6221406,"reload_with_ns":3672404,"rep":3,"sync_all_ns":2141502,"variant":"apply"},{"inclusive_apply_ns":5982305,"reload_with_ns":3496503,"rep":4,"sync_all_ns":2045302,"variant":"apply"},{"inclusive_apply_ns":6300106,"reload_with_ns":3560103,"rep":4,"sync_all_ns":2289602,"variant":"apply_owned"}],"tail_commits":1000,"tail_deletes":333,"tail_frame_bytes":293440,"tail_inserts":333,"tail_updates":334},{"baseline_bytes":3360896,"baseline_records":10000,"baseline_sequence":10,"final_bytes":3654336,"final_sequence":1010,"hnsw_query_ids":[0,5333,10332],"hnsw_rebuild_ns":1702148457,"live_records":10000,"samples":[{"inclusive_apply_ns":21071720,"reload_with_ns":16661816,"rep":0,"sync_all_ns":2544902,"variant":"apply"},{"inclusive_apply_ns":18042917,"reload_with_ns":13376412,"rep":0,"sync_all_ns":2550603,"variant":"apply_owned"},{"inclusive_apply_ns":18209118,"reload_with_ns":13466913,"rep":1,"sync_all_ns":2637003,"variant":"apply_owned"},{"inclusive_apply_ns":21349621,"reload_with_ns":16199015,"rep":1,"sync_all_ns":2686903,"variant":"apply"},{"inclusive_apply_ns":18915318,"reload_with_ns":13831513,"rep":2,"sync_all_ns":2371003,"variant":"apply"},{"inclusive_apply_ns":18332617,"reload_with_ns":13378813,"rep":2,"sync_all_ns":2572202,"variant":"apply_owned"},{"inclusive_apply_ns":17853117,"reload_with_ns":13284813,"rep":3,"sync_all_ns":2474003,"variant":"apply_owned"},{"inclusive_apply_ns":18462717,"reload_with_ns":13586513,"rep":3,"sync_all_ns":2436502,"variant":"apply"},{"inclusive_apply_ns":17704417,"reload_with_ns":13144312,"rep":4,"sync_all_ns":2357403,"variant":"apply"},{"inclusive_apply_ns":17121317,"reload_with_ns":12858512,"rep":4,"sync_all_ns":2339902,"variant":"apply_owned"}],"tail_commits":1000,"tail_deletes":333,"tail_frame_bytes":293440,"tail_inserts":333,"tail_updates":334},{"baseline_bytes":33608096,"baseline_records":100000,"baseline_sequence":100,"final_bytes":33901536,"final_sequence":1100,"hnsw_query_ids":[0,50333,100332],"hnsw_rebuild_ns":8114761114,"live_records":100000,"samples":[{"inclusive_apply_ns":167032063,"reload_with_ns":139080235,"rep":0,"sync_all_ns":3032303,"variant":"apply"},{"inclusive_apply_ns":145301942,"reload_with_ns":116141313,"rep":0,"sync_all_ns":2591503,"variant":"apply_owned"},{"inclusive_apply_ns":143356440,"reload_with_ns":115468812,"rep":1,"sync_all_ns":2740002,"variant":"apply_owned"},{"inclusive_apply_ns":155196651,"reload_with_ns":134164430,"rep":1,"sync_all_ns":2500203,"variant":"apply"},{"inclusive_apply_ns":144213241,"reload_with_ns":123350220,"rep":2,"sync_all_ns":2640702,"variant":"apply"},{"inclusive_apply_ns":143034739,"reload_with_ns":115655612,"rep":2,"sync_all_ns":2781503,"variant":"apply_owned"},{"inclusive_apply_ns":140864037,"reload_with_ns":113396611,"rep":3,"sync_all_ns":2516703,"variant":"apply_owned"},{"inclusive_apply_ns":146552543,"reload_with_ns":124701822,"rep":3,"sync_all_ns":2888203,"variant":"apply"},{"inclusive_apply_ns":151165347,"reload_with_ns":128604325,"rep":4,"sync_all_ns":2538703,"variant":"apply"},{"inclusive_apply_ns":143774540,"reload_with_ns":114462512,"rep":4,"sync_all_ns":2728603,"variant":"apply_owned"}],"tail_commits":1000,"tail_deletes":333,"tail_frame_bytes":293440,"tail_inserts":333,"tail_updates":334}],"timers":{"inclusive_apply_ns":"the whole ReplicaFollower::apply or apply_owned call","reload_with_ns":"the format::reload_with inside Database::replica_reload","sync_all_ns":"the sync_all inside Database::replica_append"},"verified":true}
+```
+
+### Caveats
+
+- This is one local run with 5 single-sample reps per cell, on a warm,
+  uncontrolled page cache on a shared host. No cold-cache claim is made.
+- The storage was ext4 on a WSL2 virtual disk, not ACA ephemeral or Azure Files
+  storage. `sync_all` latency here says nothing about ACA storage.
+- The tail is a single 1,000-commit segment. The probe did not vary the segment
+  size, the record size beyond 100,000 records, or the dimensions.
+- The residual is derived. Allocation and drop costs are not split further.
+- The HNSW rebuild is a single sample per size, taken on a different handle after
+  the apply. It is not an in-place incremental index, which remains unavailable.
+- Process memory, the ACA staleness distribution, Blob latency, and the ITEM-003
+  capacity ceiling and enrollment refusal remain UNMEASURED or unimplemented.
