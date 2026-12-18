@@ -1657,6 +1657,11 @@ the following, once:
    operation stays claimed by that attempt whatever its outcome
    (`provisioned`, `failed` or `unknown`): no later invocation selects it,
    and an explicit `--operation` refuses `actuator_fence_unproven`.
+   Stopping the worker is not enough. The previous identity must be unable
+   to submit another mutation, and every Azure operation it already
+   submitted must have reached a known terminal outcome. A local timeout
+   establishes neither condition. Preserve the journal and operation IDs;
+   do not retry a timed-out request under a new identity.
 4. **Attempt.** It runs one provision attempt. Each cloud action is journaled
    before it is sent and is settled only from an exact readback. The worker
    never retries an action, and apart from the step 0 release sweep it
@@ -1915,6 +1920,12 @@ termination bounds never prove closure or `PlatformDisposed`. Keep the
 custody and unknown work; do not clear records or delete retained data to
 unblock the tenant. A silence timer may only trigger an irreversible local
 stop, never custody release or a refund of unknown work.
+
+In particular, [replica-scoped storage](https://learn.microsoft.com/azure/container-apps/storage-mounts#replica-scoped-storage)
+survives a container restart within the replica. [Revision deactivation](https://learn.microsoft.com/azure/container-apps/revisions-manage#revision-deactivate)
+stops running replicas, but the revision can be reactivated. Neither a
+restart nor the [shutdown grace period](https://learn.microsoft.com/azure/container-apps/application-lifecycle-management#shutdown)
+is a receipt identifying and closing a registered volume.
 
 **CR-HA-R3 is deferred, not implemented in this delivery:**
 `SelfClosedRetained/v1` would provide graceful-only, retained-only

@@ -7247,3 +7247,31 @@ Normal publication sufficed in this run. It does not establish the fate
 of the earlier run's unobserved 87 writes, a maximum lag, an outage loss
 bound or ACA qualification. Private result SHA-256:
 `d0bc79781e53e25d67367d3d2d715abbfef28d772aa68eff823897d64c563e9a`.
+
+### 2026-12-18: Admin directory ownership and managed transfer reports (ITEM-035)
+
+**Admin directory.** On Linux, duplicating the locked file descriptor
+and retaining the duplicate reproduced `admin_dir_busy` on the next
+command after its predecessor had finished. A concurrent fork can retain
+such a descriptor; the original intermittent failure did not identify
+the inheriting process. `control-state`, `tenant-deployment` and the
+managed runtime now explicitly unlock on owner drop. The owner retains
+the actual file for custody checks. A competitor still gets an immediate
+conflict while the owner is alive; releasing the duplicate cannot release
+the subsequent owner's lock. No sleeps, retries or lock-file deletion.
+
+**R-AUDIT-F6 (campaign reader corrected).** The bootstrap command calls
+`report_from(&observed, None, None)`. The S8 campaign now requires text
+`"1"` for the lifecycle generation, numeric `1` for the report epoch,
+null `archive_status`, `archived_unix_ms` and `observation`, and exactly
+`{"kind":"unknown"}` for loss. Unknown is not a count of zero.
+This does not restrict the separate legacy CLI's observed loss report.
+
+The original reader accepted 13 malformed cases. After the first fix,
+both Windows PowerShell editions still accepted singleton arrays for
+seven string fields and a report that joined two member names into one
+(`archive_status,archived`). The follow-up checks the actual string
+types and both the count and ordinal names of the 12 report members.
+The offline tests independently exercise the name and count checks and
+retain Run B's original report and 1,071-byte transfer request. This
+corrects the campaign parser, not the historical run or any HA gate.
