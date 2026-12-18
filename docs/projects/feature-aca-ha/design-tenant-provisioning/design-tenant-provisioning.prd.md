@@ -7275,3 +7275,14 @@ types and both the count and ordinal names of the 12 report members.
 The offline tests independently exercise the name and count checks and
 retain Run B's original report and 1,071-byte transfer request. This
 corrects the campaign parser, not the historical run or any HA gate.
+
+**R-AUDIT-F4 (transfer request corrected).** The request builder accepted
+an array containing a single environment ID and copied the spelling of
+an uppercase ID, even though `WriterFenceProof::check_target` compares
+the environment exactly. The builder now requires a string, checks the
+same ARM identity with `OrdinalIgnoreCase` and emits the fixed campaign
+ID. The ordinary and uppercase inputs produce identical 1,023-byte
+requests. Run B's 1,071-byte request and decision 23(d) digest are
+unchanged. This does not relax plan admission or change which environment
+an operator may use. R-AUDIT-F5 remains separate: the product treats the
+route digest as opaque; the campaign derives it from the seed receipt.
