@@ -109,6 +109,14 @@ Supply approval switches explicitly, not as JSON strings.
 | Storage/maintenance | Optional legacy `WriterStorageType`: `AzureFile` (default, SMB) or `NfsAzureFile`. The offline maintenance Job (`New-VLiteHaMaintenanceJobTemplate`, driven by `maintenance-driver.ps1`, never applied by `deploy.ps1`) requires `NfsAzureFile`, `MaintenanceJobName`, `MaintenanceCpu`, `MaintenanceMemory`; optional `MaintenanceReplicaTimeoutSeconds` (default 3600) and `MaintenanceWindow` (`HH:MM-HH:MM` UTC); `MaintenanceSchedule` (five-field UTC cron, with `MaintenanceWindow`) enables the driver's `schedule`/`unschedule` steps for a `Schedule`-triggered Job named `<MaintenanceJobName>-sched` (so `MaintenanceJobName` is at most 26 characters), separate from the manual Job; the read-only `observe` step records writer (and enabled reader) replica restart/readiness and both Jobs' latest executions as JSON acceptance evidence. Optional `WriterEncrypted` (`[bool]`, default plaintext): `run`/`abort`/`schedule` copy the writer's `VLITE_ENCRYPTION_KEY_HEX` or `VLITE_ENCRYPTION_KEY` secretRef value into Job secret `encryption-key-g<SecretGeneration>`, projected as the same variable (never argv); other steps get no key. See [HA-ACA.md](../../../docs/HA-ACA.md) "Offline compaction with an authority handoff". TEST only, unqualified on ACA. |
 | Initialization only | With `InitializeTenant`, explicit `Dimensions` 1..65,536 and `CreateFormat` 4 or 5 (writer authority needs a format-4+ lineage). Omit both otherwise. Initialization requires brand-new apps, empty-scope/create-only authority proof and no previous initialization attempt. It is never a missing-database recovery strategy. |
 
+`ReaderCapacityBytes` and the managed reader profile's `CapacityBytes` cap
+**one** database file. Neither input reserves disk or memory. Before enabling
+readers, budget each replica for both slots, staging, the recovery bundle,
+the 64 MiB free-space margin and other ephemeral files. A 0.5-vCPU replica's
+2 GiB total cannot cover even the initial space check for a full 1 GiB
+baseline. Rollover also keeps the old serving copy. See
+[reader sizing](../../../docs/HA-ACA.md#add-or-replace-a-reader) for the checks at each step.
+
 `-Config` is a hashtable of these inputs. The pure template API additionally uses
 fixed runtime paths: `ControlTargetFile=/run/vlite/control-target.json`,
 `ControlObject=control.json`, `SigningKeyFile=/run/vlite/signing-key`,

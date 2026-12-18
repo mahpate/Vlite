@@ -1184,7 +1184,7 @@ for inputs, memory, sampling limits and receipt hashes. This smaller encrypted
 fixture does not replace `meas007d` or qualify serving, re-seed, compaction or
 storage durability. The enrollment ceiling and GATE-002 status are unchanged.
 
-**ITEM-003/019: reader copy admission (2026-12-18, local only).**
+**ITEM-003/019: reader copy admission (2026-12-18, development evidence).**
 The baseline check alone did not bound replay: two local regressions
 observed checkpoint requests for suffixes that would exceed the configured
 ceiling. Both reader paths now check the remaining chain before requesting
@@ -1209,6 +1209,67 @@ after the 10-second freshness bound. The disposable processes, storage
 and emulator were removed. Receipt SHA-256
 `fac12003c89498764c16e541ea0436b7ff8769e990ecde06f8dac621462d1b41`.
 These small files exercise the boundary, not tier headroom or GATE-002.
+
+**ACA copy boundary (`c9d894`, 2026-12-18).** After a local rehearsal,
+manual Consumption Job execution `ha-cap-c9d8949faf78-j4a8w7r` succeeded
+in 100 seconds with one replica (`-h2jnk`), one container and no restarts.
+It requested 0.5 vCPU / 1 GiB. The release server at `7ba952ed` ran as
+separate encrypted writer and reader processes in that container against
+private Azure Blob storage. At epoch 1, the same baseline advanced from
+sequence 2 to 4 on a scheduled checkpoint. The 448-byte limit admitted
+both copies with matching writer ciphertext and four correct reads. At
+447 bytes, both copies retained the 272-byte baseline, readiness failed
+with `reader_apply_failed`, and the two sequence-2 responses (200/404,
+430/432 ms old) gave way to 503 `reader_stale`. A fresh 447-byte
+enrollment refused before listening and left neither slot directory;
+448 bytes re-enrolled successfully. Both containers' run-specific prefixes
+were empty before the trial and after conditional removal of six data
+and three coordination objects. The Job was retired at 17:22:26 UTC
+and the protected inventory matched. The test image was retained.
+This does not prove pin isolation: the processes shared the test identity
+and used distinct fixture replica names. It is not fleet or failover proof.
+
+| Artifact | SHA-256 |
+|---|---|
+| Release server | `2cc743098082c4807fbc0620021aa97a070ed9ab078174f7feb64f3447d04ae7` |
+| OCI manifest | `541149f818a3dad79a4e803edca2f6859911341be53fe29311c41b516c01b2cb` |
+| Local control | `a5aa4bf83c253041b366b0d02263871a1fcce124e1529cce1ae365214bdbe23e` |
+| ACA log envelope | `159ac49df7b8a77a1d3b325350b62d4986c6d30c31dcd66885026d256ef9c437` |
+| Decoded ACA receipt including execution ID | `036a213c7f5b6b6308a7ee2c5187bbfd891f9c9cbe9642483b96388fb52bbd57` |
+| Retirement | `1d1fe249f7b55c901b21e282d6e9a1504e753f90929a26b6f8368236308d04e1` |
+
+**MEAS-007 isolated serving processes (2026-12-18, local only).**
+The same release binary ran against fresh loopback Azurite stores. Each
+encrypted format-5 baseline used 64 dimensions, 64-byte payloads and 500
+puts per commit. A new record in one additional commit advanced the
+scheduled archive head (200 to 201 or 500 to 501) at epoch 1. Both slot
+hashes matched the writer before and after advancement. A second process
+enrolled from the baseline plus tail in an empty directory. Both readers
+served the new vector and returned its ID at zero distance for exact
+search. A separate 64 MiB tmpfs control in each run refused before
+listening with `restore_insufficient_space` and removed both slot
+directories. The private emulators, processes and data were removed.
+
+| Records | Reader phase / memory limit | To first ready (s) | Reader VmHWM (KiB) | Cgroup peak (B) | Sampled follower allocation peak (B) |
+|---:|---|---:|---:|---:|---:|
+| 100,000 | Enroll then follow / 1 GiB | 1.807 | 227,076 | 300,503,040 | 67,252,224 |
+| 100,000 | Fresh enrollment with tail / 512 MiB | 3.476 | 100,692 | 169,349,120 | 67,252,224 |
+| 250,000 | Enroll then follow / 1 GiB | 4.222 | 576,836 | 762,703,872 | 168,099,840 |
+| 250,000 | Fresh enrollment with tail / 512 MiB | 5.598 | 348,092 | 536,870,912 | 168,095,744 |
+
+These are single observations, not comparable throughput trials. Docker
+limited the reader container to 0.5 CPU with no swap. Time starts inside
+the probe before launching the reader, not at scheduling. VmHWM is from
+the reader at the last check; cgroup v2 peak includes the probe and file
+cache but not the writer or emulator. Disk samples include directories
+and can miss transients (maximum gap 100.021 ms). The larger fresh
+enrollment hit the exact memory limit (`memory.events` max 98, oom and
+oom_kill both zero) despite a final database of only 84,040,496 bytes.
+No memory multiplier or production ceiling follows from these results.
+The two receipts, in increasing record count, have SHA-256
+`d998cc4f044f30876778a6f4fec11fefe00402822e09d79fa6081b885c85e7be`
+and `057fc211c5aefe3e2e3287cb508cd6bfc7e6ef93ab4c151fcfe13281a4f74983`.
+Target-tier serving, concurrent load, rollover and ANN headroom remain open.
 
 **ITEM-003: search across a serving swap (2026-12-18, local only).**
 Two fresh encrypted topologies at `c53002d5` used the default gateway

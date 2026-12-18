@@ -773,8 +773,25 @@ ACA-qualified capacities.
 The reader checks the baseline before downloading it. Before fetching a
 checkpoint bundle or its log segments, it also checks whether appending
 all remaining frames would exceed the limit. An exact fit is allowed.
-Allow additional space for the other copy and staging; the free-space
-check is not a reservation.
+
+**Size the replica for the workload, not just the file.** A full 1 GiB
+baseline needs **more than 2 GiB free** even for initial enrollment.
+Before download the reader checks for twice the baseline length, plus
+the recovery bundle and a 64 MiB margin. During rollover the serving
+copy is still on disk when this check runs. Before replay the reader
+checks for twice the remaining encoded segment bytes plus 64 MiB;
+before duplicating a database it checks for one more copy plus 64 MiB.
+These checks use the space available at each step, not a sum of all
+steps. They skip an unavailable measurement and do not reserve space.
+
+For ACA, compare those needs with the
+[ephemeral storage shared by the whole replica](https://learn.microsoft.com/azure/container-apps/storage-mounts#ephemeral-storage),
+including container files and `EmptyDir` volumes. For example, 0.5 vCPU
+provides 2 GiB total, not 2 GiB per slot. A 1 GiB `capacity_bytes`
+setting can still work with smaller files there, but it does not mean
+a 1 GiB baseline will fit. Measure peak memory separately during serving,
+replay, re-enrollment and index builds. A supported CPU/RAM pair and
+successful enrollment alone do not establish headroom.
 
 If a checkpoint on the current set would exceed the limit, the reader
 appends none of its frames. It logs `reader_capacity_exceeded` and stops
