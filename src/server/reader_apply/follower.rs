@@ -491,11 +491,15 @@ impl ReaderApply {
                         &fetched.database,
                         head,
                         key,
+                        config.capacity_bytes,
                     )?
                 }
-                None => {
-                    sets.follow_archive(&fetched.record, &fetched.manifest, &fetched.database)?
-                }
+                None => sets.follow_archive(
+                    &fetched.record,
+                    &fetched.manifest,
+                    &fetched.database,
+                    config.capacity_bytes,
+                )?,
             };
             let sequence = match followed {
                 Follow::Applied { sequence, .. } | Follow::Current { sequence } => sequence,
@@ -896,6 +900,7 @@ impl Follower {
                     &fetched.database,
                     head,
                     key,
+                    self.config.capacity_bytes,
                 )?;
                 let sequence = match followed {
                     Follow::Applied { sequence, .. } | Follow::Current { sequence } => sequence,
@@ -1232,11 +1237,13 @@ impl Follower {
                     &self.slots[standby],
                     head,
                     self.config.encryption_key.as_ref(),
+                    self.config.capacity_bytes,
                 )?,
                 None => self.sets.follow_archive(
                     &state.record,
                     &state.manifest,
                     &self.slots[standby],
+                    self.config.capacity_bytes,
                 )?,
             };
             // A recovering authority's frozen base confirms nothing: what is

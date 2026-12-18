@@ -769,6 +769,15 @@ without dot components. `capacity_bytes` is 1..1073741824 (1 GiB);
 strictly below the staleness bound. These are implementation caps, not
 ACA-qualified capacities.
 
+`capacity_bytes` limits each database copy, not total disk usage or memory.
+The reader checks the baseline before downloading it. Before fetching a
+checkpoint bundle or its log segments, it also checks whether appending
+all remaining frames would exceed the limit. An exact fit is allowed;
+an oversized update returns `reader_capacity_exceeded` without appending
+any of those frames. A failed rollover keeps the previous serving copy
+and retries, but does not renew its freshness. Allow additional space for
+the other copy and staging; the free-space check is not a reservation.
+
 `isolated_pins` is optional (default `false`). When `true` the reader pins
 with its own object `<prefix>reader-pins/<set>/<pin>.json` in the
 coordination container instead of rewriting the set record, so it writes no

@@ -3265,8 +3265,12 @@ pub(in crate::server) mod tests {
     }
 
     fn follow(env: &Env, copy: &cloud::Fetched) -> Result<Follow, ApiError> {
-        env.sets
-            .follow_archive(&copy.record, &copy.manifest, &copy.database)
+        env.sets.follow_archive(
+            &copy.record,
+            &copy.manifest,
+            &copy.database,
+            cloud::MAX_DATABASE_BYTES,
+        )
     }
 
     fn commits(path: &FilePath) -> u64 {

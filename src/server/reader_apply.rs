@@ -3943,6 +3943,9 @@ pub(in crate::server) mod tests {
             assert_eq!(result, Step::Retry, "{case}");
             assert_eq!(apply.progress().observation(), before, "{case}");
             assert!(apply.progress().failure().is_none(), "{case}");
+            if case == "capacity" {
+                assert_eq!(std::fs::read(slot(&env, "reader-b")).unwrap(), old);
+            }
             assert_eq!(
                 std::fs::read(slot(&env, "reader-a")).unwrap(),
                 old,
@@ -3999,8 +4002,14 @@ pub(in crate::server) mod tests {
         let apply = ReaderApply::enroll_with(env.sets.clone(), config, "replica", 1_000)
             .unwrap_or_else(|e| panic!("{}: {}", e.code, e.message));
         let service = reader(&slot(&env, "reader-a")).with_reader_apply(&apply);
+        let standby = slot(&env, "reader-b");
+        let before = std::fs::read(&standby).unwrap();
         checkpoint(&env, puts(5..=6), None);
+        env.data.hook(Op::Get, "/objects/", || {
+            panic!("downloaded an oversized suffix")
+        });
         assert_eq!(apply.step(&service, 2_000), Step::Failed);
+        assert_eq!(std::fs::read(standby).unwrap(), before);
         assert_eq!(
             apply.progress().failure().as_deref(),
             Some("reader_capacity_exceeded")
@@ -4018,6 +4027,38 @@ pub(in crate::server) mod tests {
                 .is_none()
         );
         assert_eq!(env.pins(), 0);
+    }
+
+    #[test]
+    fn reader_apply_ha_capacity_counts_only_unapplied_frames_before_download() {
+        use crate::server::cloud_recovery::tests::checkpoint_ha;
+        let (env, authority, claim) = setup_strict_ha();
+        checkpoint_ha(&env, &authority, &claim, 5..=5);
+        checkpoint_ha(&env, &authority, &claim, 6..=6);
+        let size = std::fs::metadata(env.dir.path().join("source.vlite"))
+            .unwrap()
+            .len();
+        let mut exact = strict_config(&env);
+        exact.capacity_bytes = size;
+        let apply = strict_attempt(&env, exact).unwrap();
+        assert_eq!(apply.progress().applied().0, 6);
+        for name in ["reader-a", "reader-b"] {
+            assert_eq!(std::fs::metadata(slot(&env, name)).unwrap().len(), size);
+        }
+        apply.stop();
+
+        let mut short = strict_config(&env);
+        short.capacity_bytes = size - 1;
+        let archive = env.sets.open_archive_ha(&authority, &claim).unwrap();
+        let first = &archive.checkpoints()[0].checkpoint;
+        env.data.hook(Op::Get, &first.segment_sha256, || {
+            panic!("downloaded first segment")
+        });
+        let error = strict_attempt(&env, short).err().unwrap();
+        assert_eq!(error.code, "reader_capacity_exceeded");
+        assert!(env.sets.reader_pins().unwrap().is_empty());
+        assert!(!slot(&env, "reader-a").exists());
+        assert!(!slot(&env, "reader-b").exists());
     }
 
     #[test]

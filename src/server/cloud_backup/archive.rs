@@ -80,9 +80,50 @@ pub(in crate::server) struct Index {
 /// The size `LogSegment::to_bytes` would produce, computed without copying
 /// so an oversized segment is refused before it is serialized.
 fn encoded_bytes(segment: &LogSegment) -> u64 {
-    (segment.frames.len() as u64)
-        .saturating_add(segment.header.len() as u64)
-        .saturating_add(84)
+    (segment.frames.len() as u64).saturating_add(segment_overhead(&segment.header))
+}
+
+/// VLSEG001 repeats the log header and adds its own fields and digest.
+/// Only the frame bytes are appended to the follower.
+fn segment_overhead(header: &[u8]) -> u64 {
+    (header.len() as u64).saturating_add(84)
+}
+
+fn check_follow_space(
+    follower: &ReplicaFollower,
+    path: &[Checkpoint],
+    header_sha256: &str,
+    capacity_bytes: u64,
+) -> Result<(), ApiError> {
+    let needed: u64 = path.iter().map(|c| c.segment_bytes).sum();
+    let db = follower.db();
+    if db.end.saturating_add(needed) > capacity_bytes {
+        // Near the ceiling, verify the common header against the same hash
+        // apply_segments enforces before discounting it from each segment.
+        let _scan = db.lock_log_scan().map_err(internal)?;
+        let header = crate::format::read_log_header_with(&mut &db.file, None, db.cipher.as_ref())
+            .map_err(|_| corrupt("the follower header could not be verified"))?;
+        if sha_hex(&header.raw) != header_sha256 {
+            return Err(corrupt("the follower header differs from the archive"));
+        }
+        let overhead = segment_overhead(&header.raw);
+        let mut projected = db.end;
+        for checkpoint in path {
+            let frames = checkpoint
+                .segment_bytes
+                .checked_sub(overhead)
+                .ok_or_else(|| corrupt("an archived segment is shorter than its header"))?;
+            projected = projected.saturating_add(frames);
+        }
+        if projected > capacity_bytes {
+            return Err(conflict(
+                "reader_capacity_exceeded",
+                "the follower exceeds its capacity ceiling",
+            ));
+        }
+    }
+    let dir = follower.path().parent().unwrap_or(FilePath::new("."));
+    check_restore_space(free_bytes(dir), restore_space_needed(needed, 0))
 }
 
 /// Authenticate the exported bytes before uploading any of them, including the
@@ -1373,7 +1414,7 @@ impl Sets {
         database: &FilePath,
         head: &HeadRef,
     ) -> Result<Follow, ApiError> {
-        self.follow_archive_ha_with_key(record, manifest, database, head, None)
+        self.follow_archive_ha_with_key(record, manifest, database, head, None, MAX_DATABASE_BYTES)
     }
 
     pub(in crate::server) fn follow_archive_ha_with_key(
@@ -1383,6 +1424,7 @@ impl Sets {
         database: &FilePath,
         head: &HeadRef,
         key: Option<&EncryptionKey>,
+        capacity_bytes: u64,
     ) -> Result<Follow, ApiError> {
         let archive = self.open_archive_ha_at(head)?;
         if record.set_id != head.set_id
@@ -1440,15 +1482,13 @@ impl Sets {
         let Some(checkpoint) = path.last() else {
             return Ok(Follow::Current { sequence: applied });
         };
-        let needed = path.iter().map(|c| c.segment_bytes).sum();
-        let dir = database.parent().unwrap_or(FilePath::new("."));
-        check_restore_space(free_bytes(dir), restore_space_needed(needed, 0))?;
-        self.checkpoint_bundle(&record.set_id, manifest, checkpoint)?;
         let header = &archive
             .index
             .as_ref()
             .expect("checkpoints have an index")
             .header_sha256;
+        check_follow_space(&follower, path, header, capacity_bytes)?;
+        self.checkpoint_bundle(&record.set_id, manifest, checkpoint)?;
         let follower = self.apply_segments(&record.set_id, manifest, header, path, follower)?;
         seal_with_key(follower, database, head.sequence, manifest, key)?;
         Ok(Follow::Applied {
@@ -1472,6 +1512,7 @@ impl Sets {
         record: &Record,
         manifest: &Manifest,
         database: &FilePath,
+        capacity_bytes: u64,
     ) -> Result<Follow, ApiError> {
         let id = &record.set_id;
         let follower = match ReplicaFollower::open(database, None) {
@@ -1505,9 +1546,7 @@ impl Sets {
         let Some(checkpoint) = path.last() else {
             return Ok(Follow::Current { sequence: applied });
         };
-        let needed: u64 = path.iter().map(|c| c.segment_bytes).sum();
-        let dir = database.parent().unwrap_or(FilePath::new("."));
-        check_restore_space(free_bytes(dir), restore_space_needed(needed, 0))?;
+        check_follow_space(&follower, path, &index.header_sha256, capacity_bytes)?;
         self.checkpoint_bundle(id, manifest, checkpoint)?;
         let follower = self.apply_segments(id, manifest, &index.header_sha256, path, follower)?;
         seal(follower, database, checkpoint.sequence, manifest)?;
@@ -2291,34 +2330,40 @@ mod tests {
         assert_eq!(db.revision(1).unwrap(), Some(baseline.sequence));
         assert_eq!(db.revision(2).unwrap(), Some(frozen.head.sequence));
         db.close().unwrap();
-        let follow = |key| {
+        let capacity = std::fs::metadata(&source).unwrap().len();
+        let follow = |key, capacity| {
             env.sets.follow_archive_ha_with_key(
                 &fetched.record,
                 &fetched.manifest,
                 &fetched.database,
                 &latest,
                 key,
+                capacity,
             )
         };
         let before = hash_file(&fetched.database).unwrap();
         for key in [None, Some(&wrong)] {
-            assert!(follow(key).is_err());
+            assert!(follow(key, capacity).is_err());
         }
+        assert_eq!(
+            follow(Some(&key), capacity - 1).unwrap_err().code,
+            "reader_capacity_exceeded"
+        );
         assert_eq!(hash_file(&fetched.database).unwrap(), before);
         assert_eq!(
-            follow(Some(&key)).unwrap(),
+            follow(Some(&key), capacity).unwrap(),
             Follow::Applied {
                 sequence: latest.sequence,
                 segments: 1
             }
         );
         assert_eq!(
-            follow(Some(&key)).unwrap(),
+            follow(Some(&key), capacity).unwrap(),
             Follow::Current {
                 sequence: latest.sequence
             }
         );
-        assert!(follow(Some(&wrong)).is_err());
+        assert!(follow(Some(&wrong), capacity).is_err());
         assert_eq!(
             hash_file(&source).unwrap(),
             hash_file(&fetched.database).unwrap()
@@ -2727,7 +2772,8 @@ mod tests {
                     &fetched.manifest,
                     &fetched.database,
                     &plain.archive.head,
-                    Some(&key)
+                    Some(&key),
+                    MAX_DATABASE_BYTES,
                 )
                 .is_err()
         );
