@@ -575,6 +575,20 @@ Private evidence: SHA-256 of the eight lowercase receipt SHA-256 values
 in lexical filename order, each followed by LF:
 `024ee31d779a6512db6fb2a48d0c58d597b526bd67237dec96fb598d25f235ef`.
 
+**Interrupted staging decision (2026-12-18).** Legacy writer startup and
+offline restore both use `cloud_recovery::Staging`. Its random directory
+and PID lock do not bind an attempt to a destination, authority, base or
+epoch. A directory can also be left before the PID is written. Scanning
+siblings to block retries could stop an unrelated recovery; invoking the
+offline cleanup could destroy evidence. A free-space check before download
+or replay accounts for current allocation where measurable, but does not
+reserve space against concurrent attempts. Keep retry control with the
+operator: stop the restart loop, preserve the directory and pin, reconcile
+authority and budget for the previous copy before a new attempt. Automatic
+retry containment would need a destination-specific reservation acquired
+before staging, with crash recovery and independently established ownership.
+This decision does not change offline cleanup or DD-009 attempt custody.
+
 **Matched encrypted legacy recovery (2026-12-18; MEAS-003/007).**
 `4757b2df` consumes the private archive follower, releasing its previous
 records before rebuilding them. It still syncs the append and validates

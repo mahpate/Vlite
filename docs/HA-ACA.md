@@ -557,8 +557,12 @@ writer, reconcile the interrupted attempt and prove exclusive ownership
 before starting a properly sized replacement. Do not repeat the transfer.
 If authority changed or is unreadable, resolve ownership first. Preserve
 staging and pins for investigation; a free lock, elapsed time or a missing
-replica alone does not establish that removal is safe. This is not a
-cleanup procedure for `disposable-v1` attempts.
+replica alone does not establish that removal is safe. **Do not run an
+offline cloud restore into the same parent while preserving evidence.**
+Its stale-directory cleanup scans the parent, not just the requested
+output. The staging name and PID do not identify a particular database
+or epoch. Use a separate empty parent for an independent restore. This
+is not a cleanup procedure for `disposable-v1` attempts.
 
 **Back out:** before execute, cancel without changing authority, and resume
 the old writer only after proving no handoff occurred and sole ownership
