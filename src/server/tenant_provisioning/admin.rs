@@ -20,6 +20,7 @@ use super::transfer;
 use super::*;
 use crate::server::admin::Role;
 use crate::server::failover::operations::phase_two::lifecycle::{ControlSlots, Stage};
+use crate::server::gateway_mode::ControlStateLock;
 use crate::server::{audit, cloud_recovery, credentials, tenants, users};
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -40,7 +41,7 @@ pub(in crate::server) struct Deployments {
     ops: Operations,
     /// A serving process's hold on its admin directory's control-state
     /// lock (`TenantDeploymentsConfig::open`); the OS releases it on exit.
-    locked_admin: Option<(PathBuf, std::fs::File)>,
+    locked_admin: Option<(PathBuf, ControlStateLock)>,
     // The directory lock excludes other processes, not simultaneous POSTs
     // using the same admin-seed claim. Never expose a partially staged file.
     seed_locks: SeedLocks,
@@ -467,7 +468,7 @@ impl TenantDeploymentsConfig {
             .write(true)
             .open(directory.join(CONTROL_STATE_LOCK))
             .map_err(io("control-state lock"))?;
-        lock.try_lock().map_err(|_| {
+        let lock = ControlStateLock::acquire(lock).map_err(|_| {
             "admin_dir_busy: another process holds this admin directory's control-state lock"
                 .to_owned()
         })?;
@@ -3603,7 +3604,7 @@ fn transfer_worked<R: StagedRunners>(
     )
 }
 
-/// `--admin-dir`'s control-state lock, held until the returned file drops;
+/// `--admin-dir`'s control-state lock, held until the returned guard drops;
 /// the OS releases it if the process dies. One command at a time runs per
 /// admin directory, shared with `control-state`: another is 409
 /// `admin_dir_busy`. A path that is not a directory is `invalid_arguments`,
@@ -3611,7 +3612,7 @@ fn transfer_worked<R: StagedRunners>(
 pub(super) fn hold_admin_dir(
     admin_dir: &std::path::Path,
     usage: &str,
-) -> Result<(PathBuf, std::fs::File), ApiError> {
+) -> Result<(PathBuf, ControlStateLock), ApiError> {
     use crate::server::gateway_mode::CONTROL_STATE_LOCK;
     let directory = std::fs::canonicalize(admin_dir)
         .ok()
@@ -3635,7 +3636,7 @@ pub(super) fn hold_admin_dir(
                 format!("control-state lock: {}", error.kind()),
             )
         })?;
-    lock.try_lock().map_err(|_| {
+    let lock = ControlStateLock::acquire(lock).map_err(|_| {
         ApiError::new(
             StatusCode::CONFLICT,
             "admin_dir_busy",
@@ -7707,6 +7708,22 @@ mod tests {
             .err()
             .unwrap();
         assert!(error.starts_with("tenant_deployments_invalid"), "{error}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_descriptor_inherited_during_work_does_not_block_the_next_command() {
+        let directory = tempfile::tempdir().unwrap();
+        let acquire = || hold_admin_dir(directory.path(), USAGE);
+        let (_, lock) = acquire().unwrap();
+        // A concurrent fork inherits the same open file description.
+        let inherited = lock.file.try_clone().unwrap();
+        assert_eq!(acquire().unwrap_err().code, "admin_dir_busy");
+        drop(lock);
+        let next = acquire().unwrap();
+        drop(inherited);
+        assert_eq!(acquire().unwrap_err().code, "admin_dir_busy");
+        drop(next);
     }
 
     #[test]

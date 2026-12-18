@@ -1,6 +1,7 @@
 //! The admin directory holds the only original; the operation store holds
 //! a create-only commitment, never recoverable key material.
 use super::*;
+use crate::server::gateway_mode::ControlStateLock;
 use std::fs::File;
 
 pub(in super::super) mod delivery;
@@ -32,7 +33,9 @@ impl Directory {
     /// Pin the private directory inode, and verify that it contains the
     /// very lock the admin holds. An unverified ACL is not a private ACL.
     #[cfg(target_os = "linux")]
-    pub(in super::super) fn open(admin: Option<&(PathBuf, File)>) -> Result<Self, ApiError> {
+    pub(in super::super) fn open(
+        admin: Option<&(PathBuf, ControlStateLock)>,
+    ) -> Result<Self, ApiError> {
         use std::os::fd::AsRawFd;
         let (path, lock) = admin.ok_or_else(refused)?;
         let handle = open_unfollowed(path, false).map_err(|_| refused())?;
@@ -55,14 +58,16 @@ impl Directory {
         )
         .map_err(|_| refused())?;
         let at = facts(&at).map_err(|_| refused())?;
-        if at.links != 1 || at.id != facts(lock).map_err(|_| refused())?.id {
+        if at.links != 1 || at.id != facts(&lock.file).map_err(|_| refused())?.id {
             return Err(refused());
         }
         Ok(Self { handle, path })
     }
 
     #[cfg(not(target_os = "linux"))]
-    pub(in super::super) fn open(_: Option<&(PathBuf, File)>) -> Result<Self, ApiError> {
+    pub(in super::super) fn open(
+        _: Option<&(PathBuf, ControlStateLock)>,
+    ) -> Result<Self, ApiError> {
         Err(refused())
     }
 

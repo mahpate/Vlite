@@ -123,7 +123,7 @@ mod linux {
             .truncate(false)
             .open(path.join(CONTROL_STATE_LOCK))
             .unwrap();
-        lock.try_lock().unwrap();
+        let lock = ControlStateLock::acquire(lock).unwrap();
         Deployments {
             locked_admin: Some((path.into(), lock)),
             ..Deployments::new(memory.clone(), CONTROL, PREFIX)

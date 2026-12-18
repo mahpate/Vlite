@@ -1608,6 +1608,25 @@ enum Mutation {
 /// on one admin directory never interleave.
 pub(super) const CONTROL_STATE_LOCK: &str = "control-state.lock";
 
+#[derive(Debug)]
+pub(super) struct ControlStateLock {
+    pub(super) file: std::fs::File,
+}
+
+impl ControlStateLock {
+    pub(super) fn acquire(file: std::fs::File) -> Result<Self, std::fs::TryLockError> {
+        file.try_lock()?;
+        Ok(Self { file })
+    }
+}
+
+impl Drop for ControlStateLock {
+    fn drop(&mut self) {
+        // Closing our descriptor alone can leave the lock held across a concurrent fork.
+        let _ = self.file.unlock();
+    }
+}
+
 /// `vlite-server control-state publish|update`: the shared control state's
 /// command line, through its compare-and-swap. `publish` creates generation 1
 /// from the admin directory's credentials and tenants (plus an optional
@@ -1727,7 +1746,7 @@ pub fn control_state_command(args: &[OsString]) -> Result<Value, String> {
         .write(true)
         .open(directory_admin.join(CONTROL_STATE_LOCK))
         .map_err(io("control-state lock"))?;
-    lock.try_lock().map_err(|_| {
+    let lock = ControlStateLock::acquire(lock).map_err(|_| {
         "admin_dir_busy: another control-state command is running on this admin directory"
             .to_owned()
     })?;
