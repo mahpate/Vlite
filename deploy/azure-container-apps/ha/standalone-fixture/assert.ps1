@@ -29,8 +29,9 @@
 #                   until -ReaderTimeoutSeconds (the reader tails the archive).
 # -LocalQualification allows a loopback http gateway (local-topology.py only).
 # Writes <StateDir>\<Phase>-<Round>.json and throws on the first failed check. A request with no usable
-# response (reset, 30 s timeout, refused redirect) is that failed check, 'gateway transport', never retried or
-# credited; the file's transport_failure keeps only its request ordinal, method, fixture path, the count of
+# response (reset, 30 s timeout, refused redirect) is that failed check, 'gateway transport', never credited
+# nor retried by this script (any resend inside .NET's HTTP stack is beneath it and not counted here); the
+# file's transport_failure keeps only its request ordinal, method, fixture path, the count of
 # completed checks and whether a mutation was sent whose outcome is unknown.
 [CmdletBinding()]
 param(
@@ -69,7 +70,7 @@ try {
         try { $response = Invoke-WebRequest @request }
         catch {
             # No response (reset, timeout, refused redirect): keep only what is known, never the raw error, and
-            # never credit or retry it. A sent mutation (anything but a read or search) may or may not have applied.
+            # never credit it or retry it here. A sent mutation (anything but a read or search) may or may not have applied.
             $mutation = $Method -cne 'GET' -and -not $Path.EndsWith('/search', [StringComparison]::Ordinal)
             $script:transportFailure = [ordered]@{ request = $script:requests; method = $Method; path = $Path
                 completed_checks = $checks.Count; ambiguous_mutation = $mutation }

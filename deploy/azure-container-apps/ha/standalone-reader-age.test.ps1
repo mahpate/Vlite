@@ -1,7 +1,8 @@
 #Requires -Version 7.2
 # Offline tests of the standalone fixture's reader round (standalone-fixture\assert.ps1 -Phase reader, TEST-ONLY):
 # the actual script runs against a simulated loopback gateway. This file's Invoke-WebRequest and Start-Sleep
-# shadow the cmdlets for the script, so no request leaves the process, every token is synthetic and no time passes.
+# shadow the cmdlets for the script's rounds, so those send no real request, every token is synthetic and no time
+# passes. Only the last section sends real HTTP, over 127.0.0.1 to a socket server this file starts and stops.
 # Encrypted maintenance qualifies a reader-backed read only with exactly one confirmation age
 # (x-vlite-applied-age-ms) within 10,000 ms. Ages 0 and 10000 qualify. A missing, duplicated, over-bound or
 # malformed age on a 200 read or on an expected 404 read fails the round at that read, without a retry.
@@ -256,16 +257,24 @@ try {
                 $clients.Add($client); $connection++
                 $stream = $client.GetStream(); $in = [IO.StreamReader]::new($stream, [Text.Encoding]::ASCII, $false, 1, $true)
                 while ($true) {
-                    try { $line = $in.ReadLine() } catch { break }
-                    if ($null -eq $line) { break }
-                    $auth = '-'; $cookie = '-'; $length = 0
-                    while (($header = $in.ReadLine()) -ne '') {
-                        if ($header -match '^authorization:\s*(.*)$') { $auth = $Matches[1] }
-                        if ($header -match '^cookie:\s*(.*)$') { $cookie = $Matches[1] }
-                        if ($header -match '^content-length:\s*(\d+)$') { $length = [int]$Matches[1] }
-                    }
-                    $buffer = [char[]]::new($length); $read = 0
-                    while ($read -lt $length) { $read += $in.Read($buffer, $read, $length - $read) }
+                    # End of stream (or a reset) anywhere in a request drops the connection instead of spinning on it.
+                    try {
+                        $line = $in.ReadLine()
+                        if ($null -eq $line) { throw 'end of stream' }
+                        $auth = '-'; $cookie = '-'; $length = 0
+                        while (($header = $in.ReadLine()) -cne '') {
+                            if ($null -eq $header) { throw 'end of stream' }
+                            if ($header -match '^authorization:\s*(.*)$') { $auth = $Matches[1] }
+                            if ($header -match '^cookie:\s*(.*)$') { $cookie = $Matches[1] }
+                            if ($header -match '^content-length:\s*(\d+)$') { $length = [int]$Matches[1] }
+                        }
+                        $buffer = [char[]]::new($length); $read = 0
+                        while ($read -lt $length) {
+                            $count = $in.Read($buffer, $read, $length - $read)
+                            if ($count -le 0) { throw 'end of stream' }
+                            $read += $count
+                        }
+                    } catch { break }
                     $method, $path = $line.Split(' ')[0, 1]
                     $wire.Enqueue("$connection $method $path auth=$auth cookie=$cookie")
                     if ($path -ceq '/v1/abort') { break }
@@ -307,7 +316,9 @@ try {
         Assert ($failures['/v1/redirect'] -ceq 'assert loopback/1 failed: gateway transport (request 5 GET /v1/redirect had no usable response)') "loopback redirect: $($failures['/v1/redirect'])"
         Assert ($failures['/v1/abort'] -ceq 'assert loopback/1 failed: gateway transport (request 6 POST /v1/abort had no usable response; mutation outcome unknown)') "loopback abort: $($failures['/v1/abort'])"
     } finally {
-        $session.Dispose(); $listener.Stop()
+        # A session is disposable only from PowerShell 7.4, as in the script.
+        if ($session -is [IDisposable]) { $session.Dispose() }
+        $listener.Stop()
         foreach ($client in $clients) { $client.Dispose() }
         $null = $serving.AsyncWaitHandle.WaitOne(5000); $server.Dispose()
     }
