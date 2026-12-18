@@ -578,6 +578,7 @@ function Invoke-VLiteAz([string[]]$Arguments, [switch]$EmptyDelete) {
     if ($line -cmatch '^containerapp show ') {
         $script:readyPoll++
         $p = $script:readyPolls[[Math]::Min($script:readyPoll, $script:readyPolls.Count) - 1]
+        if ($p.ContainsKey('App')) { return ,$p.App }
         return ,@{ properties = @{ latestRevisionName = $p.Latest; latestReadyRevisionName = $p.LatestReady } }
     }
     $p = $script:readyPolls[[Math]::Min($script:readyPoll, $script:readyPolls.Count) - 1]
@@ -639,6 +640,37 @@ foreach ($bad in @(
     Assert ($script:sleeps -eq 0) 'Malformed readiness evidence was hidden by a later poll.'
 }
 Assert-Throws { Invoke-ReadyCase @((New-ReadyPoll @($one, (New-ReadyReplica 'True')) 'test-reader--r1' 'test-reader--r1')) 'test-reader' 'test-reader--r1' 1 } 'Malformed or ambiguous'
+# Names compare ordinally: an ignorable soft hyphen in a revision name is a different revision (not ready), and a
+# zero-width joiner in a container name is not vlite.
+$softHyphen = "test-writer--r$([char]0x00ad)1"
+foreach ($lookalike in @((New-ReadyPoll @($one) 'test-writer--r1' $softHyphen), (New-ReadyPoll @($one) $softHyphen 'test-writer--r1'))) {
+    Assert-Throws { Invoke-ReadyCase @($lookalike) } 'Exact HA revision replicas did not become ready'
+}
+$sidecar = & $vlite $false $null "vl$([char]0x200d)ite"
+$readyRow = @{ properties = @{ containers = @((& $vlite), $sidecar) } }
+foreach ($bad in @(
+        (New-ReadyPoll @(@{ properties = @{ containers = @($sidecar) } })),
+        @{ Replicas = @($one); App = @(@{ properties = @{ latestRevisionName = 'test-writer--r1'; latestReadyRevisionName = 'test-writer--r1' } }) },
+        @{ Replicas = @($one); App = 'test-writer--r1' },
+        @{ Replicas = @($one); App = @{ properties = @(@{ latestRevisionName = 'test-writer--r1'; latestReadyRevisionName = 'test-writer--r1' }) } },
+        (New-ReadyPoll @(, @($one))),
+        (New-ReadyPoll @('test-writer--r1-0')),
+        (New-ReadyPoll @(@{ properties = @(@{ containers = @((& $vlite)) }) })),
+        (New-ReadyPoll @(@{ properties = @{ containers = @(, @((& $vlite))) } })),
+        # Malformed sidecars beside a valid vlite container.
+        (New-ReadyPoll @(@{ properties = @{ containers = @((& $vlite), 'sidecar') } })),
+        (New-ReadyPoll @(@{ properties = @{ containers = @((& $vlite), @{ name = 7 }) } })),
+        (New-ReadyPoll @(@{ properties = @{ containers = @((& $vlite), @{ ready = $true; started = $true }) } })),
+        (New-ReadyPoll @(@{ properties = @{ containers = @((& $vlite), (& $vlite 'True' $true 'sidecar')) } })),
+        (New-ReadyPoll @(@{ properties = @{ containers = @((& $vlite), (& $vlite $true @($true) 'sidecar')) } })))) {
+    Assert-Throws { Invoke-ReadyCase @($bad) } 'Malformed or ambiguous HA readiness evidence'
+}
+# A malformed row beside a valid one is not hidden for readers either.
+Assert-Throws { Invoke-ReadyCase @((New-ReadyPoll @($one, (, @($one))) 'test-reader--r1' 'test-reader--r1')) 'test-reader' 'test-reader--r1' 1 } 'Malformed or ambiguous'
+Assert-Throws { Invoke-ReadyCase @((New-ReadyPoll @($one, 'row') 'test-reader--r1' 'test-reader--r1')) 'test-reader' 'test-reader--r1' 1 } 'Malformed or ambiguous'
+# Well-formed sidecars, ready or not, do not block a ready vlite container.
+Invoke-ReadyCase @((New-ReadyPoll @($readyRow)))
+Invoke-ReadyCase @((New-ReadyPoll @(@{ properties = @{ containers = @((& $vlite $false $false 'sidecar'), (& $vlite)) } })))
 
 # deploy.ps1 never runs maintenance; only this driver does.
 $deploySource = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'deploy.ps1')

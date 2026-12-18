@@ -240,7 +240,11 @@ Readiness (`Wait-VLiteHaReady`, also used by the maintenance driver's
 must show **exactly one** replica: a second replica refuses on the poll that
 shows it (no further poll, mutation or rollback). Readers and gateway still
 need at least their minimum. Array, string or numeric values, a non-array
-`containers`, or zero/duplicate `vlite` containers refuse as malformed. Null
+`containers`, or zero/duplicate `vlite` containers refuse as malformed. Names
+compare with `[StringComparison]::Ordinal` (so soft hyphens or zero-width
+joiners never match), and the app, its `properties`, every replica row and
+every container (sidecars included) must be a JSON object; a malformed
+sidecar or row refuses even beside a valid `vlite`. Null
 or missing values, empty containers and older revisions keep polling until
 `TimeoutSeconds`. This checks one control-plane inventory read only; it is not
 an infrastructure exclusion guarantee and cannot see an owner outside that
