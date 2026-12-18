@@ -1375,6 +1375,29 @@ F02 refused injected storage exhaustion during download and replay
 before a claim; N01 retained an occupied attempt. These local results
 do not establish infrastructure exclusion or close GATE-005.
 
+**ITEM-035: transfer after a hard stop versus a paused writer
+(2026-12-18, local).** `writer_authority_azurite` at `e93655b3` killed
+and reaped the only encrypted legacy writer on Linux. The last archived
+sequence was 2; the stopped source had acknowledged and retained revision
+3. `failover report` without an observation returned unknown loss. With
+the actual revision and observation time it reported one lost commit.
+`failover execute` used the same inputs and acknowledged the exact report
+ID, revision and epoch. The wrong key failed with
+`writer_authority_base_mismatch`, leaving no replacement file or change
+to the recovering authority. With the original key the new writer
+restored the checkpoint ciphertext byte for byte, served at epoch 2,
+republished sequence 2, returned 404 for the lost record and acknowledged
+a new write. The file reopened with the original lineage and expected
+payloads. This is a measured difference for this stopped source only.
+
+Separately, `ha_chaos_azurite` D6 at `e81ed80a` (seed 2, two iterations)
+cut authority access, then in a fresh fixture held an authority response.
+Both former writers became unready before promotion, refused the pending
+write and stopped after connectivity returned. D6 simulates the operator
+stop assertion. Unlike B02, neither case holds an acknowledgement *after*
+its final successful ownership check. A passing D6 does not contradict
+B02 or demonstrate continuing exclusion on ACA.
+
 **ITEM-033 latest status (2026-11-21; supersedes older MEAS-004/005/006 status text above):** MEAS-006's latest ACA run failed at `ReadLogs` with `JobFailed` / `FailedMarker` (exit 2); Log Analytics was not queried, no result exists, and the timed-out cleanup was later confirmed complete. The collector now has an LF-enforcing `.gitattributes` rule, verified offline; no ACA rerun has occurred. MEAS-004's first live attempt after the exact-fixture change failed at `BuildMeasureImage` with `Unclassified`; it produced no fixture, publish, driver execution or evidence, and cleanup was confirmed. In a separate build-only ACR diagnostic (`cc1`), the BuildKit task succeeded on clean `1fa98c5c`. The image digest was verified and the temporary group confirmed absent (see `deploy/azure-container-apps/ha/measure.md`). This clears the image-build prerequisite for a MEAS-004 pilot; it neither establishes why the earlier build failed nor measures HA. MEAS-005 has not run. No production, gate, policy, threshold or SLO change.
 
 **Pilot follow-up (2026-11-21T04:32:13Z):** The clean-source MEAS-004 pilot `m496673cd9` passed the measurement-image build and fixture validation, then failed at `BuildFixtureImage` with `Unclassified`. No publish or driver ran and no measurement evidence exists. Local fixture cleanup succeeded. The harness timed out at `WaitDeleted`; the owned temporary group remains `Deleting`, with only its managed-environment resource listed. The registry is gone, so the fixture build failure remains unattributed. The original failed summary and postflight are preserved. Do not duplicate the run or overlap cleanup: confirm group absence, then diagnose the fixture build before another MEAS-004 attempt. MEAS-005 timing prerequisites, MEAS-006 live validation and all HA gates remain unchanged.

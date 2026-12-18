@@ -47,7 +47,10 @@ transfer; second-transfer S8 rows are BLOCKED / NOT EXECUTED.
   write. Use the writer for read-your-writes.
 - **Archive faults (MEAS-003):** In local tests with an in-memory object
   store, the loss report agreed with the records missing after restore.
-  Those tests did not measure data loss during an ACA outage.
+  In a separate Linux/Azurite drill, killing the encrypted legacy writer
+  left one acknowledged write outside its archive. Loss was unknown
+  without an observation and exactly one commit relative to the stopped
+  file's measured sequence. Neither test measures loss during an ACA outage.
 - **Encrypted writer recovery (MEAS-003/007):** A local Linux replacement
   restoring a 1,056,702,560-byte legacy baseline ran out of memory at
   1 GiB. It recovered at 1.5 and 2 GiB, but the container reached its
@@ -531,6 +534,13 @@ tenant routing and a read/write check before admitting traffic;
 enabled (`null` otherwise) and is unavailable on a gateway-trusted backend,
 where `authority show` reports the authority state instead; neither alone is
 proof of recovery correctness.
+
+**If an encrypted legacy replacement reports a key mismatch:** keep
+traffic off the replacement. For `writer_authority_base_mismatch` with
+this diagnostic, check the original database key and intended archive.
+Do not initialize a new database or issue another transfer to fix a key
+mismatch. Verify that the same recovering epoch and base still have no
+writer before starting the replacement with the correct key.
 
 **If a legacy replacement is killed during recovery:** stop automated
 restarts and keep traffic off the replacement. Check the termination
@@ -1764,6 +1774,9 @@ Together with `authority_prefix` it names exactly one authority.
    `target` (installation, scope, lineage, `authority_store_id`,
    `authority_prefix` and the `lifecycle_generation` the transfer must
    reserve), `tenant` (`routed`, `reserved`) and `next_step`.
+   Unlike a legacy `failover report`, this verb takes no source observation
+   or archive-status file. Its loss is **unknown**, not zero, even if the
+   reported archive head looks recent.
 2. **Submit.** `transfer` takes this request file:
 
    ```json
