@@ -40,7 +40,11 @@ transfer; second-transfer S8 rows are BLOCKED / NOT EXECUTED.
   used a 60-second archive interval. All 7,200 acknowledged commits became
   visible to the reader; the median delay was 30.7 seconds and the longest
   observed was 60.9 seconds. This was not a target deployment tier or a
-  bound on reader lag.
+  bound on reader lag. In a separate local encrypted run the last write
+  took about 51 seconds to reach the reader, even though the first
+  matching read reported a confirmation age of only 123 ms. That age
+  measures freshness against the published head, not time since the
+  write. Use the writer for read-your-writes.
 - **Archive faults (MEAS-003):** In local tests with an in-memory object
   store, the loss report agreed with the records missing after restore.
   Those tests did not measure data loss during an ACA outage.

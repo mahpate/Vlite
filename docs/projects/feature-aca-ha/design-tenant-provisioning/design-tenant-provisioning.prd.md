@@ -7221,3 +7221,29 @@ outlasting `TimeoutSec` alone. Adding the supported operation timeout
 bounded the idle interval, not total elapsed time. The script omits that
 parameter on older cmdlets; 7.2/7.3 were not exercised. These changes
 were not in the Azure run and do not fill in its missing acknowledgement.
+
+### 2026-12-18: publishing a quiet tail (MEAS-002, local)
+
+Does an encrypted writer need another write or an explicit flush to make
+its final acknowledgements visible? Run `c04a4fe7` used the packaged
+`0532b8e4` executable on Linux, a dedicated local Azurite instance and
+the strict reader-only gateway. After confirming the epoch-1 head at
+sequence 18 and 87 absent IDs, it issued 87 distinct writes at 20/s.
+The final acknowledgement arrived 4.316 s after the first PUT began.
+There were no further writes, explicit flushes, role replacements or
+gateway fallbacks. The archive interval stayed at 60 s.
+
+The 261 authority observations (largest start gap 261.111 ms, rounded
+up) showed a single transition from 18 to 105. Relative to the final
+acknowledgement, the last old-head request start and first new-head
+response bounded publication at 50.743-50.973 s. The final ID's last
+absent and first present reader requests bounded visibility at
+50.853-51.058 s. These intervals overlap: the observations allow
+0-0.314 s from publication to visibility. The first match reported only
+123 ms of confirmation age. By 51.305 s, a separate sweep had matched
+all 87 vectors and exact revisions 19-105 at sequence 105.
+
+Normal publication sufficed in this run. It does not establish the fate
+of the earlier run's unobserved 87 writes, a maximum lag, an outage loss
+bound or ACA qualification. Private result SHA-256:
+`d0bc79781e53e25d67367d3d2d715abbfef28d772aa68eff823897d64c563e9a`.
