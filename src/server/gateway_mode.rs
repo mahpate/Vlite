@@ -3345,21 +3345,38 @@ mod tests {
         drop(body_tx);
     }
 
-    /// A gateway on a feed with `s_ctl_ms` (nothing polls it in the
-    /// background), routed to `writer` and an opted-in `reader`.
-    fn s_ctl_gateway(
-        writer: &str,
-        reader: &str,
-        s_ctl_ms: u64,
-    ) -> (Arc<Gateway>, String, control_state::Objects) {
+    thread_local! {
+        /// This test thread's feed clock in ms; `None` is unreadable. The
+        /// default `#[tokio::test]` runtime runs the gateway, its request body
+        /// and the test upstreams all on this thread.
+        static FEED_CLOCK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    }
+
+    fn feed_clock() -> Option<u64> {
+        FEED_CLOCK.get()
+    }
+
+    /// Moves this thread's feed clock on by `ms`.
+    fn tick(ms: u64) {
+        FEED_CLOCK.set(Some(FEED_CLOCK.get().unwrap() + ms));
+    }
+
+    const S_CTL_MS: u64 = 5_000;
+
+    /// A gateway on a feed with S_ctl [`S_CTL_MS`] on this thread's reset
+    /// [`feed_clock`] (nothing polls it in the background), confirmed at
+    /// generation 1 and routed to `writer` and an opted-in `reader`.
+    fn s_ctl_gateway(writer: &str, reader: &str) -> (Arc<Gateway>, String, control_state::Objects) {
         let mut record = control_state::Route::dedicated_for_test(TENANT, 5);
         record.writer = writer.to_owned();
         record.reader = Some(reader.to_owned());
         record.read_routing = control_state::ReadRouting::Readers;
         let (mut gateway, token, objects) = gateway_with_route(record);
+        FEED_CLOCK.set(Some(1_000_000));
         let settings = Arc::get_mut(&mut gateway).unwrap();
-        settings.feed = Arc::new(Feed::new(objects.clone(), s_ctl_ms, 10).unwrap());
-        settings.feed.poll_once().unwrap();
+        let feed = Feed::new(objects.clone(), S_CTL_MS, 10).unwrap();
+        settings.feed = Arc::new(feed.with_clock(feed_clock));
+        assert_eq!(settings.feed.poll_once().unwrap(), 1);
         settings.upstream_timeout = Duration::from_secs(10);
         (gateway, token, objects)
     }
@@ -3372,34 +3389,49 @@ mod tests {
         feed.poll_once().unwrap();
     }
 
-    /// Publishes the next generation with `objects`, otherwise waits out S_ctl.
-    async fn supersede_or_expire(feed: &Feed, objects: Option<&control_state::Objects>) {
-        if let Some(objects) = objects {
-            return advance_generation(objects, feed);
-        }
-        while feed.current().is_ok() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+    /// How an admitted request's snapshot stops being usable.
+    #[derive(Clone, Copy, Debug)]
+    enum Lapse {
+        /// S_ctl passes: still fresh at the inclusive bound, stale 1 ms on.
+        Expire,
+        /// The feed clock can no longer be read.
+        Unreadable,
+        /// The next generation is published and confirmed.
+        Supersede,
+    }
+
+    /// Checks the request was admitted on a fresh generation 1, then lapses it.
+    fn lapse(feed: &Feed, objects: &control_state::Objects, lapse: Lapse) {
+        assert_eq!(feed.current().unwrap().generation(), 1, "admitted fresh");
+        match lapse {
+            Lapse::Expire => {
+                tick(S_CTL_MS);
+                assert_eq!(feed.current().unwrap().generation(), 1);
+                tick(1);
+            }
+            Lapse::Unreadable => FEED_CLOCK.set(None),
+            Lapse::Supersede => advance_generation(objects, feed),
         }
     }
 
     /// A one-piece request body whose first poll, which the gateway makes only
-    /// after it admitted the request on its snapshot, first runs `wait`.
-    fn body_after<F: Future<Output = ()> + Send + 'static>(
-        wait: impl FnOnce() -> F + Send + 'static,
-    ) -> Body {
-        let mut wait = Some(wait);
-        Body::from_stream(tokio_stream::StreamExt::then(
+    /// after it admitted the request on its snapshot, first runs `during`; the
+    /// flag records that it was received.
+    fn body_after(during: impl FnOnce() + Send + 'static) -> (Body, Arc<AtomicBool>) {
+        let received = Arc::new(AtomicBool::new(false));
+        let flag = received.clone();
+        let mut during = Some(during);
+        let body = Body::from_stream(tokio_stream::StreamExt::map(
             tokio_stream::iter([Bytes::from_static(br#"{"limit":3}"#)]),
             move |piece| {
-                let wait = wait.take().map(|wait| wait());
-                async move {
-                    if let Some(wait) = wait {
-                        wait.await;
-                    }
-                    Ok::<_, std::io::Error>(piece)
+                if let Some(during) = during.take() {
+                    during();
                 }
+                flag.store(true, Ordering::SeqCst);
+                Ok::<_, std::io::Error>(piece)
             },
-        ))
+        ));
+        (body, received)
     }
 
     async fn stale_refusal(response: Response) -> String {
@@ -3414,26 +3446,24 @@ mod tests {
 
     #[tokio::test]
     async fn an_expired_or_superseded_snapshot_after_the_body_wait_refuses_dispatch() {
-        for (superseded, write) in [(false, false), (false, true), (true, false), (true, true)] {
-            let writer = upstream(StatusCode::OK, reader_headers(), Duration::ZERO).await;
-            let reader = upstream(StatusCode::OK, reader_headers(), Duration::ZERO).await;
-            let s_ctl_ms = if superseded { 60_000 } else { 250 };
-            let (gateway, token, objects) =
-                s_ctl_gateway(&writer.endpoint, &reader.endpoint, s_ctl_ms);
-            let objects = superseded.then_some(objects);
-            let feed = gateway.feed.clone();
-            let body =
-                body_after(
-                    move || async move { supersede_or_expire(&feed, objects.as_ref()).await },
-                );
-            let response = request_with_body(gateway.clone(), &token, write, body).await;
-            let case = format!("superseded={superseded} write={write}");
-            assert_eq!(writer.requests.lock().unwrap().len(), 0, "{case}");
-            assert_eq!(reader.requests.lock().unwrap().len(), 0, "{case}");
-            let message = stale_refusal(response).await;
-            assert_eq!(message.contains("changed"), superseded, "{case}: {message}");
-            if superseded {
-                assert_eq!(gateway.feed.current().unwrap().generation(), 2);
+        for how in [Lapse::Expire, Lapse::Unreadable, Lapse::Supersede] {
+            for write in [false, true] {
+                let writer = upstream(StatusCode::OK, reader_headers(), Duration::ZERO).await;
+                let reader = upstream(StatusCode::OK, reader_headers(), Duration::ZERO).await;
+                let (gateway, token, objects) = s_ctl_gateway(&writer.endpoint, &reader.endpoint);
+                let feed = gateway.feed.clone();
+                let (body, received) = body_after(move || lapse(&feed, &objects, how));
+                let response = request_with_body(gateway.clone(), &token, write, body).await;
+                let case = format!("{how:?} write={write}");
+                assert!(received.load(Ordering::SeqCst), "{case}: body received");
+                assert_eq!(writer.requests.lock().unwrap().len(), 0, "{case}");
+                assert_eq!(reader.requests.lock().unwrap().len(), 0, "{case}");
+                let message = stale_refusal(response).await;
+                let superseded = matches!(how, Lapse::Supersede);
+                assert_eq!(message.contains("changed"), superseded, "{case}: {message}");
+                if superseded {
+                    assert_eq!(gateway.feed.current().unwrap().generation(), 2);
+                }
             }
         }
     }
@@ -3447,29 +3477,32 @@ mod tests {
         )
         .await;
         let reader = upstream(StatusCode::OK, reader_headers(), Duration::ZERO).await;
-        let (gateway, token, _) = s_ctl_gateway(&writer.endpoint, &reader.endpoint, 250);
+        let (gateway, token, _) = s_ctl_gateway(&writer.endpoint, &reader.endpoint);
         let feed = gateway.feed.clone();
-        // Longer than S_ctl in all, each confirming the same generation.
-        let body = body_after(move || async move {
-            for _ in 0..8 {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                assert_eq!(feed.poll_once().unwrap(), 1);
-            }
+        // Twice S_ctl in all, each bound reached exactly and the first
+        // renewed by a confirmation of the same generation.
+        let (body, received) = body_after(move || {
+            assert_eq!(feed.current().unwrap().generation(), 1, "admitted fresh");
+            tick(S_CTL_MS);
+            assert_eq!(feed.poll_once().unwrap(), 1);
+            tick(S_CTL_MS);
+            assert_eq!(feed.current().unwrap().generation(), 1);
         });
         let response = request_with_body(gateway, &token, true, body).await;
+        assert!(received.load(Ordering::SeqCst));
         assert_eq!(response.status(), StatusCode::CREATED);
         let requests = writer.requests.lock().unwrap();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].1, r#"{"limit":3}"#);
     }
 
-    /// The gateway's feed, and the control-state object when the reader
-    /// publishes the next generation instead of waiting out S_ctl.
-    type ReaderWait = Arc<std::sync::OnceLock<(Arc<Feed>, Option<control_state::Objects>)>>;
+    /// The gateway's feed and control-state objects, and how the reader
+    /// lapses the gateway's snapshot (`None`: it does not).
+    type ReaderWait = Arc<std::sync::OnceLock<(Arc<Feed>, control_state::Objects, Option<Lapse>)>>;
 
-    /// A reader answering 503, a writer-fallback signal, only after the
-    /// gateway's snapshot expired or was superseded.
-    async fn superseding_reader(during: ReaderWait) -> Upstream {
+    /// A reader answering 503, a writer-fallback signal, after it lapsed the
+    /// gateway's snapshot.
+    async fn lapsing_reader(during: ReaderWait) -> Upstream {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let captured = requests.clone();
         let router = Router::new().fallback(move |request: Request| {
@@ -3479,8 +3512,10 @@ mod tests {
                 let (parts, body) = request.into_parts();
                 let body = axum::body::to_bytes(body, 1024).await.unwrap();
                 captured.lock().unwrap().push((parts.headers, body));
-                let (feed, objects) = during.get().unwrap();
-                supersede_or_expire(feed, objects.as_ref()).await;
+                let (feed, objects, how) = during.get().unwrap();
+                if let Some(how) = how {
+                    lapse(feed, objects, *how);
+                }
                 (StatusCode::SERVICE_UNAVAILABLE, reader_headers(), "busy")
             }
         });
@@ -3496,22 +3531,33 @@ mod tests {
 
     #[tokio::test]
     async fn reader_fallback_on_an_expired_or_superseded_snapshot_never_sends_to_the_writer() {
-        for superseded in [false, true] {
+        for how in [
+            None,
+            Some(Lapse::Expire),
+            Some(Lapse::Unreadable),
+            Some(Lapse::Supersede),
+        ] {
             let writer = upstream(StatusCode::OK, reader_headers(), Duration::ZERO).await;
             let during = ReaderWait::default();
-            let reader = superseding_reader(during.clone()).await;
-            let (gateway, token, objects) = s_ctl_gateway(
-                &writer.endpoint,
-                &reader.endpoint,
-                if superseded { 60_000 } else { 250 },
-            );
-            let objects = superseded.then_some(objects);
-            assert!(during.set((gateway.feed.clone(), objects)).is_ok());
+            let reader = lapsing_reader(during.clone()).await;
+            let (gateway, token, objects) = s_ctl_gateway(&writer.endpoint, &reader.endpoint);
+            assert!(during.set((gateway.feed.clone(), objects, how)).is_ok());
             let response = routed_request(gateway, &token, false).await;
-            assert_eq!(reader.requests.lock().unwrap().len(), 1, "{superseded}");
-            assert_eq!(writer.requests.lock().unwrap().len(), 0, "{superseded}");
+            assert_eq!(reader.requests.lock().unwrap().len(), 1, "{how:?}");
+            // Unlapsed, the reader's 503 does fall back to the writer.
+            let sent = usize::from(how.is_none());
+            assert_eq!(writer.requests.lock().unwrap().len(), sent, "{how:?}");
+            let Some(how) = how else {
+                assert_eq!(response.status(), StatusCode::OK);
+                continue;
+            };
             let message = stale_refusal(response).await;
-            assert_eq!(message.contains("changed"), superseded, "{message}");
+            let superseded = matches!(how, Lapse::Supersede);
+            assert_eq!(
+                message.contains("changed"),
+                superseded,
+                "{how:?}: {message}"
+            );
         }
     }
 

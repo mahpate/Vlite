@@ -2637,6 +2637,13 @@ impl Feed {
         self.poller.current_with(self.elapsed)
     }
 
+    /// Test-only: the feed on `elapsed` instead of the freshness clock.
+    #[cfg(test)]
+    pub(super) fn with_clock(mut self, elapsed: fn() -> Option<u64>) -> Self {
+        self.elapsed = elapsed;
+        self
+    }
+
     /// One blocking read; a failure is logged and returned. An unreadable
     /// clock refuses the poll before the read and confirms nothing.
     pub(super) fn poll_once(&self) -> Result<u64, ApiError> {
