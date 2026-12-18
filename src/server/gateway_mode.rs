@@ -775,8 +775,7 @@ impl Gateway {
         if classification.public {
             return Err(not_found());
         }
-        // Local time is read after the feed, so it is never older than the
-        // snapshot it is checked against.
+        // Local time is sampled after the feed is read.
         let snapshot = self.feed.current()?;
         let now = admin::now_ms() as u64;
         let (grant, refresh) = match (tenant_bearer(&parts.headers), cookies) {
@@ -837,6 +836,9 @@ impl Gateway {
             }
             body = receive_body(body, self.max_request_bytes, self.upstream_timeout) => body?,
         };
+        // The reason for a writer fallback, logged only once that attempt has
+        // passed the drain and freshness checks and is about to be dispatched.
+        let mut fallback = None;
         let upstream = loop {
             if *cancel.borrow() {
                 return Err(drain_cancelled("dispatch", target.operation, false));
@@ -857,6 +859,13 @@ impl Gateway {
                 HeaderName::from_static(principal_envelope::HEADER),
                 envelope.parse().map_err(super::internal)?,
             );
+            if let Some(code) = fallback.take() {
+                log_stderr(
+                    "warn",
+                    "gateway",
+                    json!({"event":"gateway_reader_fallback","code":code}).to_string(),
+                );
+            }
             let sent = dispatch(
                 self.client
                     .request(parts.method.clone(), url)
@@ -974,13 +983,7 @@ impl Gateway {
                 && delivery.may_retry(target.operation)
                 && let Some(writer) = target.fallback.take()
             {
-                // Refused before it is logged: a refused fallback sends nothing.
-                self.still_admitted(&snapshot)?;
-                log_stderr(
-                    "warn",
-                    "gateway",
-                    json!({"event":"gateway_reader_fallback","code":failure.code}).to_string(),
-                );
+                fallback = Some(failure.code);
                 target.endpoint = writer;
             } else {
                 return Err(failure);
@@ -3350,7 +3353,11 @@ mod tests {
         feed.poll_once().unwrap();
     }
 
-    async fn wait_until_expired(feed: &Feed) {
+    /// Publishes the next generation with `objects`, otherwise waits out S_ctl.
+    async fn supersede_or_expire(feed: &Feed, objects: Option<&control_state::Objects>) {
+        if let Some(objects) = objects {
+            return advance_generation(objects, feed);
+        }
         while feed.current().is_ok() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -3387,35 +3394,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_generation_change_during_the_body_wait_refuses_dispatch() {
-        for write in [false, true] {
+    async fn an_expired_or_superseded_snapshot_after_the_body_wait_refuses_dispatch() {
+        for (superseded, write) in [(false, false), (false, true), (true, false), (true, true)] {
             let writer = upstream(StatusCode::OK, reader_headers(), Duration::ZERO).await;
             let reader = upstream(StatusCode::OK, reader_headers(), Duration::ZERO).await;
+            let s_ctl_ms = if superseded { 60_000 } else { 250 };
             let (gateway, token, objects) =
-                s_ctl_gateway(&writer.endpoint, &reader.endpoint, 60_000);
+                s_ctl_gateway(&writer.endpoint, &reader.endpoint, s_ctl_ms);
+            let objects = superseded.then_some(objects);
             let feed = gateway.feed.clone();
-            let body = body_after(move || async move { advance_generation(&objects, &feed) });
+            let body =
+                body_after(
+                    move || async move { supersede_or_expire(&feed, objects.as_ref()).await },
+                );
             let response = request_with_body(gateway.clone(), &token, write, body).await;
-            assert_eq!(writer.requests.lock().unwrap().len(), 0, "write={write}");
-            assert_eq!(reader.requests.lock().unwrap().len(), 0, "write={write}");
+            let case = format!("superseded={superseded} write={write}");
+            assert_eq!(writer.requests.lock().unwrap().len(), 0, "{case}");
+            assert_eq!(reader.requests.lock().unwrap().len(), 0, "{case}");
             let message = stale_refusal(response).await;
-            assert!(message.contains("changed"), "{message}");
-            assert_eq!(gateway.feed.current().unwrap().generation(), 2);
-        }
-    }
-
-    #[tokio::test]
-    async fn s_ctl_expiry_during_the_body_wait_refuses_dispatch() {
-        for write in [false, true] {
-            let writer = upstream(StatusCode::OK, reader_headers(), Duration::ZERO).await;
-            let reader = upstream(StatusCode::OK, reader_headers(), Duration::ZERO).await;
-            let (gateway, token, _) = s_ctl_gateway(&writer.endpoint, &reader.endpoint, 250);
-            let feed = gateway.feed.clone();
-            let body = body_after(move || async move { wait_until_expired(&feed).await });
-            let response = request_with_body(gateway, &token, write, body).await;
-            assert_eq!(writer.requests.lock().unwrap().len(), 0, "write={write}");
-            assert_eq!(reader.requests.lock().unwrap().len(), 0, "write={write}");
-            stale_refusal(response).await;
+            assert_eq!(message.contains("changed"), superseded, "{case}: {message}");
+            if superseded {
+                assert_eq!(gateway.feed.current().unwrap().generation(), 2);
+            }
         }
     }
 
@@ -3460,10 +3460,8 @@ mod tests {
                 let (parts, body) = request.into_parts();
                 let body = axum::body::to_bytes(body, 1024).await.unwrap();
                 captured.lock().unwrap().push((parts.headers, body));
-                match during.get().unwrap() {
-                    (feed, Some(objects)) => advance_generation(objects, feed),
-                    (feed, None) => wait_until_expired(feed).await,
-                }
+                let (feed, objects) = during.get().unwrap();
+                supersede_or_expire(feed, objects.as_ref()).await;
                 (StatusCode::SERVICE_UNAVAILABLE, reader_headers(), "busy")
             }
         });
