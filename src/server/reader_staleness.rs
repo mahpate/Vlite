@@ -1,12 +1,59 @@
 //! REST freshness admission and response metadata for archive-following readers.
 
+use std::{
+    future::Future,
+    sync::{Arc, OnceLock},
+};
+
 use axum::{
     http::{HeaderValue, StatusCode},
     response::Response,
 };
 use serde_json::{Value, json};
 
-use super::{ApiError, ServeMode, Service, reader_apply::Freshness};
+use super::{
+    ApiError, ServeMode, Service,
+    reader_apply::{Freshness, Observation},
+};
+
+tokio::task_local! {
+    static READ: Arc<OnceLock<Option<Observation>>>;
+}
+
+/// The reader observation a request's first protected database access was
+/// made under (GATE-004). A swap publishes its confirmation under the
+/// database write lock, so the observation noted under the owner lock
+/// belongs to the generation that access read; a confirmation published
+/// after it is never borrowed.
+#[derive(Default)]
+pub(super) struct ReadPoint(Arc<OnceLock<Option<Observation>>>);
+
+impl ReadPoint {
+    /// Runs `handling` with this point as its request's.
+    pub(super) fn scope<F: Future>(&self, handling: F) -> impl Future<Output = F::Output> {
+        READ.scope(self.0.clone(), handling)
+    }
+
+    /// The noted observation; `None` when the request read no database.
+    pub(super) fn observed(&self) -> Option<Option<Observation>> {
+        self.0.get().copied()
+    }
+}
+
+/// Captures the current request's [`ReadPoint`] before a database access
+/// moves to a blocking worker. Call the result with the owner lock held;
+/// it does nothing outside a request or without a followed archive.
+pub(super) fn note_read(service: &Service) -> impl FnOnce() + Send + 'static {
+    let point = service
+        .reader
+        .clone()
+        .and_then(|progress| READ.try_with(|slot| (slot.clone(), progress)).ok());
+    move || {
+        if let Some((slot, progress)) = point {
+            slot.get_or_init(|| progress.observation());
+        }
+    }
+}
 
 impl Service {
     /// Whether a bounded reader is past its staleness bound. Freshness ages
@@ -252,6 +299,69 @@ mod tests {
         assert_eq!(headers["x-vlite-applied-age-ms"], "1000");
         assert_eq!(progress.applied().0, 9);
         assert_eq!(progress.epoch(), Some(6));
+    }
+
+    /// GATE-004: a request is stamped with the observation its first
+    /// protected read was made under, not the one at dispatch nor one
+    /// published after that read (even one a later read sees), and it still
+    /// ages to completion: an expired 200, 404 or 304 is refused.
+    #[tokio::test]
+    async fn a_request_keeps_the_observation_of_its_first_read() {
+        use axum::routing::get;
+        for status in [
+            StatusCode::OK,
+            StatusCode::NOT_FOUND,
+            StatusCode::NOT_MODIFIED,
+        ] {
+            let (_dir, service, progress) = reader();
+            progress.set_bound(10_000);
+            confirm(&progress, 2, Some(1));
+            let (reading, advancing) = (service.clone(), progress.clone());
+            let app = axum::Router::new()
+                .route(
+                    "/probe",
+                    get(move || {
+                        let (reading, advancing) = (reading.clone(), advancing.clone());
+                        async move {
+                            // Confirmed after dispatch, before the read.
+                            advancing.set_clock_ms(2_000);
+                            confirm(&advancing, 3, Some(2));
+                            reading.run_read(|_| Ok(())).await.unwrap();
+                            // Confirmed after the read; a second read sees it.
+                            advancing.set_clock_ms(3_000);
+                            confirm(&advancing, 4, Some(3));
+                            reading.run_read(|_| Ok(())).await.unwrap();
+                            advancing.set_clock_ms(12_001);
+                            (status, [("etag", "\"old\"")], "expired result")
+                        }
+                    }),
+                )
+                .layer(axum::middleware::from_fn_with_state(
+                    service,
+                    crate::server::observe,
+                ));
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .uri("/probe")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{status}"
+            );
+            let headers = response.headers();
+            assert_eq!(headers["x-vlite-applied-sequence"], "3", "{status}");
+            assert_eq!(headers["x-vlite-epoch"], "2", "{status}");
+            assert_eq!(headers["x-vlite-applied-age-ms"], "10001", "{status}");
+            assert!(!headers.contains_key("etag"));
+            assert_eq!(body(response).await["error"]["code"], "reader_stale");
+            assert_eq!(progress.applied().0, 4);
+        }
     }
 
     #[tokio::test]

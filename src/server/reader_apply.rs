@@ -4453,6 +4453,119 @@ pub(in crate::server) mod tests {
         ));
     }
 
+    /// GATE-004 (TEST-006): a request dispatched under the predecessor's
+    /// confirmation that reaches the owner lock only after a rollover swap
+    /// reads the successor, so it is stamped with the confirmation the swap
+    /// published, never the predecessor's sequence, epoch or age; an epoch
+    /// change at an equal sequence counts too.
+    #[tokio::test]
+    async fn a_read_waiting_on_a_rollover_is_stamped_with_the_generation_it_read() {
+        use std::sync::mpsc;
+
+        use axum::body::to_bytes;
+        use serde_json::{Value, json};
+
+        let (mut seen, mut want) = (Vec::new(), Vec::new());
+        for (sequence, epoch, method, uri, body) in [
+            (9, 6, "GET", "/v1/vectors/4", ""),
+            (9, 6, "POST", "/v1/search", r#"{"vector":[4.0],"k":1}"#),
+            (9, 6, "GET", "/ready", ""),
+            (9, 6, "GET", "/v1/admin/serve-status", ""),
+            (7, 6, "GET", "/v1/vectors/1", ""),
+        ] {
+            let case = format!("{method} {uri} -> {sequence}/{epoch}");
+            let dir = tempfile::tempdir().unwrap();
+            let served = file(dir.path(), "a.vlite", 1..=2);
+            let successor = dir.path().join("b.vlite");
+            std::fs::copy(&served, &successor).unwrap();
+            if sequence > 7 {
+                advance(&successor, 3..=4);
+            }
+            let progress = Arc::new(Progress::manual(1_000));
+            let mut service = reader(&served);
+            service.reader = Some(progress.clone());
+            assert!(progress.publish(7, Some(5), progress.sample().unwrap(), 0));
+
+            // A rollover that holds the owner lock until released and
+            // publishes the successor's confirmation under it.
+            let (entered_tx, entered) = mpsc::channel();
+            let (release, released) = mpsc::channel::<()>();
+            let swapper = {
+                let service = service.clone();
+                let progress = progress.clone();
+                let next = Database::open_read_only(&successor).unwrap();
+                std::thread::spawn(move || {
+                    service.swap_reader_generation_with(next, || {
+                        entered_tx.send(()).unwrap();
+                        released.recv().unwrap();
+                        progress.set_clock_ms(2_000);
+                        let anchor = progress.sample().unwrap();
+                        assert!(progress.publish(sequence, Some(epoch), anchor, 0));
+                    })
+                })
+            };
+            tokio::task::spawn_blocking(move || entered.recv().unwrap())
+                .await
+                .unwrap();
+            let idle = service.workers.available_permits();
+            let request = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            let pending = tokio::spawn(router(service.clone()).oneshot(request));
+            // Dispatched under the predecessor's confirmation and admitted
+            // to a worker, which waits for the owner lock.
+            while service.workers.available_permits() == idle {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(progress.applied().0, 7, "{case}");
+            release.send(()).unwrap();
+            tokio::task::spawn_blocking(move || swapper.join().unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+
+            let response = pending.await.unwrap().unwrap();
+            let status = response.status();
+            let stamp = |name: &str| {
+                response
+                    .headers()
+                    .get(name)
+                    .map(|value| value.to_str().unwrap().to_owned())
+            };
+            let stamped = (
+                stamp("x-vlite-applied-sequence"),
+                stamp("x-vlite-epoch"),
+                stamp("x-vlite-applied-age-ms"),
+            );
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let json: Value = serde_json::from_slice(&bytes).unwrap();
+            // What the body shows was read alongside the stamp.
+            let (read, expected) = match uri {
+                "/v1/search" => (json["hits"][0]["id"].clone(), json!("4")),
+                "/v1/admin/serve-status" => (
+                    json!([json["reader"]["applied_sequence"], json["reader"]["age_ms"]]),
+                    json!([sequence, 0]),
+                ),
+                _ => (Value::Null, Value::Null),
+            };
+            seen.push((case.clone(), status, stamped, read));
+            want.push((
+                case,
+                StatusCode::OK,
+                (
+                    Some(sequence.to_string()),
+                    Some(epoch.to_string()),
+                    Some("0".to_owned()),
+                ),
+                expected,
+            ));
+        }
+        assert_eq!(seen, want);
+    }
+
     #[tokio::test]
     async fn a_swap_is_refused_for_another_family_or_a_writable_side() {
         let dir = tempfile::tempdir().unwrap();

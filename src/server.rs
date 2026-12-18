@@ -845,6 +845,7 @@ impl Service {
         let database = self.database.clone();
         let metrics = self.metrics.clone();
         let hidden = guard::current();
+        let note = reader_staleness::note_read(self);
         let fence = self.writer_fence.clone();
         #[cfg(any(test, feature = "ha-fault-barriers"))]
         let site = writer_authority::request_site::current();
@@ -852,6 +853,7 @@ impl Service {
             // The permit stays with the worker even if the HTTP client disconnects.
             let _permit = permit;
             let mut owner = database.write().map_err(internal)?;
+            note();
             let db = owner.as_mut().ok_or_else(unavailable)?;
             fence.verify_before_commit()?;
             let result = {
@@ -918,10 +920,12 @@ impl Service {
         })?;
         let database = self.database.clone();
         let hidden = guard::current();
+        let note = reader_staleness::note_read(self);
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let prepared = {
                 let owner = database.read().map_err(internal)?;
+                note();
                 guard::within(hidden.clone(), || {
                     prepare(owner.as_ref().ok_or_else(unavailable)?)
                 })?
@@ -1685,8 +1689,10 @@ async fn observe(
     next: Next,
 ) -> Response {
     let started = Instant::now();
-    // A swap during the request must not lend a newer confirmation to its result.
+    // The confirmation in force at dispatch; it stamps a request that reads
+    // no database, so a swap during it never lends a newer confirmation.
     let observed = service.reader.as_ref().and_then(|p| p.observation());
+    let read = reader_staleness::ReadPoint::default();
     service.metrics.in_flight.fetch_add(1, Ordering::Relaxed);
     let request_path = request.uri().path().to_owned();
     let request_id = next_request_id(&service);
@@ -1878,6 +1884,7 @@ async fn observe(
     };
     #[cfg(any(test, feature = "ha-fault-barriers"))]
     let handling = writer_authority::request_site::scope(site.clone(), handling);
+    let handling = read.scope(handling);
     let (mut response, receipt) = if enabled {
         writer_fence::track_request(writer_fence::diagnostic(&request_path), handling).await
     } else {
@@ -1936,7 +1943,9 @@ async fn observe(
     if service.serve.mode == ServeMode::Reader
         && let Some(progress) = &service.reader
     {
-        let freshness = progress.freshness(observed);
+        // A request is stamped with the observation its first protected
+        // read was made under: the generation it read (GATE-004).
+        let freshness = progress.freshness(read.observed().unwrap_or(observed));
         let bounded = request_path == "/ready"
             || (!public && !mutation && request_path != "/v1/admin/serve-status");
         if bounded
