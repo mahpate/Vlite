@@ -1196,6 +1196,20 @@ one-byte-short controls cover a two-checkpoint enrollment and an encrypted
 copy already at an intermediate checkpoint. This bounds each database
 file, not peak disk allocation, memory, or ACA capacity.
 
+At `7ba952ed`, separate Linux server processes followed a scheduled
+checkpoint on loopback Azurite (`2845e549f747`). The ordinary database
+grew from 152 to 272 bytes; the encrypted HA database with isolated pins
+grew from 272 to 448 bytes at epoch 1. Each exact-fit reader served all
+four records at sequence 4 and both slot hashes matched the writer.
+At 271 and 447 bytes respectively, both slots retained the sequence-2
+baseline. The readers logged `reader_capacity_exceeded` and `/ready`
+returned 503 `reader_apply_failed`. Direct reads still returned 200 for
+ID 2 and 404 for ID 4 at sequence 2, then 503 `reader_stale` for both
+after the 10-second freshness bound. The disposable processes, storage
+and emulator were removed. Receipt SHA-256
+`fac12003c89498764c16e541ea0436b7ff8769e990ecde06f8dac621462d1b41`.
+These small files exercise the boundary, not tier headroom or GATE-002.
+
 **ITEM-003: search across a serving swap (2026-12-18, local only).**
 Two fresh encrypted topologies at `c53002d5` used the default gateway
 fallback policy, one signed reader route, one writer and loopback Azurite.

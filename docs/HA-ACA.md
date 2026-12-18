@@ -772,11 +772,18 @@ ACA-qualified capacities.
 `capacity_bytes` limits each database copy, not total disk usage or memory.
 The reader checks the baseline before downloading it. Before fetching a
 checkpoint bundle or its log segments, it also checks whether appending
-all remaining frames would exceed the limit. An exact fit is allowed;
-an oversized update returns `reader_capacity_exceeded` without appending
-any of those frames. A failed rollover keeps the previous serving copy
-and retries, but does not renew its freshness. Allow additional space for
-the other copy and staging; the free-space check is not a reservation.
+all remaining frames would exceed the limit. An exact fit is allowed.
+Allow additional space for the other copy and staging; the free-space
+check is not a reservation.
+
+If a checkpoint on the current set would exceed the limit, the reader
+appends none of its frames. It logs `reader_capacity_exceeded` and stops
+following. `/ready` returns 503 `reader_apply_failed` immediately. Direct
+reads can still see the last verified copy until its freshness expires,
+then return 503 `reader_stale`. Check the required size and available
+resources before re-enrolling; restarting with the same limit won't fit
+the same oversized head. An HA rollover to a different set instead retries
+without renewing the previous copy's freshness.
 
 `isolated_pins` is optional (default `false`). When `true` the reader pins
 with its own object `<prefix>reader-pins/<set>/<pin>.json` in the
@@ -883,8 +890,9 @@ expire while it runs. The final check and response headers use the same age
 of the original observation, even if the follower has advanced since then.
 A permanently failed follower fails
 readiness with 503 `reader_apply_failed`; inspect private logs for the
-reason. A newer baseline or broken continuity requires restart/re-enrollment,
-not automatic reseeding.
+reason. Without an authority, a newer published baseline requires
+re-enrollment. With an HA authority, the reader can switch to a verified,
+nonregressing baseline in the standby slot without a restart.
 A frozen base is not a freshness confirmation. A running HA reader keeps
 its previous confirmation and becomes stale **beyond** the configured
 bound. A non-strict reader enrolling or restarting on the frozen base keeps
@@ -893,8 +901,8 @@ Readiness and authorized reads return 503 `reader_stale` until it verifies
 a serving head. Repeated enrollment cannot reset the clock. Strict
 enrollment does not use a frozen base. A transient authority read failure
 is retried without advancing; a
-removed authority fails the follower with `writer_authority_missing`, and a
-replaced or regressed head fails it until re-enrollment.
+removed authority fails the follower with `writer_authority_missing`.
+A sequence regression within the same set requires re-enrollment.
 
 **Local freshness clock.** On Linux, reader confirmation age, the backend
 projection budget, control-state cache age, fleet observation age and
