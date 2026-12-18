@@ -7327,3 +7327,33 @@ has no transfer) acquires a new requirement.
 CLI, wire, claim semantics, approvals, live platform requirements and
 gates are unchanged. Batch 78's real-bytes golden remains the guard for
 the pre-T path, and R-AUDIT-F5 stays open.
+
+**R-AUDIT-F5: why the published head is insufficient (2026-12-18).**
+At `0a6197e3` an ordinary `/1` seed publication on local Azurite was
+recovered in separate staging directories with identical database bytes
+and no local publication receipt. An exact copy of the 297-byte engine
+receipt reproduced the original result. Removing the final LF or adding a
+space before it preserved the parsed fields but produced different
+`seed_receipt_digest` values and hence different decision 23(d) digests.
+The printed authority, writer, epoch and head did not change. The original
+staging directory was preserved and its retry still matched. This tests
+receipt reconstruction, not a transfer, `/2` approval or permission to
+rewrite artifacts. Private driver and result SHA-256, run `72914333`:
+`47221bbca889c165f483ecd307a2119aa0712dc084baec897760de95c48f01ed`,
+`902a12d6c734d089a72478a00fcf26bfc798ea6b925e4b9984dd57ea20b2c69d`.
+
+`expected_route = None` proves only that reservation found no predecessor.
+The ordinary publisher takes no tenant ID and retains the receipt locally.
+An absent WP-B1 chain cannot distinguish that case from an interrupted
+ABSENT publication. A headless claim can predate both publication receipts.
+Requiring a completed chain on every transfer would strand that recovery.
+
+For full pre-T enforcement, the publisher would need to commit the exact
+receipt digest and its tenant and authority identity before the first
+claim. That commitment would need independent verification against the
+reserved target and prepared authority before a new dispatch journals
+`Reconciling`. The request itself cannot supply the proof. Existing origins
+without that evidence need an explicit policy, not retroactive approval.
+Reconciliation of a dispatched T and handoff of a landed T must not depend
+on re-creating pre-T evidence. This is a missing contract, not a change to
+the dispatch or recovery rules.

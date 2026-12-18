@@ -1344,6 +1344,30 @@ baseline and corrected result SHA-256, respectively:
 `1fbb67b728a0d4fafd55f5a7496d942bc60ceeb713e2b4c3514a481609b9ec5f`,
 `bfd6dd51f03187935a1b8549dce5ea75d6cbc4804afd84100262605b68ea6b28`.
 
+**ITEM-014/017: delayed acknowledgements across two gateways (2026-12-18,
+local).** At `0a6197e3`, two gateway processes confirmed generation 4
+(dedicated writer, epoch 1) in an encrypted Azurite fixture. A loopback
+relay held three distinct PUT replies, all already 204 at epoch 1. We
+disconnected only the second gateway from the control store and published
+generation 5 with a directory floor of epoch 2. The authority stayed at
+epoch 1 throughout; this was not a transfer.
+
+The first gateway confirmed generation 5 and suppressed the first success
+(502 `write_outcome_unknown`, no epoch header). The isolated gateway still
+reported ready at generation 4 before and after forwarding the second 204
+at epoch 1. Once its readiness returned 503 `control_state_stale`, it
+suppressed the third success with the same 502 and no epoch header. Both
+confirmed generation 5 after reconnection. The 5,000 ms bound runs from
+the local confirmation, not from disconnection. The check covers receipt
+of upstream headers, not a response already streaming to the client.
+Neither one gateway's readiness nor publication alone proves fleet-wide
+exclusion. OD-002 and GATE-003/005 remain open.
+
+Clean repeat `4fd97985` (the first observer needed manual shutdown of its
+second gateway during teardown). Private driver and result SHA-256:
+`364acf1f66e54f5c8c012c2fb2fb65aa704dd3788d7f2e9e0b10fd19983c46cb`,
+`2536301618620bba12ff0c25b7cfe42ddf1dea3c2efe8f2596733ab580f2fc7a`.
+
 ### EPIC-005: Reader fleet (archive consumption and reader routing) - 8 person-days
 **Requirements**: FR-010, FR-011, FR-016, C-02/C-04. **Dependencies**: EPIC-000, EPIC-001 decision, EPIC-002, EPIC-004. **Deliverable**: reader apps apply verified history by the chosen strategy, report position/age, self-gate readiness on staleness; gateway routes eligible reads when a tenant opts in; freshness-required reads stay on the writer.
 

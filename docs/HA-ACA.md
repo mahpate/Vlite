@@ -428,6 +428,13 @@ check, then returned 204 after the successor began serving. The successor
 did not have that write. Reconcile client acknowledgements against the
 recovered data; do not replay a write just because the connection closed.
 
+Publishing a higher directory epoch is not a fleet-wide fence. Check the
+published generation on **every** serving gateway. A disconnected gateway
+can still forward an old writer's pending success while its previous
+snapshot is within `s_ctl_ms`. Once it sees the higher epoch or its snapshot
+expires, it returns 502 `write_outcome_unknown` instead. Neither response
+proves that the write reached the recovery archive.
+
 Deactivate **all** old writer revisions, wait for **every** revision to have
 zero replicas, and re-enumerate to confirm they remain stopped. Follow the
 [deployment stop requirements](../deploy/azure-container-apps/ha/README.md#private-material-and-intended-reconciliation).
@@ -1812,9 +1819,17 @@ Together with `authority_prefix` it names exactly one authority.
 
    Copy `target` and the acknowledgement from the report. The report does not
    print `target_id`, `app_resource_id`, `environment_resource_id` or
-   `route_receipt_digest`: they name the successor writer and the tenant's
-   route, which only the steps after T use, but the binding records them for
-   good. Before anything is written, `transfer` reads the authority once more
+   `route_receipt_digest`. The binding records these permanently. For a
+   never-activated tenant, including headless recovery, hash the exact
+   original engine seed receipt bytes (including the final LF) with SHA-256.
+   Hash the ASCII text `vlite.not-activated/1`, one LF, then the 64 lowercase
+   hex characters of that first digest, with no final LF. Use the lowercase
+   hex result as `route_receipt_digest`. Do not reserialize the receipt or
+   hash the publication receipt. Stop if the original cannot be verified:
+   the transfer binds the submitted digest but does not recompute it before
+   moving the epoch. A later staged bootstrap check cannot undo T.
+
+   Before anything is written, `transfer` reads the authority once more
    and requires the marker (`transfer_target_not_managed`), the request's
    installation, scope and lineage, and exactly the store and prefix the flags
    name (`lifecycle_target_mismatch`). It then accepts the operation and, in
