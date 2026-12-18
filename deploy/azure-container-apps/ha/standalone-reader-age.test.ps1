@@ -6,6 +6,11 @@
 # (x-vlite-applied-age-ms) within 10,000 ms. Ages 0 and 10000 qualify. A missing, duplicated, over-bound or
 # malformed age on a 200 read or on an expected 404 read fails the round at that read, without a retry.
 # The control: a lagging reader epoch, which the reader can still outgrow, is retried.
+# Transport: every round sends through one persistent, redirect-free session whose only header is the call's
+# Authorization. A request that gets no response (reset, timeout, refused redirect) is never credited or retried:
+# the round saves a failed 'gateway transport' check with its request ordinal, method, synthetic path, completed
+# check count and whether a mutation may have applied, then throws; no raw error text, token or URL is kept.
+# The last section runs the script's own Call against a real loopback socket with the real cmdlet.
 $ErrorActionPreference = 'Stop'
 
 function Assert($Condition, [string]$Message) { if (-not $Condition) { throw $Message } }
@@ -16,6 +21,7 @@ $ageSimulation = @{
     Gateway = 'http://127.0.0.1:18080'; Token = 'synthetic-tenant-token'; Lineage = '00000000000046b4'
     Reads = [Collections.Generic.List[string]]::new(); Replies = @{}
     Case = $null; Requests = [Collections.Generic.List[string]]::new(); Sleeps = [Collections.Generic.List[string]]::new(); Attempts = 0; Next = 0
+    Session = $null
 }
 # Round 1 reads, in order: the seed vectors, the churn survivors and three deleted churn ids (404).
 $docs = @{ 1 = '[1.0,0.0]'; 2 = '[0.0,1.0]'; 3 = '[0.75,0.75]' }
@@ -38,17 +44,45 @@ $readCount = $ageSimulation.Reads.Count
 # One reader response per request, in the shape Invoke-WebRequest returns: a case-insensitive header
 # dictionary whose values are string arrays, so a repeated header carries every value.
 function Invoke-WebRequest {
-    param([string]$Method, [string]$Uri, [hashtable]$Headers, $Body, [string]$ContentType, [switch]$SkipHttpErrorCheck, [int]$TimeoutSec)
+    param([string]$Method, [string]$Uri, [hashtable]$Headers, $Body, [string]$ContentType, [switch]$SkipHttpErrorCheck, [int]$TimeoutSec,
+        [Microsoft.PowerShell.Commands.WebRequestSession]$WebSession, [int]$MaximumRedirection = -1)
     $sim = $ageSimulation
     $index = $sim.Requests.Count
     $sim.Requests.Add("$Method $Uri")
+    # The real cmdlet copies -Headers into -WebSession for good, so Authorization may only ride on the round's
+    # one session, set for this call alone; nothing may follow a redirect, and the timeout stays 30 s.
+    if ($null -eq $WebSession -or $null -ne $Headers -or $MaximumRedirection -ne 0 -or $TimeoutSec -ne 30 -or -not $SkipHttpErrorCheck -or
+        ($index -gt 0 -and -not [object]::ReferenceEquals($WebSession, $sim.Session))) {
+        throw "simulated gateway: request $($index + 1) is not on the round's redirect-free session"
+    }
+    $sim.Session = $WebSession
+    $auth = if ($WebSession.Headers.ContainsKey('Authorization')) { $WebSession.Headers['Authorization'] } else { $null }
+    if ($WebSession.Headers.Count -ne [int]($null -ne $auth)) { throw "simulated gateway: request $($index + 1) carries a stale header" }
+    if ($sim.Case.FailAt -eq $index + 1) { throw $sim.Case.FailWith }
+    if ($sim.Case.Phase -cne 'reader') {
+        # seed and churn: the first two reads go without a token and with the revoked one; all else uses the token.
+        $path = $Uri.Substring($sim.Gateway.Length)
+        $key = "$Method $path"
+        $want = switch ($index) { 0 { $null } 1 { 'Bearer synthetic-revoked-token' } default { "Bearer $($sim.Token)" } }
+        if ($auth -cne $want -or ($index -lt 2 -and $key -cne 'GET /v1/collections')) { throw "simulated gateway: unexpected request $($index + 1)" }
+        $status, $content = if ($index -lt 2) { 401, '{"error":"unauthorized"}' }
+        elseif ($key -ceq 'POST /v1/admin/tenants') { 403, '{"error":"forbidden"}' }
+        elseif ($key -ceq 'POST /v1/collections') { 201, '{}' }
+        elseif ($key -ceq 'POST /v1/collections/churn/batches') { 200, '{}' }
+        elseif ($key -cmatch '\APUT /v1/collections/docs/vectors/[123]\z') { 200, '{}' }
+        elseif ($key -ceq 'POST /v1/collections/docs/search') { 200, '{"results":[{"id":"1","score":1.0}]}' }
+        elseif ($Method -ceq 'GET' -and $path.StartsWith('/v1/collections/') -and $sim.Replies.ContainsKey($path.Substring(16))) { $sim.Replies[$path.Substring(16)] }
+        else { throw "simulated gateway: unexpected request $($index + 1)" }
+        $none = [Collections.Generic.Dictionary[string, Collections.Generic.IEnumerable[string]]]::new([StringComparer]::OrdinalIgnoreCase)
+        return [pscustomobject]@{ StatusCode = $status; Content = $content; Headers = $none }
+    }
     # Every attempt reads in the script's order from the first read, and may stop early at a failed read.
     $prefix = "$($sim.Gateway)/v1/collections/"
     $path = if ($Uri.StartsWith($prefix, [StringComparison]::Ordinal)) { $Uri.Substring($prefix.Length) } else { '' }
     if ($path -ceq $sim.Reads[0]) { $sim.Attempts++; $sim.Next = 0 }
     if ($sim.Attempts -gt $sim.Case.Retries + 1) { throw 'simulated gateway: a read beyond the allowed attempts' }
     if ($Method -cne 'GET' -or $sim.Next -ge $sim.Reads.Count -or $path -cne $sim.Reads[$sim.Next] -or $null -ne $Body -or
-        $null -eq $Headers -or $Headers['Authorization'] -cne "Bearer $($sim.Token)") {
+        $auth -cne "Bearer $($sim.Token)") {
         throw "simulated gateway: unexpected request $Method $Uri"
     }
     $sim.Next++
@@ -83,20 +117,25 @@ try {
 
     # Age is every read's header values (none: no header); At names one read that carries AtAge instead.
     function Invoke-ReaderRound([hashtable]$Overrides) {
-        $settings = @{ Age = @('0'); At = $null; AtAge = @(); LagFirst = $false; MinEpoch = 1; Retries = 0 }
+        $settings = @{ Age = @('0'); At = $null; AtAge = @(); LagFirst = $false; MinEpoch = 1; Retries = 0; Phase = 'reader'; FailAt = 0; FailWith = $null }
         foreach ($key in $Overrides.Keys) { $settings[$key] = $Overrides[$key] }
         $ageSimulation.Case = $settings
-        $ageSimulation.Requests.Clear(); $ageSimulation.Sleeps.Clear(); $ageSimulation.Attempts = 0; $ageSimulation.Next = 0
+        $ageSimulation.Requests.Clear(); $ageSimulation.Sleeps.Clear(); $ageSimulation.Attempts = 0; $ageSimulation.Next = 0; $ageSimulation.Session = $null
         $stateDir = Join-Path $root ([Guid]::NewGuid().ToString('N'))
-        $result = @{ Output = $null; Failure = $null; Saved = $null }
+        $result = @{ Output = $null; Failure = $null; Saved = $null; SavedText = $null }
         try {
-            $result.Output = @(& $assertScript -GatewayUrl $ageSimulation.Gateway -TokensFile $tokensFile -Phase reader -StateDir $stateDir `
+            $result.Output = @(& $assertScript -GatewayUrl $ageSimulation.Gateway -TokensFile $tokensFile -Phase $settings.Phase -StateDir $stateDir `
                     -MinReaderEpoch $settings.MinEpoch -LocalQualification)
         } catch { $result.Failure = $_.Exception.Message }
-        $saved = Join-Path $stateDir 'reader-1.json'
-        if (Test-Path -LiteralPath $saved) { $result.Saved = [IO.File]::ReadAllText($saved) | ConvertFrom-Json -AsHashtable }
+        $saved = Join-Path $stateDir "$($settings.Phase)-1.json"
+        if (Test-Path -LiteralPath $saved) {
+            $result.SavedText = [IO.File]::ReadAllText($saved)
+            $result.Saved = $result.SavedText | ConvertFrom-Json -AsHashtable
+        }
         $result.Requests = $ageSimulation.Requests.Count
         $result.Sleeps = $ageSimulation.Sleeps.Count
+        # The round's session must leave no header behind, whether it passed or threw.
+        Assert ($null -ne $ageSimulation.Session -and $ageSimulation.Session.Headers.Count -eq 0) "$($settings.Phase) round left its session headers set"
         $result
     }
 
@@ -160,8 +199,129 @@ try {
             $refusals++
         }
     }
+
+    # A request with no response: one failed check with a structured diagnostic, no credit, no retry, no raw text.
+    $rawError = 'raw-transport-text Authorization: Bearer synthetic-tenant-token http://user:secret@127.0.0.1:18080/v1/collections'
+    $leaks = @('raw-transport-text', 'synthetic-tenant-token', 'synthetic-revoked-token', 'Bearer', '127.0.0.1', 'user:secret', 'Exception')
+    $receiptKeys = 'at,checks,consistency_retries,credential,phase,reader_evidence,reader_served_responses,revoked_credential,round,tenant'
+    # Control: a complete churn round keeps its receipt shape, with no transport entry.
+    $r = Invoke-ReaderRound @{ Phase = 'churn' }
+    Assert ($null -eq $r.Failure -and $r.Output.Count -eq 1 -and $r.Output[0] -ceq 'assert churn/1 passed: 44 checks') "churn control: $($r.Failure)"
+    Assert ($r.Requests -eq 44 -and $r.Sleeps -eq 0 -and (($r.Saved.Keys | Sort-Object) -join ',') -ceq $receiptKeys -and
+        @($r.Saved.checks | Where-Object { $_.ok -eq $true }).Count -eq 44) 'churn control: wrong receipt'
+    $transport = @(
+        @{ Label = 'churn batch reset'; Phase = 'churn'; FailAt = 12; Type = 'Net.Http.HttpRequestException'; Method = 'POST'; Path = '/v1/collections/churn/batches'; Done = 11; Mutation = $true; Served = 0 }
+        @{ Label = 'seed vector write reset'; Phase = 'seed'; FailAt = 5; Type = 'Net.Http.HttpRequestException'; Method = 'PUT'; Path = '/v1/collections/docs/vectors/1'; Done = 4; Mutation = $true; Served = 0 }
+        @{ Label = 'seed search timeout'; Phase = 'seed'; FailAt = 11; Type = 'Threading.Tasks.TaskCanceledException'; Method = 'POST'; Path = '/v1/collections/docs/search'; Done = 10; Mutation = $false; Served = 0 }
+        @{ Label = 'fresh reader round reset'; Phase = 'reader'; FailAt = 2; Type = 'Net.Http.HttpRequestException'; Method = 'GET'; Path = '/v1/collections/docs/vectors/2'; Done = 0; Mutation = $false; Served = 1 }
+    )
+    foreach ($case in $transport) {
+        $label = $case.Label
+        $r = Invoke-ReaderRound @{ Phase = $case.Phase; FailAt = $case.FailAt; FailWith = (New-Object $case.Type $rawError) }
+        $unknown = if ($case.Mutation) { '; mutation outcome unknown' } else { '' }
+        $want = "assert $($case.Phase)/1 failed: gateway transport (request $($case.FailAt) $($case.Method) $($case.Path) had no usable response$unknown)"
+        Assert ($null -eq $r.Output -and $r.Failure -ceq $want) "$label`: expected '$want', got: $($r.Failure)"
+        Assert ($r.Requests -eq $case.FailAt -and $r.Sleeps -eq 0) "$label`: $($r.Requests) requests and $($r.Sleeps) retries"
+        $saved = $r.Saved
+        Assert ($null -ne $saved) "$label`: no receipt saved"
+        $last = $saved.checks[-1]
+        Assert ($saved.checks.Count -eq $case.Done + 1 -and $last.name -ceq 'gateway transport' -and $last.ok -eq $false -and
+            @($saved.checks | Where-Object { $_.ok -eq $true }).Count -eq $case.Done) "$label`: wrong saved checks"
+        Assert ($saved.reader_served_responses -eq $case.Served -and $saved.consistency_retries -eq 0 -and $null -eq $saved.reader_evidence) "$label`: a failed request was credited"
+        $failure = $saved.transport_failure
+        Assert ((($failure.Keys | Sort-Object) -join ',') -ceq 'ambiguous_mutation,completed_checks,method,path,request' -and
+            $failure.request -eq $case.FailAt -and $failure.method -ceq $case.Method -and $failure.path -ceq $case.Path -and
+            $failure.completed_checks -eq $case.Done -and $failure.ambiguous_mutation -eq $case.Mutation) "$label`: wrong transport diagnostic"
+        foreach ($leak in $leaks) {
+            Assert (-not $r.Failure.Contains($leak) -and -not $r.SavedText.Contains($leak)) "$label`: '$leak' leaked into the failure or receipt"
+        }
+    }
+
+    # Real loopback: the script's own Call/Check/Save with the real cmdlet against a scripted socket gateway.
+    Remove-Item -LiteralPath Function:\Invoke-WebRequest, Function:\Start-Sleep
+    $parsed = [Management.Automation.Language.Parser]::ParseFile($assertScript, [ref]$null, [ref]$null)
+    foreach ($name in 'Call', 'Check', 'Save') {
+        $definition = $parsed.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name }, $true)
+        . ([scriptblock]::Create($definition.Extent.Text))
+    }
+    $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+    $listener.Start()
+    $wire = [Collections.Concurrent.ConcurrentQueue[string]]::new()
+    $clients = [Collections.Concurrent.ConcurrentBag[object]]::new()
+    $server = [powershell]::Create().AddScript({
+            param($listener, $wire, $clients)
+            $connection = 0
+            while ($true) {
+                try { $client = $listener.AcceptTcpClient() } catch { return }
+                $clients.Add($client); $connection++
+                $stream = $client.GetStream(); $in = [IO.StreamReader]::new($stream, [Text.Encoding]::ASCII, $false, 1, $true)
+                while ($true) {
+                    try { $line = $in.ReadLine() } catch { break }
+                    if ($null -eq $line) { break }
+                    $auth = '-'; $cookie = '-'; $length = 0
+                    while (($header = $in.ReadLine()) -ne '') {
+                        if ($header -match '^authorization:\s*(.*)$') { $auth = $Matches[1] }
+                        if ($header -match '^cookie:\s*(.*)$') { $cookie = $Matches[1] }
+                        if ($header -match '^content-length:\s*(\d+)$') { $length = [int]$Matches[1] }
+                    }
+                    $buffer = [char[]]::new($length); $read = 0
+                    while ($read -lt $length) { $read += $in.Read($buffer, $read, $length - $read) }
+                    $method, $path = $line.Split(' ')[0, 1]
+                    $wire.Enqueue("$connection $method $path auth=$auth cookie=$cookie")
+                    if ($path -ceq '/v1/abort') { break }
+                    $reply = switch ($path) {
+                        '/v1/cookie' { "HTTP/1.1 200 OK`r`nSet-Cookie: vlite_fixture=synthetic; Path=/`r`nContent-Length: 2`r`n`r`n{}" }
+                        '/v1/redirect' { "HTTP/1.1 302 Found`r`nLocation: /v1/elsewhere`r`nContent-Length: 0`r`n`r`n" }
+                        default { "HTTP/1.1 200 OK`r`nContent-Length: 2`r`n`r`n{}" }
+                    }
+                    $bytes = [Text.Encoding]::ASCII.GetBytes($reply); $stream.Write($bytes, 0, $bytes.Length); $stream.Flush()
+                }
+                $client.Dispose()
+            }
+        }).AddArgument($listener).AddArgument($wire).AddArgument($clients)
+    $serving = $server.BeginInvoke()
+    $session = [Microsoft.PowerShell.Commands.WebRequestSession]::new()
+    try {
+        $GatewayUrl = "http://127.0.0.1:$($listener.LocalEndpoint.Port)"
+        $Phase = 'loopback'; $Round = 1; $StateDir = Join-Path $root 'loopback'
+        $tokens = [pscustomobject]@{ tenant = 'synthetic-tenant'; credential = 'synthetic-credential'; revoked_credential = 'synthetic-revoked' }
+        $checks = [Collections.Generic.List[object]]::new()
+        $script:requests = 0; $script:readerServed = 0; $script:lagRetries = 0; $script:readerEvidence = $null; $script:transportFailure = $null
+        # A token, then none, then the revoked token, then none: neither a token nor a cookie carries over.
+        $statuses = @((Call GET /v1/cookie 'synthetic-tenant-token' '').Status, (Call GET /v1/plain '' '').Status,
+            (Call GET /v1/plain 'synthetic-revoked-token' '').Status, (Call GET /v1/plain '' '').Status)
+        Assert (($statuses -join ',') -ceq '200,200,200,200' -and $session.Headers.Count -eq 0) "loopback: statuses $($statuses -join ',')"
+        $failures = @{}
+        foreach ($attempt in @(@('GET', '/v1/redirect', ''), @('POST', '/v1/abort', '{"name":"synthetic"}'))) {
+            try { $null = Call $attempt[0] $attempt[1] 'synthetic-tenant-token' $attempt[2]; $failures[$attempt[1]] = 'no failure' }
+            catch { $failures[$attempt[1]] = $_.Exception.Message }
+            Assert ($session.Headers.Count -eq 0) "loopback: $($attempt[1]) left session headers set"
+            $receipt = [IO.File]::ReadAllText((Join-Path $StateDir 'loopback-1.json'))
+            foreach ($leak in $leaks + 'synthetic-tenant-token', 'vlite_fixture', 'HttpRequestException', 'redirect count') {
+                Assert (-not $receipt.Contains($leak) -and -not $failures[$attempt[1]].Contains($leak)) "loopback: '$leak' leaked for $($attempt[1])"
+            }
+            $receipt = $receipt | ConvertFrom-Json
+            Assert ($receipt.transport_failure.path -ceq $attempt[1] -and $receipt.checks[-1].ok -eq $false) "loopback: wrong receipt for $($attempt[1])"
+            $checks.Clear(); $script:transportFailure = $null
+        }
+        Assert ($failures['/v1/redirect'] -ceq 'assert loopback/1 failed: gateway transport (request 5 GET /v1/redirect had no usable response)') "loopback redirect: $($failures['/v1/redirect'])"
+        Assert ($failures['/v1/abort'] -ceq 'assert loopback/1 failed: gateway transport (request 6 POST /v1/abort had no usable response; mutation outcome unknown)') "loopback abort: $($failures['/v1/abort'])"
+    } finally {
+        $session.Dispose(); $listener.Stop()
+        foreach ($client in $clients) { $client.Dispose() }
+        $null = $serving.AsyncWaitHandle.WaitOne(5000); $server.Dispose()
+    }
+    $seen = @($wire.ToArray())
+    $expected = @('GET /v1/cookie auth=Bearer synthetic-tenant-token cookie=-', 'GET /v1/plain auth=- cookie=-',
+        'GET /v1/plain auth=Bearer synthetic-revoked-token cookie=-', 'GET /v1/plain auth=- cookie=-',
+        'GET /v1/redirect auth=Bearer synthetic-tenant-token cookie=-', 'POST /v1/abort auth=Bearer synthetic-tenant-token cookie=-')
+    # The redirect target is never requested and the aborted mutation is sent once.
+    Assert ((($seen | ForEach-Object { $_.Substring($_.IndexOf(' ') + 1) }) -join '|') -ceq ($expected -join '|')) "loopback wire: $($seen -join ' | ')"
+    # One persistent connection serves the round (the cmdlet keeps a session's client from PowerShell 7.4).
+    $connections = @($seen | ForEach-Object { $_.Split(' ')[0] } | Sort-Object -Unique)
+    Assert ($PSVersionTable.PSVersion -lt [version]'7.4' -or $connections.Count -eq 1) "loopback: $($connections.Count) connections for one session"
 } finally {
     Remove-Item -LiteralPath $root -Recurse -Force
 }
 
-"PASS: standalone reader age ($($passing.Count) qualifying rounds, $refusals immediate refusals)."
+"PASS: standalone reader age ($($passing.Count) qualifying rounds, $refusals immediate refusals, $($transport.Count) transport failures, real loopback session on $($connections.Count) connection(s))."
