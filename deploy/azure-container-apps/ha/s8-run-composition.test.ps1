@@ -249,7 +249,12 @@ function New-Capability([string]$Kind, [string]$Job, [string]$Case) {
     return [ordered]@{ job_name = $Job; kind = $Kind; protocol = "vlite.$Kind/1"; residuals = @("${Kind}: a residual"); required_cases = @([ordered]@{ case = $Case; target = 'lib' }) }
 }
 $w1b = $ascii.GetBytes((Canonical ([ordered]@{
+    acceptor = [ordered]@{ authentication_kind = 'entra-managed-identity'; verb = 'tenant-deployment d9-accept'; workload = 'drv' }
     capabilities = @((New-Capability 's2-c' 'ha-s2-c' 'capacity::a'), (New-Capability 's3-b2' 'ha-s3-b2' 'backup::b'), (New-Capability 'cr-s4-1' 'ha-cr-s4-1' 'reader::c'))
+    capacity = [ordered]@{ approved_records = @('5' * 64) }
+    controls = [ordered]@{ campaign_ended = 'control/v1/campaign-ended.json'; revoked_prefix = 'control/v1/revoked/' }
+    domain = 's8-campaign'; locators = [ordered]@{ image_receipt = 'receipts/v1/image.json'; request_prefix = 'requests/v1/' }
+    run_actor = [ordered]@{ directory_id = $directory; object_id_sha256 = '6' * 64 }
     repository = 'mahpate/Vlite'; resource_group_id = $group; schema = 'vlite.s8-acceptor-policy/1'; status = 'approved'
     s7 = [ordered]@{ job_name = 'ha-azurite'; required_cases = @([ordered]@{ case = 'alpha::one'; target = 'ha_target' }); workflow_path = '.github/workflows/ci.yml' } })))
 $s7 = [ordered]@{ ci_run_id = [long]123; conclusion = 'success'; counts = [ordered]@{ expected = [long]3; failed = [long]0; ignored = [long]0; passed = [long]3 }

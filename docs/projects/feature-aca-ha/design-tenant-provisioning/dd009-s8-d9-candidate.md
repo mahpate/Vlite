@@ -20,7 +20,10 @@ bytes, publishes the request and starts the job.
   evidence, the three prerequisites, WP-B1's evidence, the C4 references, the acceptor policy's reference with W1b's
   bytes, W1a's bytes, the validity window and a clock. Before it builds anything, it checks:
   - **W1b:** as the producers read it (C(policy), the three capabilities in G's order with their compiled
-    protocols), with its `resource_group_id`;
+    protocols), with its `resource_group_id`; and as G decodes it, its closed `AcceptorPolicy` (`policy.rs`,
+    `deny_unknown_fields`): exactly its 12 members (`schema`, `status`, `domain`, `repository`, `resource_group_id`,
+    `run_actor`, `acceptor`, `capacity`, `s7`, `capabilities`, `controls`, `locators`), each under its exact name,
+    compared ordinally over the decoded map's own keys (`acceptor policy members`);
   - **the binding:** C4's closed shape and formats, with the harness's own subscription and RG, which is W1b's;
     G's restricted profile (strings of at most 4096 printable-ASCII characters); and G's store prefixes (ending in
     `/`, not absolute, no `\`, `.` or `..` segment);
@@ -46,14 +49,14 @@ bytes, publishes the request and starts the job.
   "vlite.dd009-d9-candidate/1", value}`), `acceptance_key` and `idempotency_key`.
 
 W1b's `status` is not checked: a draft policy still assembles, and G refuses it at D9 (`policy status`). That is how
-a rehearsal under a draft policy reaches G. W1b's `capacity.approved_records` and `run_actor` are G's checks too.
-Refusals throw `s8_d9_candidate_refused: <rule>`.
+a rehearsal under a draft policy reaches G. W1b's members must all be there, but the values of `capacity`,
+`run_actor`, `acceptor`, `controls` and `locators` are G's checks. Refusals throw `s8_d9_candidate_refused: <rule>`.
 
 ## The cross-implementation vectors
 
 [`candidate_vectors.json`](../../../../src/server/tenant_provisioning/d9_readers/candidate_vectors.json), beside the
-product's readers, holds two vectors that the product computed at HA batch 57 with the colour fix, the s2-c slice and
-W2 and W3 (`92be4e32`), in a scratch test of `qualification_tests.rs` that is not committed:
+product's readers, holds two vectors originally computed at HA batch 57 (`92be4e32`). ITEM-035 refreshed the
+harness fixture only:
 - **`product_fixture`:** G's own `scoped_candidate()`, its canonical bytes, `candidate_digest`, `acceptance_key` and
   B's binding digest. The suite recomputes all three from the bytes with the harness's functions.
 - **`harness_fixture`:** the suite's own candidate, assembled by the harness, with its exact bytes (`candidate`). The
@@ -61,6 +64,10 @@ W2 and W3 (`92be4e32`), in a scratch test of `qualification_tests.rs` that is no
   and computed the digest, the key and B's binding digest that the suite pins. The suite compares its bytes with
   `candidate` exactly. `-WriteVectors` writes `candidate` only when the bytes hash to the product's `raw_sha256` at
   its `byte_length`; it never writes the product's values.
+  - The old 856-byte, six-member synthetic policy is now a refusal case. The replacement is 1,436 bytes.
+    A scratch Rust test on `ad2c8872` decoded the new 9,037-byte candidate with `decode_candidate`, checked
+    that only the `acceptor_policy` reference changed and verified the same `acceptance_key`. It computed
+    the length, raw SHA-256 and framed digest before `-WriteVectors` wrote the assembler's unmodified bytes.
 
 S3's Rust test, which lands separately, reads the file with `include_str!` and runs both fixtures through G's real
 `decode_candidate` and `acceptance_key`.
@@ -117,6 +124,20 @@ bytes, the vectors beside their reader and the key's printable-ASCII fields):
   window's edges.
   - The count half of the closed-member check was tried too and is equivalent, so it is not in the table: every
     member is also checked by its own rule, so a missing one refuses either way.
+
+## Executed offline evidence: ITEM-035, W1b's closed shape (2026-12-18)
+
+The old assembler accepted the six-member fixture. With the fix, both pwsh 7.6.11 and Windows PowerShell 5.1
+passed 192 checks, including the unchanged compiled W1b, a draft, every missing member, an extra member,
+same-count substitutions, case changes, shadowing names and the single key `controls,domain`. That last key
+would match a comma-joined list of sorted names. The test compares the expected names against `AcceptorPolicy`
+in `policy.rs`. Neither the synthetic policy nor the draft grants approval.
+
+Both shells also passed D9 step (821), ordinal (232), composition with the complete fixture (475), producer
+policy (275), acceptor policy (90) and plan commands (114). The 101 Rust D9 reader tests included both
+cross-language vectors. Regenerating W1a changed only the campaign and D9 assembler blob IDs; a live run
+still requires the corresponding approved policy.
+
 ## Not in it
 
 - **The D9 step (`s8-d9-step.ps1`):** the candidate's retention, the `d9` request (W6), the pre-created job's start

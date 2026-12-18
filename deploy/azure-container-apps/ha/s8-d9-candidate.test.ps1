@@ -19,6 +19,10 @@ $mutantTable = [ordered]@{
     keyAscii = @("if (`$text -isnot [string] -or `$text -cnotmatch '\A[\x20-\x7e]*\z') { Stop-VLiteS8D9Candidate 'acceptance key field is not a printable-ASCII string' }", '')
     membersKnown = @("if (-not `$known) { return `$false }", '')
     membersOrdinal = @("if ([string]::Equals([string]`$key, `$name, [StringComparison]::Ordinal)) { `$known = `$true }", "if ([string]::Equals([string]`$key, `$name, [StringComparison]::OrdinalIgnoreCase)) { `$known = `$true }")
+    policyCount = @("if (`$members.Count -ne `$script:VLiteS8D9PolicyMembers.Count) { Stop-VLiteS8D9Candidate 'acceptor policy members' }", '')
+    policyKnown = @("if (-not `$known) { Stop-VLiteS8D9Candidate 'acceptor policy members' }", '')
+    policyOrdinal = @("if ([string]::Equals(`$member, `$name, [StringComparison]::Ordinal)) { `$known = `$true }", "if ([string]::Equals(`$member, `$name, [StringComparison]::OrdinalIgnoreCase)) { `$known = `$true }")
+    policyJoined = @("if (`$members.Count -ne `$script:VLiteS8D9PolicyMembers.Count) { Stop-VLiteS8D9Candidate 'acceptor policy members' }", "if ((@(`$members | Sort-Object) -join ',') -cne (@(`$script:VLiteS8D9PolicyMembers | Sort-Object) -join ',')) { Stop-VLiteS8D9Candidate 'acceptor policy members' }; `$members = @()")
     artifactMin = @("-not (Test-VLiteS8D9Count `$Ref['byte_length'] 1)", "-not (Test-VLiteS8D9Count `$Ref['byte_length'] 0)")
     artifactMax = @(" -or `$Ref['byte_length'] -gt ([decimal]`$script:VLiteS8D9MaxRecord) -or", ' -or')
     artifactName = @("-not [string]::Equals([string]`$Ref['name'], `"objects/`$(`$Ref['raw_sha256'])`", [StringComparison]::Ordinal) -or", '')
@@ -147,10 +151,16 @@ function New-Capability([string]$Kind, [string]$Job, [string]$Case) {
         required_cases = @([ordered]@{ case = $Case; target = 'lib' }) }
 }
 function New-Policy([hashtable]$Changes = @{}) {
-    # W1b's shape, C(policy): what the producers and the assembler read.
+    # W1b's shape, C(policy): G's AcceptorPolicy, all 12 of its members (policy.rs); the producers and the assembler
+    # read 5 of them.
     $policy = [ordered]@{
+        acceptor = [ordered]@{ authentication_kind = 'entra-managed-identity'; verb = 'tenant-deployment d9-accept'; workload = 'drv' }
         capabilities = @((New-Capability 's2-c' 'ha-s2-c' 'capacity::a'), (New-Capability 's3-b2' 'ha-s3-b2' 'backup::b'),
             (New-Capability 'cr-s4-1' 'ha-cr-s4-1' 'reader::c'))
+        capacity = [ordered]@{ approved_records = @('5' * 64) }
+        controls = [ordered]@{ campaign_ended = 'control/v1/campaign-ended.json'; revoked_prefix = 'control/v1/revoked/' }
+        domain = 's8-campaign'; locators = [ordered]@{ image_receipt = 'receipts/v1/image.json'; request_prefix = 'requests/v1/' }
+        run_actor = [ordered]@{ directory_id = $directory; object_id_sha256 = '6' * 64 }
         repository = 'mahpate/Vlite'; resource_group_id = $group; schema = 'vlite.s8-acceptor-policy/1'; status = 'approved'
         s7 = [ordered]@{ job_name = 'ha-azurite'; required_cases = @([ordered]@{ case = 'alpha::one'; target = 'ha_target' }, [ordered]@{ case = 'gamma'; target = 'lib' })
             workflow_path = '.github/workflows/ci.yml' }
@@ -218,6 +228,7 @@ if ($WriteVectors) {
     Write-Output "wrote $vectorsPath"
     return
 }
+Same (Canonical $result.candidate.acceptor_policy) (Canonical (New-Ref $ascii.GetString($w1b))) 'golden: the candidate names the complete W1b'
 Same (Get-VLiteS8Sha256 $result.bytes) $harness.raw_sha256 'golden: the candidate''s exact bytes'
 Same $result.bytes.Length $harness.byte_length 'golden: the candidate''s length'
 Same $ascii.GetString($result.bytes) $harness.candidate 'golden: the candidate''s bytes are the committed ones the product decodes'
@@ -239,6 +250,8 @@ Same "$($result.candidate.valid_from_unix_ms) $($result.candidate.expires_unix_m
 # The window's edges: valid from now, and until a millisecond after now.
 $null = Invoke-Candidate { param($p) $p.Clock = { [long]1796400000000 } }
 $null = Invoke-Candidate { param($p) $p.Expires = [long]1796400000002 }
+$legacyW1b = New-Policy @{ acceptor = $null; capacity = $null; controls = $null; domain = $null; locators = $null; run_actor = $null }
+Refused { param($p) $p.AcceptorPolicyBytes = $legacyW1b; $p.AcceptorPolicy = (New-Ref $ascii.GetString($legacyW1b)) } 'acceptor policy members' 'historical six-member fixture'
 
 # --- G's acceptance key: the binding's campaign and stores, never its candidate, evidence or build ------------------
 $key = (Invoke-Candidate).acceptance_key
@@ -378,13 +391,70 @@ foreach ($change in @(
 }
 foreach ($clock in @({ throw 'no clock' }, { 1; 2 }, { 0 }, { '1796400000001' })) { Refused { param($p) $p.Clock = $clock } 'validity clock' "validity: clock $clock" }
 
-# --- The committed W1b as the acceptor policy ------------------------------------------------------------------------
+# --- The committed W1b as the acceptor policy: G's closed AcceptorPolicy ----------------------------------------------
+# G decodes W1b as AcceptorPolicy (deny_unknown_fields), so the assembler takes exactly its 12 members, each under its
+# exact name. The list is policy.rs's, read here so that the suite moves with the product.
+$policyMembers = @('schema', 'status', 'domain', 'repository', 'resource_group_id', 'run_actor', 'acceptor', 'capacity', 's7', 'capabilities',
+    'controls', 'locators')
+$policyRust = [IO.File]::ReadAllText((Join-Path $root 'src\server\tenant_provisioning\d9_readers\policy.rs'))
+$policyStruct = [regex]::Match($policyRust, '#\[serde\(deny_unknown_fields\)\]\s*pub\(in crate::server\) struct AcceptorPolicy \{(?<body>[^}]*)\}')
+Assert $policyStruct.Success 'W1b: policy.rs declares AcceptorPolicy with deny_unknown_fields'
+Same (@([regex]::Matches($policyStruct.Groups['body'].Value, '(?m)^\s*pub (\w+):') | ForEach-Object { $_.Groups[1].Value }) -join ',') ($policyMembers -join ',') 'W1b: AcceptorPolicy''s members, in policy.rs''s order'
+function Sorted([string[]]$Names) {
+    $copy = [string[]]$Names.Clone()
+    [Array]::Sort($copy, [StringComparer]::Ordinal)
+    return ($copy -join ',')
+}
 $committed = [IO.File]::ReadAllBytes((Join-Path $root 'src\server\tenant_provisioning\d9_readers\s8-acceptor-policy.json'))
+$committedText = $ascii.GetString($committed)
 $committedS7 = Get-VLiteS8S7Expectation $committed 's7'
-$real = Invoke-Candidate { param($p) $p.AcceptorPolicyBytes = $committed; $p.AcceptorPolicy = (New-Ref $ascii.GetString($committed))
-    $p.S7.job_name = $committedS7.job_name; $p.S7.required_cases_sha256 = (Get-VLiteS8S7RequiredCasesSha256 $committedS7.required) }
+$committedCases = Get-VLiteS8S7RequiredCasesSha256 $committedS7.required
+Same (Canonical (ConvertFrom-VLiteS8Json $committedText)) $committedText 'W1b: the committed policy re-encodes exactly'
+Same (Sorted @((ConvertFrom-VLiteS8Json $committedText).PSBase.Keys)) (Sorted $policyMembers) 'W1b: the committed policy has exactly AcceptorPolicy''s members'
+function Invoke-Policy([byte[]]$Bytes) {
+    # These bytes as W1b, with the committed W1b's S7 job and required cases.
+    return (Invoke-Candidate { param($p) $p.AcceptorPolicyBytes = $Bytes; $p.AcceptorPolicy = (New-Ref $ascii.GetString($Bytes))
+        $p.S7.job_name = $committedS7.job_name; $p.S7.required_cases_sha256 = $committedCases })
+}
+function Edit-Committed([scriptblock]$Revise) {
+    # The committed W1b's record, revised (the block returns the record to encode), then re-encoded canonically.
+    $record = & $Revise (ConvertFrom-VLiteS8Json $committedText)
+    return ,([byte[]]$ascii.GetBytes((Canonical $record)))
+}
+$real = Invoke-Policy $committed
 Same $real.candidate.acceptor_policy.raw_sha256 (Get-VLiteS8Sha256 $committed) 'W1b: the committed policy is the acceptor policy'
 Same $real.idempotency_key $result.idempotency_key 'W1b: the policy is not in the key'
+# Its status is G's: a draft still assembles, and D9 refuses it (policy status).
+$draft = Edit-Committed { param($r) $r['status'] = 'draft'; $r }
+Same $ascii.GetString($draft) $committedText.Replace('"status":"approved"', '"status":"draft"') 'W1b: the draft is the committed policy with status draft'
+Same (Invoke-Policy $draft).candidate.acceptor_policy.raw_sha256 (Get-VLiteS8Sha256 $draft) 'W1b: a draft assembles'
+# A member missing: the producers refuse the 5 they read first, and the closed shape the other 7.
+foreach ($name in $policyMembers) {
+    $bytes = Edit-Committed { param($r) $r.Remove($name); $r }
+    $rule = if ($name -cin @('schema', 'repository', 'resource_group_id', 's7', 'capabilities')) { 'acceptor policy: ' } else { 'acceptor policy members' }
+    Refuses { Invoke-Policy $bytes } $rule "W1b without $name"
+}
+Refuses { Invoke-Policy (Edit-Committed { param($r) $r['notes'] = 'x'; $r }) } 'acceptor policy members' 'W1b with a 13th member'
+# 12 members, one of them not AcceptorPolicy's: another name, another case (the decoder's maps match names
+# case-insensitively), and Count, a name a PowerShell map's own property answers to.
+foreach ($case in @(@('status', 'state'), @('status', 'Status'), @('domain', 'Domain'), @('locators', 'locator'), @('run_actor', 'run-actor'),
+    @('status', 'Count'))) {
+    $bytes = Edit-Committed { param($r) Rename $r $case[0] $case[1] }
+    Refuses { Invoke-Policy $bytes } 'acceptor policy members' "W1b with $($case[1]) in $($case[0])'s place"
+}
+# PSBase never reaches the members: the decoder reserves the name, so the producers' read refuses it.
+Refuses { Invoke-Policy (Edit-Committed { param($r) Rename $r 'status' 'PSBase' }) } 'acceptor policy: s8_s7_refused: policy JSON' 'W1b with PSBase in status''s place'
+# A member named Keys shadows a map's .Keys: listing every member, itself included, it passes the producers' canonical
+# check, which enumerates .Keys; the map's own keys (PSBase) still have it.
+$shadow = $ascii.GetString((Edit-Committed { param($r) $r.Remove('status'); $names = [string[]]@(@($r.PSBase.Keys) + 'Keys')
+    [Array]::Sort($names, [StringComparer]::Ordinal); $r['Keyz'] = $names; $r }))
+$shadow = [byte[]]$ascii.GetBytes($shadow.Replace('"Keyz":', '"Keys":'))
+Same (Get-Refusal { Get-VLiteS8S7Expectation $shadow 's7' }) '' 'W1b: a Keys member listing every member passes the producers'' read'
+Refuses { Invoke-Policy $shadow } 'acceptor policy members' 'W1b with Keys in status''s place'
+# Two members joined into one name: 11 members whose names, sorted and joined with ',', are AcceptorPolicy's.
+$joined = Edit-Committed { param($r) $r.Remove('domain'); Rename $r 'controls' 'controls,domain' }
+Same (Sorted @((ConvertFrom-VLiteS8Json $ascii.GetString($joined)).PSBase.Keys)) (Sorted $policyMembers) 'W1b: controls,domain joins as AcceptorPolicy''s names do'
+Refuses { Invoke-Policy $joined } 'acceptor policy members' 'W1b with controls and domain as one member'
 
 Exit-VLiteS8AzGuard $azGuard
 Write-Output "s8-d9-candidate tests passed ($script:Checks checks)"

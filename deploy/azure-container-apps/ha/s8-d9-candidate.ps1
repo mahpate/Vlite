@@ -18,6 +18,9 @@ $script:VLiteS8D9CandidateSchema = 'vlite.dd009-d9-candidate/1'
 # G's MAX_RECORD_BYTES: the candidate and every artifact it names are at most 1 MiB.
 $script:VLiteS8D9MaxRecord = 1048576
 $script:VLiteS8D9MaxSafe = [long]9007199254740991
+# G's AcceptorPolicy (policy.rs), a closed record: these 12 members, each under its exact name (deny_unknown_fields).
+$script:VLiteS8D9PolicyMembers = @('schema', 'status', 'domain', 'repository', 'resource_group_id', 'run_actor', 'acceptor', 'capacity', 's7',
+    'capabilities', 'controls', 'locators')
 
 function Stop-VLiteS8D9Candidate([string]$Rule) {
     throw "s8_d9_candidate_refused: $Rule"
@@ -118,6 +121,15 @@ function Read-VLiteS8D9Policy([byte[]]$Policy) {
         $document = ConvertFrom-VLiteS8Json ([Text.UTF8Encoding]::new($false, $true).GetString($Policy))
         $group = Get-VLiteS8S7Member $document 'resource_group_id' 'policy resource group'
     } catch { Stop-VLiteS8D9Candidate "acceptor policy: $($_.Exception.Message)" }
+    # G decodes W1b as its closed AcceptorPolicy: exactly its members, each under its exact name. The decoded map's
+    # own keys (PSBase): a member named Keys would shadow them.
+    $members = [string[]]@($document.PSBase.Keys)
+    if ($members.Count -ne $script:VLiteS8D9PolicyMembers.Count) { Stop-VLiteS8D9Candidate 'acceptor policy members' }
+    foreach ($member in $members) {
+        $known = $false
+        foreach ($name in $script:VLiteS8D9PolicyMembers) { if ([string]::Equals($member, $name, [StringComparison]::Ordinal)) { $known = $true } }
+        if (-not $known) { Stop-VLiteS8D9Candidate 'acceptor policy members' }
+    }
     return @{ s7 = $s7; resource_group_id = $group; required_cases_sha256 = (Get-VLiteS8S7RequiredCasesSha256 $s7.required) }
 }
 

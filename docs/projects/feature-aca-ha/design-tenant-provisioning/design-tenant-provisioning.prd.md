@@ -7286,3 +7286,13 @@ requests. Run B's 1,071-byte request and decision 23(d) digest are
 unchanged. This does not relax plan admission or change which environment
 an operator may use. R-AUDIT-F5 remains separate: the product treats the
 route digest as opaque; the campaign derives it from the seed receipt.
+
+**R-AUDIT-F3 (D9 candidate assembler corrected, 2026-12-18).** The
+assembler now checks exactly the 12 top-level `AcceptorPolicy` names
+ordinally, including the count, against the decoded map's own keys.
+The compiled W1b is unchanged. Draft assembly remains deliberate:
+authorization, actor and capacity checks still belong to the product.
+The refreshed synthetic candidate changes only its policy reference;
+the Rust reader and PowerShell assembler agree on all 9,037 bytes,
+the digest and the unchanged acceptance key. W1a was regenerated for
+the changed producer scripts, not approved for a live campaign.
