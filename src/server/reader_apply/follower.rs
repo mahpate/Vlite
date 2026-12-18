@@ -1211,6 +1211,17 @@ impl Follower {
                     }
                     Err(error) => return Err(io_error(error)),
                 }
+                // Reclaim the disposable standby copy before measuring: a
+                // volume that holds both copies and the margin but not a
+                // third copy would otherwise refuse the reset on every
+                // retry. Only the standby's database goes; the served slot
+                // is untouched, and a shortage still retries without
+                // renewing freshness.
+                match fs::remove_file(&self.slots[standby]) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(io_error(error)),
+                }
                 let len = fs::metadata(&self.slots[state.served])
                     .map_err(io_error)?
                     .len();
@@ -1218,11 +1229,6 @@ impl Follower {
                     cloud::free_bytes(&self.config.follower_dir),
                     len.saturating_add(cloud::RESTORE_SPACE_MARGIN),
                 )?;
-                match fs::remove_file(&self.slots[standby]) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(io_error(error)),
-                }
                 let mut input = fs::File::open(&self.slots[state.served]).map_err(io_error)?;
                 let mut output =
                     cloud::create_private_file(&self.slots[standby]).map_err(io_error)?;

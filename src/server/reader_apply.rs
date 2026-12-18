@@ -3989,6 +3989,115 @@ pub(in crate::server) mod tests {
         }
     }
 
+    /// ITEM-019: the reset of the disposable standby after a rollover
+    /// reclaims that standby's database before measuring room for a copy
+    /// of the served one. The modelled volume holds the follower's two
+    /// copies plus the margin but not a third copy, so a measurement taken
+    /// with the standby still present would refuse on every retry. The
+    /// override is read once per step, so reclaimed bytes are seen by the
+    /// next step, as when a handle on the replaced copy delays reclamation.
+    /// A shortage keeps the served slot, pins and confirmation, and the
+    /// reset retries through a true shortage until the space is there.
+    fn assert_standby_reset_reclaims_before_measuring(
+        env: &Env,
+        apply: &ReaderApply,
+        service: &Service,
+        served: &str,
+        standby: &str,
+    ) {
+        let progress = apply.progress();
+        let (served, standby) = (slot(env, served), slot(env, standby));
+        let copy = std::fs::read(&served).unwrap();
+        let len = |path: &Path| std::fs::metadata(path).map_or(0, |meta| meta.len());
+        let reclaimable = len(&standby);
+        assert!(reclaimable > 0, "the replaced or failed copy is on disk");
+        let needed = copy.len() as u64 + cloud::RESTORE_SPACE_MARGIN;
+        let volume = needed - 1 + len(&served) + reclaimable;
+        let free = |taken: u64| volume - len(&served) - len(&standby) - taken;
+        let pins = || {
+            let listing = env.sets.list().unwrap();
+            let records: Vec<_> = listing
+                .sets
+                .into_iter()
+                .filter_map(|set| set.record)
+                .map(|record| (record.set_id, record.pins))
+                .collect();
+            (records, env.sets.reader_pins().unwrap())
+        };
+        let held = pins();
+        let before = progress.observation();
+        let sequence = progress.applied().0;
+        // First the standby is present; then other data takes the bytes it
+        // freed, a true shortage.
+        for (at, taken) in [(50_000, 0), (51_000, reclaimable)] {
+            progress.set_clock_ms(at);
+            cloud::FREE_BYTES.with(|cell| cell.set(Some(Some(free(taken)))));
+            let step = apply.step(service, at);
+            cloud::FREE_BYTES.with(|cell| cell.set(None));
+            assert_eq!(step, Step::Retry, "{at}");
+            assert!(!standby.exists(), "{at}: the standby was not reclaimed");
+            assert!(standby.parent().unwrap().is_dir(), "{at}");
+            assert_eq!(std::fs::read(&served).unwrap(), copy, "{at}");
+            assert_eq!(pins(), held, "{at}");
+            assert_eq!(progress.observation(), before, "{at}");
+            assert!(progress.failure().is_none(), "{at}");
+            let owner = service.database.read().unwrap();
+            assert!(owner.as_ref().unwrap().get(sequence).unwrap().is_some());
+        }
+        progress.set_clock_ms(52_000);
+        cloud::FREE_BYTES.with(|cell| cell.set(Some(Some(free(0)))));
+        let step = apply.step(service, 52_000);
+        cloud::FREE_BYTES.with(|cell| cell.set(None));
+        assert_eq!(step, Step::Confirmed);
+        assert_eq!(std::fs::read(&standby).unwrap(), copy);
+        assert_eq!(std::fs::read(&served).unwrap(), copy);
+        assert_eq!(progress.applied(), (sequence, 52_000));
+        assert_eq!(pins(), held);
+        assert!(progress.failure().is_none());
+    }
+
+    #[test]
+    fn reader_apply_standby_reset_reclaims_the_standby_before_measuring_space() {
+        use crate::server::cloud_recovery::tests::setup_ha;
+        // A completed rollover serves reader-b; reader-a holds the replaced
+        // baseline.
+        let (env, authority, claim) = setup_ha();
+        let apply = enroll_manual(&env);
+        let service = reader(&slot(&env, "reader-a")).with_reader_apply(&apply);
+        publish_rollover(&env, &authority, &claim);
+        apply.progress().set_clock_ms(3_000);
+        assert_eq!(apply.step(&service, 3_000), Step::Swapped);
+        assert_standby_reset_reclaims_before_measuring(
+            &env, &apply, &service, "reader-b", "reader-a",
+        );
+
+        // A rollover refused after its full download keeps serving reader-a
+        // and leaves its copy in reader-b once the authority names the
+        // served set again.
+        let (env, authority, claim) = setup_ha();
+        let apply = enroll_manual(&env);
+        let service = reader(&slot(&env, "reader-a")).with_reader_apply(&apply);
+        let served = serde_json::to_vec(&authority.read().unwrap().record).unwrap();
+        let manifest = publish_rollover(&env, &authority, &claim);
+        let sha = &manifest
+            .manifest
+            .objects
+            .iter()
+            .find(|entry| entry.role == cloud::ROLE_DATABASE)
+            .unwrap()
+            .sha256;
+        let meta = env.meta.clone();
+        env.data.hook(Op::Get, sha, move || {
+            meta.set_raw("vlite/prod/authority.json", &served);
+        });
+        apply.progress().set_clock_ms(3_000);
+        assert_eq!(apply.step(&service, 3_000), Step::Retry);
+        assert_eq!(apply.progress().applied(), (4, 1_000));
+        assert_standby_reset_reclaims_before_measuring(
+            &env, &apply, &service, "reader-a", "reader-b",
+        );
+    }
+
     #[test]
     fn reader_apply_step_unpublished_set_fails_and_releases_pin() {
         let env = setup();
