@@ -1294,6 +1294,65 @@ Linux debug builds used loopback Azurite, not ACA storage. Receipt SHA-256:
 - After: `0e585af57b804d18c53f33732baa8c523effbf82cc48285c497179def09b8620`.
 - Insufficient after removal: `9f53462d528d8fc23d541639e8bd74019789476a5e9e066642c0282e6b59d862`.
 
+**MEAS-007: encrypted serving and rollover on ACA (2026-12-18).**
+Manual Consumption Job execution `ha-cap-0a5c40af2ab4-dnaeuhd` succeeded
+in 112 s with one replica (`-9zbwd`), one container and no restarts.
+The release server at `a04e20603b07e7c782e205041aa36195bd972297` used
+private Azure Blob storage. The earlier `2ef4db` probe required cgroup v2
+on a v1 host and stopped before seeding. It contributes no workload data.
+
+The writer committed 100,000 encrypted format-5 records (64 dimensions,
+64-byte payloads) in batches of 500. At epoch 1, the first reader became
+ready in 1.035 s. After a new write, the first sampled response at
+sequence 201 arrived 59.640 s after acknowledgement (391 probes, 60 s
+archive interval). The maximum confirmation age during those probes was
+only 2.709 s: **confirmation age measures freshness of the archive check,
+not visibility of an acknowledged write**. The scheduled checkpoint kept
+the original set. Two manual baselines then changed the set, first at
+the same sequence, then after another write. Both slot modification times
+changed on each rollover. Confirmation age fell from 1,439 to 217 ms and
+2,279 to 455 ms respectively after reconstruction. A new reader enrolled
+from the final baseline in 1.388 s. Readiness times start at reader
+launch, not Job scheduling, and exclude subsequent phase verification.
+
+| Phase | Sequence | Bytes per copy | Reader VmHWM (KiB) | Writer VmHWM (KiB) |
+|---|---:|---:|---:|---:|
+| Initial enrollment | 200 | 33,616,096 | 99,100 | 121,268 |
+| Scheduled checkpoint | 201 | 33,616,496 | 210,676 | 121,268 |
+| Equal-sequence rollover | 201 | 33,616,496 | 211,192 | 142,204 |
+| Advanced rollover | 202 | 33,616,896 | 211,284 | 157,480 |
+| Fresh enrollment | 202 | 33,616,896 | 114,948 | 157,480 |
+
+At each checkpoint both slot hashes matched the writer ciphertext.
+Authenticated reads returned the expected vectors, payloads and position;
+exact search returned the latest ID at distance zero. The first reader
+logged both expected rollovers without a rollover retry or apply failure.
+The Job requested 1 vCPU / 2 GiB. CPU quota/period was initially
+`400000/100000`, then `100000/100000` in all 1,492 samples. The v1
+memory limit was 2,147,483,648 bytes; maximum usage was 500,461,568 bytes
+**including** the writer, reader, probe and cache. `memory.failcnt` was
+zero before and after, not a measurement of OOM kills. Sampled slot
+allocation peaked at 134,479,872 bytes across both reader directories,
+including the first reader's retained copies. It excludes staging and
+can miss transients (maximum sample gap 100.556 ms).
+
+Both run prefixes were empty after conditional removal of 12 data and
+five coordination objects. The Job was retired at 18:21:11 UTC and the
+protected inventory matched. The test image was retained. This single
+colocated run shared a test identity and used distinct fixture reader
+names. It does not establish pin isolation, continuous quota enforcement,
+multi-replica behavior, failover, ANN or production capacity. No gate
+changes (`qualified=false`).
+
+| Artifact | SHA-256 |
+|---|---|
+| Release server | `82e7a90360e05fb37e1aa79d800415df431f3b0e8319871ab81265b7eee7a08c` |
+| OCI manifest | `26e77f9b6ba087e1ff6fa7a38ca24074c2bb7a5bfca35fcb36b9a165a9bb26e3` |
+| Local control | `81135034a851459f08a2a8170a926adf7d91dddb29f967a5eb9c08e5bc886711` |
+| ACA log envelope | `1f86ab448cafa9736d9dc15a64fffd6fe962d353ea71e87fb209b758b623b87a` |
+| Decoded ACA receipt including execution ID | `7ee76fbaa40523e2aff9ec0ab120e014cd42c050b480bf99c17a96c6905e9c21` |
+| Retirement | `40a69c514ad824289747b3b31fac7c8d74d37f4272baeb06aa6ec3d27e7b433d` |
+
 **ITEM-003: search across a serving swap (2026-12-18, local only).**
 Two fresh encrypted topologies at `c53002d5` used the default gateway
 fallback policy, one signed reader route, one writer and loopback Azurite.
