@@ -3020,7 +3020,7 @@ leaves them. Neither table is a gate input or a waiver.
 | R-C4-LIVE-WINDOW | Run C's D9 refused as stale. B's C4 check requires `now - live.observed_from <= 300 s`, and the harness's live collection runs its 141 scans in sequence, each retaining its request and response create-only with a readback, every call on a new client, so it re-publishes what the foundation retained. Run C's live packets spanned 601 s and 607 s and were read 667 s and 675 s after their `observed_from`, so both of D9's attempts were refused `cloud_store_unavailable` and the pool was exhausted. Ruled (coordinator, 2026-12-09), a harness fix in batch 80 (S3): one run-wide refs cache keyed by bytes and media type, connection reuse within each C4 collection, and a pre-dispatch guard (`Clock - observed_from <= 180 s`, otherwise collect again without consuming an n, at most 2 more times, then stop), covering D9 and suffix-live. B's rule is unchanged. Run D waits for two offline replays: the collection's local cost, and B's later checks on run C's bytes. | `dd009-s8-readiness.md:1221`; `src/server/tenant_provisioning/no_reader_sources.rs:948-958`; `dd009-s8-c4-evidence.md:300`; `s8-c4-evidence.ps1:299-356`; `s8-evidence-store.ps1:404-437` | S3 / coordinator | open (fix ruled) |
 | R-AUDIT-F3 | W1b's open shape. The D9 candidate's producer reads the acceptor policy open-shape (`Read-VLiteS8D9Policy` takes the members it needs), and its suite's positive fixture has 6 of W1b's 12 members, where the product's `AcceptorPolicy` is closed (12 members, `deny_unknown_fields`) and D9 authorizes only retained bytes equal to the compiled ones. Latent: the committed W1b is complete (12 members, `approved`, 39659 bytes, no final LF) and unchanged since `3b8501de`. Later: check the closed shape, with the committed W1b as the positive fixture. | `s8-d9-candidate.ps1:113-121`; `s8-d9-candidate.test.ps1:149-160`; `src/server/tenant_provisioning/d9_readers/policy.rs:15-30`; `src/server/tenant_provisioning/d9_readers/authorize.rs:18-26` | S3 | recorded (latent) |
 | R-AUDIT-F4 | The environment ID compared OrdinalIgnoreCase. `New-VLiteS8CampaignTransferRequest` admits the plan's environment ID case-insensitively and copies the plan's own spelling into the TransferRequest, which its suite asserts with an uppercase spelling; the product checks the binding's ARM-ID form (`TargetBinding::valid`), then compares the environment ID exactly. Latent: plan admission requires the harness's own spelling (`-cne`). Later: emit `$script:VLiteS8EnvironmentId`. | `s8-campaign.ps1:1095-1098,1106`; `s8-campaign.test.ps1:2549-2550`; `qualify-disposable-writer.ps1:1420-1421,1516`; `src/server/failover.rs:728,737`; `src/server/failover_proof.rs:91` | S3 | recorded (latent) |
-| R-AUDIT-F5 | `route_receipt_digest` is only shape-checked. The product checks decision 23(d)'s digest as 64 hex and compares it as an opaque value; it never recomputes it from the seed receipt, so a wrong seed digest would be bound live, not refused. Batch 78's real-bytes golden (run B's receipt, its digest, the route digest and the 1071-byte TransferRequest) is the only guard; keep it. | `src/server/failover.rs:743`; `src/server/failover_proof.rs:98`; `s8-campaign.test.ps1:2258-2266,4221-4225`; `dd009-s8-campaign.md:347` | S3 | recorded |
+| R-AUDIT-F5 | At transfer the product checks decision 23(d)'s `route_receipt_digest` as 64 hex and compares it as an opaque value. Keep batch 78's real-bytes golden: xfer and the initial epoch movement still bind it without recomputing it. Narrowed by ITEM-035 (2026-12-18): a staged suffix run of a transfer reserved with no predecessor now refuses a wrong digest at G's pre-claim WP-B1 check. | `src/server/failover.rs:743`; `src/server/failover_proof.rs:98`; `s8-campaign.test.ps1:2258-2266,4221-4225`; `dd009-s8-campaign.md:347`; `src/server/tenant_provisioning/suffix_context.rs` (`staged_transfer`); `src/server/tenant_provisioning/d9_readers/wp_b1.rs` | S3 | narrowed (staged bootstrap suffix only), not closed |
 | R-AUDIT-F6 | `lifecycle_generation` read through `[string]`. The transfer report's check casts it, so a JSON number 1 would pass where the product prints a decimal string, and the nested loss report is not checked as a closed object. Run B's live report parses. Later: require a string, and optionally close the nested report. | `s8-campaign.ps1:1075` (in the check, `:1061-1082`); `src/server/tenant_provisioning/transfer.rs:239`; `src/server/failover.rs:356-372` | S3 | recorded (latent) |
 | R-AUDIT-F7 | D9's domain edges, recorded as producer restrictions. The harness's D9 steps admit a retention revision of 1 to 128 visible ASCII characters (0x21-0x7e), where the product requires a non-empty one of at most 4096 printable-ASCII bytes (0x20-0x7e); an `accepted_at` of at least 1, where the product's is its clock's reading; and an S7 `workflow_commit` equal to the candidate's commit, where the product requires 40 hex. Azure ETags, the live clock and a same-head CI each meet them. | `s8-d9-step.ps1:70-80,184-191`; `s8-d9-candidate.ps1:160-163,198-202`; `src/server/tenant_provisioning/drv_request.rs:70-71,164-165,177,460-462`; `src/server/failover_suffix/qualification.rs:570,1064-1067` | S3 / coordinator | recorded |
 | R-AUDIT-F9 | S8-01's ARM calls, not observable offline (R-ARM-1/2/3). R-ARM-1: a revision's restart and activate (api-version 2024-03-01) have not been observed live; deactivate has. R-ARM-2: neither has a deactivated revision's replicas list; a non-200 there drains to the 600 s bound, and the repetition ends `INCOMPLETE` with no activate sent, leaving w0 at 0 replicas until cleanup. R-ARM-3: whether a restart renames its replicas; if not, the repetition is `INCOMPLETE` at the bound, not `FAIL`. None stops the campaign; each costs at most S8-01's rows. | `s8-campaign.ps1:64,725-733`; `s8-arm-transport.ps1:91` | S2 / coordinator | open: run C stopped at D9, before the transfer, so these paths are still never live |
@@ -7296,3 +7296,34 @@ The refreshed synthetic candidate changes only its policy reference;
 the Rust reader and PowerShell assembler agree on all 9,037 bytes,
 the digest and the unchanged acceptance key. W1a was regenerated for
 the changed producer scripts, not approved for a live campaign.
+
+**R-AUDIT-F5 (staged bootstrap suffix narrowed, not closed, 2026-12-18).**
+Before any suffix claim, a staged suffix run now refuses a well-formed
+but wrong `target.route_receipt_digest` when the authenticated transfer's
+slot was reserved with no predecessor (`Slot::Reserved.expected_route`
+None, the bootstrap of a tenant never activated). `staged_transfer` takes
+that from the original reservation, so the check still applies after the
+transfer published its route, and marks the run's `work` invocation with
+the digest. A routed transfer's run carries no mark. G's existing pre-claim
+WP-B1 reader then compares it with decision 23(d)'s digest:
+lowercase hex SHA-256 over ASCII `vlite.not-activated/1`, LF, then the
+64 lowercase hex characters of the seed receipt's SHA-256, with no
+trailing LF. The seed receipt's SHA-256 covers its exact bytes, LF
+included, and comes from the same chain read that WP-B1 verifies
+(`sources[1]`, already equal to the publish receipt's
+`seed_receipt_digest`). It is not a caller artifact or the authorization
+digest, and the check adds no remote IO. A mismatch is G's 409
+`qualification_missing`, naming the field and no value. The synthetic and
+Run B vectors from the S8 campaign suite are pinned in the Rust tests.
+
+Limitation: this is a post-T check only. The xfer verb and the initial
+epoch movement still bind the digest without checking it, so T can land
+with a wrong digest. Only the later staged suffix run refuses it, before
+its claim. Both staged suffix entry points share `qualify_stage`. Neither
+form of the initial transfer request (`--request` or `--request-file`),
+headless recovery, routed transfers nor d9-accept's publication (which
+has no transfer) acquires a new requirement.
+
+CLI, wire, claim semantics, approvals, live platform requirements and
+gates are unchanged. Batch 78's real-bytes golden remains the guard for
+the pre-T path, and R-AUDIT-F5 stays open.

@@ -2687,6 +2687,62 @@ fn cr_i8_2_a_published_route_admits_only_itself() {
     }
 }
 
+/// R-AUDIT-F5 (decision 23(d)): a staged run marks its invocation, before
+/// B and G, with its transfer's `route_receipt_digest` exactly when the
+/// slot was reserved with no predecessor (the bootstrap of a tenant never
+/// activated). The mark follows the original reservation, so a bootstrap
+/// whose route was since published keeps it, and a routed transfer's run,
+/// published or not, carries none. The landed fixture's digest is `a`*64.
+#[test]
+fn r_audit_f5_a_staged_bootstrap_carries_its_route_receipt_digest_to_g() {
+    let bootstrap = Some("a".repeat(64));
+    for (row, routed, published, expected) in [
+        ("a bootstrap", false, false, bootstrap.clone()),
+        ("a published bootstrap", false, true, bootstrap),
+        ("a routed transfer", true, false, None),
+        ("a published routed transfer", true, true, None),
+    ] {
+        let world = World::new();
+        if routed {
+            let predecessor = control_state::Route {
+                writer: "https://writer.old.azurecontainerapps.io".into(),
+                epoch: Some(world.lab.landed().epoch() - 1),
+                ..successor_route(&world)
+            };
+            route_tenant(
+                &world,
+                Some(&predecessor),
+                &control_state::route_digest(&predecessor),
+            );
+        }
+        if published {
+            publish(&world, &successor_route(&world));
+        }
+        let seen = std::cell::RefCell::new(Vec::new());
+        let error = refused(staged_suffix().qualify(
+            world.lab.operations(),
+            world.lab.objects(),
+            &world.lab.intent().operation_id.clone(),
+            world.invocation(binding(|_| {}), |_, _| {}).unwrap(),
+            successor_route(&world),
+            control(&world),
+            &|invocation, _, _| {
+                seen.borrow_mut()
+                    .push(invocation.not_activated_route_receipt().map(str::to_owned));
+                Err(Outcome::Unsupported {
+                    reason: "B was asked".into(),
+                })
+            },
+        ));
+        assert!(
+            error.message.contains("B was asked"),
+            "{row}: {}",
+            error.message
+        );
+        assert_eq!(seen.into_inner(), vec![expected], "{row}");
+    }
+}
+
 /// CR-I8-2: `run` checks the frozen route again once its stage is claimed,
 /// against the claimed T and the control state read then. A runner whose
 /// route fails a check, or whose route another run of the transfer

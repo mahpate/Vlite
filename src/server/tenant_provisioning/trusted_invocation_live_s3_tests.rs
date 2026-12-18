@@ -72,6 +72,9 @@ struct Seeded {
     world: World,
     binding: CampaignBinding,
     wp_b1: EvidenceRef,
+    /// Decision 23(d)'s route receipt digest for the publication's seed
+    /// receipt, over its exact bytes in the authority, LF included.
+    not_activated: String,
     _staging: tempfile::TempDir,
 }
 
@@ -124,10 +127,25 @@ impl Seeded {
                 value: sha_hex(APPROVAL),
             }),
         };
+        let receipt = world
+            .authority
+            .get(
+                &format!(
+                    "{prefix}seed-origins/v1/{}/seed-receipt.json",
+                    fixture.scope.tenant_id
+                ),
+                MIB,
+            )
+            .unwrap()
+            .bytes;
+        assert_eq!(receipt.last(), Some(&b'\n'), "the seed receipt ends in LF");
+        let not_activated =
+            sha_hex(format!("vlite.not-activated/1\n{}", sha_hex(&receipt)).as_bytes());
         Self {
             world,
             binding: binding(|value| value["scope"]["lineage"] = lineage.into()),
             wp_b1,
+            not_activated,
             _staging: staging,
         }
     }
@@ -197,6 +215,49 @@ fn p5_s3_wp_b1_binds_the_target_bytes_the_invocation_connected_with() {
         "WP-B1 seed-origin chain refused",
         "a chain published with the target re-serialized",
     );
+}
+
+/// R-AUDIT-F5 (decision 23(d)): a staged run of a bootstrap transfer marks
+/// its `work` invocation with the transfer's `route_receipt_digest`, and
+/// G's WP-B1 reader binds it to the seed receipt of the chain it verified,
+/// over the real approved ABSENT publication, before any claim. The
+/// correct digest qualifies; a well-formed wrong one refuses, naming the
+/// field. A routed transfer's run (no digest), an unmarked `work`
+/// invocation and d9-accept's publication call point check nothing more.
+#[test]
+fn r_audit_f5_wp_b1_binds_a_staged_bootstraps_route_receipt_digest() {
+    let seeded = Seeded::new(&connected_target());
+    let candidate = seeded.candidate(|_| {});
+    let staged = |digest: Option<String>| seeded.invoked().staged_transfer(digest);
+    LiveBindings::verify_wp_b1(&staged(Some(seeded.not_activated.clone())), &candidate)
+        .expect("decision 23(d)'s digest for the seed receipt qualifies");
+    LiveBindings::verify_wp_b1(&staged(None), &candidate)
+        .expect("a routed transfer's staged run binds no bootstrap digest");
+    LiveBindings::verify_wp_b1(&seeded.invoked(), &candidate)
+        .expect("an unmarked work invocation binds none");
+    let mut changed = seeded.not_activated[..63].to_owned();
+    changed.push(if seeded.not_activated.ends_with('0') {
+        '1'
+    } else {
+        '0'
+    });
+    for (case, digest) in [
+        ("one digit changed", changed),
+        ("the fixtures' placeholder", "a".repeat(64)),
+        (
+            "Run B's",
+            "659c06e53a40a8a6917c32c102bd0efcbc5b49ecaa0ccc15670f5fd77740b7c3".to_owned(),
+        ),
+    ] {
+        refused(
+            LiveBindings::verify_wp_b1(&staged(Some(digest)), &candidate),
+            "route_receipt_digest",
+            case,
+        );
+    }
+    let publication = staged(Some("a".repeat(64))).at_publication(seeded.wp_b1.artifact.clone());
+    LiveBindings::verify_wp_b1(&publication, &candidate)
+        .expect("d9-accept's publication has no transfer to bind");
 }
 
 /// G's name for `binding`'s acceptance: its key under the operations root.

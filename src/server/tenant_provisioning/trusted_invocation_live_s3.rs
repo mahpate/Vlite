@@ -87,7 +87,7 @@ fn verify_prerequisite_under(
 
 /// G's `verify_wp_b1(candidate)`: P4's `verify_wp_b1` over the invocation's
 /// sets, the trusted binding's scope and the archive target bytes `connect`
-/// read.
+/// read, with a staged bootstrap transfer's `route_receipt_digest` (R-AUDIT-F5).
 pub(super) fn verify_wp_b1(
     invocation: &TrustedInvocation,
     candidate: &D9Candidate,
@@ -97,6 +97,7 @@ pub(super) fn verify_wp_b1(
         &invocation.binding().scope,
         invocation.archive_target_bytes(),
         &candidate.wp_b1,
+        invocation.not_activated_route_receipt(),
     )
 }
 

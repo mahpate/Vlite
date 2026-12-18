@@ -1671,8 +1671,8 @@ The choice is option A, the coordinator's preferred option: evidence bound to th
 - **The target binding of a never-activated tenant.** `TargetBinding.route_receipt_digest` is a required string (`failover.rs:670-681`), and a tenant that was never activated has no activation receipt.
   - For a bootstrap or a headless transfer, the field carries the SHA-256 of `"vlite.not-activated/1\n"` followed by the seed receipt's digest. The seed receipt exists in every state after the seed.
   - *Clarified by the coordinator's ruling (2026-12-05):* its byte form is the lowercase hex SHA-256 over the ASCII bytes `vlite.not-activated/1`, one LF (0x0A), then decision 23(d)'s seed receipt digest as its 64-character lowercase hex text: SHA-256 over `seed-receipt.json`'s exact bytes, LF included, which `no_readers_authorization.rs` :767-772 requires the /2 publish receipt to carry as its `seed_receipt_digest`. (`seed-receipt.json`, the engine's `vlite.tenant-seed-receipt/1` receipt, has no such member itself: batch 78, after run B `2ab6c08d5013`.)
-    - The product checks the field's form only: 64 lowercase hex (`TargetBinding::valid`, `failover.rs:743` at `f723e5e3`).
-    - No product reader recomputes it, so this byte form is the campaign's convention for S8's bootstrap transfer. It binds the transfer through the phase-two ID and the reservation's binding, like the rest of the target.
+    - At transfer, the product checks the field's form (64 lowercase hex) and binds it through the phase-two ID and the reservation's binding. It does not recompute it before moving the epoch.
+    - For a staged suffix with no predecessor in the original reservation, the WP-B1 reader recomputes the digest from the verified seed receipt before claim, even if the successor route is already published. A mismatch refuses `qualification_missing`; it does not undo the transfer (R-AUDIT-F5).
   - That domain-separated digest can never equal an activation receipt digest, and the journal shape is unchanged.
 
 ### 23.4 (c) Owner split, tests, mutants and surfaces

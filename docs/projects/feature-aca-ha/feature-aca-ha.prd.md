@@ -1419,6 +1419,15 @@ F02 refused injected storage exhaustion during download and replay
 before a claim; N01 retained an occupied attempt. These local results
 do not establish infrastructure exclusion or close GATE-005.
 
+**ITEM-035: writer readiness inventory (2026-12-18, offline).**
+`Wait-VLiteHaReady`, used by deploy and the maintenance `start-writer`
+step, had accepted two ready replicas of the requested writer revision,
+an array `latestRevisionName` and an array or string `ready`. It now
+requires exactly one replica for `WriterName`, typed exact evidence, and
+refuses two writers on the first poll without mutation or rollback.
+Mocked tests only; no Azure run. It reads one control-plane inventory and
+is not an infrastructure exclusion guarantee.
+
 **ITEM-035: transfer after a hard stop versus a paused writer
 (2026-12-18, local).** `writer_authority_azurite` at `e93655b3` killed
 and reaped the only encrypted legacy writer on Linux. The last archived

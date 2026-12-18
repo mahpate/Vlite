@@ -353,7 +353,9 @@ impl StagedSuffix {
 /// The qualification of the stage `claim` over the connected `invocation`,
 /// before any claim or fencing effect (CR-I8-1), in this order:
 /// 1. the held transfer and its successor `route` ([`staged_transfer`]):
-///    checked first, so a refused run consumes no C4 invocation;
+///    checked first, so a refused run consumes no C4 invocation. A bootstrap
+///    transfer's `route_receipt_digest` marks the invocation, for G's WP-B1
+///    reader to bind to the seed receipt (R-AUDIT-F5, decision 23(d));
 /// 2. a requested run's single-use marker (`gate`, decision 41 W6): written
 ///    once those reads pass and before B's C4, whose consumption record is
 ///    otherwise the run's first write (the section 1.8 addendum, section
@@ -383,7 +385,8 @@ fn qualify_stage(
     control: Control,
     c4: StagedC4<'_>,
 ) -> Result<QualifiedSuffixRunner, ApiError> {
-    let intent = staged_transfer(ops, objects, operation, &invocation, &route)?;
+    let (intent, not_activated) = staged_transfer(ops, objects, operation, &invocation, &route)?;
+    let invocation = invocation.staged_transfer(not_activated);
     if let Some(gate) = gate {
         gate.consume(&invocation)?;
     }
@@ -629,13 +632,18 @@ pub(super) fn verify_stage(
 /// settling the cancellation keeps its grant). Its T has landed (else 409
 /// `transfer_not_landed`), and the run's successor `route` passes
 /// CR-I8-2's checks against it ([`check_route`]). Writes nothing.
+///
+/// R-AUDIT-F5 (decision 23(d)): with the intent, it returns the transfer's
+/// `route_receipt_digest` when the slot was reserved with no predecessor
+/// (`expected_route` None: the bootstrap of a tenant never activated),
+/// even once its route is published, else None.
 fn staged_transfer(
     ops: &Operations,
     objects: &Objects,
     operation: &str,
     invocation: &TrustedInvocation,
     route: &control_state::Route,
-) -> Result<Intent, ApiError> {
+) -> Result<(Intent, Option<String>), ApiError> {
     let intent = ops.load(operation)?.intent;
     let Payload::Transfer { target, .. } = &intent.payload else {
         return Err(transfer::not_a_transfer());
@@ -658,6 +666,7 @@ fn staged_transfer(
         operation_id,
         kind: Kind::Transfer,
         request_digest,
+        expected_route,
         cancellation_requested,
         ..
     } = &entry.slot
@@ -684,7 +693,10 @@ fn staged_transfer(
         landed.epoch(),
         invocation.binding(),
     )?;
-    Ok(intent)
+    let not_activated = expected_route
+        .is_none()
+        .then(|| target.route_receipt_digest.clone());
+    Ok((intent, not_activated))
 }
 
 /// The memory-binding generation of the successor's route: disposable-v1's

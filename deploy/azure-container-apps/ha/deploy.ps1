@@ -458,21 +458,56 @@ function Stop-VLiteRevisions([hashtable]$Config) {
 }
 
 function Wait-VLiteHaReady([hashtable]$Config, [string]$Name, [string]$Revision, [int]$Minimum) {
+    # The writer template pins scale min=max=1, so a second replica of its revision is a second database owner.
+    $ordinal = [StringComparison]::Ordinal
+    $writer = [string]::Equals($Name, [string]$Config.WriterName, $ordinal)
+    $malformed = 'Malformed or ambiguous HA readiness evidence; refusing to infer readiness. No rollback attempted.'
     $deadline = [DateTime]::UtcNow.AddSeconds($Config.TimeoutSeconds)
     do {
         $app = Invoke-VLiteAz @('containerapp', 'show', '--subscription', $Config.SubscriptionId,
             '--resource-group', $Config.ResourceGroup, '--name', $Name)
-        if ($app.properties.latestRevisionName -eq $Revision -and
-            $app.properties.latestReadyRevisionName -eq $Revision) {
+        # Invoke-VLiteAz parses with -AsHashtable: every object is a dictionary, checked before member access.
+        if ($app -isnot [Collections.IDictionary] -or $app['properties'] -isnot [Collections.IDictionary]) { throw $malformed }
+        $latest = $app['properties']['latestRevisionName']
+        $latestReady = $app['properties']['latestReadyRevisionName']
+        # Null is still provisioning; any other non-string (array, number) is malformed, never coerced.
+        if (($null -ne $latest -and $latest -isnot [string]) -or ($null -ne $latestReady -and $latestReady -isnot [string])) {
+            throw $malformed
+        }
+        if ([string]::Equals($latest, $Revision, $ordinal) -and [string]::Equals($latestReady, $Revision, $ordinal)) {
             $replicas = Get-VLiteHaArray @('containerapp', 'replica', 'list', '--subscription',
                 $Config.SubscriptionId, '--resource-group', $Config.ResourceGroup,
                 '--name', $Name, '--revision', $Revision)
-            $ready = @($replicas | Where-Object {
-                @($_.properties.containers | Where-Object {
-                    $_.name -eq 'vlite' -and $_.ready -ceq $true -and $_.started -ceq $true
-                }).Count -eq 1
-            })
-            if ($replicas.Count -ge $Minimum -and $ready.Count -eq $replicas.Count) { return }
+            if ($writer -and $replicas.Count -gt 1) {
+                throw ("Expected exactly one writer replica of $Revision; found $($replicas.Count). " +
+                    'Refusing a second database owner; no rollback attempted.')
+            }
+            $ready = 0
+            foreach ($replica in $replicas) {
+                if ($replica -isnot [Collections.IDictionary]) { throw $malformed }
+                $properties = $replica['properties']
+                # Missing properties or containers, or an empty array, are not ready yet.
+                if ($null -eq $properties) { continue }
+                if ($properties -isnot [Collections.IDictionary]) { throw $malformed }
+                $containers = $properties['containers']
+                if ($null -eq $containers) { continue }
+                if ($containers -isnot [array]) { throw $malformed }
+                # Every container, sidecars included, must be well formed; exactly one is named vlite.
+                $vlite = $null
+                $vliteCount = 0
+                foreach ($container in $containers) {
+                    if ($container -isnot [Collections.IDictionary] -or $container['name'] -isnot [string]) { throw $malformed }
+                    foreach ($flag in @('ready', 'started')) {
+                        if ($null -ne $container[$flag] -and $container[$flag] -isnot [bool]) { throw $malformed }
+                    }
+                    if ([string]::Equals($container['name'], 'vlite', $ordinal)) { $vlite = $container; $vliteCount++ }
+                }
+                if ($containers.Count -eq 0) { continue }
+                if ($vliteCount -ne 1) { throw $malformed }
+                if ($vlite['ready'] -is [bool] -and $vlite['ready'] -and $vlite['started'] -is [bool] -and $vlite['started']) { $ready++ }
+            }
+            $enough = if ($writer) { $replicas.Count -eq 1 } else { $replicas.Count -ge $Minimum }
+            if ($enough -and $ready -eq $replicas.Count) { return }
         }
         if ([DateTime]::UtcNow -ge $deadline) { throw 'Exact HA revision replicas did not become ready; no rollback attempted.' }
         Start-Sleep -Seconds 5

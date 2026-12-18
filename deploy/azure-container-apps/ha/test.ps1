@@ -1152,6 +1152,7 @@ function Reset-Mock([switch]$FreshWriter) {
     $script:apps = @{}; $script:captured = [Collections.Generic.List[object]]::new()
     $script:paths = [Collections.Generic.List[string]]::new()
     $script:busy = $false; $script:failApply = $false; $script:unready = $false; $script:applyBudget = [int]::MaxValue
+    $script:extraWriterReplicas = 0
     $script:routes = @(); $script:stopChecks = @{}; $script:active = @{}
     $script:writerRevisions = [Collections.Generic.List[string]]::new()
     $script:qualificationCalls = 0; $script:postStopBlocked = $false
@@ -1233,8 +1234,10 @@ function Reset-Mock([switch]$FreshWriter) {
                 Add-Az @('containerapp', 'replica', 'list', '--subscription', 'test-sub', '--resource-group', 'test-rg',
                     '--name', $a[7], '--revision', $revision) {
                     param($argsForReplica)
-                    $manifest = $script:apps[$argsForReplica[7]]
-                    ,@(1..$manifest.properties.template.scale.minReplicas | ForEach-Object {
+                    $manifest = $script:apps[$argsForReplica[8]]
+                    $count = $manifest.properties.template.scale.minReplicas
+                    if ($argsForReplica[8] -ceq 'test-writer') { $count += $script:extraWriterReplicas }
+                    ,@(1..$count | ForEach-Object {
                         @{ properties = @{ containers = @(@{ name = 'vlite'; ready = (-not $script:unready); started = $true }) } }
                     })
                 }
@@ -1607,7 +1610,7 @@ try {
     Assert ($lastDeactivate -lt $firstReplica) 'Replica drain began before deactivating every active revision.'
     Assert ($script:qualificationCalls -eq 2) 'Missing post-stop authority gate.'
     Assert-NoManifests
-    foreach ($case in @('busy', 'apply-failure', 'unready', 'post-stop', 'missing-state', 'missing-generation', 'changed-generation', 'reinitialize',
+    foreach ($case in @('busy', 'apply-failure', 'unready', 'two-writers', 'post-stop', 'missing-state', 'missing-generation', 'changed-generation', 'reinitialize',
         'archive-rebound', 'archive-replaced-tenant', 'archive-regenerated', 'archive-retargeted', 'archive-provenance-missing', 'archive-provenance-tampered',
         'reader-archive-tampered', 'projection-moved', 'projection-unbound', 'reader-control-tampered',
         'token-missing', 'token-uppercase', 'token-short', 'token-long', 'token-newline', 'token-nonhex', 'token-empty', 'token-number')) {
@@ -1618,6 +1621,8 @@ try {
             'busy' { $script:busy = $true; $pattern = 'Refusing a second database owner' }
             'apply-failure' { $script:failApply = $true; $pattern = 'Simulated apply failure' }
             'unready' { $script:unready = $true; $pattern = 'Exact HA revision replicas did not become ready' }
+            # Writer scale is pinned min=max=1: two ready replicas of the new revision are refused, not announced ready.
+            'two-writers' { $script:extraWriterReplicas = 1; $pattern = 'exactly one writer replica of test-writer--\S+; found 2' }
             'post-stop' { $script:postStopBlocked = $true; $pattern = 'authority CAS refused' }
             'missing-state' { Remove-Item -LiteralPath $statePath; $pattern = 'Original deployment state is missing' }
             'missing-generation' { Remove-Item -LiteralPath $generationPath; $pattern = 'Original generation material is missing' }
@@ -1693,10 +1698,14 @@ try {
         try {
             Assert-Throws { Invoke-VLiteHaDeployment $candidate } $pattern
             Assert-NoManifests
-            if ($case -notin @('apply-failure', 'unready')) {
+            if ($case -notin @('apply-failure', 'unready', 'two-writers')) {
                 Assert (-not @($script:calls | Where-Object { $_ -match '^containerapp (create|update) ' }).Count) "$case updated an app."
             } else {
                 Assert ($script:captured.Count -eq 1 -and $script:captured[0].tags.vliteHaRole -ceq 'writer') 'Failure did not stop subsequent app rollout.'
+            }
+            if ($case -ceq 'two-writers') {
+                Assert ($script:calls[-1] -match '^containerapp replica list --subscription .*--name test-writer --revision test-writer--' -and
+                    @($script:calls -match '^containerapp replica list --subscription ').Count -eq 1) "Two writers were not refused on the first readiness poll: $($script:calls -join ' | ')"
             }
             foreach ($a in $script:allArgv) {
                 $text = $a -join ' '

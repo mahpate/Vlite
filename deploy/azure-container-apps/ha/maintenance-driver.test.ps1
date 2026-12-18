@@ -85,7 +85,10 @@ function Invoke-VLiteAz([string[]]$Arguments, [switch]$EmptyDelete) {
             return ,@(@{ name = 'test-writer--r1'; properties = @{ active = $w.Active } })
         }
         '^containerapp revision deactivate ' { $w.Active = $false; $w.Replicas = 0; return }
-        '^containerapp revision activate ' { $w.Active = $true; $w.Replicas = 1; return ,@{} }
+        '^containerapp revision activate ' {
+            $w.Active = $true; $w.Replicas = 1; if ($w.ContainsKey('ActivatedReplicas')) { $w.Replicas = $w.ActivatedReplicas }
+            return ,@{}
+        }
         '^containerapp replica list ' {
             $count = $w.Replicas
             if ($w.ContainsKey('ReplicaMap')) { $rev = $Arguments[[Array]::IndexOf($Arguments, '--revision') + 1]; $count = [int]$w.ReplicaMap[$rev] }
@@ -399,6 +402,11 @@ $activate = [Array]::FindIndex($script:calls.ToArray(), [Predicate[string]] { $a
 Assert ($activate -ge 0 -and $script:calls[$activate] -cmatch '^containerapp revision activate --name test-writer --revision test-writer--r1 ' -and
     @($script:calls[0..($activate - 1)] -cmatch '^containerapp revision list --name test-writer .*--all').Count -eq 1 -and
     @($script:calls[0..($activate - 1)] -cmatch '^containerapp replica list --name test-writer ').Count -eq 2 -and $out -cmatch 'ready') "start-writer sequence differs: $($script:calls -join ' | ')"
+# Two writer replicas after activation are a second database owner: refused on the first readiness poll, never ready.
+New-World; $script:world.ActivatedReplicas = 2
+Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $config -Step start-writer -Execute } 'exactly one writer replica of test-writer--r1; found 2'
+Assert ($script:calls[-1] -cmatch '^containerapp replica list --subscription test-sub --resource-group test-rg --name test-writer --revision test-writer--r1$' -and
+    @($script:calls -cmatch '^containerapp revision (activate|deactivate) ').Count -eq 1) "Two-writer refusal was not immediate and read-only: $($script:calls -join ' | ')"
 
 # An encrypted writer's maintenance Job mirrors the writer's own key custody: run, abort and scheduled carry its
 # secretRef variable, copied into encryption-key-g7; argv, plans and output never hold the key; other phases get none.
@@ -557,6 +565,112 @@ foreach ($writerFlag in @('absent', $false, 'true')) {
     Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $bad -Step schedule -Execute } 'requires Config.WriterEncrypted = \$true'
     Assert ($script:calls.Count -eq 0) 'A planned cut without WriterEncrypted reached Azure.'
 }
+
+# Wait-VLiteHaReady (real function) on scripted read-only evidence. The writer is pinned min=max=1, so its requested
+# revision must show exactly one replica; readers and gateway keep at-or-above-minimum. Malformed or ambiguous evidence
+# refuses on the poll that shows it; ordinary not-yet-ready evidence polls until TimeoutSeconds.
+$script:readyPolls = @(); $script:readyPoll = 0; $script:sleeps = 0
+function Start-Sleep { $script:sleeps++ }
+function Invoke-VLiteAz([string[]]$Arguments, [switch]$EmptyDelete) {
+    $line = $Arguments -join ' '
+    $script:calls.Add($line)
+    Assert ($line -cmatch '^containerapp (show|replica list) ') "Readiness made a non-read call: $line"
+    if ($line -cmatch '^containerapp show ') {
+        $script:readyPoll++
+        $p = $script:readyPolls[[Math]::Min($script:readyPoll, $script:readyPolls.Count) - 1]
+        if ($p.ContainsKey('App')) { return ,$p.App }
+        return ,@{ properties = @{ latestRevisionName = $p.Latest; latestReadyRevisionName = $p.LatestReady } }
+    }
+    $p = $script:readyPolls[[Math]::Min($script:readyPoll, $script:readyPolls.Count) - 1]
+    return ,$p.Replicas
+}
+function New-ReadyPoll([object[]]$Replicas, $Latest = 'test-writer--r1', $LatestReady = 'test-writer--r1') {
+    @{ Latest = $Latest; LatestReady = $LatestReady; Replicas = $Replicas }
+}
+function New-ReadyReplica($Ready = $true, $Started = $true) {
+    @{ properties = @{ containers = @(@{ name = 'vlite'; ready = $Ready; started = $Started }) } }
+}
+function Invoke-ReadyCase([object[]]$Polls, [string]$Name = 'test-writer', [string]$Revision = 'test-writer--r1',
+    [int]$Minimum = 1, [int]$Timeout = 0) {
+    $script:calls.Clear(); $script:readyPolls = $Polls; $script:readyPoll = 0; $script:sleeps = 0
+    $c = $config.Clone(); $c.TimeoutSeconds = $Timeout
+    Wait-VLiteHaReady $c $Name $Revision $Minimum
+}
+$one = New-ReadyReplica
+Invoke-ReadyCase @((New-ReadyPoll @($one)))
+Assert ($script:calls.Count -eq 2 -and $script:sleeps -eq 0) 'One ready writer replica must be ready on the first poll.'
+Invoke-ReadyCase @((New-ReadyPoll @($one, $one) 'test-reader--r1' 'test-reader--r1')) 'test-reader' 'test-reader--r1' 1
+Invoke-ReadyCase @((New-ReadyPoll @($one, $one, $one) 'test-gateway--r1' 'test-gateway--r1')) 'test-gateway' 'test-gateway--r1' 2
+Assert-Throws { Invoke-ReadyCase @((New-ReadyPoll @($one) 'test-gateway--r1' 'test-gateway--r1')) 'test-gateway' 'test-gateway--r1' 2 } 'did not become ready'
+# Normal non-ready evidence keeps polling, bounded by TimeoutSeconds.
+foreach ($notYet in @((New-ReadyPoll @((New-ReadyReplica $false))), (New-ReadyPoll @((New-ReadyReplica $true $false))),
+        (New-ReadyPoll @((New-ReadyReplica $null $null))), (New-ReadyPoll @()), (New-ReadyPoll @($one) 'test-writer--r1' $null),
+        (New-ReadyPoll @($one) 'test-writer--r0' 'test-writer--r0'), (New-ReadyPoll @($one) 'TEST-WRITER--r1' 'TEST-WRITER--r1'),
+        (New-ReadyPoll @(@{ properties = @{ containers = @() } })), (New-ReadyPoll @(@{ properties = @{} })))) {
+    Assert-Throws { Invoke-ReadyCase @($notYet) } 'Exact HA revision replicas did not become ready'
+    Invoke-ReadyCase @($notYet, (New-ReadyPoll @($one))) -Timeout 60
+    Assert ($script:sleeps -eq 1) 'A not-yet-ready poll must sleep once and then succeed.'
+}
+# Two writers of the requested revision refuse at once, ready or not, and a later single-replica poll cannot hide it.
+foreach ($pair in @(@($one, $one), @($one, (New-ReadyReplica $false)), @($one, $one, $one))) {
+    Assert-Throws { Invoke-ReadyCase @((New-ReadyPoll $pair)) } "exactly one writer replica of test-writer--r1; found $($pair.Count)\. Refusing a second database owner"
+    Assert-Throws { Invoke-ReadyCase @((New-ReadyPoll $pair), (New-ReadyPoll @($one))) -Timeout 60 } 'exactly one writer replica'
+    Assert ($script:sleeps -eq 0 -and $script:calls.Count -eq 2) 'Two writers were not refused on the first poll.'
+}
+# Malformed or ambiguous evidence refuses; arrays, strings and numbers are not coerced.
+$vlite = { param($Ready = $true, $Started = $true, $Name = 'vlite') @{ name = $Name; ready = $Ready; started = $Started } }
+foreach ($bad in @(
+        (New-ReadyPoll @($one) @('test-writer--r1')),
+        (New-ReadyPoll @($one) 'test-writer--r1' @('test-writer--r1')),
+        (New-ReadyPoll @($one) 1),
+        (New-ReadyPoll @(@{ properties = @{ containers = (& $vlite) } })),
+        (New-ReadyPoll @(@{ properties = @{ containers = 'vlite' } })),
+        (New-ReadyPoll @(@{ properties = @{ containers = @((& $vlite), (& $vlite $false)) } })),
+        (New-ReadyPoll @(@{ properties = @{ containers = @((& $vlite), (& $vlite)) } })),
+        (New-ReadyPoll @(@{ properties = @{ containers = @((& $vlite $true $true 'sidecar')) } })),
+        (New-ReadyPoll @(@{ properties = @{ containers = @((& $vlite $true $true @('vlite'))) } })),
+        (New-ReadyPoll @((New-ReadyReplica @($true)))),
+        (New-ReadyPoll @((New-ReadyReplica 'True'))),
+        (New-ReadyPoll @((New-ReadyReplica 1))),
+        (New-ReadyPoll @((New-ReadyReplica $true @($true)))),
+        (New-ReadyPoll @((New-ReadyReplica $true 'True'))),
+        (New-ReadyPoll @((New-ReadyReplica $true 1))))) {
+    Assert-Throws { Invoke-ReadyCase @($bad) } 'Malformed or ambiguous HA readiness evidence'
+    Assert-Throws { Invoke-ReadyCase @($bad, (New-ReadyPoll @($one))) -Timeout 60 } 'Malformed or ambiguous HA readiness evidence'
+    Assert ($script:sleeps -eq 0) 'Malformed readiness evidence was hidden by a later poll.'
+}
+Assert-Throws { Invoke-ReadyCase @((New-ReadyPoll @($one, (New-ReadyReplica 'True')) 'test-reader--r1' 'test-reader--r1')) 'test-reader' 'test-reader--r1' 1 } 'Malformed or ambiguous'
+# Names compare ordinally: an ignorable soft hyphen in a revision name is a different revision (not ready), and a
+# zero-width joiner in a container name is not vlite.
+$softHyphen = "test-writer--r$([char]0x00ad)1"
+foreach ($lookalike in @((New-ReadyPoll @($one) 'test-writer--r1' $softHyphen), (New-ReadyPoll @($one) $softHyphen 'test-writer--r1'))) {
+    Assert-Throws { Invoke-ReadyCase @($lookalike) } 'Exact HA revision replicas did not become ready'
+}
+$sidecar = & $vlite $false $null "vl$([char]0x200d)ite"
+$readyRow = @{ properties = @{ containers = @((& $vlite), $sidecar) } }
+foreach ($bad in @(
+        (New-ReadyPoll @(@{ properties = @{ containers = @($sidecar) } })),
+        @{ Replicas = @($one); App = @(@{ properties = @{ latestRevisionName = 'test-writer--r1'; latestReadyRevisionName = 'test-writer--r1' } }) },
+        @{ Replicas = @($one); App = 'test-writer--r1' },
+        @{ Replicas = @($one); App = @{ properties = @(@{ latestRevisionName = 'test-writer--r1'; latestReadyRevisionName = 'test-writer--r1' }) } },
+        (New-ReadyPoll @(, @($one))),
+        (New-ReadyPoll @('test-writer--r1-0')),
+        (New-ReadyPoll @(@{ properties = @(@{ containers = @((& $vlite)) }) })),
+        (New-ReadyPoll @(@{ properties = @{ containers = @(, @((& $vlite))) } })),
+        # Malformed sidecars beside a valid vlite container.
+        (New-ReadyPoll @(@{ properties = @{ containers = @((& $vlite), 'sidecar') } })),
+        (New-ReadyPoll @(@{ properties = @{ containers = @((& $vlite), @{ name = 7 }) } })),
+        (New-ReadyPoll @(@{ properties = @{ containers = @((& $vlite), @{ ready = $true; started = $true }) } })),
+        (New-ReadyPoll @(@{ properties = @{ containers = @((& $vlite), (& $vlite 'True' $true 'sidecar')) } })),
+        (New-ReadyPoll @(@{ properties = @{ containers = @((& $vlite), (& $vlite $true @($true) 'sidecar')) } })))) {
+    Assert-Throws { Invoke-ReadyCase @($bad) } 'Malformed or ambiguous HA readiness evidence'
+}
+# A malformed row beside a valid one is not hidden for readers either.
+Assert-Throws { Invoke-ReadyCase @((New-ReadyPoll @($one, (, @($one))) 'test-reader--r1' 'test-reader--r1')) 'test-reader' 'test-reader--r1' 1 } 'Malformed or ambiguous'
+Assert-Throws { Invoke-ReadyCase @((New-ReadyPoll @($one, 'row') 'test-reader--r1' 'test-reader--r1')) 'test-reader' 'test-reader--r1' 1 } 'Malformed or ambiguous'
+# Well-formed sidecars, ready or not, do not block a ready vlite container.
+Invoke-ReadyCase @((New-ReadyPoll @($readyRow)))
+Invoke-ReadyCase @((New-ReadyPoll @(@{ properties = @{ containers = @((& $vlite $false $false 'sidecar'), (& $vlite)) } })))
 
 # deploy.ps1 never runs maintenance; only this driver does.
 $deploySource = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'deploy.ps1')
