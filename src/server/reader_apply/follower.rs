@@ -51,15 +51,16 @@ pub struct ReaderApplyConfig {
     pub encryption_key: Option<crate::EncryptionKey>,
 }
 
+/// The same lock, replay checks, incomplete-tail refusal and CRC as full
+/// verification, without holding an encrypted copy's payloads before the
+/// separate full open (ITEM-010).
 fn verify_copy(
     path: &Path,
     key: Option<&crate::EncryptionKey>,
 ) -> Result<crate::maintenance::Verification, ApiError> {
-    match key {
-        Some(key) => crate::maintenance::verify_with_key(path, key),
-        None => crate::maintenance::verify(path),
-    }
-    .map_err(|e| error("reader_apply_verify_failed", e.to_string()))
+    crate::maintenance::verify_summary(path, key)
+        .map(|(verification, _)| verification)
+        .map_err(|e| error("reader_apply_verify_failed", e.to_string()))
 }
 
 fn open_copy(path: &Path, key: Option<&crate::EncryptionKey>) -> Result<Database, ApiError> {
@@ -1385,7 +1386,36 @@ fn matches_cut(db: &Database, cut: &SealedCut) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::replica_identity;
+    use super::{replica_identity, verify_copy};
+
+    /// ITEM-010: strict enrollment and rollover verify each encrypted copy
+    /// before a separate full open, so the check need not hold the payloads.
+    /// It still returns what full verification returns and refuses with the
+    /// same code and message, an incomplete tail included.
+    #[test]
+    fn encrypted_verify_copy_does_not_retain_payloads() {
+        use crate::maintenance::{self, heavy};
+        let dir = tempfile::tempdir().unwrap();
+        let key = heavy::key();
+        let path = heavy::create(dir.path(), Some(&key), false);
+        let expected = maintenance::verify_with_key(&path, &key).unwrap();
+        let (checked, peak) = heavy::peak(|| verify_copy(&path, Some(&key)));
+        assert_eq!(checked.unwrap(), expected);
+        heavy::assert_bounded(peak, "verify_copy");
+        let original = std::fs::read(&path).unwrap();
+        let other = crate::EncryptionKey::from_bytes([8; 32]);
+        let truncated = &original[..1 << 20];
+        for (bytes, key, tail) in [(&original[..], &other, false), (truncated, &key, true)] {
+            std::fs::write(&path, bytes).unwrap();
+            let full = maintenance::verify_with_key(&path, key).unwrap_err();
+            assert_eq!(matches!(full, crate::Error::IncompleteTail { .. }), tail);
+            let refused = verify_copy(&path, Some(key)).unwrap_err();
+            assert_eq!(
+                (refused.code, refused.message),
+                ("reader_apply_verify_failed", full.to_string())
+            );
+        }
+    }
 
     fn name(container: Option<&str>, host: Option<&str>, isolated: bool) -> Result<String, String> {
         replica_identity(container.map(Into::into), host.map(Into::into), 1, isolated)
