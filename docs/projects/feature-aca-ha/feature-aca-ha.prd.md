@@ -575,6 +575,48 @@ Private evidence: SHA-256 of the eight lowercase receipt SHA-256 values
 in lexical filename order, each followed by LF:
 `024ee31d779a6512db6fb2a48d0c58d597b526bd67237dec96fb598d25f235ef`.
 
+**Matched encrypted legacy recovery (2026-12-18; MEAS-003/007).**
+`4757b2df` consumes the private archive follower, releasing its previous
+records before rebuilding them. It still syncs the append and validates
+the complete replay. A failed reload attempts rollback to the last
+complete batch, not necessarily to the original baseline. `28912c45`
+exercises that boundary with a bad second batch, byte-exact reopen and
+continuation. The deployed batch threshold remains 64 MiB. `1f037c5e`
+discards ordinary record payloads during summary-only verification of
+authenticated format 5 snapshots with only the encryption and optional
+graph flags. Other formats retain full replay. Neither change removes
+validation or changes public replica reads.
+
+The same known-loss exercise ran once per size per revision on Linux,
+using separate locked `--release --features server` builds, the same
+installer image, helper and Azurite image, and fresh encrypted lineages.
+These are native measurements without the cgroup limits of the shipped
+image matrix above. All four recovered the archived ciphertext and
+lineage, reported and observed one lost commit, verified the new head
+and read back a subsequent write.
+
+| Baseline bytes / revision | Original publication | Successor restore | Successor open | Successor ready | Kill to ready (s) | Max sampled directory (bytes) |
+|---|---|---|---|---|---|---|
+| 134,479,968 / `263c4646` | 306,980 | 321,872 | 332,200 | 336,660 | 12.228 | 268,988,416 |
+| 134,479,968 / `1f037c5e` | 179,164 | 179,040 | 328,324 | 332,052 | 13.006 | 268,992,512 |
+| 1,056,702,560 / `263c4646` | 2,128,984 | 2,147,808 | 3,206,812 | 3,210,948 | 87.310 | 2,113,445,888 |
+| 1,056,702,560 / `1f037c5e` | 1,103,572 | 1,093,140 | 2,025,020 | 2,028,996 | 82.536 | 2,113,445,888 |
+
+The four memory columns are process `VmHWM` in KiB through each event,
+not instantaneous heap use or cgroup charges. Near-limit successor peak
+through authenticated readiness fell 36.8%; the smaller case fell only
+1.4%. Near-limit disk allocation did not fall. At `1f037c5e` the larger
+replacement still had 965,252 KiB resident after restore and 2,025,020 KiB
+at open. These single pairs do not establish an RTO, a safe container
+size or GATE-002/005 qualification.
+
+Private SHA-256 values (before/after native binaries, then SHA-256 of the
+four lowercase receipt digests in lexical filename order, each with LF):
+
+- `fdfae4b9475ca5b9c2da4316bdb317f7ea8125170e98286d10eac4907191d45f`
+- `11a3da9f6243c30503e8fd31f6a6efef0c796415638411aec7ea0f1a3a24a2e9`
+- `15bdfacc8bc0956cd6e06c283048269bda72794c41182ff75cedd66cb23179ec`
+
 **MEAS-006 in-memory reference (2026-11-19; development evidence, NOT ACA qualification).** `src/server/writer_fence_bench.rs` (pool T29, plan `d87d5968`) has two ignored tests, `writer_fence_gate_measurements` and `writer_fence_detection_measurements`. With `VLITE_MEAS006=1` and no storage target, `cargo test --locked --features server --lib writer_fence_bench -- --ignored --nocapture` runs both against a fake authority store without network I/O. Three settings tune it: `VLITE_MEAS006_SAMPLES` (1–100,000 in memory, default 2,000), `VLITE_MEAS006_REPETITIONS` (1–100, default 20) and `VLITE_MEAS006_INTERVAL_MS` (5–5,000, default 50). Out-of-range values fail. Each in-memory result is a `MEAS006 {json}` line labelled `local-fake`.
 
 | Metric (p50 / p95 / max) | Windows pool worker | WSL, Linux |

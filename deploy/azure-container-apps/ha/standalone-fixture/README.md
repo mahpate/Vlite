@@ -894,6 +894,28 @@ Offline refusals verified:
 
 `standalone-fixture-prepare.test.ps1` (one level up) checks both modes offline.
 
+### If an assertion loses its response
+
+`assert.ps1` uses one web session per round. It clears headers and cookies
+between requests and does not follow redirects. `TimeoutSec` is 30 seconds.
+Where the cmdlet supports `OperationTimeoutSeconds` (PowerShell 7.4+), the
+script also limits stalls between body reads to 30 seconds. This is not a
+total deadline: a response that keeps making progress can take longer.
+
+A transport exception stops the round. Preserve `<phase>-<round>.json`
+in the private state directory. Its failed `gateway transport` check and
+`transport_failure` give the request ordinal, method, path, completed check
+count and `ambiguous_mutation`. The script does not credit or retry that
+request. This differs from retrying a returned but not yet consistent read;
+the HTTP stack may also retry a dropped GET independently.
+
+If `ambiguous_mutation` is true, **do not repeat the write or rerun the
+round**. Reconcile the authority and data read-only. Current state cannot
+prove an earlier acknowledgement. Save any new reader round in a separate
+directory. If the cut requires one exact position, check every response:
+even a successful round can straddle two published sequences. Keep the
+original result. These setup checks do not replace continuous sampling.
+
 ### Sequence
 
 `$rg='vlite-ha-delivery-1212-46b476'; $o=<OutDir>; $ha=<repo>\deploy\azure-container-apps\ha`

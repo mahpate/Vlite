@@ -7139,7 +7139,8 @@ These are synthetic controls, not unplanned failover or production proof.
 The separate W-AUTH guard at `263c4646` pins the HTTP envelope branch
 that retains the Pending witness, the shared authentication helper and
 the gRPC call site. It changes only the source-contract test, not the
-runtime in either image.
+runtime in either image. The Docker-inclusive [CI run at that revision](https://github.com/mahpate/Vlite/actions/runs/50196231899)
+passed all 40 jobs. It predates the recovery and assertion changes below.
 
 The feature PRD's constrained recovery study at `ba4077a3` found that
 all four near-limit encrypted legacy replacements and all four retries
@@ -7147,3 +7148,75 @@ were OOM-killed before claim. The retry left two full baseline downloads.
 The archive size check, best-effort legacy free-space check and DD-009
 disk reservation are distinct; none admits a writer on memory. This
 experiment does not change the S8 envelope or qualify GATE-002.
+
+### 2026-12-18: Configuration-pinned ACA maintenance (ITEM-010, still open)
+
+**Both sampled maintenance windows passed. Setup was interrupted.** Run
+`d9b9a014c65e4ae5ab2a42d21df3112d` used the encrypted installation from
+`ba4077a3`, an independent collector, the exact gateway byte pin and the
+opt-in 55 s outgoing observer hold. SHA-256 values for the measurement
+and collector image indexes, then the shared native executable:
+
+- `97e2caddebd85a243d28f4adca8d443c621e7e7a31a5d139b445456253381f71`
+- `cc23f4afde8765a0a22f74468e697dfdddcce21176dcda872c14c8e3a1cbbd6b`
+- `f9b3203c0dd899e199a8e071e694ff006fb48b78067e9eaa23b8367f3a1e9c22`
+
+The writer started at 1/0. After seed, the first churn round hit a 30 s
+HTTP timeout without a result. No mutation was repeated or credited.
+Read-only reconciliation found the expected state at 1/18, not proof
+of acknowledgement. A reader round also timed out. A separate round
+with a persistent session returned 26 matching reads at 1/18. The
+cause of either timeout remains unknown.
+
+Manual maintenance finalized at 2/18 and reclaimed 1,231,853 bytes.
+A write and 27 reads reached 2/19. After the second churn, four reads
+at 2/19 and 23 at 2/32 matched their expected values but failed the
+single-position requirement. The operator retained that result and
+obtained a fresh 27/27 at 2/32 using only GETs. ACA started
+`ha-si-306964666347-maint-sched-29959290` automatically. It reclaimed
+1,253,563 bytes. An independent check after schedule removal confirmed
+the finalized journal at 3/32. A write and 28 reads reached 3/33.
+
+| Cut | Correct / sampled | Complete gap reads | Late reads | First-attempt gap (s) | Max confirmation age (ms) | Max start interval (ms, rounded) |
+|---|---|---|---|---|---|---|
+| Manual | 2,968/2,968 | 1,373 | 1,323 | 274.874853877 | 293 | 213 |
+| Cron | 2,754/2,754 | 327 | 277 | 65.499472183 | 253 | 202 |
+
+Independent replay matched 28,941 challenges, three writer and four
+gateway lifetimes, with no refused starts, regressions, writer-served
+successes or gateway fallbacks. Of 5,722 reader responses, 1,700 fit
+entirely inside the conservative gaps and 1,600 of those started more
+than 10 s after exit. Twenty ARM observations showed the same scheduled
+writer replica's restart count go from zero to one.
+
+All eight writer/gateway snapshots matched the intended settings checked
+for those roles (one writer; 4, 2, 2 and 2 gateway replicas). The pin
+binds the exact gateway configuration bytes at startup, not referenced
+files or complete fleet membership. Gateway inventory remains
+`PartialConfigurationUnverified`. Five encrypted archive headers across
+epochs 1-3 matched; this was not a restore.
+
+After drain, the collector exported 1,056,684 compressed bytes in 63,885 ms.
+Guarded retirement completed at `2026-12-18T02:02:47.6166448Z`. It
+reconciled 12 workload lifecycles, five mappings, four disposable shares,
+four empty Blob scopes and unchanged protected storage. Independent
+rehashing covered all 201 manifest entries plus the nine assertion
+results and three continuation scripts bound by the verdict. Private
+SHA-256 values (operator, collector gzip, verdict, retirement manifest):
+
+- `fa92983dbbf77d713e2398cfa04ec3c6385342afc68d0149483aa07114120e82`
+- `cb94cb053014705dc0d27aa3c88a0c0ff1354659487f4972e7bcf46d051ff155`
+- `95790ff5fe5919435f5d7b4748a216e5a9252fc25d040070ae9f832ac6c89dcd`
+- `bb1316f5a3ba73e87be3b0091423c132700929c0986cfcfd14ace8aafbf3dd97`
+
+The verdict is `passed=true`, `qualified=false`, **maintenance windows
+only**. It cannot establish uninterrupted setup, durable storage,
+continuing writer exclusion, automatic failover or Active customer routing.
+
+Later fixture changes through `c325adca` preserve a failed check and
+request context without persisting raw transport errors. Windows and
+Linux PowerShell 7.6 loopback tests reproduced a stalled partial body
+outlasting `TimeoutSec` alone. Adding the supported operation timeout
+bounded the idle interval, not total elapsed time. The script omits that
+parameter on older cmdlets; 7.2/7.3 were not exercised. These changes
+were not in the Azure run and do not fill in its missing acknowledgement.
