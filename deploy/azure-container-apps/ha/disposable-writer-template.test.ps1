@@ -337,8 +337,15 @@ foreach ($phrase in @('[--token-file <path> | --insecure-local]; admin: VLITE_AU
 Assert-TestRustBlock 'src/server.rs' @('pub fn new(value: &str) -> Result<Self, &''static str> {', 'if !(32..=256).contains(&value.len())', '|| !value',
     '.bytes()', ".all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')", '{',
     'return Err("token must be 32..256 base64url characters; generate a random secret");')
+# The shared helper (gRPC's per-call pipeline) checks the envelope before any bearer token; HTTP's observe takes its own
+# trust arm first, keeping the admitting witness, and reaches the helper only without gateway trust.
 Assert-TestRustBlock 'src/server.rs' @('fn authenticate(service: &Service, headers: &HeaderMap) -> Result<Option<admin::Role>, ApiError> {',
-    'if let Some(trust) = &service.trust {', 'return trust.authenticate(headers, service.lineage);', '}', 'let value = bearer(headers);')
+    'if let Some(trust) = &service.trust {', 'return trust', '.authenticate(headers, service.lineage)', '.map(|(role, _)| role);', '}',
+    'let value = bearer(headers);')
+Assert-TestRustBlock 'src/server.rs' @('None => match &service.trust {', 'Some(trust) => (', 'trust',
+    '.authenticate(request.headers(), service.lineage)', '.map(|(role, admitted)| {', 'witness = admitted;', 'role', '}),', 'None,', '),',
+    'None => (authenticate(&service, request.headers()), None),', '},')
+Assert-TestRustBlock 'src/server/grpc.rs' @('Ok(_permit) => match authenticate(&service, &headers) {')
 $missing = New-TestSecrets $clean; $missing.Remove('writer-image-capacity-g7')
 Assert-Throws { New-VLiteHaWriterTemplate $clean $environmentId $missing 'rev7' } 'writer-image-capacity-g7'
 $blank = New-TestSecrets $clean; $blank['writer-image-capacity-g7'] = ' '
