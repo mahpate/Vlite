@@ -393,7 +393,7 @@ enum LiveMode {
     Work {
         /// R-AUDIT-F5 (decision 23(d)): a staged run's transfer
         /// `route_receipt_digest` when its slot was reserved with no
-        /// predecessor ([`Self::staged_transfer`]), else None.
+        /// predecessor ([`TrustedInvocation::staged_transfer`]), else None.
         not_activated_route_receipt: Option<String>,
     },
 }
