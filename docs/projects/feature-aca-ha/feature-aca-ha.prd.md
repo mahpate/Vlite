@@ -617,6 +617,66 @@ four lowercase receipt digests in lexical filename order, each with LF):
 - `11a3da9f6243c30503e8fd31f6a6efef0c796415638411aec7ea0f1a3a24a2e9`
 - `15bdfacc8bc0956cd6e06c283048269bda72794c41182ff75cedd66cb23179ec`
 
+**Same-worker recovery (2026-12-18; MEAS-003/007).** Candidate
+`b046a3fe89c503cd7f29308b1bfe631217bae2c5` on `1f037c5e`, integrated as
+`0532b8e4d7ffddb31c4814a0c75c044d9d6d91ed`, runs the authority writer's
+single ordinary database open on the same blocking worker that prepared
+the database or disposable image. It does not skip validation, change the
+allocator or move the claim ahead of the open. Both native runs used the
+same method as above, restoring the exact archived ciphertext and lineage,
+confirming the one reported lost commit, then verifying the new head and
+the next write.
+
+| Baseline bytes | Original publication | Successor restore | Successor open | Successor ready | Kill to ready (s) | Max sampled directory (bytes) |
+|---|---|---|---|---|---|---|
+| 134,479,968 | 179,668 | 178,472 | 179,024 | 199,664 | 11.049 | 268,988,416 |
+| 1,056,702,560 | 1,102,944 | 1,093,852 | 1,094,312 | 1,125,584 | 77.911 | 2,113,445,888 |
+
+Near the archive limit, process `VmHWM` rose only 460 KiB from restore
+to open. Through readiness it fell 44.53% versus `1f037c5e` and 64.95%
+versus `263c4646`. The smaller case fell 39.87% and 40.69% respectively.
+This is consistent with allocator reuse, not proof of it. Near-limit
+disk use was unchanged and process peak still exceeded 1 GiB. These are
+single observations per size, not latency guarantees.
+
+Candidate binary SHA-256:
+`9819e10259c86ba55831e0a40c592e6532ace63b0ecfce48f82f8fac920913b0`.
+Separate two-receipt digest using the same ordering and LF convention:
+`ec9b2cca4d165d0cd627ea9691674ed21ba92461d8d225568509ec599fe37660`.
+
+**Constrained recheck (2026-12-18; local Docker, `0532b8e4`).** The
+Linux AMD64 `cutover-measure` target used the Dockerfile's shipped feature
+set rather than the native build above. Each row is a fresh encrypted
+lineage with one successor attempt, no retry. Only the successor and
+sampler ran in the zero-swap cgroup. Process peaks below are the maximum
+sampled child `VmHWM` over the attempt, not just through readiness.
+
+| Baseline bytes | Limit | Outcome | Process (KiB) | Cgroup peak (bytes) | Kill to ready (s) | Max sampled directory (bytes) |
+|---|---|---|---|---|---|---|
+| 134,479,968 | 512 MiB | Recovered | 198,440 | 464,490,496 | 12.569 | 268,988,416 |
+| 1,056,702,560 | 1 GiB | OOM | 1,052,764 | 1,073,741,824 | Not ready | 1,056,722,944 |
+| 1,056,702,560 | 1.5 GiB | Recovered | 1,120,396 | 1,610,612,736 | 80.742 | 2,113,470,464 |
+| 1,056,702,560 | 2 GiB | Recovered | 1,119,508 | 2,147,483,648 | 82.499 | 2,113,445,888 |
+| 1,056,702,560 | 2 GiB | Recovered | 1,120,500 | 2,147,483,648 | 78.297 | 2,113,458,176 |
+
+At 1 GiB the kernel killed the replacement (one `oom_kill`, signal 9,
+Docker exit 137) before an observed restore or open. Authority remained
+unchanged at epoch 2, recovering with the same base, no writer and no
+head. A full download and two-byte lock remained in the test directory.
+The four successful replacements verified the checkpoint bytes, lineage,
+one missing acknowledged write, epoch-2 head and a subsequent write.
+All near-limit runs reached `memory.max`, including both 2 GiB successes.
+Cgroup charges include file cache. These results establish neither spare
+capacity nor an ACA size recommendation. The test did not limit disk,
+qualify disposable writers or change GATE-002/005.
+
+Private SHA-256 values (local OCI index, packaged executable and five
+receipts aggregated as above):
+
+- `f4099a42c9b1fc32865b628b458b3c9a0f6539b6c86fa53145e0404b5edcb740`
+- `17c52d2f6b371894b585494e8525da27007aa0c838cba0b79c98b27c56b48765`
+- `e1fdcf273a479704606716ff43ff77acd613e16c88797afca67a36412e4b935f`
+
 **MEAS-006 in-memory reference (2026-11-19; development evidence, NOT ACA qualification).** `src/server/writer_fence_bench.rs` (pool T29, plan `d87d5968`) has two ignored tests, `writer_fence_gate_measurements` and `writer_fence_detection_measurements`. With `VLITE_MEAS006=1` and no storage target, `cargo test --locked --features server --lib writer_fence_bench -- --ignored --nocapture` runs both against a fake authority store without network I/O. Three settings tune it: `VLITE_MEAS006_SAMPLES` (1–100,000 in memory, default 2,000), `VLITE_MEAS006_REPETITIONS` (1–100, default 20) and `VLITE_MEAS006_INTERVAL_MS` (5–5,000, default 50). Out-of-range values fail. Each in-memory result is a `MEAS006 {json}` line labelled `local-fake`.
 
 | Metric (p50 / p95 / max) | Windows pool worker | WSL, Linux |

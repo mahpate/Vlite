@@ -7199,7 +7199,8 @@ epochs 1-3 matched; this was not a restore.
 After drain, the collector exported 1,056,684 compressed bytes in 63,885 ms.
 Guarded retirement completed at `2026-12-18T02:02:47.6166448Z`. It
 reconciled 12 workload lifecycles, five mappings, four disposable shares,
-four empty Blob scopes and unchanged protected storage. Independent
+four empty Blob scopes and unchanged protected storage. The retirement
+manifest was sealed at `2026-12-18T02:10:13.6114727Z`. Independent
 rehashing covered all 201 manifest entries plus the nine assertion
 results and three continuation scripts bound by the verdict. Private
 SHA-256 values (operator, collector gzip, verdict, retirement manifest):

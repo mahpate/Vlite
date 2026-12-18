@@ -44,6 +44,13 @@ transfer; second-transfer S8 rows are BLOCKED / NOT EXECUTED.
 - **Archive faults (MEAS-003):** In local tests with an in-memory object
   store, the loss report agreed with the records missing after restore.
   Those tests did not measure data loss during an ACA outage.
+- **Encrypted writer recovery (MEAS-003/007):** A local Linux replacement
+  restoring a 1,056,702,560-byte legacy baseline ran out of memory at
+  1 GiB. It recovered at 1.5 and 2 GiB, but the container reached its
+  memory limit in each run, including file cache. The successful runs
+  also used about 2.11 GB of local disk. Size for restore, open and
+  publication together, not just the stored database. These runs do not
+  establish a supported ACA tier.
 - **Gateway load (MEAS-004):** Isolated ACA runs collected proposal evidence
   only. The latest full-profile run started 2,017,242 of 2,076,000 scheduled
   requests but did not reach the offered 1,600 requests per second through the
