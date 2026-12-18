@@ -458,21 +458,41 @@ function Stop-VLiteRevisions([hashtable]$Config) {
 }
 
 function Wait-VLiteHaReady([hashtable]$Config, [string]$Name, [string]$Revision, [int]$Minimum) {
+    # The writer template pins scale min=max=1, so a second replica of its revision is a second database owner.
+    $writer = $Name -ceq $Config.WriterName
+    $malformed = 'Malformed or ambiguous HA readiness evidence; refusing to infer readiness. No rollback attempted.'
     $deadline = [DateTime]::UtcNow.AddSeconds($Config.TimeoutSeconds)
     do {
         $app = Invoke-VLiteAz @('containerapp', 'show', '--subscription', $Config.SubscriptionId,
             '--resource-group', $Config.ResourceGroup, '--name', $Name)
-        if ($app.properties.latestRevisionName -eq $Revision -and
-            $app.properties.latestReadyRevisionName -eq $Revision) {
+        $latest = $app.properties.latestRevisionName
+        $latestReady = $app.properties.latestReadyRevisionName
+        # Null is still provisioning; any other non-string (array, number) is malformed, never coerced.
+        if (($null -ne $latest -and $latest -isnot [string]) -or ($null -ne $latestReady -and $latestReady -isnot [string])) {
+            throw $malformed
+        }
+        if ($latest -ceq $Revision -and $latestReady -ceq $Revision) {
             $replicas = Get-VLiteHaArray @('containerapp', 'replica', 'list', '--subscription',
                 $Config.SubscriptionId, '--resource-group', $Config.ResourceGroup,
                 '--name', $Name, '--revision', $Revision)
-            $ready = @($replicas | Where-Object {
-                @($_.properties.containers | Where-Object {
-                    $_.name -eq 'vlite' -and $_.ready -ceq $true -and $_.started -ceq $true
-                }).Count -eq 1
-            })
-            if ($replicas.Count -ge $Minimum -and $ready.Count -eq $replicas.Count) { return }
+            if ($writer -and $replicas.Count -gt 1) {
+                throw ("Expected exactly one writer replica of $Revision; found $($replicas.Count). " +
+                    'Refusing a second database owner; no rollback attempted.')
+            }
+            $ready = 0
+            foreach ($replica in $replicas) {
+                $containers = $replica.properties.containers
+                # Missing or empty containers are not ready yet; anything but an array is malformed.
+                if ($null -eq $containers -or ($containers -is [array] -and $containers.Count -eq 0)) { continue }
+                if ($containers -isnot [array]) { throw $malformed }
+                $vlite = @($containers | Where-Object { $_.name -is [string] -and $_.name -ceq 'vlite' })
+                if ($vlite.Count -ne 1) { throw $malformed }
+                $flags = @($vlite[0].ready, $vlite[0].started)
+                if (@($flags | Where-Object { $null -ne $_ -and $_ -isnot [bool] }).Count) { throw $malformed }
+                if ($vlite[0].ready -eq $true -and $vlite[0].started -eq $true) { $ready++ }
+            }
+            $enough = if ($writer) { $replicas.Count -eq 1 } else { $replicas.Count -ge $Minimum }
+            if ($enough -and $ready -eq $replicas.Count) { return }
         }
         if ([DateTime]::UtcNow -ge $deadline) { throw 'Exact HA revision replicas did not become ready; no rollback attempted.' }
         Start-Sleep -Seconds 5
