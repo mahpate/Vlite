@@ -384,17 +384,11 @@ pub fn inspect_detail_with_key(
     inspect_detail_inner(path.as_ref(), Some(key))
 }
 
+/// The detail needs no records, so an encrypted file is summarized without
+/// holding its payloads (ITEM-010); an incomplete tail is still reported.
 fn inspect_detail_inner(path: &Path, key: Option<&EncryptionKey>) -> Result<InspectionDetail> {
     let mut file = source(path)?;
-    let loaded = format::load_with(&mut file, key)?;
-    Ok(InspectionDetail {
-        inspection: inspection(&loaded),
-        lineage: loaded.lineage,
-        collections: loaded.collections.len(),
-        open_imports: import::Registry::from_markers(&loaded.imports)
-            .open_jobs()
-            .count(),
-    })
+    Ok(detail(&format::summarize_with(&mut file, key)?))
 }
 
 /// Fully validates a complete closed file and computes a CRC-32 over all of
@@ -449,7 +443,12 @@ pub(crate) fn complete_detail(summary: &format::Summary) -> Result<InspectionDet
             bytes: summary.incomplete_bytes,
         });
     }
-    Ok(InspectionDetail {
+    Ok(detail(summary))
+}
+
+/// The detail of a replayed `summary`, an incomplete tail included.
+fn detail(summary: &format::Summary) -> InspectionDetail {
+    InspectionDetail {
         inspection: Inspection {
             format_version: summary.version,
             dimensions: summary.dimensions,
@@ -462,7 +461,7 @@ pub(crate) fn complete_detail(summary: &format::Summary) -> Result<InspectionDet
         lineage: summary.lineage,
         collections: summary.collections,
         open_imports: summary.open_imports,
-    })
+    }
 }
 
 /// A whole-file CRC-32 of `file`, which must still hold the bytes replay
@@ -2364,6 +2363,19 @@ mod tests {
         path
     }
 
+    /// The detail of a fully replayed file, as `inspect_detail` built it
+    /// before ITEM-010.
+    fn loaded_detail(loaded: &format::Loaded) -> InspectionDetail {
+        InspectionDetail {
+            inspection: inspection(loaded),
+            lineage: loaded.lineage,
+            collections: loaded.collections.len(),
+            open_imports: import::Registry::from_markers(&loaded.imports)
+                .open_jobs()
+                .count(),
+        }
+    }
+
     /// What the summary checks returned before ITEM-010: `verify_loaded`
     /// and the detail of its replayed file.
     fn full_detail(
@@ -2371,15 +2383,22 @@ mod tests {
         key: Option<&EncryptionKey>,
     ) -> Result<(Verification, InspectionDetail)> {
         let (verification, loaded) = verify_loaded(path, key)?;
-        let detail = InspectionDetail {
-            inspection: inspection(&loaded),
-            lineage: loaded.lineage,
-            collections: loaded.collections.len(),
-            open_imports: import::Registry::from_markers(&loaded.imports)
-                .open_jobs()
-                .count(),
-        };
-        Ok((verification, detail))
+        Ok((verification, loaded_detail(&loaded)))
+    }
+
+    /// What `inspect_detail` returned before ITEM-010: the detail of a full
+    /// replay under the same lock, an incomplete tail included.
+    fn replayed_detail(path: &Path, key: Option<&EncryptionKey>) -> Result<InspectionDetail> {
+        Ok(loaded_detail(&format::load_with(&mut source(path)?, key)?))
+    }
+
+    /// `inspect_detail`, authenticated with `key` for an encrypted file, as
+    /// `writer_authority` calls it.
+    fn inspected(path: &Path, key: Option<&EncryptionKey>) -> Result<InspectionDetail> {
+        match key {
+            Some(key) => inspect_detail_with_key(path, key),
+            None => inspect_detail(path),
+        }
     }
 
     /// `summarize_known` after the header read, as `Upload::check_database`.
@@ -2472,5 +2491,98 @@ mod tests {
         let db = Database::open_encrypted(&path, &key).unwrap();
         assert_eq!(db.get(2).unwrap().unwrap().payload, heavy::payload(2));
         db.close().unwrap();
+    }
+
+    /// ITEM-010: the writer authority's inspection of a maintained or
+    /// restored encrypted database needs only its detail, so it must not
+    /// hold the payloads a full replay holds.
+    #[test]
+    fn inspect_detail_does_not_retain_payloads() {
+        let key = heavy::key();
+        let dir = tempfile::tempdir().unwrap();
+        let path = heavy::create(dir.path(), Some(&key), false);
+        let (expected, full) = heavy::peak(|| replayed_detail(&path, Some(&key)));
+        assert!(
+            full >= heavy::PAYLOAD_TOTAL,
+            "full replay peaked at {full} heap bytes"
+        );
+        let (detail, peak) = heavy::peak(|| inspect_detail_with_key(&path, &key));
+        assert_eq!(detail.unwrap(), expected.unwrap());
+        heavy::assert_bounded(peak, "inspect_detail");
+        // The same exclusive lock: an open database refuses the inspection.
+        let db = Database::open_encrypted(&path, &key).unwrap();
+        assert!(matches!(
+            inspect_detail_with_key(&path, &key),
+            Err(Error::Locked)
+        ));
+        db.close().unwrap();
+    }
+
+    /// ITEM-010: `inspect_detail` reports what a full replay reports, for an
+    /// encrypted log it summarizes and the full-replay fallbacks (commit
+    /// times, plaintext): the same detail, an incomplete tail reported but
+    /// neither refused nor repaired, and the same error for corruption and
+    /// a wrong or missing key. `verify_summary` still refuses the tail.
+    #[test]
+    fn inspect_detail_matches_full_replay() {
+        let key = heavy::key();
+        let other = EncryptionKey::from_bytes([8; 32]);
+        for (key, timestamps) in [(Some(&key), false), (Some(&key), true), (None, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = rich(dir.path(), key, timestamps);
+            let expected = replayed_detail(&path, key).unwrap();
+            assert_eq!((expected.collections, expected.open_imports), (2, 1));
+            assert_eq!(expected.inspection.incomplete_tail_bytes, 0);
+            assert_eq!(inspected(&path, key).unwrap(), expected);
+            let original = fs::read(&path).unwrap();
+            let len = original.len();
+            let flipped = |at: usize| {
+                let mut bytes = original.clone();
+                bytes[at] ^= 0x40;
+                bytes
+            };
+            let appended = |tail: &[u8]| [original.as_slice(), tail].concat();
+            let incomplete = [
+                ("incomplete magic", appended(b"VRE")),
+                ("partial magic", appended(b"VR")),
+                ("truncated last frame", original[..len - 5].to_vec()),
+            ];
+            for (case, bytes) in incomplete {
+                fs::write(&path, &bytes).unwrap();
+                let expected = replayed_detail(&path, key).unwrap();
+                assert_ne!(expected.inspection.incomplete_tail_bytes, 0, "{case}");
+                assert_eq!(inspected(&path, key).unwrap(), expected, "{case}");
+                assert_eq!(fs::read(&path).unwrap(), bytes, "{case}: repaired");
+                assert!(
+                    matches!(
+                        verify_summary(&path, key),
+                        Err(Error::IncompleteTail { .. })
+                    ),
+                    "{case}"
+                );
+            }
+            let corrupt = [
+                ("invalid trailing magic", appended(b"XY")),
+                ("tampered frame body", flipped(len / 2)),
+                ("tampered last frame", flipped(len - 40)),
+            ];
+            for (case, bytes) in corrupt {
+                fs::write(&path, &bytes).unwrap();
+                let expected = replayed_detail(&path, key).unwrap_err().to_string();
+                let actual = inspected(&path, key).unwrap_err().to_string();
+                assert_eq!(actual, expected, "{case}");
+            }
+            fs::write(&path, &original).unwrap();
+            // A wrong key, a missing key or a key for a plaintext file.
+            let wrong = match key {
+                Some(_) => vec![Some(&other), None],
+                None => vec![Some(&other)],
+            };
+            for wrong in wrong {
+                let expected = replayed_detail(&path, wrong).unwrap_err().to_string();
+                let actual = inspected(&path, wrong).unwrap_err().to_string();
+                assert_eq!(actual, expected, "key {:?}", wrong.is_some());
+            }
+        }
     }
 }
