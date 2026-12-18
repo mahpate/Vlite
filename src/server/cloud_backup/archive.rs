@@ -1338,7 +1338,7 @@ impl Sets {
         let path = &checkpoints[..=position];
         let needed: u64 = path.iter().map(|c| c.segment_bytes).sum();
         space.before_replay(fetched.verification.bytes, needed, dir)?;
-        let mut follower = ReplicaFollower::open(&fetched.database, key).map_err(|e| {
+        let follower = ReplicaFollower::open(&fetched.database, key).map_err(|e| {
             note_engine_write(&e);
             corrupt(format!("the baseline cannot be replayed: {e}"))
         })?;
@@ -1347,7 +1347,7 @@ impl Sets {
         {
             return Err(corrupt("the baseline does not match the archive"));
         }
-        self.apply_segments(id, manifest, header_sha256, path, &mut follower)?;
+        let follower = self.apply_segments(id, manifest, header_sha256, path, follower)?;
         let checkpoint = path[position].clone();
         let verification = seal_with_key(
             follower,
@@ -1395,7 +1395,7 @@ impl Sets {
         if let Some(key) = key {
             manifest.check_encrypted_header(database, key)?;
         }
-        let mut follower = match ReplicaFollower::open(database, key) {
+        let follower = match ReplicaFollower::open(database, key) {
             Ok(follower) => follower,
             Err(
                 crate::Error::EncryptionKeyRequired
@@ -1449,7 +1449,7 @@ impl Sets {
             .as_ref()
             .expect("checkpoints have an index")
             .header_sha256;
-        self.apply_segments(&record.set_id, manifest, header, path, &mut follower)?;
+        let follower = self.apply_segments(&record.set_id, manifest, header, path, follower)?;
         seal_with_key(follower, database, head.sequence, manifest, key)?;
         Ok(Follow::Applied {
             sequence: head.sequence,
@@ -1474,7 +1474,7 @@ impl Sets {
         database: &FilePath,
     ) -> Result<Follow, ApiError> {
         let id = &record.set_id;
-        let mut follower = match ReplicaFollower::open(database, None) {
+        let follower = match ReplicaFollower::open(database, None) {
             Ok(follower) => follower,
             Err(e) => return Ok(Follow::Reseed(format!("the copy cannot be followed: {e}"))),
         };
@@ -1509,7 +1509,7 @@ impl Sets {
         let dir = database.parent().unwrap_or(FilePath::new("."));
         check_restore_space(free_bytes(dir), restore_space_needed(needed, 0))?;
         self.checkpoint_bundle(id, manifest, checkpoint)?;
-        self.apply_segments(id, manifest, &index.header_sha256, path, &mut follower)?;
+        let follower = self.apply_segments(id, manifest, &index.header_sha256, path, follower)?;
         seal(follower, database, checkpoint.sequence, manifest)?;
         Ok(Follow::Applied {
             sequence: checkpoint.sequence,
@@ -1565,15 +1565,18 @@ impl Sets {
 
     /// Downloads, verifies and applies `path`, contiguous checkpoints of
     /// `index` that continue `follower`, in batches that end on a
-    /// checkpoint.
+    /// checkpoint. The follower is consumed: each batch drops its old state
+    /// before replaying (`ReplicaFollower::apply_owned`), and on any failure
+    /// it is dropped with the error, its file truncated back to the last
+    /// whole applied batch.
     fn apply_segments(
         &self,
         id: &str,
         manifest: &Manifest,
         header_sha256: &str,
         path: &[Checkpoint],
-        follower: &mut ReplicaFollower,
-    ) -> Result<(), ApiError> {
+        mut follower: ReplicaFollower,
+    ) -> Result<ReplicaFollower, ApiError> {
         let mut batch: Option<LogSegment> = None;
         for (n, c) in path.iter().enumerate() {
             let blob = self
@@ -1627,10 +1630,10 @@ impl Sets {
                 #[cfg(any(test, feature = "ha-fault-barriers"))]
                 super::inject::write(follower.path(), super::inject::Phase::ReplayWrite)
                     .map_err(|e| extend(e.into()))?;
-                follower.apply(&ready).map_err(extend)?;
+                follower = follower.apply_owned(&ready).map_err(extend)?;
             }
         }
-        Ok(())
+        Ok(follower)
     }
 }
 
@@ -1818,6 +1821,15 @@ mod tests {
     }
 
     fn setup_profile(key: Option<&EncryptionKey>) -> Env {
+        setup_sized(key, 0)
+    }
+
+    /// Bytes of each of `setup_sized`'s extra baseline payloads.
+    const EXTRA_PAYLOAD: usize = 16 << 10;
+
+    /// `setup_profile` whose baseline also holds `extra` records (IDs from
+    /// 100) of `EXTRA_PAYLOAD` bytes each, one commit apiece.
+    fn setup_sized(key: Option<&EncryptionKey>, extra: u64) -> Env {
         let meta = Arc::new(Memory::default());
         let data = Arc::new(Memory::default());
         let sets = Sets::new(meta.clone(), data.clone(), false, PREFIX.into());
@@ -1835,6 +1847,10 @@ mod tests {
         )
         .unwrap();
         database.put(1, &[1.0, 0.0, 0.0], b"one").unwrap();
+        for i in 0..extra {
+            let payload = vec![i as u8; EXTRA_PAYLOAD];
+            database.put(100 + i, &[0.0, 0.0, 1.0], &payload).unwrap();
+        }
         database.close().unwrap();
         let snapshot = dir.path().join("snapshot.vlite");
         match key {
@@ -2300,6 +2316,135 @@ mod tests {
         assert_eq!(db.revision(2).unwrap(), Some(frozen.head.sequence));
         db.close().unwrap();
         assert!(maintenance::verify(&fetched.database).is_err());
+        env.sets.release(&baseline.set_id, &pin.id, 4).unwrap();
+    }
+
+    /// ITEM-010 (MEAS-003/007): an encrypted HA replay never holds the
+    /// baseline's resident state beside the state its reload rebuilds, a
+    /// failed replay leaves the download's exact bytes, which reopen at the
+    /// baseline, and the replay then reaches the head's exact state.
+    #[test]
+    fn encrypted_ha_replay_drops_the_baseline_state_before_its_reload() {
+        use crate::test_globals::{LIVE, PEAK, measuring};
+        use std::sync::atomic::Ordering::Relaxed;
+        const EXTRA: u64 = 256;
+        let key = EncryptionKey::from_bytes([7; 32]);
+        let env = setup_sized(Some(&key), EXTRA);
+        env.sets
+            .append_checkpoint_ha_with_key(
+                &env.archive,
+                &env.segment,
+                &|chain| Ok(bundle_bytes(&env.archive.manifest.manifest, chain)),
+                2,
+                &fake::open,
+                &env.authority,
+                &env.claim,
+                Some(&key),
+            )
+            .unwrap();
+        let head = env.authority.read().unwrap().record.head.unwrap();
+        let baseline = &env.archive.head;
+        assert!(head.sequence > baseline.sequence);
+        let pin = env
+            .sets
+            .pin(&baseline.set_id, "restore", PinKind::Operation, 2)
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let fetched = env
+            .sets
+            .fetch_with_key(
+                &baseline.set_id,
+                &pin.id,
+                dir.path(),
+                MAX_DATABASE_BYTES,
+                Some(&key),
+            )
+            .unwrap();
+        let downloaded = hash_file(&fetched.database).unwrap();
+        let restore = || {
+            env.sets
+                .restore_ha_head_with_key(&fetched, dir.path(), &head, Some(&key))
+        };
+
+        // A replay that fails at its archived write drops its follower and
+        // leaves the downloaded bytes, which reopen at the baseline.
+        super::super::inject::arm(dir.path(), super::super::inject::Phase::ReplayWrite, 1).unwrap();
+        assert!(restore().is_err());
+        assert_eq!(hash_file(&fetched.database).unwrap(), downloaded);
+        let reopened = ReplicaFollower::open(&fetched.database, Some(&key)).unwrap();
+        assert_eq!(reopened.applied_sequence(), baseline.sequence);
+        drop(reopened);
+        assert_eq!(hash_file(&fetched.database).unwrap(), downloaded);
+
+        let scratch = tempfile::tempdir().unwrap();
+        let copy = scratch.path().join("copy.vlite");
+        std::fs::copy(&fetched.database, &copy).unwrap();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let open = measuring();
+        let session = open.session();
+        pool.broadcast(|_| session.enroll());
+        let (held, load, peak, replayed) = pool.install(|| {
+            let live = || LIVE.load(Relaxed);
+            // The allocator counts this session's frees as well as its
+            // allocations: a block it saw allocated and freed leaves nothing.
+            let start = live();
+            let block = std::hint::black_box(vec![1u8; 1 << 20]);
+            assert_eq!(live() - start, 1 << 20);
+            drop(block);
+            assert_eq!(live(), start);
+            // A lone full load of the baseline, and its resident state:
+            // what dropping it frees.
+            let start = live();
+            PEAK.store(start, Relaxed);
+            let follower = ReplicaFollower::open(&copy, Some(&key)).unwrap();
+            let load = PEAK.load(Relaxed) - start;
+            assert_eq!(follower.applied_sequence(), baseline.sequence);
+            let before = live();
+            drop(follower);
+            let held = before - live();
+            assert_eq!(live(), start);
+            let start = live();
+            PEAK.store(start, Relaxed);
+            let replayed = restore().unwrap().unwrap();
+            (held, load, PEAK.load(Relaxed) - start, replayed)
+        });
+        drop(open);
+        eprintln!(
+            "ITEM-010 encrypted replay: baseline state {held} bytes, lone baseline load peak \
+             {load} bytes, replay peak {peak} bytes"
+        );
+        assert!(held >= (EXTRA as usize * EXTRA_PAYLOAD) as isize, "{held}");
+        assert!(load >= held, "{load} {held}");
+        // Each replay load holds what a lone load does, plus the appended
+        // record and bounded bookkeeping; never the old state beside it.
+        assert!(
+            peak < load + held / 2,
+            "the replay held the baseline beside its reload: peak {peak}, lone load {load}, \
+             baseline {held}"
+        );
+
+        assert_eq!(replayed.verification.inspection.commits, head.sequence);
+        assert_eq!(replayed.segments, 1);
+        let source = env.dir.path().join("source.vlite");
+        assert_eq!(
+            hash_file(&fetched.database).unwrap(),
+            hash_file(&source).unwrap()
+        );
+        let db = Database::open_encrypted(&fetched.database, &key).unwrap();
+        assert_eq!(db.get(1).unwrap().unwrap().payload, b"one");
+        assert_eq!(db.get(2).unwrap().unwrap().payload, b"two");
+        assert_eq!(db.revision(2).unwrap(), Some(head.sequence));
+        for i in [0, EXTRA - 1] {
+            assert_eq!(
+                db.get(100 + i).unwrap().unwrap().payload,
+                vec![i as u8; EXTRA_PAYLOAD]
+            );
+        }
+        assert!(db.get(100 + EXTRA).unwrap().is_none());
+        db.close().unwrap();
         env.sets.release(&baseline.set_id, &pin.id, 4).unwrap();
     }
 

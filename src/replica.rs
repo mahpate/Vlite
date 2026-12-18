@@ -142,6 +142,34 @@ impl ReplicaFollower {
     /// or fails any checksum, authentication or replay check is rejected and
     /// leaves the follower unchanged.
     pub fn apply(&mut self, segment: &LogSegment) -> Result<ReplicaStatus> {
+        if self.admit(segment)? {
+            self.db
+                .replica_extend(&segment.frames, segment.last_sequence, self.key.as_ref())?;
+        }
+        Ok(self.status())
+    }
+
+    /// [`ReplicaFollower::apply`] for a follower its caller gives up on
+    /// failure: the same checks, append, sync and full replay, but the old
+    /// in-memory state is dropped once the commits are synced, before the
+    /// replay, so it is never held beside the rebuilt one. On failure the
+    /// file is truncated back as `apply` does and the follower is dropped;
+    /// reopening the file gives the follower it was.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn apply_owned(mut self, segment: &LogSegment) -> Result<Self> {
+        if self.admit(segment)? {
+            self.db = self.db.replica_extend_owned(
+                &segment.frames,
+                segment.last_sequence,
+                self.key.as_ref(),
+            )?;
+        }
+        Ok(self)
+    }
+
+    /// `apply`'s checks of `segment` against this follower; records its
+    /// primary head and tells whether it carries commits to append.
+    fn admit(&mut self, segment: &LogSegment) -> Result<bool> {
         let lineage = self.db.lineage.ok_or(Error::ChangeFeedRequiresUpgrade)?;
         if segment.lineage != lineage {
             return Err(Error::ReplicaDiverged("segment is from another lineage"));
@@ -153,12 +181,7 @@ impl ReplicaFollower {
         }
         self.check_header(&segment.header)?;
         self.primary_head = self.primary_head.max(segment.head_sequence);
-        if segment.is_empty() {
-            return Ok(self.status());
-        }
-        self.db
-            .replica_extend(&segment.frames, segment.last_sequence, self.key.as_ref())?;
-        Ok(self.status())
+        Ok(!segment.is_empty())
     }
 
     /// File-shipping mode: reads a segment file written by `LogSegment::save`.
@@ -210,5 +233,86 @@ impl ReplicaFollower {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::CreateOptions;
+
+    /// ITEM-010: `apply_owned` ends exactly where `apply` does, and a
+    /// segment that fails only after its append leaves the follower's exact
+    /// bytes, which reopen at the follower it was.
+    #[test]
+    fn owned_apply_matches_apply_and_a_failed_replay_truncates_back() {
+        let key = EncryptionKey::from_bytes([5; 32]);
+        let dir = tempfile::tempdir().unwrap();
+        let options = CreateOptions {
+            encryption: Some(key.clone()),
+            commit_timestamps: true,
+            ..Default::default()
+        };
+        let mut primary =
+            Database::create_with_options(dir.path().join("primary.vlite"), 3, options).unwrap();
+        primary.put(1, &[1.0, 0.0, 0.0], b"one").unwrap();
+        let first = primary.export_log(0, usize::MAX).unwrap();
+        let owned = dir.path().join("owned.vlite");
+        let borrowed = dir.path().join("borrowed.vlite");
+        ReplicaFollower::create(&owned, &first, Some(&key)).unwrap();
+        let applied = first.last_sequence;
+        primary.put(2, &[0.0, 1.0, 0.0], b"two").unwrap();
+        primary.delete(1).unwrap();
+        let next = primary.export_log(applied, usize::MAX).unwrap();
+        assert!(!next.is_empty());
+        let before = std::fs::read(&owned).unwrap();
+        std::fs::write(&borrowed, &before).unwrap();
+        let reopen = || ReplicaFollower::open(&owned, Some(&key)).unwrap();
+
+        // Both pass every check before the append and fail its replay.
+        let mut beyond = next.clone();
+        beyond.last_sequence += 1;
+        let mut tampered = next.clone();
+        *tampered.frames.last_mut().unwrap() ^= 1;
+        for failing in [&beyond, &tampered] {
+            assert!(reopen().apply_owned(failing).is_err());
+            assert_eq!(std::fs::read(&owned).unwrap(), before);
+            let follower = reopen();
+            assert_eq!(follower.applied_sequence(), applied);
+            assert_eq!(follower.db().get(1).unwrap().unwrap().payload, b"one");
+            assert!(follower.db().get(2).unwrap().is_none());
+        }
+        let mut other = next.clone();
+        other.lineage ^= 1;
+        assert!(matches!(
+            reopen().apply_owned(&other),
+            Err(Error::ReplicaDiverged(_))
+        ));
+        assert_eq!(std::fs::read(&owned).unwrap(), before);
+
+        let at_head = primary.export_log(next.last_sequence, usize::MAX).unwrap();
+        assert!(at_head.is_empty());
+        let mut expected = ReplicaFollower::open(&borrowed, Some(&key)).unwrap();
+        let status = expected.apply(&next).unwrap();
+        let follower = reopen().apply_owned(&next).unwrap();
+        assert_eq!(follower.status(), status);
+        assert!(follower.db().get(1).unwrap().is_none());
+        assert_eq!(follower.db().get(2).unwrap().unwrap().payload, b"two");
+        assert_eq!(
+            follower.db().revision(2).unwrap(),
+            expected.db().revision(2).unwrap()
+        );
+        let follower = follower.apply_owned(&at_head).unwrap();
+        assert_eq!(follower.status(), expected.apply(&at_head).unwrap());
+        follower.promote().close().unwrap();
+        expected.promote().close().unwrap();
+        primary.close().unwrap();
+        assert_eq!(
+            std::fs::read(&owned).unwrap(),
+            std::fs::read(&borrowed).unwrap()
+        );
+        let reopened = reopen();
+        assert_eq!(reopened.status().applied_sequence, status.applied_sequence);
+        assert_eq!(reopened.db().get(2).unwrap().unwrap().payload, b"two");
     }
 }

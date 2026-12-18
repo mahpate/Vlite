@@ -2907,6 +2907,59 @@ impl Database {
         expected_last: u64,
         key: Option<&EncryptionKey>,
     ) -> Result<()> {
+        self.replica_admit()?;
+        let previous = self.end;
+        let outcome = self
+            .replica_append(previous, bytes)
+            .and_then(|()| self.replica_reload(expected_last, key));
+        match outcome {
+            Ok(loaded) => {
+                self.replica_install(loaded);
+                Ok(())
+            }
+            Err(error) => {
+                self.replica_truncate(previous);
+                Err(error)
+            }
+        }
+    }
+
+    /// [`Database::replica_extend`] for a handle its caller gives up: once
+    /// the commits are appended and synced, the old in-memory state is
+    /// dropped before the reload, so the old and rebuilt states are never
+    /// held together. On any failure the file is truncated back, exactly as
+    /// `replica_extend` does, and the handle, its state partly dropped, is
+    /// dropped with the error: the file reopens at its previous state.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn replica_extend_owned(
+        mut self,
+        bytes: &[u8],
+        expected_last: u64,
+        key: Option<&EncryptionKey>,
+    ) -> Result<Self> {
+        self.replica_admit()?;
+        let previous = self.end;
+        let outcome = self.replica_append(previous, bytes).and_then(|()| {
+            self.collections.clear();
+            self.rebuild = None;
+            self.graph = None;
+            self.commit_times = Vec::new();
+            self.replica_reload(expected_last, key)
+        });
+        match outcome {
+            Ok(loaded) => {
+                self.replica_install(loaded);
+                Ok(self)
+            }
+            Err(error) => {
+                self.replica_truncate(previous);
+                Err(error)
+            }
+        }
+    }
+
+    /// Whether this handle may take a replica apply at all.
+    fn replica_admit(&self) -> Result<()> {
         // DD-009 S3: a metered writer's log grows only through the meter.
         #[cfg(feature = "server")]
         if self.commit_meter.is_some() {
@@ -2920,49 +2973,59 @@ impl Database {
         if self.read_only {
             return Err(Error::ReadOnly);
         }
-        let previous = self.end;
-        let outcome = (|| -> Result<format::Loaded> {
-            append_and_sync(&mut self.file, previous, bytes, |file| file.sync_all())?;
-            self.file.seek(SeekFrom::Start(0))?;
-            // Open reported the image; the appended commits skip nothing.
-            let loaded = format::reload_with(&mut self.file, key)?;
-            if loaded.incomplete_bytes != 0
-                || loaded.sequence != expected_last
-                || loaded.lineage != self.lineage
-                || loaded.flags != self.flags
-            {
-                return Err(Error::ReplicaDiverged(
-                    "segment does not extend the follower log",
-                ));
-            }
-            Ok(loaded)
-        })();
-        match outcome {
-            Ok(loaded) => {
-                self.sequence = loaded.sequence;
-                self.end = loaded.end;
-                self.collections = loaded
-                    .collections
-                    .into_iter()
-                    .map(|(id, collection)| (id, Collection::from_loaded(collection)))
-                    .collect();
-                self.rebuild = None;
-                self.imports = import::Registry::from_markers(&loaded.imports);
-                self.collection_high = loaded.collection_high;
-                self.commit_times = loaded.commit_times;
-                // Graph followers replay graph frames too (REQ-054); the
-                // flags check above keeps graph and vector files apart.
-                {
-                    self.graph = loaded.graph;
-                }
-                Ok(())
-            }
-            Err(error) => {
-                if self.file.set_len(previous).is_err() || self.file.sync_all().is_err() {
-                    self.poisoned = true;
-                }
-                Err(error)
-            }
+        Ok(())
+    }
+
+    fn replica_append(&mut self, previous: u64, bytes: &[u8]) -> Result<()> {
+        append_and_sync(&mut self.file, previous, bytes, |file| file.sync_all())?;
+        Ok(())
+    }
+
+    /// Replays the whole appended file, which must end exactly at
+    /// `expected_last` with this handle's lineage and flags.
+    fn replica_reload(
+        &mut self,
+        expected_last: u64,
+        key: Option<&EncryptionKey>,
+    ) -> Result<format::Loaded> {
+        self.file.seek(SeekFrom::Start(0))?;
+        // Open reported the image; the appended commits skip nothing.
+        let loaded = format::reload_with(&mut self.file, key)?;
+        if loaded.incomplete_bytes != 0
+            || loaded.sequence != expected_last
+            || loaded.lineage != self.lineage
+            || loaded.flags != self.flags
+        {
+            return Err(Error::ReplicaDiverged(
+                "segment does not extend the follower log",
+            ));
+        }
+        Ok(loaded)
+    }
+
+    fn replica_install(&mut self, loaded: format::Loaded) {
+        self.sequence = loaded.sequence;
+        self.end = loaded.end;
+        self.collections = loaded
+            .collections
+            .into_iter()
+            .map(|(id, collection)| (id, Collection::from_loaded(collection)))
+            .collect();
+        self.rebuild = None;
+        self.imports = import::Registry::from_markers(&loaded.imports);
+        self.collection_high = loaded.collection_high;
+        self.commit_times = loaded.commit_times;
+        // Graph followers replay graph frames too (REQ-054); the
+        // flags check above keeps graph and vector files apart.
+        {
+            self.graph = loaded.graph;
+        }
+    }
+
+    /// Byte rollback of a failed replica apply.
+    fn replica_truncate(&mut self, previous: u64) {
+        if self.file.set_len(previous).is_err() || self.file.sync_all().is_err() {
+            self.poisoned = true;
         }
     }
 
