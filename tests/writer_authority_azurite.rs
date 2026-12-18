@@ -1191,3 +1191,262 @@ fn exclusive_startup_claim_and_idle_fenced_shutdown_across_failover() {
     let replacement = Server::start(&database, &target, &key);
     replacement.write(2);
 }
+
+/// ITEM-035 TEST-007/008/MEAS-003, design-tenant-provisioning ITEM-010: an
+/// encrypted legacy writer is hard-stopped (SIGKILL, reaped) after
+/// acknowledging a commit newer than its archived checkpoint. Without an
+/// observation the loss is unknown; with the stopped source's measured last
+/// revision it is exactly one commit. After the transfer a replacement
+/// with a wrong database key refuses before serving and changes nothing, and
+/// the original key then restores exactly that checkpoint's ciphertext without
+/// the lost commit and serves the new epoch.
+#[test]
+#[ignore = "needs a local Azurite Blob endpoint in VLITE_AZURITE_BLOB_ENDPOINT"]
+fn hard_stopped_encrypted_writer_loses_only_unarchived_commits_and_needs_its_key() {
+    const INITIAL: &[u8] = b"ha-lost-initial-plaintext-marker";
+    const ARCHIVED: &[u8] = b"ha-lost-archived-plaintext-marker";
+    const LOST: &[u8] = b"ha-lost-unarchived-plaintext-marker";
+    const AFTER: &[u8] = b"ha-lost-epoch2-plaintext-marker";
+    let mut bytes = [0; 32];
+    getrandom::fill(&mut bytes).unwrap();
+    let original = vlite::EncryptionKey::from_bytes(bytes);
+    let env = ArchiveWriter::with_options(
+        vlite::CreateOptions {
+            encryption: Some(original.clone()),
+            ..Default::default()
+        },
+        None,
+    );
+    let mut db = Database::open_encrypted(&env.database, &original).unwrap();
+    let lineage = db.lineage().unwrap();
+    db.put(10, &[0.5, 1.5], INITIAL).unwrap();
+    db.close().unwrap();
+    let key_file = env.directory.path().join("database.key");
+    std::fs::write(&key_file, bytes).unwrap();
+    let mut wrong = bytes;
+    wrong[0] ^= 1;
+    let wrong_file = env.directory.path().join("wrong-database.key");
+    std::fs::write(&wrong_file, wrong).unwrap();
+    let encrypted = |mut command: Command, key: &Path| {
+        command
+            .args(["--writer-profile", "legacy"])
+            .arg("--encryption-key-file")
+            .arg(key);
+        command
+    };
+    // Evidence of an acknowledgement is the writer's success response
+    // carrying its epoch, never an inference.
+    let acknowledged = |url: &str, id: u64, payload: &[u8], epoch: u64| {
+        let response = client()
+            .put(format!("{url}/v1/vectors/{id}"))
+            .json(&json!({"vector":[id as f32, 1.0],
+                "payload_base64":base64::engine::general_purpose::STANDARD.encode(payload)}))
+            .send()
+            .unwrap();
+        let (status, header) = (
+            response.status(),
+            response.headers().get("x-vlite-epoch").cloned(),
+        );
+        let body = response.text().unwrap();
+        assert!(status.is_success(), "{status}: {body}");
+        assert_eq!(header.unwrap(), epoch.to_string().as_str(), "{body}");
+    };
+    let show = || operator(&["authority", "show"], &env.target, &env.key, &[]);
+
+    let mut writer = Server::spawn(encrypted(env.start_command(), &key_file));
+    let initial = show();
+    let base_sequence = initial["head"]["sequence"].as_u64().expect("initial base");
+    acknowledged(&writer.url, 1, ARCHIVED, 1);
+    let archived = env.wait_head(base_sequence, 1)["head"].clone();
+    // The writer is idle at the archived checkpoint: these are the exact
+    // encrypted bytes that position must restore to.
+    let checkpoint = std::fs::read(&env.database).unwrap();
+    acknowledged(&writer.url, 2, LOST, 1);
+    writer.child.kill().unwrap();
+    let status = writer.child.wait().unwrap();
+    assert!(!status.success(), "{status:?}");
+    #[cfg(unix)]
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&status),
+        Some(9),
+        "{status:?}"
+    );
+
+    let stopped = show();
+    assert_eq!(stopped["head"], archived, "the lost commit was archived");
+    assert_eq!(stopped["epoch"], 1);
+    let archived_sequence = archived["sequence"].as_u64().unwrap();
+
+    // Negative control: without an observation the loss is exactly unknown.
+    let blind = operator(&["failover", "report"], &env.target, &env.key, &[]);
+    assert_eq!(
+        blind["report"]["loss"],
+        json!({"kind": "unknown"}),
+        "{blind}"
+    );
+    assert_eq!(blind["report"]["observation"], Value::Null, "{blind}");
+
+    // Measure the stopped source itself: its last acknowledged commit and
+    // the revision that commit holds.
+    let source = Database::open_read_only_encrypted(&env.database, &original).unwrap();
+    assert_eq!(
+        &source.get(2).unwrap().expect("lost commit").payload[..],
+        LOST
+    );
+    let observed = source.revision(2).unwrap().expect("lost commit revision");
+    assert_eq!(observed, source.read_snapshot().unwrap().sequence());
+    assert_eq!(observed, archived_sequence + 1);
+    drop(source);
+    let observed_unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let (sequence, unix_ms) = (observed.to_string(), observed_unix_ms.to_string());
+    let observation = [
+        "--observed-sequence",
+        &sequence,
+        "--observed-unix-ms",
+        &unix_ms,
+    ];
+    let report = operator(&["failover", "report"], &env.target, &env.key, &observation);
+    let report = &report["report"];
+    assert_eq!(report["archived"], archived, "{report}");
+    assert_eq!(
+        report["observation"],
+        json!({"sequence": observed, "observed_unix_ms": observed_unix_ms}),
+        "{report}"
+    );
+    assert_eq!(
+        report["loss"],
+        json!({"kind": "known", "commits": 1}),
+        "{report}"
+    );
+    assert_eq!(report["epoch"], 1, "{report}");
+    assert_eq!(report["revision"], stopped["revision"], "{report}");
+    // Test-only acknowledgement, true here: the only writer was SIGKILLed
+    // and reaped above. The same observation rebuilds the acknowledged report.
+    let mut execute = observation.to_vec();
+    let epoch = report["epoch"].to_string();
+    execute.extend([
+        "--ack-report-id",
+        report["report_id"].as_str().unwrap(),
+        "--expected-epoch",
+        &epoch,
+        "--expected-revision",
+        report["revision"].as_str().unwrap(),
+        "--old-replicas",
+        "0",
+    ]);
+    let transfer = operator(&["failover", "execute"], &env.target, &env.key, &execute);
+    assert_eq!(transfer["result"]["record"]["base"], archived, "{transfer}");
+    let transferred = show();
+    assert_eq!(transferred["epoch"], 2);
+    assert_eq!(transferred["phase"], "recovering", "{transferred}");
+    assert_eq!(transferred["base"], archived);
+    assert_eq!(transferred["head"], Value::Null, "{transferred}");
+    assert_eq!(transferred["writer_present"], false);
+
+    let replacement = env.directory.path().join("replacement.vlite");
+    let start = |key: &Path| {
+        let mut command = writer_command(&replacement, &env.target, &env.key);
+        command
+            .arg("--archive-policy-file")
+            .arg(&env.policy)
+            .env("VLITE_CLOUD_BACKUP_SHARED_KEY_FILE", &env.key);
+        encrypted(command, key)
+    };
+    let listing = || {
+        std::fs::read_dir(env.directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let before = listing();
+    let mut child = start(&wrong_file)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("a replacement with the wrong database key did not refuse startup");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let refusal: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
+    assert_eq!(
+        refusal["code"], "writer_authority_base_mismatch",
+        "{stderr}"
+    );
+    assert!(
+        refusal["error"].as_str().is_some_and(|error| error
+            .starts_with("writer_authority_base_mismatch: ")
+            && error.contains("encryption key does not match this database")),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("writer_authority_base_restored"),
+        "{stderr}"
+    );
+    assert_eq!(show(), transferred, "a refused start changed the authority");
+    assert_eq!(listing(), before, "a refused start left a candidate");
+
+    let mut server = Server::spawn(start(&key_file));
+    // Before any epoch-2 write: the restored file is the archived
+    // checkpoint's exact ciphertext, and the authority serves from it.
+    assert!(
+        std::fs::read(&replacement).unwrap() == checkpoint,
+        "the restored file is not the archived checkpoint's ciphertext"
+    );
+    let recovered = show();
+    assert_eq!(recovered["epoch"], 2, "{recovered}");
+    assert_eq!(recovered["phase"], "serving", "{recovered}");
+    assert_eq!(recovered["writer_present"], true, "{recovered}");
+    assert_eq!(recovered["base"], archived, "{recovered}");
+    // The new epoch republishes its base at the archived position.
+    assert_eq!(recovered["head"]["epoch"], 2, "{recovered}");
+    assert_eq!(
+        recovered["head"]["sequence"], archived["sequence"],
+        "{recovered}"
+    );
+    for (id, expected) in [(10, 200), (1, 200), (2, 404)] {
+        let response = client()
+            .get(format!("{}/v1/vectors/{id}", server.url))
+            .send()
+            .unwrap();
+        assert_eq!(response.status().as_u16(), expected, "vector {id}");
+    }
+    acknowledged(&server.url, 3, AFTER, 2);
+    server.child.kill().unwrap();
+    server.child.wait().unwrap();
+
+    let restored = Database::open_read_only_encrypted(&replacement, &original).unwrap();
+    assert_eq!(restored.lineage(), Some(lineage));
+    for (id, payload) in [(10, INITIAL), (1, ARCHIVED), (3, AFTER)] {
+        let record = restored.get(id).unwrap().expect("restored record");
+        assert_eq!(&record.payload[..], payload, "vector {id}");
+    }
+    assert!(
+        restored.get(2).unwrap().is_none(),
+        "the lost commit returned"
+    );
+    drop(restored);
+    assert!(
+        Database::open_read_only_encrypted(&replacement, &vlite::EncryptionKey::from_bytes(wrong))
+            .is_err()
+    );
+    let file = std::fs::read(&replacement).unwrap();
+    for marker in [INITIAL, ARCHIVED, AFTER] {
+        assert!(
+            !file.windows(marker.len()).any(|window| window == marker),
+            "the restored file holds plaintext"
+        );
+    }
+}
