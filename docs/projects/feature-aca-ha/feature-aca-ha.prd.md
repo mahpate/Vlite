@@ -1170,6 +1170,20 @@ The existing `MAX_DATABASE_BYTES` (1 GiB) and restore free-space check in `src/s
 - **Run outcome.** The harness summary records `Failed` with `failedStep: ReadLogs` (c05 produced no result) and `RetainedOnFailure`, because the run used `-KeepOnFailure`. The outer wrapper then requested deletion of the tagged group. Its 10-minute wait expired while ACA was still deleting the managed environment, so `recovery.json` records `cleanupStatus: Failed`. A separate `cleanup-followup.json` records the later deletion check. The original files are unchanged. File SHA-256 of the decompressed evidence: `MEAS-007-c2.json` `8C86943621BE4B37FAC73A1385500CC59A5592C3569610F7BD19D64CA7C463B9`, `MEAS-007-c1.json` `3622168B3CC71DA1A391A32A3B3821DBB7B49B989D2D7010B5F14B92164B0334`. The summary records SHA-256 of the gzip-compressed log payloads instead: c2 `a34c4cbe7feb6ca191348113f683ab23c7e547eaf4c8197a2dad53b229e60bac`, c1 `c85ee2dabcbf3db7302ad722cacf1ae892da0f12c4a6019ef050b2ede8ca5212`.
 - **Still unqualified** (from the report): serving load, restart and re-seed behavior on the measured tier; the effective vCPU allocation; real tenant workload distribution and concurrency; reader-only memory separate from harness and model memory; and ANN serving readiness during ReplicaFollower apply. No ceiling, gate or SLO changes.
 
+**MEAS-001 encrypted follower phases (2026-12-18; development evidence only).**
+The same release test from `30eb1a4a` ran in constrained Docker controls and
+on ACA Consumption. The first ACA capture lacked a replica name and was
+rejected. In `6a8875` the kernel hostname matched the sole ARM replica.
+Three processes completed 90 applications and nine separate HNSW builds.
+At 100,000 records the median `apply` took 352.926 ms, including a median
+2.913 ms sync and 298.485 ms replay. The three full rebuilds took
+74.917-122.881 s. The requested 0.5 vCPU was not the visible quota at every
+observation. Both Jobs were retired. See
+[the phase measurements](../../../benchmarks/ha-reader-apply.md#aca-consumption-replica-verified-run-6a8875)
+for inputs, memory, sampling limits and receipt hashes. This smaller encrypted
+fixture does not replace `meas007d` or qualify serving, re-seed, compaction or
+storage durability. The enrollment ceiling and GATE-002 status are unchanged.
+
 *Next unblock actions, in order:*
 1. Define an explicit non-production qualification profile for the confirmed design; keep selected test inputs distinct from measured capacity.
 2. Run MEAS-007 qualification for that profile on the target ACA vCPU/storage tier, using the separately authorized HA test instance (not yet provisioned) or a documented equivalent non-production host. Record allocated-block and transient disk peaks, process memory and workload coverage, including re-seed and compaction. Local-only observations must not be presented as ACA qualification.

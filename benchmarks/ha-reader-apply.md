@@ -556,3 +556,113 @@ MEAS001_APPLY_PHASES {"arch":"x86_64","debug_assertions":false,"fixture":"encryp
   the apply. It is not an in-place incremental index, which remains unavailable.
 - Process memory, the ACA staleness distribution, Blob latency, and the ITEM-003
   capacity ceiling and enrollment refusal remain UNMEASURED or unimplemented.
+
+## ITEM-003: constrained encrypted follower trials (2026-12-18)
+
+The same Linux AMD64 release test from `30eb1a4adbbe4bd63712263ce02a679262ee42cc`
+ran as UID/GID 10001. The executable SHA-256 was
+`6838728dd9b0999b030eb47b660233e968160afdd2f1429917a23b7274fdccdf`.
+Each run started three independent test processes, each in a fresh temporary
+directory. Each process exercised the three sizes above, with five applications
+per variant and size (90 total), and nine separate full index builds per run.
+These are synthetic observations, not independent samples of production load.
+
+### Docker controls
+
+The containers ran without networking, with a 0.5 CPU quota, 1 GiB memory and
+no swap. The second image retained the exact test executable and changed the
+runner's replica identification and batch. Each cell gives separate medians in
+milliseconds across 15 samples: **inclusive apply / sync / replay**. Sync and
+replay are already inside apply; the three medians are not additive.
+
+| Records | Variant | `f43622` | `6a8875` |
+|---:|---|---:|---:|
+| 1,000 | `apply` | 6.644 / 2.578 / 3.595 | 6.743 / 2.623 / 3.773 |
+| 1,000 | `apply_owned` | 6.675 / 2.677 / 3.541 | 6.452 / 2.286 / 3.620 |
+| 10,000 | `apply` | 20.128 / 2.743 / 13.811 | 19.802 / 2.686 / 13.466 |
+| 10,000 | `apply_owned` | 22.159 / 2.701 / 14.000 | 18.099 / 2.479 / 13.359 |
+| 100,000 | `apply` | 366.913 / 3.284 / 295.494 | 315.279 / 2.987 / 285.182 |
+| 100,000 | `apply_owned` | 305.038 / 4.390 / 227.978 | 301.563 / 2.893 / 272.038 |
+
+| Observation, in trial order where applicable | `f43622` | `6a8875` |
+|---|---|---|
+| HNSW rebuild, 1k (s) | 0.455, 0.404, 0.460 | 0.394, 0.393, 0.417 |
+| HNSW rebuild, 10k (s) | 3.560, 3.395, 3.399 | 3.402, 3.700, 3.491 |
+| HNSW rebuild, 100k (s) | 93.371, 93.099, 93.327 | 84.902, 85.491, 89.609 |
+| Child elapsed (s) | 119.408, 119.087, 119.224 | 108.212, 109.687, 112.998 |
+| Child CPU (s) | 54.011, 53.826, 54.099 | 49.495, 49.975, 51.630 |
+| Largest child HWM (KiB) | 212,728 | 212,596 |
+| Cgroup memory peak (B) | 641,916,928 | 640,176,128 |
+| Largest sampled file allocation (B) | 406,544,384 | 406,544,384 |
+| Longest sampling gaps (ms) | 66.791, 78.932, 100.039 | 67.121, 68.431, 67.221 |
+
+The child high-water mark is a maximum, not a sum. Cgroup memory includes the
+runner and cache; the runner read the executable for hashing. The disk sampler
+counted allocated blocks under the temporary directory, nominally every 10 ms.
+No scan lost a file mid-scan, but the gaps can hide short-lived peaks.
+
+### ACA evidence boundary
+
+The first manual Job execution `ha-apply-f43622c21703-da5u6b7` succeeded on
+Consumption. ARM listed one terminated replica with zero restarts. The runner
+read `HOSTNAME` from the environment and recorded **null**. Although the Job,
+execution and compressed frames matched, the replica check failed. No timings
+from that execution are accepted. The original capture was preserved, not
+rewritten or replayed, and the Job was retired at 08:08:43 UTC with the
+protected inventory and storage fingerprint unchanged.
+
+SHA-256 references (private run receipts, not public verification artifacts):
+
+| Batch | OCI manifest | Docker receipt |
+|---|---|---|
+| `f43622c2170340d5a2eb5b0e85e5b36f` | `6724e65ab18650af465b590c5cccb357e463e7a56a5d7541dbd10dcccf234966` | `99e3d7afc5d272388fa31d87abb70d6250eea3bfc2eee401280b4858b33e8761` |
+| `6a8875b93bcb4585adbd5a1b5de37595` | `29447e583dd565abcf2ece65f855e158934dedc255bd0f6a9a05f8502e1c4b71` | `37c2a763fce1a404d68ffbf2da64d638bd8cb3e23a0bfa1820d2d0aaf3b76a0a` |
+
+Rejected ACA capture SHA-256:
+`f64d7976a3cf44f779882b4407eb4d412175db6f1e9e49537239a185e9188f82`.
+
+### ACA Consumption: replica-verified run `6a8875`
+
+Execution `ha-apply-6a8875b93bcb-3irrvxh` ran from 08:20:54 to 08:27:15 UTC.
+The runner checked the kernel nodename against `/proc/sys/kernel/hostname`
+and rechecked it after the trials. `HOSTNAME` was again absent. The kernel
+name matched the sole ARM replica `ha-apply-6a8875b93bcb-3irrvxh-rcmft`;
+its only container, `vlite`, terminated with zero restarts. Independent
+decoding of the replica's stdout reproduced the validated receipt and the
+following medians (15 samples per row, milliseconds).
+
+| Records | Variant | Inclusive apply | `sync_all` | Replay |
+|---:|---|---:|---:|---:|
+| 1,000 | `apply` | 6.456 | 1.909 | 3.995 |
+| 1,000 | `apply_owned` | 6.412 | 2.029 | 3.947 |
+| 10,000 | `apply` | 21.240 | 2.558 | 16.541 |
+| 10,000 | `apply_owned` | 40.267 | 2.352 | 34.782 |
+| 100,000 | `apply` | 352.926 | 2.913 | 298.485 |
+| 100,000 | `apply_owned` | 313.453 | 2.429 | 265.510 |
+
+| Trial | Full HNSW rebuild at 1k / 10k / 100k (s) | Elapsed (s) | Child CPU (s) | Disk scans | Longest gap (ms) |
+|---:|---|---:|---:|---:|---:|
+| 1 | 0.147 / 5.153 / 122.881 | 150.703 | 69.768 | 4,723 | 189.454 |
+| 2 | 0.301 / 3.107 / 76.022 | 100.483 | 44.703 | 7,280 | 78.744 |
+| 3 | 0.321 / 3.106 / 74.917 | 99.899 | 44.079 | 7,245 | 79.087 |
+
+ARM requested 0.5 vCPU and 1 GiB. The visible cgroup v1 CPU quota was
+400,000/100,000 before the first child and 50,000/100,000 after each child.
+These snapshots do not tell us when the quota changed or establish a constant
+allocation. Memory limit was 1,073,741,824 B; peak cgroup usage was 638,623,744 B
+and the largest child HWM was 213,388 KiB. The largest sampled file allocation
+was 406,540,288 B. No file vanished mid-scan; the same sampling limits apply.
+
+Replay took most of the apply time at 100k. The separate full index rebuild
+took much longer than applying the tail. Neither operation measures end-to-end
+reader visibility. This Job used local temporary storage without serving load,
+Blob download, re-seeding or compaction. It establishes neither Azure Files
+durability nor a production capacity ceiling, availability guarantee or SLO.
+The verdict remains `qualified=false`.
+
+The Job was retired at 08:32:42 UTC. The ten protected resources and retained
+storage fingerprint matched the pre-run baseline. Private SHA-256 references:
+
+- Replica stdout capture: `7e02d2120011c7bf6b29a52d0a2382880fbac2e891fe5bd77252dd72006904b8`.
+- Validated ACA receipt: `b4c47962be9309bf986301516e8cf7807f54b12e85e7030bb07acd80418b3a04`.
+- Retirement receipt: `4b0ec155970f2e811d995c2bf2b9dcafdd86add3ceba371e36da729a764866b9`.
