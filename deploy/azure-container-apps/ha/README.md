@@ -232,23 +232,27 @@ drift before the separate authority handoff gate and update. Timeout or failed
 handoff leaves old revisions stopped: no update, automatic rollback or old
 revision reactivation. Single mode and replicas=1 are not fencing.
 
-Readiness (`Wait-VLiteHaReady`, also used by the maintenance driver's
-`start-writer`) requires string `latestRevisionName` and
-`latestReadyRevisionName` ordinally equal to the requested revision, a
-`containers` array with exactly one container named `vlite`, and JSON booleans
-`ready`/`started` that are both true. For `WriterName` the requested revision
-must show **exactly one** replica: a second replica refuses on the poll that
-shows it (no further poll, mutation or rollback). Readers and gateway still
-need at least their minimum. Array, string or numeric values, a non-array
-`containers`, or zero/duplicate `vlite` containers refuse as malformed. Names
-compare with `[StringComparison]::Ordinal` (so soft hyphens or zero-width
-joiners never match), and the app, its `properties`, every replica row and
-every container (sidecars included) must be a JSON object; a malformed
-sidecar or row refuses even beside a valid `vlite`. Null
-or missing values, empty containers and older revisions keep polling until
-`TimeoutSeconds`. This checks one control-plane inventory read only; it is not
-an infrastructure exclusion guarantee and cannot see an owner outside that
-revision's replica list.
+`Wait-VLiteHaReady` lists replicas only after both `latestRevisionName` and
+`latestReadyRevisionName` match the requested revision. `WriterName` requires
+**exactly one** replica. The first list showing multiple writer replicas fails
+immediately, even if some are not ready. Readers and gateway need at least
+their configured minimum. Every listed replica must have exactly one `vlite`
+container with JSON booleans `ready` and `started` both true.
+
+The check polls until `TimeoutSeconds` for missing, null or older revision
+names, too few replicas, missing or null replica `properties` or `containers`,
+empty container arrays, or missing, null or false `vlite` readiness flags.
+Malformed evidence fails immediately: the app, its `properties`, each replica
+and each container must be JSON objects. Non-null replica `properties` must
+be an object and `containers` an array. A nonempty array with no `vlite` or
+multiple `vlite` containers fails. All container names must be strings and
+all non-null flags must be booleans, including on sidecars. Revision names
+must be strings when present and non-null. Names compare ordinally.
+
+The check is read-only. Failure **does not undo** an earlier deployment or
+the maintenance driver's `start-writer` activation. Do not assume the writer
+is stopped. A replica list cannot rule out owners outside that revision or
+later restarts; it is not fencing.
 
 With `InitializeTenant`, the first writer revision carries `--create-if-missing`
 and `--create-format`; if it restarted against an empty or unmounted share it

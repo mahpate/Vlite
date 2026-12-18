@@ -1450,9 +1450,10 @@ do not establish infrastructure exclusion or close GATE-005.
 `Wait-VLiteHaReady`, used by deploy and the maintenance `start-writer`
 step, had accepted two ready replicas of the requested writer revision,
 an array `latestRevisionName` and an array or string `ready`. It now
-requires exactly one replica for `WriterName`, typed exact evidence, and
-refuses two writers on the first poll without mutation or rollback.
-Mocked tests only; no Azure run. It reads one control-plane inventory and
+requires exactly one replica for `WriterName` and typed exact evidence.
+Only after both revision names match does it list replicas. The first list
+showing multiple writers fails immediately. This read-only check does not
+undo deployment or activation. Mocked tests only; no Azure run. The list
 is not an infrastructure exclusion guarantee.
 
 **ITEM-035: transfer after a hard stop versus a paused writer
