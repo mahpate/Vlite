@@ -2907,7 +2907,7 @@ mod tests {
     #[tokio::test]
     async fn gateway_same_epoch_refresh_preserves_inflight_write_success() {
         let response = reply_after_directory_change(true, Some).await;
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
         assert_eq!(response.headers()["x-vlite-epoch"], "5");
         assert_eq!(
             axum::body::to_bytes(response.into_body(), 1024)
@@ -2935,9 +2935,35 @@ mod tests {
         write: bool,
         change: impl FnOnce(control_state::Route) -> Option<control_state::Route>,
     ) -> Response {
+        let record = control_state::Route::dedicated_for_test(TENANT, 5);
+        held_reply(record, write, |feed, objects, record| {
+            let next = change(record.clone());
+            publish(objects, next.clone().into_iter().collect());
+            assert_eq!(feed.poll_once().unwrap(), 2);
+            assert_eq!(feed.current().unwrap().record_for(TENANT), next.as_ref());
+        })
+        .await
+    }
+
+    fn publish(objects: &control_state::Objects, directory: Vec<control_state::Route>) {
+        objects
+            .update(admin::now_ms() as u64, |snapshot| {
+                Ok(snapshot.clone().with_directory(directory.clone()))
+            })
+            .unwrap();
+    }
+
+    /// One request to `record`, routed to a writer that holds it, on a
+    /// [`clocked_gateway`]: `during` runs on the admitted generation 1, then
+    /// the writer answers `202` stamped epoch 5. Exactly one dispatch.
+    async fn held_reply(
+        mut record: control_state::Route,
+        write: bool,
+        during: impl FnOnce(&Feed, &control_state::Objects, &control_state::Route),
+    ) -> Response {
         let received = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
-        let writer = upstream_after(StatusCode::OK, map(&[("x-vlite-epoch", "5")]), {
+        let writer = upstream_after(StatusCode::ACCEPTED, map(&[("x-vlite-epoch", "5")]), {
             let received = received.clone();
             let release = release.clone();
             move || {
@@ -2946,73 +2972,90 @@ mod tests {
             }
         })
         .await;
-        let mut record = control_state::Route::dedicated_for_test(TENANT, 5);
         record.writer = writer.endpoint.clone();
-        let (mut gateway, token, objects) = gateway_with_route(record.clone());
+        let (mut gateway, token, objects) = clocked_gateway(record.clone());
         // A gateway timeout also returns write_outcome_unknown. Fail the test first.
         Arc::get_mut(&mut gateway).unwrap().upstream_timeout = Duration::from_secs(30);
-        let next = change(record);
-        let update = async {
+        let held = async {
             received.notified().await;
             assert_eq!(gateway.feed.current().unwrap().generation(), 1);
-            objects
-                .update(admin::now_ms() as u64, |snapshot| {
-                    Ok(snapshot
-                        .clone()
-                        .with_directory(next.clone().into_iter().collect()))
-                })
-                .unwrap();
-            assert_eq!(gateway.feed.poll_once().unwrap(), 2);
-            assert_eq!(
-                gateway.feed.current().unwrap().record_for(TENANT),
-                next.as_ref()
-            );
+            during(&gateway.feed, &objects, &record);
             release.notify_one();
         };
         let (response, ()) = tokio::time::timeout(Duration::from_secs(10), async {
-            tokio::join!(routed_request(gateway.clone(), &token, write), update)
+            tokio::join!(routed_request(gateway.clone(), &token, write), held)
         })
         .await
-        .expect("one response after the gateway confirms the new directory");
+        .expect("the writer's answer, not a gateway timeout");
         assert_eq!(writer.requests.lock().unwrap().len(), 1);
         response
     }
 
     #[tokio::test]
     async fn gateway_expired_control_state_refuses_dedicated_but_not_shared_responses() {
-        for (dedicated, write) in [(true, false), (true, true), (false, false)] {
-            let writer = upstream(
-                StatusCode::ACCEPTED,
-                map(&[("x-vlite-epoch", "5")]),
-                Duration::from_millis(500),
-            )
-            .await;
-            let mut record = if dedicated {
-                control_state::Route::dedicated_for_test(TENANT, 5)
-            } else {
-                control_state::Route::shared_for_test(TENANT)
-            };
-            record.writer = writer.endpoint.clone();
-            let (mut gateway, token, objects) = gateway_with_route(record);
-            let settings = Arc::get_mut(&mut gateway).unwrap();
-            settings.upstream_timeout = Duration::from_secs(2);
-            settings.feed = Arc::new(Feed::new(objects, 250, 10).unwrap());
-            settings.feed.poll_once().unwrap();
-            let response = routed_request(gateway.clone(), &token, write).await;
-            assert!(gateway.feed.current().is_err());
-            if dedicated {
-                assert_epoch_refusal(response, write).await;
-            } else {
-                assert_eq!(response.status(), StatusCode::ACCEPTED);
-                assert_eq!(response.headers().get("x-vlite-epoch").unwrap(), "5");
+        type During = fn(&Feed, &control_state::Objects, &control_state::Route);
+        let cases: [(&str, During, bool); 5] = [
+            ("at the inclusive S_ctl", |_, _, _| tick(S_CTL_MS), true),
+            (
+                "1 ms past S_ctl",
+                |feed, objects, _| lapse(feed, objects, Lapse::Expire),
+                false,
+            ),
+            (
+                "unreadable clock",
+                |feed, objects, _| lapse(feed, objects, Lapse::Unreadable),
+                false,
+            ),
+            (
+                "same generation reconfirmed",
+                |feed, _, _| {
+                    tick(S_CTL_MS);
+                    assert_eq!(feed.poll_once().unwrap(), 1);
+                    tick(S_CTL_MS);
+                },
+                true,
+            ),
+            // Unlike gateway_directory_advance_raises_expected_epoch: the
+            // gateway has not polled the advance, so epoch 5 still holds.
+            (
+                "higher epoch published but not polled",
+                |feed, objects, record| {
+                    let mut next = record.clone();
+                    next.epoch = Some(6);
+                    publish(objects, vec![next]);
+                    tick(S_CTL_MS);
+                    let current = feed.current().unwrap();
+                    assert_eq!(current.generation(), 1);
+                    assert_eq!(current.record_for(TENANT), Some(record));
+                },
+                true,
+            ),
+        ];
+        for (name, during, fresh) in cases {
+            // A shared route has no epoch: it answers even on lapsed state.
+            let shared = (!fresh).then_some((false, false));
+            for (dedicated, write) in [(true, false), (true, true)].into_iter().chain(shared) {
+                let record = if dedicated {
+                    control_state::Route::dedicated_for_test(TENANT, 5)
+                } else {
+                    control_state::Route::shared_for_test(TENANT)
+                };
+                let response = held_reply(record, write, during).await;
+                if dedicated && !fresh {
+                    assert_epoch_refusal(response, write).await;
+                    continue;
+                }
+                let case = format!("{name} dedicated={dedicated} write={write}");
+                assert_eq!(response.status(), StatusCode::ACCEPTED, "{case}");
+                assert_eq!(response.headers()["x-vlite-epoch"], "5", "{case}");
                 assert_eq!(
                     axum::body::to_bytes(response.into_body(), 1024)
                         .await
                         .unwrap(),
-                    "backend answer"
+                    "backend answer",
+                    "{case}"
                 );
             }
-            assert_eq!(writer.requests.lock().unwrap().len(), 1);
         }
     }
 
@@ -3405,14 +3448,22 @@ mod tests {
 
     const S_CTL_MS: u64 = 5_000;
 
-    /// A gateway on a feed with S_ctl [`S_CTL_MS`] on this thread's reset
-    /// [`feed_clock`] (nothing polls it in the background), confirmed at
-    /// generation 1 and routed to `writer` and an opted-in `reader`.
+    /// A gateway routed to `writer` and an opted-in `reader` on a
+    /// [`clocked_gateway`].
     fn s_ctl_gateway(writer: &str, reader: &str) -> (Arc<Gateway>, String, control_state::Objects) {
         let mut record = control_state::Route::dedicated_for_test(TENANT, 5);
         record.writer = writer.to_owned();
         record.reader = Some(reader.to_owned());
         record.read_routing = control_state::ReadRouting::Readers;
+        clocked_gateway(record)
+    }
+
+    /// A gateway on `record` and a feed with S_ctl [`S_CTL_MS`] on this
+    /// thread's reset [`feed_clock`] (nothing polls it in the background),
+    /// confirmed at generation 1.
+    fn clocked_gateway(
+        record: control_state::Route,
+    ) -> (Arc<Gateway>, String, control_state::Objects) {
         let (mut gateway, token, objects) = gateway_with_route(record);
         FEED_CLOCK.set(Some(1_000_000));
         let settings = Arc::get_mut(&mut gateway).unwrap();
