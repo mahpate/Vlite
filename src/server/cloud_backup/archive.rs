@@ -1575,7 +1575,21 @@ impl Sets {
         manifest: &Manifest,
         header_sha256: &str,
         path: &[Checkpoint],
+        follower: ReplicaFollower,
+    ) -> Result<ReplicaFollower, ApiError> {
+        self.apply_segments_in(id, manifest, header_sha256, path, follower, REPLAY_BATCH)
+    }
+
+    /// `apply_segments` closing a batch once it holds `batch_frames` frame
+    /// bytes (`REPLAY_BATCH` outside tests).
+    fn apply_segments_in(
+        &self,
+        id: &str,
+        manifest: &Manifest,
+        header_sha256: &str,
+        path: &[Checkpoint],
         mut follower: ReplicaFollower,
+        batch_frames: usize,
     ) -> Result<ReplicaFollower, ApiError> {
         let mut batch: Option<LogSegment> = None;
         for (n, c) in path.iter().enumerate() {
@@ -1616,7 +1630,7 @@ impl Sets {
             if last
                 || batch
                     .as_ref()
-                    .is_some_and(|b| b.frames.len() >= REPLAY_BATCH)
+                    .is_some_and(|b| b.frames.len() >= batch_frames)
             {
                 let ready = batch.take().expect("a batch is open");
                 // Review F5: a replay write's failure is reported, still
@@ -2446,6 +2460,143 @@ mod tests {
         assert!(db.get(100 + EXTRA).unwrap().is_none());
         db.close().unwrap();
         env.sets.release(&baseline.set_id, &pin.id, 4).unwrap();
+    }
+
+    /// ITEM-010: a replay in several nonempty batches whose second batch
+    /// fails after its append (an archived segment whose hash and checkpoint
+    /// binding are valid, but whose frames or sequence its reload refuses)
+    /// leaves exactly the first batch's bytes. They reopen at its checkpoint
+    /// and then take the remaining checkpoints to the expected state.
+    #[test]
+    fn encrypted_multi_batch_replay_failing_after_an_append_keeps_the_first_batch() {
+        let key = EncryptionKey::from_bytes([7; 32]);
+        let env = setup_profile(Some(&key));
+        let source = env.dir.path().join("source.vlite");
+        let append_with = |segment: &LogSegment| {
+            let archive = env
+                .sets
+                .open_archive_ha(&env.authority, &env.claim)
+                .unwrap();
+            env.sets
+                .append_checkpoint_ha_with_key(
+                    &archive,
+                    segment,
+                    &|chain| Ok(bundle_bytes(&archive.manifest.manifest, chain)),
+                    2,
+                    &fake::open,
+                    &env.authority,
+                    &env.claim,
+                    Some(&key),
+                )
+                .unwrap();
+        };
+        // Checkpoints of record 2, then records 3 and 4, then record 5.
+        append_with(&env.segment);
+        for ids in [&[3u64, 4][..], &[5]] {
+            let archive = env
+                .sets
+                .open_archive_ha(&env.authority, &env.claim)
+                .unwrap();
+            let mut database = Database::open_inner(&source, Some(&key)).unwrap();
+            for &id in ids {
+                database
+                    .put(id, &[0.0, 1.0, 1.0], format!("record {id}").as_bytes())
+                    .unwrap();
+            }
+            let segment = database
+                .export_log(archive.next_base(), MAX_SEGMENT_BYTES)
+                .unwrap();
+            database.close().unwrap();
+            append_with(&segment);
+        }
+        let archive = env
+            .sets
+            .open_archive_ha(&env.authority, &env.claim)
+            .unwrap();
+        let path: Vec<Checkpoint> = archive
+            .checkpoints()
+            .iter()
+            .map(|c| c.checkpoint.clone())
+            .collect();
+        assert_eq!(path.len(), 3);
+        assert!(path.iter().all(|c| c.sequence > c.base_sequence));
+        let id = &archive.head.set_id;
+        let manifest = &archive.manifest.manifest;
+        let header = &archive.index.as_ref().unwrap().header_sha256;
+        let baseline = env.dir.path().join("snapshot.vlite");
+        let scratch = tempfile::tempdir().unwrap();
+        let copy = |name: &str| {
+            let file = scratch.path().join(name);
+            std::fs::copy(&baseline, &file).unwrap();
+            file
+        };
+        // One batch per checkpoint: every frame count reaches a 1-byte bound.
+        let apply = |path: &[Checkpoint], follower: ReplicaFollower, batch_frames| {
+            env.sets
+                .apply_segments_in(id, manifest, header, path, follower, batch_frames)
+        };
+        let open = |file: &FilePath| ReplicaFollower::open(file, Some(&key)).unwrap();
+
+        let first = copy("first.vlite");
+        let follower = apply(&path[..1], open(&first), 1).unwrap();
+        assert_eq!(follower.applied_sequence(), path[0].sequence);
+        drop(follower);
+        let first = std::fs::read(&first).unwrap();
+        assert!(first.len() as u64 > std::fs::metadata(&baseline).unwrap().len());
+        // The expected state: every checkpoint in one deployed-size batch.
+        let full = copy("full.vlite");
+        drop(apply(&path, open(&full), REPLAY_BATCH).unwrap());
+        let full = std::fs::read(&full).unwrap();
+        assert_eq!(full, std::fs::read(&source).unwrap());
+
+        let object = |sha: &str| env.sets.object_key(id, sha);
+        let real = LogSegment::from_bytes(&env.data.raw(&object(&path[1].segment_sha256)).unwrap())
+            .unwrap();
+        assert!(!real.frames.is_empty());
+        let mut tampered = real.clone();
+        *tampered.frames.last_mut().unwrap() ^= 1;
+        let mut beyond = real.clone();
+        beyond.last_sequence += 1;
+        beyond.head_sequence += 1;
+        for (name, bad) in [("frames", tampered), ("sequence", beyond)] {
+            // A stored object whose hash and checkpoint binding both check.
+            let bytes = bad.to_bytes();
+            let mut checkpoint = path[1].clone();
+            checkpoint.segment_sha256 = sha_hex(&bytes);
+            checkpoint.segment_bytes = bytes.len() as u64;
+            checkpoint.sequence = bad.last_sequence;
+            env.data
+                .set_raw(&object(&checkpoint.segment_sha256), &bytes);
+            let failing = copy(&format!("{name}.vlite"));
+            let Err(error) = apply(&[path[0].clone(), checkpoint], open(&failing), 1) else {
+                panic!("{name}: the failing batch was applied");
+            };
+            assert!(
+                error
+                    .message
+                    .starts_with("the archived segments do not extend the baseline"),
+                "{name}: {}",
+                error.message
+            );
+            assert!(std::fs::read(&failing).unwrap() == first, "{name}");
+            // It reopens at the first batch's checkpoint and continues.
+            let follower = open(&failing);
+            assert_eq!(follower.applied_sequence(), path[0].sequence, "{name}");
+            let follower = apply(&path[1..], follower, 1).unwrap();
+            assert_eq!(follower.applied_sequence(), path[2].sequence, "{name}");
+            drop(follower);
+            assert!(std::fs::read(&failing).unwrap() == full, "{name}");
+            let db = Database::open_encrypted(&failing, &key).unwrap();
+            assert_eq!(db.get(2).unwrap().unwrap().payload, b"two");
+            for id in 3..=5u64 {
+                assert_eq!(
+                    db.get(id).unwrap().unwrap().payload,
+                    format!("record {id}").into_bytes()
+                );
+            }
+            assert_eq!(db.revision(5).unwrap(), Some(path[2].sequence));
+            db.close().unwrap();
+        }
     }
 
     #[test]
