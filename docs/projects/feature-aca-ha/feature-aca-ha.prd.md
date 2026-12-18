@@ -1353,6 +1353,34 @@ changes (`qualified=false`).
 | Decoded ACA receipt including execution ID | `7ee76fbaa40523e2aff9ec0ab120e014cd42c050b480bf99c17a96c6905e9c21` |
 | Retirement | `40a69c514ad824289747b3b31fac7c8d74d37f4272baeb06aa6ec3d27e7b433d` |
 
+**TEST-006: in-flight searches across an encrypted writer replacement
+(2026-12-18, local only).** A single legacy reader stayed running against
+loopback Azurite. The probe withheld authenticated exact-search bodies
+after HTTP `100 Continue`, killed and reaped its writer, acknowledged the
+actual `failover report` with unknown tail loss and executed the transfer.
+The successor restored the same ciphertext in a fresh directory with the
+original key, published a baseline at the same sequence and then published
+another containing a new record, ID 3. Fresh searches confirmed each new
+position before the probe released the delayed bodies.
+
+| Search released after | Hit | Fresh epoch/sequence | Held at `a04e2060` | Held at `1cc59ba5` |
+|---|---:|---|---|---|
+| Epoch change only | 2 | 2/2 | 1/2 | 2/2 |
+| Epoch and sequence change | 3 | 2/3 | 1/2 | 2/3 |
+| Sequence change only | 3 | 2/3 | 2/2 | 2/3 |
+
+The published baseline stamped the successor-only hit with a position
+where it did not exist. The correction binds the stamp to the first
+database access under the owner lock. Router regressions also cover
+readiness, status, refusal across positions and expiry despite a newer
+confirmation. A failed strict post-swap authority read leaves the new
+position unconfirmed until a successful retry. This is not an ACA fence,
+a strict reader adopting a new claim, or a fleet qualification. Both runs
+removed their processes, databases and emulator (`qualified=false`).
+Receipt SHA-256 values in baseline and corrected order:
+`7cad80571e84e6c82ce1362d64dddf8421d2c0dd419f4172107dcceaec7f0a76`
+and `63ba440aa625bc812bbffc2d93bf432cabdaae790e79fa40c1db72d99b211864`.
+
 **ITEM-003: search across a serving swap (2026-12-18, local only).**
 Two fresh encrypted topologies at `c53002d5` used the default gateway
 fallback policy, one signed reader route, one writer and loopback Azurite.
