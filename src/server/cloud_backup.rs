@@ -960,20 +960,8 @@ fn verify_snapshot(
     path: &FilePath,
     key: Option<&EncryptionKey>,
 ) -> Result<(maintenance::Verification, maintenance::InspectionDetail), ApiError> {
-    let (verification, loaded) = maintenance::verify_loaded(path, key)
-        .map_err(|e| corrupt(format!("the database copy failed verification: {e}")))?;
-    Ok((verification, snapshot_detail(&loaded)))
-}
-
-fn snapshot_detail(loaded: &crate::format::Loaded) -> maintenance::InspectionDetail {
-    maintenance::InspectionDetail {
-        inspection: maintenance::inspection(loaded),
-        lineage: loaded.lineage,
-        collections: loaded.collections.len(),
-        open_imports: crate::import::Registry::from_markers(&loaded.imports)
-            .open_jobs()
-            .count(),
-    }
+    maintenance::verify_summary(path, key)
+        .map_err(|e| corrupt(format!("the database copy failed verification: {e}")))
 }
 
 pub(super) enum Source {
@@ -1013,12 +1001,11 @@ impl Upload {
                         "the snapshot header differs from the encrypted HA manifest",
                     ));
                 }
-                let loaded =
-                    crate::format::load_known(file, header.cipher.as_ref()).map_err(|e| {
+                let summary = crate::format::summarize_known(file, header.cipher.as_ref())
+                    .map_err(|e| {
                         corrupt(format!("the encrypted snapshot failed verification: {e}"))
                     })?;
-                maintenance::require_complete(&loaded)?;
-                Some(snapshot_detail(&loaded))
+                Some(maintenance::complete_detail(&summary)?)
             } else {
                 None
             };
@@ -3211,6 +3198,63 @@ mod tests {
             .check(&manifest.set_id, &manifest.installation_id)
             .unwrap();
         assert_eq!(encode(&manifest).unwrap(), golden.as_bytes());
+    }
+
+    /// ITEM-010: the encrypted HA snapshot checks (`verify_snapshot` of the
+    /// staged copy and `Upload::check_database` before upload) run beside the
+    /// open database and must not hold a second full set of payloads.
+    #[test]
+    fn encrypted_verify_snapshot_does_not_retain_payloads() {
+        use crate::maintenance::heavy;
+        let dir = tempfile::tempdir().unwrap();
+        let key = heavy::key();
+        let path = heavy::create(dir.path(), Some(&key), false);
+        let expected = (
+            maintenance::verify_with_key(&path, &key).unwrap(),
+            maintenance::inspect_detail_with_key(&path, &key).unwrap(),
+        );
+        let (checked, peak) = heavy::peak(|| verify_snapshot(&path, Some(&key)));
+        assert_eq!(checked.unwrap(), expected);
+        heavy::assert_bounded(peak, "verify_snapshot");
+        let err = verify_snapshot(&path, Some(&crate::EncryptionKey::from_bytes([8; 32])))
+            .err()
+            .unwrap();
+        assert!(err.message.contains("failed verification"), "{err:?}");
+    }
+
+    #[test]
+    fn encrypted_check_database_does_not_retain_payloads() {
+        use crate::maintenance::heavy;
+        let dir = tempfile::tempdir().unwrap();
+        let key = heavy::key();
+        let path = heavy::create(dir.path(), Some(&key), false);
+        let verification = maintenance::verify_with_key(&path, &key).unwrap();
+        let detail = maintenance::inspect_detail_with_key(&path, &key).unwrap();
+        let database = Upload::file(ROLE_DATABASE, path.clone()).unwrap();
+        let uploads = vec![database, Upload::bytes(ROLE_BUNDLE, b"{}".to_vec())];
+        let id = new_set_id(BASE).unwrap();
+        let mut manifest = Manifest::new(
+            &id,
+            INSTALL,
+            BASE,
+            &verification,
+            &detail,
+            &uploads,
+            fake::policy_capture(),
+        );
+        manifest.encrypted = true;
+        manifest.database.header_sha256 = Some(encrypted_header_sha256(&path, &key).unwrap());
+        let (checked, peak) = heavy::peak(|| uploads[0].check_database(&manifest, Some(&key)));
+        checked.unwrap();
+        heavy::assert_bounded(peak, "check_database");
+
+        // The same check still refuses a manifest that differs from the copy.
+        manifest.database.live_records += 1;
+        let err = uploads[0]
+            .check_database(&manifest, Some(&key))
+            .err()
+            .unwrap();
+        assert!(err.message.contains("differs from its manifest"), "{err:?}");
     }
 
     struct Env {

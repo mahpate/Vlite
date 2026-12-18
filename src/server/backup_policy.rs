@@ -1098,16 +1098,7 @@ fn verify_encrypted(
     path: &FilePath,
     key: &crate::EncryptionKey,
 ) -> Result<(maintenance::Verification, maintenance::InspectionDetail), ApiError> {
-    let (verification, loaded) = maintenance::verify_loaded(path, Some(key))?;
-    let detail = maintenance::InspectionDetail {
-        inspection: maintenance::inspection(&loaded),
-        lineage: loaded.lineage,
-        collections: loaded.collections.len(),
-        open_imports: crate::import::Registry::from_markers(&loaded.imports)
-            .open_jobs()
-            .count(),
-    };
-    Ok((verification, detail))
+    Ok(maintenance::verify_summary(path, Some(key))?)
 }
 
 /// Pulls schedule times that lie in the future back to `now`. A clock that
@@ -5351,6 +5342,26 @@ pub(super) mod tests {
         assert_eq!(next.index_sha256.unwrap().len(), 64);
         assert_ne!(next.chain_sha256, head.chain_sha256);
         assert!(archive_index(&env, &head.set_id).is_none());
+    }
+
+    /// ITEM-010: the staged-copy check of an encrypted HA publication runs
+    /// beside the open database, so it must not hold a second full set of
+    /// payloads while it authenticates the copy.
+    #[test]
+    fn verify_encrypted_does_not_retain_payloads() {
+        use crate::maintenance::heavy;
+        let dir = tempfile::tempdir().unwrap();
+        let key = heavy::key();
+        let path = heavy::create(dir.path(), Some(&key), false);
+        let expected = (
+            maintenance::verify_with_key(&path, &key).unwrap(),
+            maintenance::inspect_detail_with_key(&path, &key).unwrap(),
+        );
+        let (checked, peak) = heavy::peak(|| verify_encrypted(&path, &key));
+        assert_eq!(checked.unwrap(), expected);
+        heavy::assert_bounded(peak, "verify_encrypted");
+        let other = crate::EncryptionKey::from_bytes([8; 32]);
+        assert!(verify_encrypted(&path, &other).is_err());
     }
 
     pub(in crate::server) const ENCRYPTED_MARKER: &[u8] = b"encrypted-ha-plaintext-marker";

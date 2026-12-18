@@ -420,7 +420,54 @@ pub(crate) fn verify_loaded(
     let mut file = source(path)?;
     let loaded = format::load_with(&mut file, key)?;
     require_complete(&loaded)?;
-    let inspection = inspection(&loaded);
+    let verification = checksummed(&mut file, inspection(&loaded))?;
+    Ok((verification, loaded))
+}
+
+/// `verify` and `inspect_detail` in one pass, for a check that needs no
+/// records: the same lock, replay checks and CRC as `verify_loaded`, without
+/// holding the payloads of an encrypted file (ITEM-010).
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
+pub(crate) fn verify_summary(
+    path: &Path,
+    key: Option<&EncryptionKey>,
+) -> Result<(Verification, InspectionDetail)> {
+    let mut file = source(path)?;
+    let summary = format::summarize_with(&mut file, key)?;
+    let detail = complete_detail(&summary)?;
+    let verification = checksummed(&mut file, detail.inspection.clone())?;
+    Ok((verification, detail))
+}
+
+/// The detail of a replayed `summary`; an incomplete tail is an error, as
+/// `require_complete`.
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
+pub(crate) fn complete_detail(summary: &format::Summary) -> Result<InspectionDetail> {
+    if summary.incomplete_bytes != 0 {
+        return Err(Error::IncompleteTail {
+            offset: summary.end,
+            bytes: summary.incomplete_bytes,
+        });
+    }
+    Ok(InspectionDetail {
+        inspection: Inspection {
+            format_version: summary.version,
+            dimensions: summary.dimensions,
+            live_records: summary.live_records,
+            commits: summary.sequence,
+            file_bytes: summary.end + summary.incomplete_bytes,
+            valid_bytes: summary.end,
+            incomplete_tail_bytes: summary.incomplete_bytes,
+        },
+        lineage: summary.lineage,
+        collections: summary.collections,
+        open_imports: summary.open_imports,
+    })
+}
+
+/// A whole-file CRC-32 of `file`, which must still hold the bytes replay
+/// read.
+fn checksummed(file: &mut LockedFile, inspection: Inspection) -> Result<Verification> {
     file.seek(SeekFrom::Start(0))?;
     let mut crc = 0u32;
     let mut bytes = 0u64;
@@ -436,12 +483,11 @@ pub(crate) fn verify_loaded(
     if bytes != inspection.file_bytes {
         return Err(io::Error::other("file size changed during verification").into());
     }
-    let verification = Verification {
+    Ok(Verification {
         inspection,
         bytes,
         crc32: crc,
-    };
-    Ok((verification, loaded))
+    })
 }
 
 /// Creates a validated, byte-identical snapshot at a previously nonexistent path.
@@ -1459,6 +1505,69 @@ pub(crate) fn write_v5_image(
     Ok(())
 }
 
+/// ITEM-010: a payload-heavy encrypted snapshot and a peak-heap probe, shared
+/// by the summary-verification tests here and in the server modules.
+#[cfg(test)]
+pub(crate) mod heavy {
+    use crate::test_globals::{LIVE, PEAK, measuring};
+    use crate::{CreateOptions, Database, EncryptionKey};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::Ordering::Relaxed;
+
+    pub(crate) const RECORDS: u64 = 48;
+    pub(crate) const PAYLOAD: usize = 512 << 10;
+    /// Payload bytes the fixture stores: 24 MiB, three times the 8 MiB
+    /// frame read buffer replay always holds.
+    pub(crate) const PAYLOAD_TOTAL: isize = (RECORDS as usize * PAYLOAD) as isize;
+
+    pub(crate) fn key() -> EncryptionKey {
+        EncryptionKey::from_bytes([7; 32])
+    }
+
+    pub(crate) fn payload(id: u64) -> Vec<u8> {
+        vec![id as u8; PAYLOAD]
+    }
+
+    /// An ordinary encrypted v5 file (`commit_timestamps` adds the flag
+    /// summary verification must fall back on).
+    pub(crate) fn create(dir: &Path, key: Option<&EncryptionKey>, timestamps: bool) -> PathBuf {
+        let path = dir.join("heavy.vlite");
+        let options = CreateOptions {
+            encryption: key.cloned(),
+            commit_timestamps: timestamps,
+            ..CreateOptions::default()
+        };
+        let mut db = Database::create_with_options(&path, 4, options).unwrap();
+        for id in 1..=RECORDS {
+            db.put(id, &[id as f32, 0.5, -1.0, 2.0], &payload(id))
+                .unwrap();
+        }
+        db.delete(RECORDS).unwrap();
+        db.close().unwrap();
+        path
+    }
+
+    /// `f`'s result and the most heap bytes the calling thread held above
+    /// what was live when it started.
+    pub(crate) fn peak<T>(f: impl FnOnce() -> T) -> (T, isize) {
+        let open = measuring();
+        open.session().enroll();
+        let live = LIVE.load(Relaxed);
+        let outer = PEAK.swap(live, Relaxed);
+        let value = f();
+        let peak = PEAK.fetch_max(outer, Relaxed) - live;
+        (value, peak)
+    }
+
+    /// Summary verification must not hold the payloads beside the buffer.
+    pub(crate) fn assert_bounded(peak: isize, what: &str) {
+        assert!(
+            peak < PAYLOAD_TOTAL / 2,
+            "{what} peaked at {peak} heap bytes for {PAYLOAD_TOTAL} payload bytes"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2177,5 +2286,191 @@ mod tests {
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
         compact(&source, &destination).unwrap();
         crate::Database::open(destination).unwrap().close().unwrap();
+    }
+
+    /// ITEM-010: an ordinary v5 file with puts, a batch, metadata updates,
+    /// expiry, deletes, a second collection, a graph with attachments and
+    /// an open import job.
+    fn rich(dir: &Path, key: Option<&EncryptionKey>, timestamps: bool) -> PathBuf {
+        use crate::{
+            CollectionSpec, CreateOptions, InvalidRowPolicy, Metadata, MetadataValue, Mutation,
+        };
+        let path = dir.join("rich.vlite");
+        let options = CreateOptions {
+            encryption: key.cloned(),
+            commit_timestamps: timestamps,
+            ..CreateOptions::default()
+        };
+        let mut db = Database::create_with_options(&path, 2, options).unwrap();
+        let tagged = |value: u64| {
+            Metadata::from([("tag".to_string(), MetadataValue::Integer(value as i64))])
+        };
+        let operations: Vec<Mutation> = (0..40)
+            .map(|id| Mutation::PutWithMetadata {
+                id,
+                vector: vec![id as f32, 1.0],
+                payload: vec![id as u8; 300],
+                metadata: tagged(id),
+            })
+            .chain([Mutation::Delete { id: 3 }])
+            .collect();
+        db.write_batch(&operations).unwrap();
+        db.put(6, &[0.5, 0.5], b"overwritten").unwrap();
+        db.update_metadata(7, &tagged(70)).unwrap();
+        db.delete(9).unwrap();
+        db.put_with_expiry(
+            100,
+            &[1.0, 1.0],
+            b"kept",
+            &Metadata::new(),
+            Some(4e12 as u64),
+        )
+        .unwrap();
+        db.create_collection(
+            "docs",
+            CollectionSpec {
+                dimensions: 3,
+                settings: Default::default(),
+            },
+        )
+        .unwrap();
+        db.collection_mut("docs")
+            .unwrap()
+            .put_with_metadata(4, &[4.0, 0.0, 1.0], b"doc", &tagged(4))
+            .unwrap();
+        db.create_graph("people").unwrap();
+        {
+            let mut graph = db.graph_mut("people").unwrap();
+            graph
+                .create_node("ann", &["Person"], &Metadata::new())
+                .unwrap();
+            graph
+                .create_node("bob", &["Person"], &Metadata::new())
+                .unwrap();
+            graph
+                .create_edge(None, "ann", "KNOWS", "bob", &Metadata::new())
+                .unwrap();
+            graph.attach("ann", "docs", 4).unwrap();
+            graph.attach("bob", "default", 6).unwrap();
+        }
+        let row = Mutation::Put {
+            id: 200,
+            vector: vec![2.0, 2.0],
+            payload: b"imported".to_vec(),
+        };
+        db.import_chunk(1, 1, &[row], InvalidRowPolicy::RejectChunk)
+            .unwrap();
+        db.close().unwrap();
+        path
+    }
+
+    /// What the summary checks returned before ITEM-010: `verify_loaded`
+    /// and the detail of its replayed file.
+    fn full_detail(
+        path: &Path,
+        key: Option<&EncryptionKey>,
+    ) -> Result<(Verification, InspectionDetail)> {
+        let (verification, loaded) = verify_loaded(path, key)?;
+        let detail = InspectionDetail {
+            inspection: inspection(&loaded),
+            lineage: loaded.lineage,
+            collections: loaded.collections.len(),
+            open_imports: import::Registry::from_markers(&loaded.imports)
+                .open_jobs()
+                .count(),
+        };
+        Ok((verification, detail))
+    }
+
+    /// `summarize_known` after the header read, as `Upload::check_database`.
+    fn known_detail(path: &Path, key: Option<&EncryptionKey>) -> Result<InspectionDetail> {
+        let mut file = source(path)?;
+        let header = format::read_log_header(&mut file, key)?;
+        complete_detail(&format::summarize_known(&mut file, header.cipher.as_ref())?)
+    }
+
+    #[test]
+    fn verify_summary_matches_full_verification() {
+        let key = heavy::key();
+        // Eligible (encrypted), and the full-replay fallbacks: commit
+        // timestamps and plaintext.
+        for (key, timestamps) in [(Some(&key), false), (Some(&key), true), (None, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = rich(dir.path(), key, timestamps);
+            let expected = full_detail(&path, key).unwrap();
+            assert_eq!(expected.1.collections, 2);
+            assert_eq!(expected.1.open_imports, 1);
+            assert_eq!(verify_summary(&path, key).unwrap(), expected);
+            assert_eq!(known_detail(&path, key).unwrap(), expected.1);
+        }
+    }
+
+    #[test]
+    fn verify_summary_refuses_what_full_verification_refuses() {
+        let key = heavy::key();
+        let dir = tempfile::tempdir().unwrap();
+        let path = rich(dir.path(), Some(&key), false);
+        let original = fs::read(&path).unwrap();
+        let len = original.len();
+        let flipped = |at: usize| {
+            let mut bytes = original.clone();
+            bytes[at] ^= 0x40;
+            bytes
+        };
+        let appended = |tail: &[u8]| [original.as_slice(), tail].concat();
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("incomplete magic", appended(b"VRE")),
+            ("invalid trailing magic", appended(b"XY")),
+            ("truncated last frame", original[..len - 5].to_vec()),
+            ("tampered frame body", flipped(len / 2)),
+            ("tampered last frame", flipped(len - 40)),
+        ];
+        for (case, bytes) in cases {
+            fs::write(&path, &bytes).unwrap();
+            let full = full_detail(&path, Some(&key)).unwrap_err().to_string();
+            let summary = verify_summary(&path, Some(&key)).unwrap_err().to_string();
+            assert_eq!(summary, full, "{case}");
+            let known = known_detail(&path, Some(&key)).unwrap_err().to_string();
+            assert_eq!(known, full, "{case}");
+        }
+        fs::write(&path, &original).unwrap();
+        let other = EncryptionKey::from_bytes([8; 32]);
+        let full = full_detail(&path, Some(&other)).unwrap_err().to_string();
+        assert_eq!(
+            verify_summary(&path, Some(&other)).unwrap_err().to_string(),
+            full
+        );
+        assert_eq!(
+            verify_summary(&path, None).unwrap_err().to_string(),
+            full_detail(&path, None).unwrap_err().to_string()
+        );
+        // An incomplete tail is the same typed error.
+        fs::write(&path, [original.as_slice(), b"VR"].concat()).unwrap();
+        assert!(matches!(
+            verify_summary(&path, Some(&key)),
+            Err(Error::IncompleteTail { bytes: 2, .. })
+        ));
+    }
+
+    #[test]
+    fn full_replay_still_keeps_payloads() {
+        let key = heavy::key();
+        let dir = tempfile::tempdir().unwrap();
+        let path = heavy::create(dir.path(), Some(&key), false);
+        let (summary, peak) = heavy::peak(|| verify_summary(&path, Some(&key)));
+        summary.unwrap();
+        heavy::assert_bounded(peak, "verify_summary");
+        let check = |loaded: &format::Loaded| {
+            let records = &loaded.collections[&0].records;
+            assert_eq!(records.len(), heavy::RECORDS as usize - 1);
+            for id in 1..heavy::RECORDS {
+                assert_eq!(records[&id].payload, heavy::payload(id), "record {id}");
+            }
+        };
+        check(&format::load_with(&mut File::open(&path).unwrap(), Some(&key)).unwrap());
+        check(&verify_loaded(&path, Some(&key)).unwrap().1);
+        let db = Database::open_encrypted(&path, &key).unwrap();
+        assert_eq!(db.get(2).unwrap().unwrap().payload, heavy::payload(2));
+        db.close().unwrap();
     }
 }

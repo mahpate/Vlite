@@ -1826,13 +1826,92 @@ pub(crate) fn load_with<R: Read + Seek>(
     file: &mut R,
     key: Option<&EncryptionKey>,
 ) -> Result<Loaded> {
-    reported(load_inner(file, key, None))
+    reported(load_inner(file, key, None, Payloads::Keep))
 }
 
 /// Like `load_with`, with an already-open cipher (`None` for plaintext logs)
 /// standing in for the key; the descriptor must match.
 pub(crate) fn load_known<R: Read + Seek>(file: &mut R, cipher: Option<&Cipher>) -> Result<Loaded> {
-    reported(load_inner(file, None, cipher))
+    reported(load_inner(file, None, cipher, Payloads::Keep))
+}
+
+/// What full replay of a log reports about it, without its records: the
+/// result of a check that needs only counts (ITEM-010), so no `Loaded`
+/// whose payloads replay dropped is ever handed out.
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Summary {
+    pub version: u32,
+    pub dimensions: usize,
+    pub lineage: Option<u64>,
+    pub live_records: usize,
+    pub collections: usize,
+    pub open_imports: usize,
+    pub sequence: u64,
+    pub end: u64,
+    pub incomplete_bytes: u64,
+}
+
+impl Summary {
+    fn of(loaded: &Loaded) -> Self {
+        Self {
+            version: loaded.version,
+            dimensions: loaded.dimensions,
+            lineage: loaded.lineage,
+            live_records: loaded.live_records(),
+            collections: loaded.collections.len(),
+            open_imports: crate::import::Registry::from_markers(&loaded.imports)
+                .open_jobs()
+                .count(),
+            sequence: loaded.sequence,
+            end: loaded.end,
+            incomplete_bytes: loaded.incomplete_bytes,
+        }
+    }
+}
+
+/// `load_with` reduced to its `Summary`: the same replay, with the same
+/// checks, errors and skip report. Replay of an ordinary encrypted v5 log
+/// drops each record's payload once its frame passed every check, so the
+/// payloads are never all held at once; every other log is replayed whole.
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
+pub(crate) fn summarize_with<R: Read + Seek>(
+    file: &mut R,
+    key: Option<&EncryptionKey>,
+) -> Result<Summary> {
+    reported(load_inner(file, key, None, Payloads::SummaryOnly)).map(|loaded| Summary::of(&loaded))
+}
+
+/// `summarize_with` with an already-open cipher, as `load_known`.
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
+pub(crate) fn summarize_known<R: Read + Seek>(
+    file: &mut R,
+    cipher: Option<&Cipher>,
+) -> Result<Summary> {
+    reported(load_inner(file, None, cipher, Payloads::SummaryOnly))
+        .map(|loaded| Summary::of(&loaded))
+}
+
+/// Whether replay keeps record payloads. `SummaryOnly` is a request:
+/// `load_inner` honours it only for a log whose replay is proven not to read
+/// a payload after storing it (`drops_payloads`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Payloads {
+    Keep,
+    SummaryOnly,
+}
+
+/// An authenticated v5 log with no flag but encryption and the graph flag
+/// every v5 log carries: no commit times, history, compact image, precision,
+/// temporal entries or graph revisions. Its replay stores payloads (ops 1, 3,
+/// 4 and 9) only into `LoadedCollection::put`, whose body-byte total no check
+/// reads, and graph replay reads records only for their IDs, dimensions and
+/// expiries. Graph vector entries keep their payloads.
+fn drops_payloads(payloads: Payloads, version: u32, flags: u16, cipher: Option<&Cipher>) -> bool {
+    payloads == Payloads::SummaryOnly
+        && version == V5
+        && cipher.is_some()
+        && flags & !(FLAG_ENCRYPTED | FLAG_GRAPH) == 0
 }
 
 /// `load_with` without the skip report, for a log whose image this handle
@@ -1842,7 +1921,7 @@ pub(crate) fn reload_with<R: Read + Seek>(
     file: &mut R,
     key: Option<&EncryptionKey>,
 ) -> Result<Loaded> {
-    load_inner(file, key, None)
+    load_inner(file, key, None, Payloads::Keep)
 }
 
 fn reported(loaded: Result<Loaded>) -> Result<Loaded> {
@@ -1856,6 +1935,7 @@ fn load_inner<R: Read + Seek>(
     file: &mut R,
     key: Option<&EncryptionKey>,
     known: Option<&Cipher>,
+    payloads: Payloads,
 ) -> Result<Loaded> {
     let header = read_log_header_with(file, key, known)?;
     let length = header.length;
@@ -1871,6 +1951,10 @@ fn load_inner<R: Read + Seek>(
     } = header;
     file.seek(SeekFrom::Start(start))?;
     let seal = if cipher.is_some() { SEAL_OVERHEAD } else { 0 };
+    // ITEM-010: a summary-only replay drops each payload after its frame
+    // passed every check, just before the record is stored.
+    let drop_payloads = drops_payloads(payloads, version, flags, cipher.as_ref());
+    let kept = |payload: Vec<u8>| if drop_payloads { Vec::new() } else { payload };
     let mut loaded = Loaded {
         version,
         dimensions,
@@ -2153,16 +2237,21 @@ fn load_inner<R: Read + Seek>(
                 target.check_dense(&vector, offset)?;
                 let record = Record {
                     vector,
-                    payload: body[count * 4..].to_vec(),
+                    payload: if drop_payloads {
+                        Vec::new()
+                    } else {
+                        body[count * 4..].to_vec()
+                    },
                     metadata: crate::Metadata::new(),
                 };
                 target.put(id, record, sequence, None);
                 touch_attached(&mut loaded, collection_id, id, sequence);
             }
             4 => {
-                let record = decode_extended(body, target_dimensions, offset, version >= V5)?;
+                let mut record = decode_extended(body, target_dimensions, offset, version >= V5)?;
                 let target = collection_mut(&mut loaded, collection_id);
                 target.check_dense(&record.vector, offset)?;
+                record.payload = kept(record.payload);
                 target.put(id, record, sequence, None);
                 touch_attached(&mut loaded, collection_id, id, sequence);
             }
@@ -2179,9 +2268,10 @@ fn load_inner<R: Read + Seek>(
                     expiry.is_some(),
                     offset,
                 )?;
-                let record = decode_extended(&body[9..], target_dimensions, offset, true)?;
+                let mut record = decode_extended(&body[9..], target_dimensions, offset, true)?;
                 let target = collection_mut(&mut loaded, collection_id);
                 target.check_dense(&record.vector, offset)?;
+                record.payload = kept(record.payload);
                 target.put(id, record, sequence, expiry);
                 touch_attached(&mut loaded, collection_id, id, sequence);
             }
@@ -2236,7 +2326,7 @@ fn load_inner<R: Read + Seek>(
                             id,
                             Record {
                                 vector,
-                                payload,
+                                payload: kept(payload),
                                 metadata: crate::Metadata::new(),
                             },
                             sequence,
@@ -2251,7 +2341,7 @@ fn load_inner<R: Read + Seek>(
                             id,
                             Record {
                                 vector,
-                                payload,
+                                payload: kept(payload),
                                 metadata,
                             },
                             sequence,
@@ -3813,6 +3903,53 @@ mod tests {
                 Ok(body_len),
                 "op {operation} count {count} length {payload_len}"
             );
+        }
+    }
+
+    /// ITEM-010: only summary replay of an authenticated, ordinary v5 log
+    /// drops record payloads; anything else replays them in full.
+    #[test]
+    fn summary_replay_drops_payloads_only_when_eligible() {
+        use crate::{CreateOptions, Database, Mutation};
+        let key = EncryptionKey::from_bytes([7; 32]);
+        let cases = [
+            (Some(&key), false, true),
+            (Some(&key), true, false),
+            (None, false, false),
+        ];
+        for (key, timestamps, drops) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("gate.vlite");
+            let options = CreateOptions {
+                encryption: key.cloned(),
+                commit_timestamps: timestamps,
+                ..CreateOptions::default()
+            };
+            let mut db = Database::create_with_options(&path, 2, options).unwrap();
+            db.put(1, &[1.0, 0.0], b"single").unwrap();
+            db.write_batch(&[Mutation::Put {
+                id: 2,
+                vector: vec![0.0, 1.0],
+                payload: b"batched".to_vec(),
+            }])
+            .unwrap();
+            db.close().unwrap();
+            let replay = |payloads| {
+                let mut file = std::fs::File::open(&path).unwrap();
+                load_inner(&mut file, key, None, payloads).unwrap()
+            };
+            let full = replay(Payloads::Keep);
+            let records = &full.collections[&0].records;
+            assert_eq!(records[&1].payload, b"single");
+            assert_eq!(records[&2].payload, b"batched");
+            let summary = replay(Payloads::SummaryOnly);
+            let records = &summary.collections[&0].records;
+            assert_eq!(records.len(), 2);
+            for (id, payload) in [(1, &b"single"[..]), (2, &b"batched"[..])] {
+                let expected: &[u8] = if drops { b"" } else { payload };
+                assert_eq!(records[&id].payload, expected, "timestamps {timestamps}");
+            }
+            assert_eq!(Summary::of(&summary), Summary::of(&full));
         }
     }
 }
