@@ -874,7 +874,8 @@ Use `exact` without `ef_search` if an exact scan fits the workload. An
 authorized `approximate` query can build the graph on the reader it reaches,
 but may block other work and does not warm the fleet. Scoped callers need
 `search_build` as well as `search`; do not expand grants to pass a probe.
-Recheck after a swap, not just at enrollment.
+Recheck after a swap, not just at enrollment. Even a new baseline at the
+same applied sequence can replace a warm handle with a cold one.
 
 No freshness confirmation or age beyond the bound causes 503 `reader_stale`
 for readiness and authorized reads. A read admitted at the bound can still

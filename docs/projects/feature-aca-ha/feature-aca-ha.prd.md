@@ -1184,6 +1184,18 @@ for inputs, memory, sampling limits and receipt hashes. This smaller encrypted
 fixture does not replace `meas007d` or qualify serving, re-seed, compaction or
 storage durability. The enrollment ceiling and GATE-002 status are unchanged.
 
+**ITEM-003/019: reader copy admission (2026-12-18, local only).**
+The baseline check alone did not bound replay: two local regressions
+observed checkpoint requests for suffixes that would exceed the configured
+ceiling. Both reader paths now check the remaining chain before requesting
+its checkpoint bundle or segments. When the encoded size alone cannot prove
+fit, the check verifies the follower header against the index and discounts
+the repeated header and segment envelope from each unapplied checkpoint.
+The free-space check still uses the larger encoded size. Exact-fit and
+one-byte-short controls cover a two-checkpoint enrollment and an encrypted
+copy already at an intermediate checkpoint. This bounds each database
+file, not peak disk allocation, memory, or ACA capacity.
+
 **ITEM-003: search across a serving swap (2026-12-18, local only).**
 Two fresh encrypted topologies at `c53002d5` used the default gateway
 fallback policy, one signed reader route, one writer and loopback Azurite.
@@ -1201,6 +1213,12 @@ Neither gateway logged a writer fallback.
   reader still returned 409. Lazy search warmed that reader; ready-only
   search returned ID 3 until the swap, then 409 on the new copy. A second
   lazy search restored ready-only results, now ID 4.
+
+Separately, the encrypted router regression confirmed that a same-head
+poll preserved a warm graph, but publishing a different baseline at the
+same sequence (12) replaced the handle. Ready-only search again returned
+409 while `/ready` and exact search succeeded. After a lazy build,
+ready-only search returned the same nearest record (ID 8).
 
 The first two attempts incorrectly sent `ef_search` with exact queries
 and were discarded. The corrected runs verified that request returns 422.

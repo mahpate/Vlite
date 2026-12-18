@@ -3599,6 +3599,18 @@ pub(in crate::server) mod tests {
         assert_eq!(get(8).as_deref(), Some(ENCRYPTED_MARKER));
         cold("8");
         rewarm("8");
+        // A new baseline can replace the handle even without a new commit.
+        let head = || sets.read_authority().unwrap().unwrap().record.head.unwrap();
+        let before = head();
+        env.runtime.run_now(&h).unwrap();
+        let after = head();
+        assert_ne!(after.set_id, before.set_id);
+        assert_eq!(after.sequence, before.sequence);
+        assert_eq!(apply.step(&service, 4_000), Step::Swapped);
+        assert_eq!(apply.progress().applied().0, before.sequence);
+        assert_eq!(get(8).as_deref(), Some(ENCRYPTED_MARKER));
+        cold("8");
+        rewarm("8");
         for name in ["reader-a", "reader-b"] {
             let bytes = std::fs::read(slot(name)).unwrap();
             assert!(
