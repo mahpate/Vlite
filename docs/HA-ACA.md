@@ -418,6 +418,12 @@ the existing shutdown procedure, and capture its final observed sequence/time
 and archive status if available. For unplanned loss, missing observations
 mean unknown loss, not zero loss.
 
+An epoch change alone cannot prevent a late acknowledgement. In a local
+fault-injection drill, the old writer paused after its final authority
+check, then returned 204 after the successor began serving. The successor
+did not have that write. Reconcile client acknowledgements against the
+recovered data; do not replay a write just because the connection closed.
+
 Deactivate **all** old writer revisions, wait for **every** revision to have
 zero replicas, and re-enumerate to confirm they remain stopped. Follow the
 [deployment stop requirements](../deploy/azure-container-apps/ha/README.md#private-material-and-intended-reconciliation).
