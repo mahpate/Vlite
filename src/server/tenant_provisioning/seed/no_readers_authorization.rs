@@ -868,6 +868,7 @@ pub(in crate::server) struct RetainedAuthorization<'a> {
 pub(in crate::server) struct VerifiedSeedAbsent {
     reference: ObjectRef,
     configuration_sha256: String,
+    seed_receipt_sha256: String,
     tenant: String,
     lineage: String,
     installation: String,
@@ -881,6 +882,11 @@ impl VerifiedSeedAbsent {
     }
     pub(in crate::server) fn configuration_sha256(&self) -> &str {
         &self.configuration_sha256
+    }
+    /// The SHA-256 of the seed receipt's exact bytes (LF included), which
+    /// the chain verified against the publish receipt's `seed_receipt_digest`.
+    pub(in crate::server) fn seed_receipt_sha256(&self) -> &str {
+        &self.seed_receipt_sha256
     }
     pub(in crate::server) fn tenant(&self) -> &str {
         &self.tenant
@@ -1092,6 +1098,7 @@ fn verify_chain(origin: &Origin<'_>) -> Result<VerifiedSeedAbsent> {
     Ok(VerifiedSeedAbsent {
         reference: sources[4].reference.clone(),
         configuration_sha256: sha256_hex(&canonical(&approval())?),
+        seed_receipt_sha256: sources[1].reference.sha256.clone(),
         tenant: origin.tenant.into(),
         lineage: origin.lineage.into(),
         installation: origin.installation.into(),

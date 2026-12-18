@@ -84,7 +84,7 @@ impl Chain {
     }
 
     fn verify(&self) -> Result<(), ApiError> {
-        verify_wp_b1(&self.sets, &self.scope, TARGET, &self.evidence)
+        verify_wp_b1(&self.sets, &self.scope, TARGET, &self.evidence, None)
     }
 }
 
@@ -161,7 +161,7 @@ fn wp_b1_refuses_evidence_that_is_not_the_chain_authorization() {
     ] {
         let evidence = retained(&bytes, Some(sha_hex(APPROVAL)));
         refused(
-            verify_wp_b1(&chain.sets, &chain.scope, TARGET, &evidence),
+            verify_wp_b1(&chain.sets, &chain.scope, TARGET, &evidence, None),
             "WP-B1 evidence is not the seed origin's no-readers authorization",
             case,
         );
@@ -201,7 +201,7 @@ fn wp_b1_refuses_a_missing_relabelled_or_other_approval_digest() {
             ..chain.evidence.clone()
         };
         refused(
-            verify_wp_b1(&chain.sets, &chain.scope, TARGET, &evidence),
+            verify_wp_b1(&chain.sets, &chain.scope, TARGET, &evidence, None),
             "WP-B1 approval digest is not the seed origin's",
             case,
         );
@@ -220,7 +220,7 @@ fn wp_b1_refuses_a_scope_or_target_the_chain_does_not_bind() {
             _ => scope.lineage = other_hex(&scope.lineage),
         }
         refused(
-            verify_wp_b1(&chain.sets, &scope, TARGET, &chain.evidence),
+            verify_wp_b1(&chain.sets, &scope, TARGET, &chain.evidence, None),
             "WP-B1 seed-origin chain refused",
             case,
         );
@@ -228,7 +228,7 @@ fn wp_b1_refuses_a_scope_or_target_the_chain_does_not_bind() {
     // The same target re-serialized: the file's exact bytes are the identity.
     let spaced = br#"{"account": "vlitetarget", "container": "vlite-archive", "coordination_container": "vlite-coordination", "prefix": "authority/"}"#;
     refused(
-        verify_wp_b1(&chain.sets, &chain.scope, spaced, &chain.evidence),
+        verify_wp_b1(&chain.sets, &chain.scope, spaced, &chain.evidence, None),
         "WP-B1 seed-origin chain refused",
         "re-serialized target",
     );
@@ -265,6 +265,90 @@ fn wp_b1_an_unreadable_chain_is_qualification_missing_not_a_store_status() {
             chain.verify(),
             "WP-B1 seed-origin chain refused",
             &format!("{fault:?}"),
+        );
+    }
+}
+
+/// R-AUDIT-F5 (decision 23(d)): the S8 campaign's vectors
+/// (`s8-campaign.test.ps1`), a synthetic seed receipt digest and Run B's:
+/// the route receipt digest is the lowercase hex SHA-256 of
+/// `vlite.not-activated/1`, LF, then the seed receipt's 64 lowercase hex
+/// digest, with no trailing LF.
+#[test]
+fn r_audit_f5_not_activated_route_receipt_digest_matches_the_campaign_vectors() {
+    for (case, seed_receipt, route) in [
+        (
+            "synthetic",
+            "600171c3f3038183171dbca52500bf19053bfb095b56b3b6518cd7b34221c503",
+            "14bc126614a4a5fd948cebb42a5b6d7eb45da00fc73406f5e4ba04fa242d4926",
+        ),
+        (
+            "Run B",
+            "eb0cd5bf6f3fa62ebc9b7eb72a16d6b4cd041b856a04ba8d7e23041f086e1188",
+            RUN_B_ROUTE,
+        ),
+    ] {
+        assert_eq!(
+            not_activated_route_receipt_digest(seed_receipt),
+            route,
+            "{case}"
+        );
+    }
+}
+
+/// Run B's route receipt digest: decision 23(d)'s for another seed receipt.
+const RUN_B_ROUTE: &str = "659c06e53a40a8a6917c32c102bd0efcbc5b49ecaa0ccc15670f5fd77740b7c3";
+
+/// The chain's seed receipt's SHA-256, over the exact bytes stored,
+/// including its LF.
+fn seed_receipt_sha256(chain: &Chain) -> String {
+    let receipt = chain.meta.raw(&leaf("seed-receipt.json")).unwrap();
+    assert_eq!(receipt.last(), Some(&b'\n'), "the seed receipt ends in LF");
+    sha_hex(&receipt)
+}
+
+/// R-AUDIT-F5 (decision 23(d)): given a bootstrap transfer's route receipt
+/// digest, the verifier binds it to the seed receipt the chain it already
+/// verified names. Decision 23(d)'s digest qualifies; any other well-formed
+/// value refuses, naming the field and never a value. Without one (a
+/// routed transfer, or no staged run), nothing more is checked.
+#[test]
+fn r_audit_f5_wp_b1_binds_a_bootstrap_route_receipt_digest_to_the_seed_receipt() {
+    let chain = Chain::new();
+    let seed = seed_receipt_sha256(&chain);
+    let correct = sha_hex(format!("vlite.not-activated/1\n{seed}").as_bytes());
+    let verify = |digest: Option<&str>| {
+        verify_wp_b1(&chain.sets, &chain.scope, TARGET, &chain.evidence, digest)
+    };
+    verify(Some(&correct)).expect("decision 23(d)'s digest for the chain's seed receipt");
+    verify(None).expect("no bootstrap digest to bind");
+    for (case, digest) in [
+        ("one digit changed", other_hex(&correct)),
+        ("another seed receipt's", RUN_B_ROUTE.to_owned()),
+        ("the seed receipt's own digest", seed.clone()),
+        ("the fixtures' placeholder", "a".repeat(64)),
+        (
+            "with a trailing LF",
+            sha_hex(format!("vlite.not-activated/1\n{seed}\n").as_bytes()),
+        ),
+        ("upper case", correct.to_uppercase()),
+    ] {
+        let error = verify(Some(&digest)).expect_err(case);
+        assert_eq!(
+            (error.status, error.code),
+            (StatusCode::CONFLICT, "qualification_missing"),
+            "{case}: {}",
+            error.message
+        );
+        assert!(
+            error.message.contains("route_receipt_digest"),
+            "{case}: {}",
+            error.message
+        );
+        assert!(
+            !error.message.contains(&digest) && !error.message.contains(&seed),
+            "{case}: {}",
+            error.message
         );
     }
 }

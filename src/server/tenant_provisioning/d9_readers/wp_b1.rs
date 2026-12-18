@@ -15,6 +15,11 @@
 //! - Its semantic digest, under G's label `vlite.wp-b1-approval/1`, must be
 //!   the chain's original approval digest (`configuration_sha256`), never a
 //!   new raw-byte binder.
+//! - R-AUDIT-F5 (decision 23(d)), given a staged suffix run's bootstrap
+//!   transfer (its slot reserved with no predecessor): the transfer's
+//!   `route_receipt_digest` must be [`not_activated_route_receipt_digest`]
+//!   of the seed receipt the chain just verified, from that same read. Other
+//!   callers pass None and check nothing more.
 //!
 //! WP-B1's four-argument verifier, which needs the successor's enrollment and
 //! K3's plan, stays the post-claim obligation of B and K, unchanged.
@@ -26,7 +31,7 @@ use axum::http::StatusCode;
 
 use crate::server::{
     ApiError,
-    cloud_backup::Sets,
+    cloud_backup::{Sets, sha_hex},
     failover::operations::phase_two::lifecycle::suffix::qualification::{EvidenceRef, Scope},
     tenant_provisioning::seed::no_readers_authorization::{
         ResolvedSeedOrigin, load_no_readers_authorization,
@@ -36,15 +41,20 @@ use crate::server::{
 /// G's label for WP-B1's semantic approval digest (`check_candidate`).
 const APPROVAL_PROTOCOL: &str = "vlite.wp-b1-approval/1";
 
+/// Decision 23(d)'s label for a never-activated tenant's route receipt digest.
+const NOT_ACTIVATED_PROTOCOL: &str = "vlite.not-activated/1";
+
 /// Verify the candidate's WP-B1 evidence `wp_b1` against the authentic
 /// seed-origin chain of `scope` (the trusted binding's) in `sets` (the
 /// connected authority and archive), given `archive_target_bytes`, the
-/// archive target file's exact bytes.
+/// archive target file's exact bytes, and, for a staged bootstrap transfer,
+/// its `route_receipt_digest` `not_activated`.
 pub(in crate::server::tenant_provisioning) fn verify_wp_b1(
     sets: &Sets,
     scope: &Scope,
     archive_target_bytes: &[u8],
     wp_b1: &EvidenceRef,
+    not_activated: Option<&str>,
 ) -> Result<(), ApiError> {
     let proof = load_no_readers_authorization(&ResolvedSeedOrigin::from_transfer(
         sets,
@@ -63,12 +73,29 @@ pub(in crate::server::tenant_provisioning) fn verify_wp_b1(
     match &wp_b1.semantic_digest {
         Some(digest)
             if digest.protocol == APPROVAL_PROTOCOL
-                && digest.value == proof.configuration_sha256() =>
-        {
-            Ok(())
-        }
-        _ => Err(missing("WP-B1 approval digest is not the seed origin's")),
+                && digest.value == proof.configuration_sha256() => {}
+        _ => return Err(missing("WP-B1 approval digest is not the seed origin's")),
     }
+    match not_activated {
+        Some(digest)
+            if digest != not_activated_route_receipt_digest(proof.seed_receipt_sha256()) =>
+        {
+            Err(missing(
+                "transfer route_receipt_digest is not decision 23(d)'s for the seed receipt",
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Decision 23(d): the route receipt digest of a tenant never activated,
+/// the lowercase hex SHA-256 of ASCII `vlite.not-activated/1`, LF, then
+/// the seed receipt's 64 lowercase hex SHA-256 (over its exact bytes, LF
+/// included), with no trailing LF.
+pub(in crate::server::tenant_provisioning) fn not_activated_route_receipt_digest(
+    seed_receipt_sha256: &str,
+) -> String {
+    sha_hex(format!("{NOT_ACTIVATED_PROTOCOL}\n{seed_receipt_sha256}").as_bytes())
 }
 
 fn missing(what: &str) -> ApiError {

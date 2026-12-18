@@ -390,7 +390,12 @@ enum LiveMode {
     /// candidate's retained capacity file, and mode (b) otherwise.
     Publication { retained_capacity: ArtifactRef },
     /// Every `work`, staged or later: mode (b) only.
-    Work,
+    Work {
+        /// R-AUDIT-F5 (decision 23(d)): a staged run's transfer
+        /// `route_receipt_digest` when its slot was reserved with no
+        /// predecessor ([`Self::staged_transfer`]), else None.
+        not_activated_route_receipt: Option<String>,
+    },
 }
 
 impl TrustedInvocation {
@@ -681,7 +686,9 @@ impl TrustedInvocation {
             archive,
             evidence,
             c4,
-            mode: LiveMode::Work,
+            mode: LiveMode::Work {
+                not_activated_route_receipt: None,
+            },
         })
     }
 
@@ -727,11 +734,39 @@ impl TrustedInvocation {
         self
     }
 
+    /// R-AUDIT-F5 (decision 23(d)): this `work` invocation as a staged
+    /// suffix run's, with its transfer's `route_receipt_digest` when the
+    /// transfer's slot was reserved with no predecessor (the bootstrap of a
+    /// tenant never activated), else None. Only the staged run's transfer
+    /// checks set it, from the authenticated slot; G's WP-B1 reader then
+    /// binds it to the seed receipt it verified. At d9-accept's publication
+    /// there is no transfer, so it marks nothing.
+    pub(in crate::server) fn staged_transfer(mut self, not_activated: Option<String>) -> Self {
+        if let LiveMode::Work {
+            not_activated_route_receipt,
+        } = &mut self.mode
+        {
+            *not_activated_route_receipt = not_activated;
+        }
+        self
+    }
+
+    /// The staged bootstrap transfer's `route_receipt_digest`
+    /// ([`Self::staged_transfer`]), if any.
+    pub(in crate::server) fn not_activated_route_receipt(&self) -> Option<&str> {
+        match &self.mode {
+            LiveMode::Work {
+                not_activated_route_receipt,
+            } => not_activated_route_receipt.as_deref(),
+            LiveMode::Publication { .. } => None,
+        }
+    }
+
     /// G's call point for this invocation (P2's `CallPoint`).
     pub(in crate::server) fn call_point(&self) -> CallPoint {
         match self.mode {
             LiveMode::Publication { .. } => CallPoint::Publication,
-            LiveMode::Work => CallPoint::Work,
+            LiveMode::Work { .. } => CallPoint::Work,
         }
     }
 
@@ -740,7 +775,7 @@ impl TrustedInvocation {
     pub(in crate::server) fn retained_capacity(&self) -> Option<&ArtifactRef> {
         match &self.mode {
             LiveMode::Publication { retained_capacity } => Some(retained_capacity),
-            LiveMode::Work => None,
+            LiveMode::Work { .. } => None,
         }
     }
 
