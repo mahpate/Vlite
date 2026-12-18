@@ -381,10 +381,12 @@ $mutantTable = [ordered]@{
     # xfer's TransferRequest.
     requestRunIds = @('try { $ids = Get-VLiteS8RunIds ([string]$Plan.runId) } catch { throw ''s8_campaign_refused: transfer request'' }', '$ids = Get-VLiteS8RunIds ([string]$Plan.runId)')
     requestTenant = @('$Plan.tenantId -isnot [string] -or $Plan.tenantId -cnotmatch ''\A[0-9a-f]{32}\z'' -or', '$Plan.tenantId -isnot [string] -or')
-    requestEnvironment = @('-not [string]::Equals([string]$environment, $script:VLiteS8EnvironmentId, [StringComparison]::OrdinalIgnoreCase) -or', '$false -or')
+    requestEnvironmentType = @('$environment -isnot [string] -or -not', '-not')
+    requestEnvironment = @('-not [string]::Equals($environment, $script:VLiteS8EnvironmentId, [StringComparison]::OrdinalIgnoreCase) -or', '$false -or')
     requestRoute = @('$RouteReceiptDigest -cnotmatch ''\A[0-9a-f]{64}\z'' -or $Key', '$Key')
     requestKey = @('-or $Key -cnotmatch ''\A[A-Za-z0-9._-]{1,256}\z'') {', ') {')
-    requestEnvValue = @('environment_resource_id = [string]$environment;', 'environment_resource_id = $script:VLiteS8EnvironmentId;')
+    # R-AUDIT-F4: the request carries the plan's spelling of the environment, not the harness's.
+    requestEnvValue = @('environment_resource_id = $script:VLiteS8EnvironmentId;', 'environment_resource_id = $environment;')
     requestTargetId = @('target_id = "vha-s8-$($Plan.runId)-w0" }', 'target_id = "vha-s8-$($Plan.runId)-gw" }')
     # work's drv line and its outcome.
     workAttemptForm = @('($null -ne $attempt -and ($attempt -isnot [string] -or $attempt -cnotmatch ''\A[A-Za-z0-9._-]{1,128}\z'')) -or', '$false -or')
@@ -2643,10 +2645,15 @@ $requestSha = 'cfcd1c74b015cf4ffb152a190928bce53e764a1e9a310bba7a7eb310b96ce4a2'
 $requestBytes = New-VLiteS8CampaignTransferRequest $report $campaignPlan $routeDigest $bootstrapKey
 Same "$($requestBytes.Length) $(Get-VLiteS8Sha256 $requestBytes)" "1023 $requestSha" 'xfer''s TransferRequest, byte for byte'
 $upper = Copy-Map $campaignPlan; $upper.environmentId = $script:VLiteS8EnvironmentId.ToUpperInvariant()
-Assert ([Text.Encoding]::UTF8.GetString((New-VLiteS8CampaignTransferRequest $report $upper $routeDigest $bootstrapKey)).Contains($upper.environmentId)) 'the qual environment''s ID as the plan writes it'
+# R-AUDIT-F4: the plan may name the environment in another case, as ARM compares it, but the product compares the
+# request's environment ID exactly (failover_proof.rs check_target), so the request carries the harness's own spelling.
+$upperBytes = New-VLiteS8CampaignTransferRequest $report $upper $routeDigest $bootstrapKey
+Same ([Convert]::ToBase64String($upperBytes)) ([Convert]::ToBase64String($requestBytes)) 'the qual environment''s ID in another case gives the same request, byte for byte'
 foreach ($case in @(
         @({ param($p) $p.tenantId = $tenant.ToUpperInvariant() }, 'an uppercase tenant'),
         @({ param($p) $p.environmentId = $script:VLiteS8EnvironmentId.Replace('qual-env', 'other-env') }, 'another environment'),
+        # R-AUDIT-F4: a JSON string, not an array of one that [string] would read as the ID.
+        @({ param($p) $p.environmentId = @($script:VLiteS8EnvironmentId) }, 'the qual environment''s ID in an array of one'),
         @({ param($p) $p.environmentId = $null }, 'no environment'),
         @({ param($p) $p.runId = 'xyz' }, 'a run ID out of form'))) {
     $edited = Copy-Map $campaignPlan

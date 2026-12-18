@@ -1107,13 +1107,15 @@ function ConvertFrom-VLiteS8CampaignReport($Line, [string]$TenantId, $Identity) 
 function New-VLiteS8CampaignTransferRequest($Report, $Plan, [string]$RouteReceiptDigest, [string]$Key) {
     # xfer's TransferRequest (S5's contract; the coordinator's rulings of 2026-12-05): transfer-report's acknowledgement and
     # six target fields, then the four the plan fixes: w0's app by its name and by its ARM ID, the qual environment's ARM
-    # ID as the plan writes it, and decision 23(d)'s route receipt digest. Returns the request's canonical bytes.
+    # ID, and decision 23(d)'s route receipt digest. The plan names the environment as a JSON string, in any case as ARM
+    # compares it; the request carries the harness's own spelling, as the product compares it exactly (failover_proof.rs
+    # check_target). Returns the request's canonical bytes.
     $ids = $null
     try { $ids = Get-VLiteS8RunIds ([string]$Plan.runId) } catch { throw 's8_campaign_refused: transfer request' }
     $environment = $Plan.environmentId
     if ($Report -isnot [Collections.IDictionary] -or $Report['acknowledgement'] -isnot [Collections.IDictionary] -or $Report['target'] -isnot [Collections.IDictionary] -or
         $Plan.tenantId -isnot [string] -or $Plan.tenantId -cnotmatch '\A[0-9a-f]{32}\z' -or
-        -not [string]::Equals([string]$environment, $script:VLiteS8EnvironmentId, [StringComparison]::OrdinalIgnoreCase) -or
+        $environment -isnot [string] -or -not [string]::Equals($environment, $script:VLiteS8EnvironmentId, [StringComparison]::OrdinalIgnoreCase) -or
         $RouteReceiptDigest -cnotmatch '\A[0-9a-f]{64}\z' -or $Key -cnotmatch '\A[A-Za-z0-9._-]{1,256}\z') {
         throw 's8_campaign_refused: transfer request'
     }
@@ -1121,7 +1123,7 @@ function New-VLiteS8CampaignTransferRequest($Report, $Plan, [string]$RouteReceip
     $submission = [ordered]@{ contents = @(); idempotency_key = $Key
         request = [ordered]@{ acknowledgement = $Report['acknowledgement']; kind = 'transfer'
             target = [ordered]@{ app_resource_id = [string]$ids.apps['w0']; authority_prefix = $target['authority_prefix']
-                authority_store_id = $target['authority_store_id']; environment_resource_id = [string]$environment; installation_id = $target['installation_id']
+                authority_store_id = $target['authority_store_id']; environment_resource_id = $script:VLiteS8EnvironmentId; installation_id = $target['installation_id']
                 lifecycle_generation = $target['lifecycle_generation']; lineage = $target['lineage']; route_receipt_digest = $RouteReceiptDigest
                 scope_id = $target['scope_id']; target_id = "vha-s8-$($Plan.runId)-w0" }
             tenant_id = $Plan.tenantId } }
