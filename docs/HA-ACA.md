@@ -848,6 +848,18 @@ block metrics; lineage/age can be absent before available. Anonymous probes
 and authentication failures get none of these headers. They provide no
 position token or read-your-writes guarantee.
 
+**Check search separately.** A reader can pass `/ready` and return the
+correct exact result while `approximate_ready` returns 409 `index_not_ready`.
+The HNSW graph belongs to the open database handle. A reader swap opens a
+new handle; the writer's index build does not warm it. The gateway forwards
+a correctly stamped reader's 409 rather than retrying at the writer.
+For a nonempty collection, probe the intended metric with positive `k`.
+Use `exact` without `ef_search` if an exact scan fits the workload. An
+authorized `approximate` query can build the graph on the reader it reaches,
+but may block other work and does not warm the fleet. Scoped callers need
+`search_build` as well as `search`; do not expand grants to pass a probe.
+Recheck after a swap, not just at enrollment.
+
 No freshness confirmation or age beyond the bound causes 503 `reader_stale`
 for readiness and authorized reads. A read admitted at the bound can still
 expire while it runs. The final check and response headers use the same age

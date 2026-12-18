@@ -673,6 +673,10 @@ done. Ready mode returns 409 `index_not_ready` for a missing index or a metric
 mismatch: build first or choose another mode instead of retrying. Later writes
 can invalidate the index again. Building never changes database bytes.
 
+On HA routes, a build sent to the writer does not warm reader copies.
+Reader `/ready` does not check the HNSW graph, and a new serving handle
+can be cold after archive apply. See [reader verification](HA-ACA.md#add-or-replace-a-reader).
+
 `GET /v1/index/hnsw` reports a point-in-time `ready` flag for the default
 configuration, buffer counts and bytes, capacity limits and the configuration.
 It never builds or counts as a rebuild, and a poisoned or closed owner returns

@@ -1184,6 +1184,33 @@ for inputs, memory, sampling limits and receipt hashes. This smaller encrypted
 fixture does not replace `meas007d` or qualify serving, re-seed, compaction or
 storage durability. The enrollment ceiling and GATE-002 status are unchanged.
 
+**ITEM-003: search across a serving swap (2026-12-18, local only).**
+Two fresh encrypted topologies at `c53002d5` used the default gateway
+fallback policy, one signed reader route, one writer and loopback Azurite.
+With `k=1` and query `[3,3]`, exact search returned ID 3 at sequence 4 and
+the newly inserted ID 4 at sequence 5. Both reader readiness checks passed
+in each run. All 702 recorded searches had matching reader lineage,
+binding generation 0, epoch 1 and confirmation ages at most 136 ms.
+Neither gateway logged a writer fallback.
+
+- `7a1d86a0` (241 searches): the fixture grant lacked `search_build`.
+  Lazy search returned 403 `forbidden_scope` on both copies, and
+  `approximate_ready` returned 409 `index_not_ready`.
+- `a89e5e5f` (461 searches): a separate synthetic tenant had `index` and
+  `search_build`. A writer build returned 204 but ready-only search on the
+  reader still returned 409. Lazy search warmed that reader; ready-only
+  search returned ID 3 until the swap, then 409 on the new copy. A second
+  lazy search restored ready-only results, now ID 4.
+
+The first two attempts incorrectly sent `ef_search` with exact queries
+and were discarded. The corrected runs verified that request returns 422.
+The two accepted local receipt SHA-256 values, in order, are
+`de8acd81d75aa710366f56b696cf9a8fb80c55d11acd0bbb9abd40d4bda489ed`
+and `82483f76ecb94ceadf22f6879ff333d41f7e1935643783a87717733cdbd3137f`.
+This small search fixture establishes neither fleet readiness nor an
+outage duration. Do not count a standalone HNSW build as a measured
+HTTP interruption or a production capacity limit.
+
 *Next unblock actions, in order:*
 1. Define an explicit non-production qualification profile for the confirmed design; keep selected test inputs distinct from measured capacity.
 2. Run MEAS-007 qualification for that profile on the target ACA vCPU/storage tier, using the separately authorized HA test instance (not yet provisioned) or a documented equivalent non-production host. Record allocated-block and transient disk peaks, process memory and workload coverage, including re-seed and compaction. Local-only observations must not be presented as ACA qualification.
