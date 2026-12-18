@@ -29,7 +29,6 @@ tokio::task_local! {
 pub(super) struct ReadPoint(Arc<OnceLock<Option<Observation>>>);
 
 impl ReadPoint {
-    /// Runs `handling` with this point as its request's.
     pub(super) fn scope<F: Future>(&self, handling: F) -> impl Future<Output = F::Output> {
         READ.scope(self.0.clone(), handling)
     }
@@ -43,15 +42,24 @@ impl ReadPoint {
 /// Captures the current request's [`ReadPoint`] before a database access
 /// moves to a blocking worker. Call the result with the owner lock held;
 /// it does nothing outside a request or without a followed archive.
-pub(super) fn note_read(service: &Service) -> impl FnOnce() + Send + 'static {
+pub(super) fn note_read(
+    service: &Service,
+) -> impl FnOnce() -> Result<(), ApiError> + Send + 'static {
     let point = service
         .reader
         .clone()
         .and_then(|progress| READ.try_with(|slot| (slot.clone(), progress)).ok());
     move || {
         if let Some((slot, progress)) = point {
-            slot.get_or_init(|| progress.observation());
+            let current = progress.observation();
+            let first = *slot.get_or_init(|| current);
+            // A handler with multiple accesses cannot report one point for
+            // two different positions. A renewal alone leaves the point intact.
+            if first.map(Observation::position) != current.map(Observation::position) {
+                return Err(stale());
+            }
         }
+        Ok(())
     }
 }
 
@@ -85,7 +93,10 @@ pub(super) fn stale() -> ApiError {
 
 pub(super) fn report(service: &Service, hide: bool, _now: u64) -> Option<Value> {
     service.reader.as_ref().map(|progress| {
-        let freshness = progress.freshness(progress.observation());
+        let observed = READ
+            .try_with(|slot| *slot.get_or_init(|| progress.observation()))
+            .unwrap_or_else(|_| progress.observation());
+        let freshness = progress.freshness(observed);
         json!({
             "applied_sequence": if hide { None } else { Some(freshness.sequence) },
             "age_ms": freshness.age_ms,
@@ -327,9 +338,9 @@ mod tests {
                             advancing.set_clock_ms(2_000);
                             confirm(&advancing, 3, Some(2));
                             reading.run_read(|_| Ok(())).await.unwrap();
-                            // Confirmed after the read; a second read sees it.
+                            // Reconfirmation at the same position must not extend the read.
                             advancing.set_clock_ms(3_000);
-                            confirm(&advancing, 4, Some(3));
+                            confirm(&advancing, 3, Some(2));
                             reading.run_read(|_| Ok(())).await.unwrap();
                             advancing.set_clock_ms(12_001);
                             (status, [("etag", "\"old\"")], "expired result")
@@ -360,7 +371,29 @@ mod tests {
             assert_eq!(headers["x-vlite-applied-age-ms"], "10001", "{status}");
             assert!(!headers.contains_key("etag"));
             assert_eq!(body(response).await["error"]["code"], "reader_stale");
-            assert_eq!(progress.applied().0, 4);
+            assert_eq!(progress.applied().0, 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_read_cannot_mix_positions_or_change_the_status_stamp() {
+        for (sequence, epoch) in [(8, 5), (7, 6)] {
+            let (_dir, service, progress) = reader();
+            progress.set_bound(10_000);
+            confirm(&progress, 7, Some(5));
+            let point = super::ReadPoint::default();
+            point
+                .scope(async {
+                    service.run_read(|_| Ok(())).await.unwrap();
+                    progress.set_clock_ms(2_000);
+                    confirm(&progress, sequence, Some(epoch));
+                    let result = service.run_read(|_| Ok(())).await;
+                    assert_eq!(result.unwrap_err().code, "reader_stale");
+                    let status = super::report(&service, false, 2_000).unwrap();
+                    assert_eq!(status["applied_sequence"], 7);
+                    assert_eq!(status["age_ms"], 1_000);
+                })
+                .await;
         }
     }
 

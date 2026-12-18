@@ -81,9 +81,18 @@ pub(super) struct Observation {
     epoch: Option<u64>,
     /// `None` while what is served was never confirmed current.
     anchor: Option<Duration>,
+    /// Keep the previous anchor as a clock floor, not an admission grant,
+    /// while a strict follower rechecks the newly installed generation.
+    pending_recheck: bool,
     /// Wall time of the confirming step, for diagnostics only; 0 when
     /// never confirmed.
     wall_unix_ms: u64,
+}
+
+impl Observation {
+    pub(super) fn position(self) -> (u64, Option<u64>) {
+        (self.sequence, self.epoch)
+    }
 }
 
 /// The freshness of one observation, computed once and shared by
@@ -196,6 +205,7 @@ impl Progress {
             sequence,
             epoch,
             anchor: Some(anchor),
+            pending_recheck: false,
             wall_unix_ms,
         });
         true
@@ -211,6 +221,7 @@ impl Progress {
             sequence,
             epoch,
             anchor: None,
+            pending_recheck: false,
             wall_unix_ms: 0,
         });
     }
@@ -218,11 +229,16 @@ impl Progress {
     /// Records a newly served `sequence` and `epoch` that do not confirm
     /// freshness (a recovering authority): the earlier anchor is kept.
     pub(super) fn hold(&self, sequence: u64, epoch: Option<u64>) -> bool {
+        self.set_position(sequence, epoch, false)
+    }
+
+    fn set_position(&self, sequence: u64, epoch: Option<u64>, pending_recheck: bool) -> bool {
         let mut observed = self.observed.lock().unwrap_or_else(PoisonError::into_inner);
         match observed.as_mut() {
             Some(observation) => {
                 observation.sequence = sequence;
                 observation.epoch = epoch;
+                observation.pending_recheck = pending_recheck;
                 true
             }
             None => false,
@@ -237,10 +253,12 @@ impl Progress {
     /// Ages `observed` on the local clock now. Beyond a non-zero bound, an
     /// unknown age (none yet, or a clock below the anchor) is stale.
     pub(super) fn freshness(&self, observed: Option<Observation>) -> Freshness {
-        let age_ms = observed.and_then(|observation| {
-            let age = self.clock.now()?.checked_sub(observation.anchor?)?;
-            u64::try_from(age.as_nanos().div_ceil(1_000_000)).ok()
-        });
+        let age_ms = observed
+            .filter(|o| !o.pending_recheck)
+            .and_then(|observation| {
+                let age = self.clock.now()?.checked_sub(observation.anchor?)?;
+                u64::try_from(age.as_nanos().div_ceil(1_000_000)).ok()
+            });
         let bound = self.bound();
         Freshness {
             sequence: observed.map_or(0, |observation| observation.sequence),
@@ -316,6 +334,7 @@ impl Service {
     /// closed afterwards, which releases its shared file lock so its file
     /// can be advanced again. A refused `next` is closed and the served
     /// generation is kept.
+    #[cfg(test)]
     pub(super) fn swap_reader_generation(&self, next: Database) -> std::io::Result<()> {
         self.swap_reader_generation_with(next, || {})
     }
@@ -1635,6 +1654,41 @@ pub(in crate::server) mod tests {
             assert_eq!(apply.progress().observation(), before);
             let owner = service.database.read().unwrap();
             assert!(owner.as_ref().unwrap().get(6).unwrap().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn strict_advance_is_unconfirmed_until_the_post_swap_authority_check() {
+        use crate::server::cloud_recovery::tests::checkpoint_ha;
+
+        let (env, authority, claim) = setup_strict_ha();
+        let apply = strict_attempt(&env, strict_config(&env)).unwrap();
+        let service = reader(&slot(&env, "reader-a")).with_reader_apply(&apply);
+        let progress = apply.progress();
+        checkpoint_ha(&env, &authority, &claim, 5..=6);
+        progress.set_clock_ms(2_000);
+
+        // Fail only the post-swap recheck, after selection and the pre-swap check.
+        env.meta
+            .fault(Op::Get, "authority.json", Fault::Before, 2, 1);
+        assert_eq!(apply.step(&service, 2_000), Step::Retry);
+        {
+            let db = service.database.read().unwrap();
+            assert!(db.as_ref().unwrap().get(6).unwrap().is_some());
+        }
+        let pending = progress.freshness(progress.observation());
+        assert_eq!((pending.sequence, pending.epoch), (6, Some(claim.epoch)));
+        assert!(pending.stale);
+        assert_eq!(pending.age_ms, None);
+        for uri in ["/ready", "/v1/vectors/6"] {
+            assert_eq!(status(&service, uri).await, StatusCode::SERVICE_UNAVAILABLE);
+        }
+
+        progress.set_clock_ms(3_000);
+        assert_eq!(apply.step(&service, 3_000), Step::Confirmed);
+        assert_eq!(progress.applied(), (6, 3_000));
+        for uri in ["/ready", "/v1/vectors/6"] {
+            assert_eq!(status(&service, uri).await, StatusCode::OK);
         }
     }
 
@@ -4517,7 +4571,12 @@ pub(in crate::server) mod tests {
             let pending = tokio::spawn(router(service.clone()).oneshot(request));
             // Dispatched under the predecessor's confirmation and admitted
             // to a worker, which waits for the owner lock.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             while service.workers.available_permits() == idle {
+                assert!(
+                    !pending.is_finished() && std::time::Instant::now() < deadline,
+                    "{case}"
+                );
                 tokio::task::yield_now().await;
             }
             assert_eq!(progress.applied().0, 7, "{case}");

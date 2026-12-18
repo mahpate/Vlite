@@ -1300,22 +1300,23 @@ impl Follower {
                 ));
             }
             let next = open_copy(&self.slots[standby], self.config.encryption_key.as_ref())?;
+            // Publish the position with the handle, but keep strict reads
+            // stale until the post-swap authority check outside the lock.
+            let strict = self.config.enrollment_target.is_some();
             service
-                .swap_reader_generation(next)
+                .swap_reader_generation_with(next, || {
+                    self.progress.set_position(sequence, epoch, strict);
+                })
                 .map_err(|e| error("reader_apply_swap_failed", e.to_string()))?;
             state.served = standby;
             if let Some(target) = &self.config.enrollment_target {
+                // A retry must extend the installed head, not its predecessor.
+                state.strict_head = head.cloned();
                 target.recheck(&self.sets, head.expect("strict head validated"))?;
             }
             if !record(sequence) {
-                // The new generation is served; its sequence must not stay
-                // behind it, so keep the earlier anchor and retry.
-                self.progress.hold(sequence, epoch);
                 log_clock_invalid();
                 return Ok(Step::Retry);
-            }
-            if self.config.enrollment_target.is_some() {
-                state.strict_head = head.cloned();
             }
             log_stderr(
                 "info",

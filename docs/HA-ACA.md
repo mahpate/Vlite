@@ -910,8 +910,14 @@ same applied sequence can replace a warm handle with a cold one.
 
 No freshness confirmation or age beyond the bound causes 503 `reader_stale`
 for readiness and authorized reads. A read admitted at the bound can still
-expire while it runs. The final check and response headers use the same age
-of the original observation, even if the follower has advanced since then.
+expire while it runs. A read waiting for a database swap uses the sequence,
+epoch and confirmation of the copy it actually reads. The final check and
+response headers age that observation to completion; a later confirmation
+cannot extend it. A request that needs a second database access after the
+sequence or epoch changes returns 503 `reader_stale` instead of combining
+positions. During strict incremental follow, the new position is unconfirmed
+until the post-swap authority check succeeds. Reads and readiness refuse
+with `reader_stale` in that interval.
 A permanently failed follower fails
 readiness with 503 `reader_apply_failed`; inspect private logs for the
 reason. Without an authority, a newer published baseline requires

@@ -853,7 +853,7 @@ impl Service {
             // The permit stays with the worker even if the HTTP client disconnects.
             let _permit = permit;
             let mut owner = database.write().map_err(internal)?;
-            note();
+            note()?;
             let db = owner.as_mut().ok_or_else(unavailable)?;
             fence.verify_before_commit()?;
             let result = {
@@ -925,7 +925,7 @@ impl Service {
             let _permit = permit;
             let prepared = {
                 let owner = database.read().map_err(internal)?;
-                note();
+                note()?;
                 guard::within(hidden.clone(), || {
                     prepare(owner.as_ref().ok_or_else(unavailable)?)
                 })?
@@ -1692,7 +1692,10 @@ async fn observe(
     // The confirmation in force at dispatch; it stamps a request that reads
     // no database, so a swap during it never lends a newer confirmation.
     let observed = service.reader.as_ref().and_then(|p| p.observation());
-    let read = reader_staleness::ReadPoint::default();
+    let read = service
+        .reader
+        .as_ref()
+        .map(|_| reader_staleness::ReadPoint::default());
     service.metrics.in_flight.fetch_add(1, Ordering::Relaxed);
     let request_path = request.uri().path().to_owned();
     let request_id = next_request_id(&service);
@@ -1884,9 +1887,10 @@ async fn observe(
     };
     #[cfg(any(test, feature = "ha-fault-barriers"))]
     let handling = writer_authority::request_site::scope(site.clone(), handling);
-    let handling = read.scope(handling);
     let (mut response, receipt) = if enabled {
         writer_fence::track_request(writer_fence::diagnostic(&request_path), handling).await
+    } else if let Some(read) = &read {
+        (read.scope(handling).await, false)
     } else {
         (handling.await, false)
     };
@@ -1945,7 +1949,8 @@ async fn observe(
     {
         // A request is stamped with the observation its first protected
         // read was made under: the generation it read (GATE-004).
-        let freshness = progress.freshness(read.observed().unwrap_or(observed));
+        let freshness =
+            progress.freshness(read.and_then(|point| point.observed()).unwrap_or(observed));
         let bounded = request_path == "/ready"
             || (!public && !mutation && request_path != "/v1/admin/serve-status");
         if bounded
