@@ -82,11 +82,12 @@ pub(in crate::server::tenant_provisioning) mod sealed {
 #[cfg(all(test, target_os = "linux"))]
 pub(in crate::server::tenant_provisioning) use sealed::Sealed as Recording;
 
-/// One ARM request for the target writer app. An adapter must authorize only
-/// that app, bound the reply, and never redirect, retry or list secret values.
+/// Read the declared storage child and send requests only to the bound writer.
+/// Bound the replies and never redirect, retry or list secret values.
 pub(in crate::server::tenant_provisioning) trait Transport:
     sealed::Sealed
 {
+    fn storage(&self, id: &str) -> Result<Option<Value>, String>;
     fn send(&self, request: Request) -> Result<Reply, ApiError>;
 
     /// ITEM-010: proves, by one authenticated GET-only read, that the
@@ -452,6 +453,8 @@ pub(in crate::server::tenant_provisioning) fn deliver(
         {
             return Err(install_unproven());
         }
+        seed::check_installer_storage(&profile, writer, |id| arm.storage(id))?;
+        ops.holds(&intent.operation_id, fence)?;
         let bound = bound_installer(ops, &loaded, &profile, body)?;
         // ITEM-010: before any journal step, intent, file or request that
         // could carry a secret, one read proves the writer's retained,
@@ -915,7 +918,7 @@ pub(in crate::server::tenant_provisioning) fn provenance_unproven() -> ApiError 
 pub(in crate::server::tenant_provisioning) struct KeyProvenance {
     operation_id: String,
     writer: String,
-    body: Value,
+    profile: aca::Profile,
     owner: String,
     environment: String,
     secret_name: String,
@@ -931,9 +934,16 @@ pub(in crate::server::tenant_provisioning) struct KeyProvenance {
 }
 
 impl KeyProvenance {
+    pub(in crate::server::tenant_provisioning) fn check_storage(
+        &self,
+        read: impl FnOnce(&str) -> Result<Option<Value>, String>,
+    ) -> Result<(), ApiError> {
+        seed::check_installer_storage(&self.profile, &self.writer, read)
+    }
+
     /// The retained, value-free launch against which ARM revisions are projected.
     pub(in crate::server::tenant_provisioning) fn body(&self) -> &Value {
-        &self.body
+        &self.profile.bodies()[&self.writer]
     }
 
     pub(in crate::server::tenant_provisioning) fn read_bound_writer(
@@ -946,7 +956,7 @@ impl KeyProvenance {
             directory,
             &self.operation_id,
             &self.writer,
-            &self.body,
+            self.body(),
         )?;
         self.read_writer(&client.key_delivery(&self.owner)?)
     }
@@ -989,7 +999,7 @@ impl KeyProvenance {
     pub(in crate::server::tenant_provisioning) fn observed(&self, app: &Value) -> bool {
         bound(
             app,
-            &self.body,
+            self.body(),
             &self.writer,
             &self.owner,
             &self.environment,
@@ -1115,9 +1125,9 @@ pub(in crate::server::tenant_provisioning) fn provenance(
         projected_sha256: text("projected_sha256").to_owned(),
         operation_id: intent.operation_id.clone(),
         writer: writer.to_owned(),
-        body: body.clone(),
         owner: format!("{}:{}", aca::OWNER_TAG, intent.tenant_id),
         environment: environment.to_owned(),
+        profile,
         secret_name: secret_name.to_owned(),
         seed: manifest.receipt.seed(),
     }))

@@ -121,7 +121,9 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
             azure::IdentitySource::Imds,
         )
     };
-    let transport = arm([status(404), status(201)]);
+    let mut transport = arm([status(404), status(201)]);
+    let mapping = nfs_mapping(plan);
+    transport.storage = Some(mapping.clone());
     let delivery = d.ops.delivery(op).unwrap().unwrap();
     d.ops
         .acknowledge_delivery(op, delivery.generation, &delivery.credential_id)
@@ -400,6 +402,20 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
             .send()
             .unwrap()
     };
+    let revisions = [(true, 1, &app["properties"]["template"])];
+    let mut moved = mapping.clone();
+    moved["properties"]["nfsAzureFile"]["shareName"] = json!("/tenantsmb/other");
+    assert!(
+        arm::record_writer_inventory(
+            op,
+            &provenance,
+            &served.fqdn,
+            &app,
+            &revisions,
+            Some(&moved),
+        )
+        .is_err()
+    );
     let prove_writer = |clock: Option<&projection::ClockProof>| {
         ready_create(
             &d.ops,
@@ -428,7 +444,8 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
                     &provenance,
                     fqdn,
                     &app,
-                    &[(true, 1, &app["properties"]["template"])],
+                    &revisions,
+                    Some(&mapping),
                 )
                 .map_err(|_| aca::unknown())
             },

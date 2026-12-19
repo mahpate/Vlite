@@ -1515,8 +1515,12 @@ pair on submission. Bind one writer identity, its archive and a separate
 tenant control projection. The writer's `/data` volume must name the verified
 environment storage child. For `NfsAzureFile`, verify `ReadWrite`, server
 `<account>.file.core.windows.net` and share `/<account>/<share>`. Do not
-apply the `AzureFile` SMB mount options to NFS. Matching declarations do not
-prove mount exclusion or durability.
+apply the `AzureFile` SMB mount options to NFS. The delivery and readiness
+identities need read access to the approved NFS storage child. Before a new
+installer delivery and again after signed readiness, the controller reads
+that child from ARM and compares its server, share and access mode with the
+accepted profile. An unreadable or changed mapping blocks the operation.
+This does not prove which share is mounted, exclusive access or durability.
 
 1. Place `tenant-gateway-public.json` in the locked `VLITE_ADMIN_DIR`: a
    private, single-link regular file of at most 64 KiB with exactly one

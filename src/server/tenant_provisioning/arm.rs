@@ -1318,6 +1318,10 @@ impl ArmClient {
             },
             Type::ManagedEnvironment | Type::Storage => Revisions::NotApplicable,
         };
+        if let Some(p) = provenance {
+            p.check_storage(|id| self.get(id, &token))
+                .map_err(|_| ArmError::Unknown)?;
+        }
         Ok(Some(Observed {
             owner,
             config_digest,
@@ -2090,6 +2094,14 @@ impl KeyDelivery<'_> {
 impl super::seed::custody::delivery::sealed::Sealed for KeyDelivery<'_> {}
 
 impl super::seed::custody::delivery::Transport for KeyDelivery<'_> {
+    fn storage(&self, id: &str) -> Result<Option<Value>, String> {
+        if !matches!(resource_id::parse(id), Some((Type::Storage, _))) {
+            return Err("storage_invalid".into());
+        }
+        let token = self.arm.token().ok_or("token_unavailable")?;
+        self.arm.get(id, &token)
+    }
+
     fn send(
         &self,
         request: reqwest::blocking::Request,
@@ -6865,6 +6877,7 @@ mod tests {
         fqdn: &str,
         app: &Value,
         revisions: &[(bool, u64, &Value)],
+        storage: Option<&Value>,
     ) -> Result<Option<Observed>, ArmError> {
         let id = app["id"].as_str().unwrap();
         let (_, name) = resource_id::parse(id).unwrap();
@@ -6886,6 +6899,12 @@ mod tests {
             steps.push(on(
                 line("GET", &format!("{id}/revisions")),
                 page(entries, None),
+            ));
+        }
+        if let Some(child) = storage {
+            steps.push(on(
+                line("GET", child["id"].as_str().unwrap()),
+                ok(child.clone()),
             ));
         }
         let (listener, base) = bind();
@@ -7976,6 +7995,29 @@ mod tests {
             );
         }
         assert!(fake.finish().is_empty());
+    }
+
+    #[test]
+    fn key_delivery_reads_storage_only_as_an_authenticated_environment_child() {
+        use super::super::seed::custody::delivery::Transport;
+        let (listener, base) = bind();
+        let env = format!("{SCOPE}/managedEnvironments/env-1");
+        let storage = format!("{env}/storages/share-1");
+        let child = json!({"id":storage, "name":"share-1"});
+        let fake = serve(
+            listener,
+            vec![token(), on(line("GET", &storage), ok(child.clone()))],
+        );
+        let id = bound_app();
+        let arm = key_adapter(&base, &id);
+        let transport = arm.key_delivery(OWNER).unwrap();
+        for invalid in [&id, &env, &format!("{storage}/listSecrets")] {
+            assert!(transport.storage(invalid).is_err());
+        }
+        assert_eq!(transport.storage(&storage), Ok(Some(child)));
+        let seen = fake.finish();
+        assert_eq!(seen[1].header("authorization"), Some("Bearer arm-token"));
+        assert!(seen[1].body.is_empty());
     }
 
     /// Only the public URL of the one mapped, operation-bound writer, by one

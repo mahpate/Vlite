@@ -7581,3 +7581,15 @@ claims are decoded from the adapter's own managed-identity token without
 signature verification, and the actuator needs read access to the
 identity. Key-only writer delivery, reader creates without staged secrets
 and manual failover are unchanged.
+
+**ITEM-010: encrypted writer NFS mapping (partial, 2026-12-19).**
+The app and its revisions can still name the approved storage child after
+that child is repointed to another share. Resolve the child from the
+retained installer profile and read it through the authenticated ARM client
+before a new installer step and again during final writer inventory. A
+different share must prevent bootstrap, delivery and readiness. An existing
+delivery intent still reconciles by app GET only; it cannot resend secrets.
+The regression uses scripted ARM and an installed encrypted writer. A
+matching mapping is not proof of a physical mount, exclusive use, crash
+durability or protection against later changes. Azure Files qualification
+remains closed.
