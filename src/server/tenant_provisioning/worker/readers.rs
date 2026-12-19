@@ -277,8 +277,8 @@ pub(super) fn run(
 ) -> Result<(), (Outcome, ApiError)> {
     let intent = &loaded.intent;
     let (initial, fence, class, binding_generation) = startable(objects, ops, loaded, attempt)?;
-    let held = initial.attempt.as_deref() == Some(attempt);
     let reader = archive_target::for_reader(ops, intent).map_err(blocked)?;
+    let held = initial.attempt.as_deref() == Some(attempt);
     let (resolved, verified) = reader_inputs::dispatch_change(
         ops,
         class,
