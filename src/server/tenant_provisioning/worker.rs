@@ -846,7 +846,6 @@ mod tests {
             self.0.lock().unwrap().calls.clone()
         }
 
-        #[cfg(target_os = "linux")]
         pub(super) fn staged_readers(&self) -> Vec<String> {
             self.0.lock().unwrap().staged_readers.clone()
         }
