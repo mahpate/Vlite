@@ -11,6 +11,11 @@ function New-VLiteHaTenantReaderProfile {
     GatewayVerificationBundle is a parsed public bundle, not a path or a signer.
     For a scale request supply a fresh RequestId and the original reader's
     ReaderCreateOperation. Only the replica bounds may change.
+    IncludeSubmission also returns Submission, the exact JSON body the dashboard
+    POSTs to Path for this request: RequestId as the idempotency key (so,
+    submitted as Principal, the server's operation is OperationId), the
+    set_readers fleet with each document's SHA-256, and the two documents. It
+    builds the body only; it sends nothing and approves nothing.
     The private endpoint and identity bindings are declarations, not verified here.
     #>
     [CmdletBinding(PositionalBinding = $false)]
@@ -38,7 +43,8 @@ function New-VLiteHaTenantReaderProfile {
         [Parameter(Mandatory)][string]$ReaderIdentityClientId,
         [Parameter(Mandatory)][System.Collections.IDictionary[]]$WriterIdentities,
         [Parameter(Mandatory)][System.Collections.IDictionary]$GatewayVerificationBundle,
-        [string]$ReadRouting = 'writer_only'
+        [string]$ReadRouting = 'writer_only',
+        [switch]$IncludeSubmission
     )
 
     function Assert-Syntax($Value, [string]$Pattern, [string]$Field) {
@@ -331,11 +337,32 @@ function New-VLiteHaTenantReaderProfile {
         reader_app_id = $readerAppId
         schema = 'vlite.reader-scaling/1'
     }
-    [pscustomobject]@{
+    $output = [ordered]@{
         ReaderProfile = ConvertTo-Json -InputObject $profile -Depth 20 -Compress -ErrorAction Stop
         ScalingRule = ConvertTo-Json -InputObject $scaling -Depth 20 -Compress -ErrorAction Stop
         OperationId = $operationId
         ReaderAppId = $readerAppId
         KeySecretRef = $keySecretRef
     }
+    if ($IncludeSubmission) {
+        $submission = [ordered]@{
+            idempotency_key = $RequestId
+            request = [ordered]@{
+                kind = 'set_readers'
+                tenant_id = $TenantId
+                fleet = [ordered]@{
+                    state = 'present'
+                    min_replicas = $MinReplicas
+                    max_replicas = $MaxReplicas
+                    reader_profile = Get-Digest @($output.ReaderProfile)
+                    scaling_rule = Get-Digest @($output.ScalingRule)
+                    read_routing = $ReadRouting
+                }
+            }
+            contents = @($output.ReaderProfile, $output.ScalingRule)
+        }
+        $output.Submission = ConvertTo-Json -InputObject $submission -Depth 20 -Compress -ErrorAction Stop
+        $output.Path = "/v1/admin/tenant-deployments/$TenantId/readers"
+    }
+    [pscustomobject]$output
 }
