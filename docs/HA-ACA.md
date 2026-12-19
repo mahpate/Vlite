@@ -1548,18 +1548,20 @@ startup token at `/run/vlite-token/backend.token`, and five files under
 `archive-target.json` and `archive-policy.json`. Key-only delivery still
 supplies just the key.
 
-Before a fresh installer delivery records a journal step or intent, reads
-the writer's custody files or sends any app request, the adapter reads the
-writer's declared user-assigned identity once. It sends one GET of
+After checking the original encrypted seed and storage destination, but
+before rendering runtime files, authorizing a new installation step or
+sending an app request, the adapter reads the writer's declared
+user-assigned identity once. It sends one GET of
 `Microsoft.ManagedIdentity/userAssignedIdentities`, API version
 `2023-01-31`, with the isolation actuator's management token. The body must
 declare exactly that one retained identity. The response must name the same
 resource, type and client ID, a valid principal that is neither the token's
 object nor the actuator, and the token's own valid directory tenant. The
-installer PUT then requires that tenant in its token. A missing, malformed,
-duplicate-key, mismatched or failed read, or an invalid identity,
-declaration or token claim, refuses `identity_association_unproven` and
-sends nothing; an absent or non-actuator token keeps its existing refusal.
+installer PUT requires the same management object and directory, even
+after token refresh. A missing, malformed, ambiguous, mismatched or
+failed read, or an invalid identity, declaration or token claim, refuses
+`identity_association_unproven` and sends no PUT. An absent or non-actuator
+token keeps its existing refusal.
 One delivery reads the identity at most once; a later delivery reads it
 again. The actuator needs read access to the identity resource; nothing
 grants it. This is point-in-time evidence of the mapping only. It proves
@@ -1653,16 +1655,21 @@ different pin gives `reader_trust_mismatch`. An older delivery without a
 pin cannot authorize a new encrypted reader; do not backfill it from the
 reader or current operator file. Recorded writer delivery stays read-only.
 
-Staging a new encrypted reader's secrets also requires its body to declare
-exactly the resolved reader identity, before the reader token is acquired;
-otherwise it refuses `reader_secret_source_unproven`. Its create then makes
-the same single identity read as the installer, with the same management
-token as its PUT, after the worker journals the step and before the PUT.
-Without proof it refuses `identity_association_unproven`: no PUT is sent,
-the step settles as `failed:identity_association_unproven` and the call
-returns `cloud_action_failed`. A resumed step only reads the app back and
-does not read the identity. Reader creates without staged secrets are
-unchanged.
+Staging a new reader requires exactly the resolved identity in the app
+body; otherwise it refuses `reader_secret_source_unproven`. For an
+encrypted reader the worker also checks the live identity mapping before
+opening the original database key or issuing a startup token. A failed
+mapping blocks the attempt with `identity_association_unproven`, before
+any new claim, journal step or app PUT. The worker rechecks the operation
+after the GET and before claiming. A token refresh must preserve the
+management object and directory at PUT. A change detected at that later
+point refuses the already journaled dispatch (`cloud_action_failed`).
+
+A plan or prerequisite check alone does not mean the create was sent.
+Once the exact create has a journal entry, recovery polls or reads back
+without staging credentials, repeating the identity GET or resending the
+PUT. Scaling an existing reader does not stage secrets. Legacy token-only
+readers do not require a live identity GET.
 
 Review `$result.WriterRequestDigest` independently against the retained
 create. `$result.ReaderApprovalDraft` is a separate, unsubmitted request.
@@ -2907,7 +2914,7 @@ blocked dispatch. Writer archive admission applies to disposable writers only.
 | `reader_materialization_conflict` | 409 | A well-formed recorded materialization binds the generation or operation differently. | Inspect the existing operation/generation binding. Do not overwrite or adopt the conflicting record for a retry. |
 | `reader_materialization_invalid` | 503 | A recorded materialization is invalid. | Preserve the record and escalate coordination-state recovery; do not delete and recreate it to force a retry. |
 | `reader_profile_invalid` | 400 | The reader profile fails schema, resource or delivery-layout validation. | Correct the reported profile error and obtain controller approval for changed retained inputs. |
-| `identity_association_unproven` | 409 | Before a new generated installer's or encrypted reader's secret-bearing create, one pinned GET of its declared user-assigned identity did not prove that resource, type and client ID mapped to a valid principal distinct from the actuator and token object in the management token's directory tenant, or the read failed. Nothing was sent. The installer returns this code; a reader's journaled create step instead settles as `failed:identity_association_unproven` and its call returns `cloud_action_failed`. This is not evidence of permissions. | Verify the identity's resource ID and client ID against the retained inputs, and confirm the actuator can read that identity, before any retry. Never weaken the declared identity, grant broader rights, or bypass the check to get past the refusal. |
+| `identity_association_unproven` | 409 | The declared workload identity could not be verified in the management directory, or the management subject changed before dispatch. No app PUT was sent. A reader mapping refusal blocks before credential acquisition or a new claim. A later subject mismatch at reader dispatch settles the recorded step as failed (`cloud_action_failed`). | Check the retained resource and client IDs, directory, actuator and identity read access. A matching mapping does not prove assignment or workload permissions. |
 
 Statuses and meanings come from `src/server/archive_admission.rs`,
 `src/server/authority.rs`, `src/server/writer_authority/disposable.rs`,

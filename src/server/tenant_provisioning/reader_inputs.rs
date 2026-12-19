@@ -2349,7 +2349,7 @@ fn identity_name(v: &str) -> bool {
 /// (ha-reader-identity-contract). Anything else, including a system-assigned
 /// identity, a second identity or none, is refused: the reader's storage
 /// targets name one identity and nothing else may stand beside it.
-fn identity(body: &Value) -> Result<String, ApiError> {
+pub(super) fn identity(body: &Value) -> Result<String, ApiError> {
     let bad = || {
         profile_invalid(
             "a reader profile must declare exactly one user-assigned managed identity and no other",

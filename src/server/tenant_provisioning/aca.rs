@@ -228,8 +228,9 @@ pub(super) trait Arm {
     /// secret values (fakes) accept and ignore it; one that sends them
     /// ([`super::arm::ArmClient`]) refuses unless the set is exactly the
     /// body's declared one and its token source is custody-backed, and
-    /// (ITEM-010) unless the body declares exactly `identity`; its create
-    /// then proves that identity mapped on Azure before the PUT.
+    /// unless the body declares exactly `identity`. Encrypted readers
+    /// check the live identity mapping and recheck the operation before
+    /// opening custody.
     fn stage_reader_secrets(
         &self,
         _app: &str,
@@ -237,6 +238,7 @@ pub(super) trait Arm {
         _token_ref: &str,
         _secrets: &[super::reader_inputs::SecretFile],
         _identity: &super::reader_inputs::Identity,
+        _recheck: &dyn Fn() -> Result<(), ApiError>,
     ) -> Result<(), ApiError> {
         Ok(())
     }
@@ -2884,8 +2886,7 @@ impl<'a> Driver<'a> {
     }
 
     fn create(&self, desired: &Desired) -> Result<(), ApiError> {
-        let operation = if desired.app { CREATE_APP } else { CREATE };
-        let action = self.action(&desired.resource, operation, &desired.config_digest, false);
+        let action = create_action(self.intent, desired);
         match self.step(&action)? {
             Some(Step {
                 outcome: StepOutcome::Settled { observed },
@@ -4934,6 +4935,18 @@ fn keyed(
         ),
         destructive,
     }
+}
+
+/// Staging and dispatch must agree on whether this exact create has a step.
+pub(super) fn create_action(intent: &Intent, desired: &Desired) -> Action {
+    let operation = if desired.app { CREATE_APP } else { CREATE };
+    keyed(
+        intent,
+        &desired.resource,
+        operation,
+        &desired.config_digest,
+        false,
+    )
 }
 
 /// EPIC-008 ITEM-020: whether every step `journal` holds is one of the
