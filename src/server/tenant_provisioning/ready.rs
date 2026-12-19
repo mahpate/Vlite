@@ -338,7 +338,11 @@ pub(super) fn ready(
         writer_app,
         |id| client.app_readback(id),
         Served::ready_get,
-        |id| aca::Arm::read(&client, id).map_err(|_| aca::unknown()),
+        |id, fqdn| {
+            client
+                .read_against(id, provenance.as_ref().map(|p| (p, fqdn)))
+                .map_err(|_| aca::unknown())
+        },
         |head| {
             Ok(authority_sets
                 .open_archive_ha_at(head)?

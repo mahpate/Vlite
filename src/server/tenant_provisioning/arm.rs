@@ -58,6 +58,7 @@
 //! alone); [`Handle`] documents their grammar.
 use super::aca::{self, Arm, ArmError, Call, OWNER_TAG, Observed, Poll, Revision, Revisions, Verb};
 use super::resource_id::{self, Type};
+use super::seed::custody::delivery::KeyProvenance;
 use super::{digest, invalid, is_hex, text};
 use crate::server::ApiError;
 use crate::server::cloud_backup::azure::{self, IdentitySource, ManagementCredential};
@@ -690,21 +691,18 @@ impl ArmClient {
     /// well-formed revision of this app (see [`revision`]). Next pages are
     /// followed only along this app's own list ([`Self::continuation`]),
     /// for at most [`MAX_PAGES`] pages.
-    fn inventory(&self, id: &str, token: &str, app: &Value) -> Option<Vec<Listed>> {
-        self.inventory_during(id, token, app, None)
-    }
-
     fn inventory_during(
         &self,
         id: &str,
         token: &str,
         app: &Value,
+        writer: Option<&KeyProvenance>,
         observation: Option<&Observation>,
     ) -> Option<Vec<Listed>> {
         let (_, own) = resource_id::parse(id)?;
         // App names never contain `--`, so no other app's revision has this prefix.
         let prefix = format!("{own}--");
-        let body = self.body(id);
+        let body = writer.map(KeyProvenance::body).or_else(|| self.body(id));
         let mut shadow = app.clone();
         let mut revisions: Vec<Listed> = Vec::new();
         let api = observation.map_or(API_VERSION, |context| context.envelope.api.as_str());
@@ -720,6 +718,9 @@ impl ArmClient {
             let page = reply.json()?;
             for item in page.get("value")?.as_array()? {
                 let (listed, flagged) = revision(item, id, &prefix, &mut shadow, body)?;
+                if listed.active && writer.is_some_and(|p| !p.observed(&shadow)) {
+                    return None;
+                }
                 let name = &listed.name;
                 if revisions
                     .iter()
@@ -895,7 +896,7 @@ impl ArmClient {
                 Ok(Some(found)) => {
                     check_owner(&found)?;
                     let revisions = self
-                        .inventory_during(id, token, &found, Some(observation))
+                        .inventory_during(id, token, &found, None, Some(observation))
                         .ok_or(ArmError::Unknown)?;
                     Ok(if revisions.iter().any(|(revision, ..)| revision.active) {
                         Poll::Running
@@ -1165,6 +1166,18 @@ impl Arm for ArmClient {
     }
 
     fn read(&self, resource: &str) -> Result<Option<Observed>, ArmError> {
+        self.read_against(resource, None)
+    }
+}
+
+impl ArmClient {
+    /// A read-only comparison. A readiness probe can check the retained writer
+    /// launch without adding a dispatchable body to its management client.
+    pub(super) fn read_against(
+        &self,
+        resource: &str,
+        writer: Option<(&KeyProvenance, &str)>,
+    ) -> Result<Option<Observed>, ArmError> {
         let (kind, _) = resource_id::parse(resource).ok_or(ArmError::Unknown)?;
         let token = self.token().ok_or(ArmError::Unknown)?;
         let Some(found) = self.get(resource, &token).map_err(|_| ArmError::Unknown)? else {
@@ -1175,15 +1188,27 @@ impl Arm for ArmClient {
         if owner.is_some() && self.bound_app(resource) && !creator_matches(&found, &token) {
             return Err(ArmError::Unknown);
         }
-        let config_digest = match self.body(resource) {
+        if let Some((p, fqdn)) = writer
+            && (!p.observed(&found)
+                || super::Served::fqdn_of(resource, &found).as_deref() != Some(fqdn))
+        {
+            return Err(ArmError::Unknown);
+        }
+        let provenance = writer.map(|(p, _)| p);
+        let body = provenance
+            .map(KeyProvenance::body)
+            .or_else(|| self.body(resource));
+        let config_digest = match body {
             Some(body) => digest::observed_digest(body, &found),
             None => UNMAPPED.into(),
         };
-        let mut mounts = aca::storage_drift(self.body(resource), &found)
-            || aca::identity_drift(self.body(resource), &found)
-            || aca::secret_drift(self.body(resource), &found);
+        let mut mounts = aca::storage_drift(body, &found)
+            || aca::identity_drift(body, &found)
+            || aca::secret_drift(body, &found);
         let revisions = match kind {
-            Type::ContainerApp => match self.inventory(resource, &token, &found) {
+            Type::ContainerApp => match self
+                .inventory_during(resource, &token, &found, provenance, None)
+            {
                 Some(listed) => {
                     // An inactive zero-replica revision serves nothing.
                     mounts |= listed
@@ -1935,7 +1960,7 @@ impl super::seed::custody::delivery::Transport for KeyDelivery<'_> {
 }
 
 #[cfg(all(test, target_os = "linux"))]
-pub(super) use tests::record_reader_attempt;
+pub(super) use tests::{record_reader_attempt, record_writer_inventory};
 
 #[cfg(test)]
 mod tests {
@@ -6507,6 +6532,46 @@ mod tests {
             Ok(Poll::Succeeded)
         );
         assert_eq!(fake.finish().len(), 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::server::tenant_provisioning) fn record_writer_inventory(
+        operation: &str,
+        provenance: &KeyProvenance,
+        fqdn: &str,
+        app: &Value,
+        revisions: &[(bool, u64, &Value)],
+    ) -> Result<Option<Observed>, ArmError> {
+        let id = app["id"].as_str().unwrap();
+        let (_, name) = resource_id::parse(id).unwrap();
+        let mut found = app.clone();
+        found["systemData"] = json!({"createdBy": PRINCIPAL, "createdByType": "Application"});
+        found["properties"]["provisioningState"] = json!("Succeeded");
+        let mut steps = vec![jwt_token(), on(line("GET", id), ok(found))];
+        if !revisions.is_empty() {
+            let entries = revisions
+                .iter()
+                .enumerate()
+                .map(|(i, (active, replicas, template))| {
+                    json!({
+                        "name": format!("{name}--local{i}"),
+                        "properties": {"active": active, "replicas": replicas, "template": template}
+                    })
+                })
+                .collect();
+            steps.push(on(
+                line("GET", &format!("{id}/revisions")),
+                page(entries, None),
+            ));
+        }
+        let (listener, base) = bind();
+        let fake = serve(listener, steps);
+        let client = adapter(&base, vec![], None)
+            .with_bound_creates(operation)
+            .unwrap();
+        let result = client.read_against(id, Some((provenance, fqdn)));
+        fake.finish();
+        result
     }
 
     #[cfg(target_os = "linux")]

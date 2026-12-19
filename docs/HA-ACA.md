@@ -1204,9 +1204,15 @@ It accepts only the operation's bound writer app, a `control_projection`
 trust file for the create's tenant, and target files naming exactly the
 archive and control projection that the create's archive-target record
 binds. It checks these before connecting to the archive or projection
-store. It publishes only the
-create's pending validation admission, proves the writer's authenticated
-readiness, and prints the proof and the route it would activate. Activation is
+store. It publishes only the create's pending validation admission.
+After probing an encrypted writer, it rereads the app from ARM and lists
+its revisions. The app must still have the probed internal hostname and
+the delivered secret names. Both the app and its single serving revision
+must match the approved launch. A revision counts as serving if it is flagged
+active or still has replicas. Missing inventory or unexpected mounts
+prevent a readiness proof.
+
+On success, `ready` prints the proof and the route it would activate. Activation is
 reported as refused (`serving_freshness_unproven`) until a clocked
 serving-freshness proof exists, so `ready` never activates a route.
 

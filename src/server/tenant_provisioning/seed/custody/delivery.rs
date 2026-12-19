@@ -903,6 +903,11 @@ pub(in crate::server::tenant_provisioning) struct KeyProvenance {
 }
 
 impl KeyProvenance {
+    /// The retained, value-free launch against which ARM revisions are projected.
+    pub(in crate::server::tenant_provisioning) fn body(&self) -> &Value {
+        &self.body
+    }
+
     pub(in crate::server::tenant_provisioning) fn read_bound_writer(
         &self,
         directory: &std::path::Path,

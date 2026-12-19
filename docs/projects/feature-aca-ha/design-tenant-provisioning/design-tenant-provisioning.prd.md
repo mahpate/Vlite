@@ -7514,3 +7514,32 @@ Platform inventory, replica association, identity and permission evidence,
 storage qualification and the activation clock are modeled. No production
 activation path, Azure authorization, customer routing or failover is
 enabled by this milestone.
+
+**ITEM-010: encrypted writer inventory after validation (partial, 2026-12-19).**
+An exact initial app GET followed by a changed active revision previously
+passed readiness. The final read counted active revisions but the read-only
+client had no mapped body for comparing their configuration. It now uses
+the retained value-free launch for comparison only, without adding a body
+that the client could dispatch. The second app GET must still match the
+probed hostname and delivered launch. The owned app and its one serving
+revision must match the approved configuration without storage drift.
+
+The installed-process check reads scripted ARM responses through the
+management adapter rather than supplying precomputed writer digests.
+Regression cases change the secret names, hostname, configuration, mounts
+and an init field outside the digest projection. A revision with running
+replicas must match even if it is no longer flagged active; a stopped
+historical revision need not. These observations do not fence subsequent
+platform changes or supply a production clock for activation.
+
+**ITEM-010: actuator create scope (partial, 2026-12-19).**
+The isolation check now separates rights that must be considered for
+refusal from evidence that the actuator can create a new app. Both strict
+literal grants and the opt-in built-in role require an active,
+unconditional app-write assignment at the provisioning group in that
+group's listing. Eligibility alone, a child-only grant, an excluded write
+action or a grant seen only on another surface does not suffice.
+Conditional and eligible grants still count for disallowed privileges.
+The worker evaluates live listings; the regression tests use recorded
+inputs. This check grants no Azure rights, does not authorize identity
+attachment and does not fence outstanding ARM operations.

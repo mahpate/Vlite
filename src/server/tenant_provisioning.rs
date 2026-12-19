@@ -2842,7 +2842,7 @@ fn ready_create(
     writer_app_id: &str,
     read_app: impl FnOnce(&str) -> Result<Option<Value>, String>,
     get_ready: impl FnOnce(&reqwest::Url) -> Result<Value, String>,
-    read_writer: impl FnOnce(&str) -> Result<Option<aca::Observed>, ApiError>,
+    read_writer: impl FnOnce(&str, &str) -> Result<Option<aca::Observed>, ApiError>,
     archive_manifest: impl FnOnce(&authority::HeadRef) -> Result<String, ApiError>,
     clock: Option<&projection::ClockProof>,
     validation: Option<&ValidatorSigner>,
@@ -2853,9 +2853,8 @@ fn ready_create(
     if intent.kind() != Kind::Create {
         return Err(invalid("only a create operation proves readiness"));
     }
-    let encrypted = aca::Profile::resolve(&ops.load(&intent.operation_id)?)?
-        .seed_key_version()
-        .is_some();
+    let profile = aca::Profile::resolve(&ops.load(&intent.operation_id)?)?;
+    let encrypted = profile.seed_key_version().is_some();
     let bound = match resource_id::parse(writer_app_id) {
         Some((resource_id::Type::ContainerApp, name)) => {
             aca::is_bound_app_name(&intent.operation_id, name)
@@ -2953,8 +2952,19 @@ fn ready_create(
             Err(_) => false,
         },
     };
-    let writer = read_writer(writer_app_id)?
+    let writer = read_writer(writer_app_id, &served.fqdn)?
         .ok_or_else(|| conflict("writer_absent", "the writer app does not exist"))?;
+    // The signed probe may have reached a revision replaced since the initial app GET.
+    if encrypted
+        && (writer.mounts
+            || !profile.resources().iter().any(|desired| {
+                desired.ownership == aca::Ownership::Owned
+                    && desired.resource.eq_ignore_ascii_case(writer_app_id)
+                    && aca::exact(desired, &writer)
+            }))
+    {
+        return Err(proof_refused());
+    }
     let record = authority.read()?.record;
     let head = record.head.as_ref().ok_or_else(proof_refused)?;
     let archive_manifest_sha256 = archive_manifest(head)?;

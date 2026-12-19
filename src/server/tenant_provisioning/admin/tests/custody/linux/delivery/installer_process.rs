@@ -400,12 +400,6 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
             .send()
             .unwrap()
     };
-    let profile = aca::Profile::resolve(&d.ops.load(op).unwrap()).unwrap();
-    let desired = profile
-        .resources()
-        .iter()
-        .find(|r| r.resource.eq_ignore_ascii_case(app_id))
-        .unwrap();
     let prove_writer = |clock: Option<&projection::ClockProof>| {
         ready_create(
             &d.ops,
@@ -427,20 +421,16 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
                         .unwrap(),
                 )
             },
-            |id| {
+            |id, fqdn| {
                 assert_eq!(id, app_id);
-                // Only platform inventory is modeled; validate the installed process over HTTP.
-                Ok(Some(aca::Observed {
-                    owner: Some(app["tags"][aca::OWNER_TAG].as_str().unwrap().to_owned()),
-                    config_digest: desired.config_digest.clone(),
-                    succeeded: true,
-                    revisions: aca::Revisions::Complete(vec![aca::Revision {
-                        name: format!("{name}--local"),
-                        active: true,
-                        config_digest: desired.config_digest.clone(),
-                    }]),
-                    mounts: false,
-                }))
+                arm::record_writer_inventory(
+                    op,
+                    &provenance,
+                    fqdn,
+                    &app,
+                    &[(true, 1, &app["properties"]["template"])],
+                )
+                .map_err(|_| aca::unknown())
             },
             |head| Ok(sets.open_archive_ha_at(head)?.head.manifest_sha256),
             clock,

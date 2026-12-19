@@ -1704,7 +1704,7 @@ mod linux {
                     &bound,
                     |_| panic!("no app is read"),
                     |_| panic!("no writer is asked"),
-                    |_| panic!("no writer is observed"),
+                    |_, _| panic!("no writer is observed"),
                     |_| panic!("no archive is read"),
                     None,
                     None,
@@ -1804,14 +1804,16 @@ mod linux {
             }
             ingress["fqdn"] = json!(fqdn);
             assert!(p.observed(&app));
+            let profile = aca::Profile::resolve(&d.ops.load(&op).unwrap()).unwrap();
+            let digest = &profile.resources()[0].config_digest;
             let writer = aca::Observed {
                 owner: Some(format!("{}:{}", aca::OWNER_TAG, intent.tenant_id)),
-                config_digest: "c".repeat(64),
+                config_digest: digest.clone(),
                 succeeded: true,
                 revisions: aca::Revisions::Complete(vec![aca::Revision {
                     name: "r0".into(),
                     active: true,
-                    config_digest: "c".repeat(64),
+                    config_digest: digest.clone(),
                 }]),
                 mounts: false,
             };
@@ -1830,7 +1832,7 @@ mod linux {
                     .record_for(&intent.tenant_id)
                     .is_some()
             };
-            let ready = |live: Value| {
+            let ready = |live: Value, inventory: &aca::Observed| {
                 let generation = std::cell::Cell::new(0);
                 ready_create(
                     &d.ops,
@@ -1855,9 +1857,10 @@ mod linux {
                             "admission": "pending", "operation_id": op}),
                         )
                     },
-                    |asked| {
+                    |asked, served_fqdn| {
                         assert_eq!(asked, bound);
-                        Ok(Some(writer.clone()))
+                        assert_eq!(served_fqdn, fqdn);
+                        Ok(Some(inventory.clone()))
                     },
                     |head| {
                         assert_eq!(head.manifest_sha256, manifest);
@@ -1887,12 +1890,28 @@ mod linux {
             let mut args = app.clone();
             args["properties"]["template"]["containers"][0]["args"] = json!(["--unbound"]);
             for changed in [renamed, extra, image, args] {
-                let error = ready(changed.clone()).unwrap_err();
+                let error = ready(changed.clone(), &writer).unwrap_err();
                 assert_eq!(error.code, "seed_key_provenance_unproven", "{changed}");
                 assert!(!routed());
             }
 
-            let (proof, route) = ready(app).unwrap();
+            // The first app GET was exact, but the later app or running revision changed.
+            let mut revision = writer.clone();
+            let aca::Revisions::Complete(active) = &mut revision.revisions else {
+                unreachable!()
+            };
+            active[0].config_digest = "d".repeat(64);
+            let mut changed = writer.clone();
+            changed.config_digest = "e".repeat(64);
+            let mut drift = writer.clone();
+            drift.mounts = true;
+            for inventory in [revision, changed, drift] {
+                let error = ready(app.clone(), &inventory).unwrap_err();
+                assert_eq!(error.code, "readiness_unproven");
+                assert!(!routed());
+            }
+
+            let (proof, route) = ready(app, &writer).unwrap();
             assert_eq!(route.writer, format!("https://{fqdn}"));
             assert_eq!(route.tenant, intent.tenant_id);
             assert_eq!(route.read_routing, control_state::ReadRouting::WriterOnly);
@@ -3686,17 +3705,29 @@ mod linux {
             }
             ingress["fqdn"] = json!(fqdn);
             assert!(p.observed(&app));
-            let writer = aca::Observed {
-                owner: Some(format!("{}:{}", aca::OWNER_TAG, tenant)),
-                config_digest: "c".repeat(64),
-                succeeded: true,
-                revisions: aca::Revisions::Complete(vec![aca::Revision {
-                    name: "r0".into(),
-                    active: true,
-                    config_digest: "c".repeat(64),
-                }]),
-                mounts: false,
-            };
+            use crate::server::tenant_provisioning::arm::record_writer_inventory;
+            let mut wrong_names = app.clone();
+            wrong_names["properties"]["configuration"]["secrets"] = json!([]);
+            assert!(record_writer_inventory(&op, &p, &fqdn, &wrong_names, &[]).is_err());
+            let mut moved = app.clone();
+            moved["properties"]["configuration"]["ingress"]["fqdn"] =
+                json!(format!("{name}.internal.other.example.org"));
+            assert!(p.observed(&moved));
+            assert!(record_writer_inventory(&op, &p, &fqdn, &moved, &[]).is_err());
+            // A field absent from the approved template is invisible to the subset digest.
+            let mut changed = app.clone();
+            changed["properties"]["template"]["initContainers"][0]["workingDir"] = json!("/other");
+            assert_eq!(
+                crate::server::tenant_provisioning::digest::observed_digest(p.body(), &changed),
+                crate::server::tenant_provisioning::digest::config_digest(p.body())
+            );
+            let old = &changed["properties"]["template"];
+            for revision in [(true, 0, old), (false, 1, old)] {
+                let observed = record_writer_inventory(&op, &p, &fqdn, &app, &[revision])
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(observed.revisions, aca::Revisions::Incomplete);
+            }
             let publisher = projection::Publisher::new(
                 crate::server::control_state::Objects::new(memory.clone(), CONTROL),
                 memory.clone(),
@@ -3730,7 +3761,17 @@ mod linux {
                             "admission": "pending", "operation_id": op}),
                         )
                     },
-                    |_| Ok(Some(writer.clone())),
+                    |id, served_fqdn| {
+                        assert_eq!(id, bound);
+                        record_writer_inventory(
+                            &op,
+                            &p,
+                            served_fqdn,
+                            &app,
+                            &[(false, 0, old), (true, 1, &app["properties"]["template"])],
+                        )
+                        .map_err(|_| aca::unknown())
+                    },
                     |_| Ok(manifest.clone()),
                     None,
                     validation,

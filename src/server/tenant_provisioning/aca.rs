@@ -4716,7 +4716,7 @@ fn created(observed: &str) -> Result<(), ApiError> {
 
 /// Ours, as configured, provisioned and, for an app, with a complete
 /// inventory whose single active revision runs the configuration.
-fn exact(desired: &Desired, found: &Observed) -> bool {
+pub(super) fn exact(desired: &Desired, found: &Observed) -> bool {
     let revision = match &found.revisions {
         Revisions::NotApplicable => !desired.app,
         Revisions::Complete(revisions) => {
