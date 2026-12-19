@@ -124,6 +124,14 @@ Assert ($sent.request.tenant_id -ceq $tenant -and $sent.request.fleet.read_routi
     $profile.files[2].content.prefix -ceq $params.ArchivePrefix -and $profile.files[2].content.coordination_container -ceq $params.CoordinationContainer -and
     $profile.files[2].content.client_id -ceq $reader.ReaderIdentityClientId -and $profile.files[4].content.prefix -ceq $params.ControlPrefix -and
     $profile.resources[1].body.properties.template.containers[0].image -ceq $params.Image) 'Reader must derive from the exact writer and allocated tenant.'
+$grant = New-VLiteHaReaderStorageGrants -SubscriptionId '00000000-0000-0000-0000-000000000000' `
+    -ResourceGroup 'rg-1' -PrincipalId '00000000-0000-4000-8000-0000000000aa' -SiblingPrefixes @('tenants/other/') `
+    -Target $profile.files[2].content -ControlProjection $profile.files[4].content
+$projectionPath = $params.ControlPrefix + $profile.files[1].content.control_projection.store.object
+Assert ($grant.assignments.Count -eq 3 -and
+    $grant.assignments[2].scope.EndsWith("/$($params.ControlCoordinationContainer)", [StringComparison]::Ordinal) -and
+    $grant.assignments[2].condition.Contains(":path] StringEquals '$projectionPath'", [StringComparison]::Ordinal)) `
+    'Read the exact generated control object under the control prefix, not the archive prefix.'
 $draft = $result.ReaderApprovalDraft
 Assert ($draft.approval.delivery['verify-g1'] -ceq (Get-VLiteHaTenantTextDigest (Json $profile.files[3].content))) 'Approval must cover both public keys.'
 Assert ($draft.deployment_id -ceq $params.DeploymentId -and $draft.generation -eq 1 -and

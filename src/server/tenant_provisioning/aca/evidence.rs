@@ -38,6 +38,7 @@ pub(in crate::server::tenant_provisioning) struct Binding {
     create_request_digest: String,
     target_generation: u64,
     archive: Archive,
+    control_object: String,
     identity: Identity,
     app: String,
     config_digest: String,
@@ -156,6 +157,7 @@ impl Binding {
             create_request_digest: stored.create_request_digest.clone(),
             target_generation: stored.target_generation,
             archive: archive.clone(),
+            control_object: resolved.control_object.clone(),
             identity: resolved.identity.clone(),
             app: resolved.reader.resource.clone(),
             config_digest: resolved.reader.config_digest.clone(),
@@ -273,6 +275,8 @@ pub(in crate::server::tenant_provisioning) struct Subject {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(in crate::server::tenant_provisioning) enum Access {
     Read,
+    /// One exact blob path, not a prefix or a container listing.
+    ReadObject,
     List,
     Write,
     Add,
@@ -286,8 +290,9 @@ pub(in crate::server::tenant_provisioning) enum Access {
 pub(in crate::server::tenant_provisioning) struct Permission {
     pub(in crate::server::tenant_provisioning) account: String,
     pub(in crate::server::tenant_provisioning) container: String,
-    /// Exact enforced Blob prefix; List means the *request* prefix is enforced.
-    pub(in crate::server::tenant_provisioning) prefix: String,
+    /// ReadObject requires equality. Other rights require a starts-with
+    /// condition on the blob path, or on the request prefix for List.
+    pub(in crate::server::tenant_provisioning) path: String,
     pub(in crate::server::tenant_provisioning) access: Access,
 }
 
@@ -415,34 +420,28 @@ fn expected_permissions(binding: &Binding) -> BTreeSet<Permission> {
             permissions.insert(Permission {
                 account: archive.account.clone(),
                 container: container.clone(),
-                prefix: archive.prefix.clone(),
+                path: archive.prefix.clone(),
                 access,
             });
         }
     }
     if let Some(control) = &archive.control_projection {
-        for container in [
-            &control.container,
-            control
+        permissions.insert(Permission {
+            account: control.account.clone(),
+            container: control
                 .coordination_container
                 .as_ref()
-                .unwrap_or(&control.container),
-        ] {
-            for access in [Access::Read, Access::List] {
-                permissions.insert(Permission {
-                    account: control.account.clone(),
-                    container: container.clone(),
-                    prefix: control.prefix.clone(),
-                    access,
-                });
-            }
-        }
+                .unwrap_or(&control.container)
+                .clone(),
+            path: format!("{}{}", control.prefix, binding.control_object),
+            access: Access::ReadObject,
+        });
     }
     for access in [Access::Write, Access::Add, Access::Delete] {
         permissions.insert(Permission {
             account: archive.account.clone(),
             container: coordination.clone(),
-            prefix: format!("{}reader-pins/", archive.prefix),
+            path: format!("{}reader-pins/", archive.prefix),
             access,
         });
     }

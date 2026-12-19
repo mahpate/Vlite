@@ -85,26 +85,27 @@ pub(in crate::server::tenant_provisioning) fn subject() -> Subject {
 /// builder or a role/template serialization.
 pub(in crate::server::tenant_provisioning) fn access() -> EffectiveAccess {
     let mut permissions = Vec::new();
-    for container in [
-        "sets",
-        "coordination",
-        "control-projection",
-        "control-coordination",
-    ] {
+    for container in ["sets", "coordination"] {
         for access in [Access::Read, Access::List] {
             permissions.push(Permission {
                 account: "contosoarchive".into(),
                 container: container.into(),
-                prefix: "tenants/contoso/".into(),
+                path: "tenants/contoso/".into(),
                 access,
             });
         }
     }
+    permissions.push(Permission {
+        account: "contosoarchive".into(),
+        container: "control-coordination".into(),
+        path: "tenants/contoso/control/contoso.json".into(),
+        access: Access::ReadObject,
+    });
     for access in [Access::Write, Access::Add, Access::Delete] {
         permissions.push(Permission {
             account: "contosoarchive".into(),
             container: "coordination".into(),
-            prefix: "tenants/contoso/reader-pins/".into(),
+            path: "tenants/contoso/reader-pins/".into(),
             access,
         });
     }
@@ -134,6 +135,7 @@ pub(super) fn binding() -> Binding {
             writer_identities: vec![],
             control_projection: Some(archive_target::tests::projection()),
         },
+        control_object: "control/contoso.json".into(),
         identity: subject().identity,
         app: APP.into(),
         config_digest: "3".repeat(64),
@@ -250,6 +252,64 @@ fn intent() -> Intent {
 }
 
 #[test]
+fn projection_access_does_not_require_or_allow_a_prefix_grant() {
+    let mut bound = binding();
+    bound.control_object = "control/projection.json".into();
+    let control = bound.archive.control_projection.as_mut().unwrap();
+    control.coordination_container = None;
+    control.prefix = "tenants/contoso/private/".into();
+    let check = |permission: Access, path: &str, container: &str| {
+        let source = Permissions(|r: &Request| {
+            let mut rights = access();
+            let object = rights
+                .permissions
+                .iter_mut()
+                .find(|p| p.access == Access::ReadObject)
+                .unwrap();
+            object.path = path.into();
+            object.access = permission;
+            object.container = container.into();
+            Ok(recorded(r, rights))
+        });
+        collect_scope(&bound, &source)
+    };
+    let path = "tenants/contoso/private/control/projection.json";
+    let container = "control-projection";
+    assert!(check(Access::ReadObject, path, container).is_ok());
+    assert!(check(Access::ReadObject, path, "control-coordination").is_err());
+    assert!(
+        check(
+            Access::ReadObject,
+            "tenants/contoso/private/control/other.json",
+            container
+        )
+        .is_err()
+    );
+    assert!(check(Access::Read, path, container).is_err());
+    assert!(check(Access::List, "tenants/contoso/private/", container).is_err());
+
+    // The old contract required prefix reads and lists on both control containers.
+    let broad = Permissions(|r: &Request| {
+        let mut rights = access();
+        rights
+            .permissions
+            .retain(|p| p.access != Access::ReadObject);
+        for container in ["control-projection", "control-coordination"] {
+            for access in [Access::Read, Access::List] {
+                rights.permissions.push(Permission {
+                    account: "contosoarchive".into(),
+                    container: container.into(),
+                    path: "tenants/contoso/".into(),
+                    access,
+                });
+            }
+        }
+        Ok(recorded(r, rights))
+    });
+    assert!(collect_scope(&binding(), &broad).is_err());
+}
+
+#[test]
 fn effective_rights_are_closed_world_and_exactly_scoped() {
     let edits: Vec<fn(&mut EffectiveAccess)> = vec![
         |r| r.target_generation += 1,
@@ -263,15 +323,24 @@ fn effective_rights_are_closed_world_and_exactly_scoped() {
         |r| r.permissions.push(r.permissions[0].clone()),
         |r| r.permissions[0].account = "siblingaccount".into(),
         |r| r.permissions[0].container = "sibling".into(),
-        |r| r.permissions[0].prefix = "tenants/".into(),
-        |r| r.permissions[0].prefix = "tenants/contoso-other/".into(),
+        |r| r.permissions[0].path = "tenants/".into(),
+        |r| r.permissions[0].path = "tenants/contoso-other/".into(),
         |r| r.permissions[0].access = Access::Other,
-        |r| r.permissions[8].prefix = "tenants/contoso/".into(),
+        |r| r.permissions[5].path = "tenants/contoso/".into(),
+        |r| r.permissions[4].container = "control-projection".into(),
+        |r| {
+            r.permissions.push(Permission {
+                account: "contosoarchive".into(),
+                container: "control-coordination".into(),
+                path: "tenants/contoso/".into(),
+                access: Access::List,
+            })
+        },
         |r| {
             r.permissions.push(Permission {
                 account: "*".into(),
                 container: "*".into(),
-                prefix: "".into(),
+                path: "".into(),
                 access: Access::Other,
             })
         },
@@ -471,6 +540,7 @@ fn proofs_are_bound_not_substitutable_and_observations_are_single_use() {
         |b| b.identity.client_id = "eeeeeeee-1111-2222-3333-ffffffffffff".into(),
         |b| b.archive.account.push_str("other"),
         |b| b.archive.prefix.push_str("other/"),
+        |b| b.control_object = "control/other.json".into(),
         |b| b.delivery_generation += 1,
         |b| b.binding_generation += 1,
         |b| b.app.push_str("-other"),

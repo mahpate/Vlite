@@ -824,7 +824,7 @@ removed. The forced-unpin route does not see reader pin objects.
 
 `New-VLiteHaReaderStorageGrants` (`deploy/azure-container-apps/ha/templates.ps1`)
 is an offline, pure builder for the proposed per-tenant reader grants on the
-existing storage account. It returns one custom pin-writer role and two
+existing storage account. By default it returns one custom pin-writer role and two
 condition-version 2.0 assignments for the reader identity. The custom role
 has blob data actions only (read/write/add/delete) and no control-plane
 actions, so no container delete/write. Its name and GUID are derived
@@ -840,8 +840,24 @@ container-scoped assignments cannot mint them. The builder requires
 managed-identity targets, refuses `shared_key_file`, and refuses a sibling
 tenant prefix that nests with (or equals) this one, or any input with a
 trailing newline. The sibling list is asserted by the operator
-(`sibling_inventory:"operator_asserted_complete"`), not discovered. The
-conditions bind the principal object ID; `client_id` is accepted but unused.
+(`sibling_inventory:"operator_asserted_complete"`), not discovered.
+
+For a paired encrypted reader, pass the generated **reader** file contents
+from `archive-target.json` as `-Target` and `control-target.json` as
+`-ControlProjection`, not the location-only inputs to the generator. Both
+must use the same account, managed identity `client_id` (lowercase GUID)
+and `tenants/<deployment>/` namespace, with separate archive and control
+containers. Their full prefixes may differ. This adds one Storage Blob Data
+Reader assignment on the control coordination container (or the control
+data container if coordination is omitted). It permits a read of exactly
+`<control-prefix>control/projection.json`, without listing. Use the full
+control prefix even when it already ends in `control/`. Without this option
+the builder does not check `client_id` or grant control access.
+
+`-PrincipalId` is the reader service principal's **object ID**, not the
+client ID. The template cannot verify their association or exclude additional
+inherited permissions. The controller requires authenticated evidence of
+the exact object read, not read or list permission on a control prefix.
 Readers of one tenant are cooperative: any of them can create or delete that
 tenant's pin objects, so a stale-pin TTL or lease and a per-reader pin segment
 remain follow-ups. It invokes nothing and its result reports

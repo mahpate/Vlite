@@ -406,6 +406,7 @@ pub(super) struct Resolved {
     pub(super) key_secret_ref: Option<String>,
     pub(super) reader_create_operation: Option<String>,
     projection_deployment_id: Option<String>,
+    pub(super) control_object: String,
     pub(super) files: Vec<ProjectedFile>,
     /// The reader delivery slice: the declared projection of `files` from
     /// existing ACA secrets of one generation (a declaration, not a source).
@@ -638,7 +639,8 @@ fn resolve_profile(
             "the encrypted reader's registry must match its image and use only the reader identity",
         ));
     }
-    let (files, client_id, staleness_bound_ms) = files(&doc, &process, archive, bound, verified)?;
+    let (files, client_id, staleness_bound_ms, control_object) =
+        files(&doc, &process, archive, bound, verified)?;
     let identity = Identity {
         resource_id,
         client_id,
@@ -746,6 +748,7 @@ fn resolve_profile(
             .map(|_| key_operation.to_owned()),
         key_secret_ref: process.key_secret_ref,
         projection_deployment_id: process.binding.map(|(deployment, _, _)| deployment),
+        control_object,
         files,
         delivery,
         identity,
@@ -1293,6 +1296,11 @@ pub(super) struct Generated {
 /// what the named secrets hold; resolution remains the only authority and
 /// production adapters still refuse delivery (`reader_secret_source_unproven`).
 pub(super) fn generate(spec: &Spec) -> Result<Generated, ApiError> {
+    if spec.encrypted_operation.is_some()
+        && spec.control_object != seed::custody::runtime::CONTROL_OBJECT
+    {
+        return Err(projection_mismatch());
+    }
     if spec.encrypted_operation.is_some() && spec.projection_deployment_id.is_none() {
         return Err(role_unsafe(
             "encrypted readers require projection binding and a startup token file",
@@ -1972,7 +1980,7 @@ fn files(
     archive: &Archive,
     bound: &ProjectionTarget,
     verified: Option<&VerifiedEnrollment>,
-) -> Result<(Vec<ProjectedFile>, String, u64), ApiError> {
+) -> Result<(Vec<ProjectedFile>, String, u64, String), ApiError> {
     if doc.files.len() > MAX_FILES {
         return Err(profile_invalid(
             "the reader profile declares too many files",
@@ -2104,6 +2112,13 @@ fn files(
     if projection.store.shared_key_file.is_some() {
         return Err(unresolved("a shared key file is not a reader input"));
     }
+    // An installed writer publishes only this object, even if a reader
+    // approval names a different valid object in the same container.
+    if process.key_secret_ref.is_some()
+        && projection.store.object != seed::custody::runtime::CONTROL_OBJECT
+    {
+        return Err(projection_mismatch());
+    }
     let store = projection
         .store
         .target_file
@@ -2163,7 +2178,14 @@ fn files(
             })
         })
         .collect::<Result<_, _>>()
-        .map(|files| (files, client_id, apply.staleness_bound_ms))
+        .map(|files| {
+            (
+                files,
+                client_id,
+                apply.staleness_bound_ms,
+                projection.store.object,
+            )
+        })
 }
 
 struct Files<'a> {
@@ -5172,6 +5194,7 @@ mod tests {
         let mut input = current(7);
         input.reader_app_id = format!("{SUB}/containerApps/{name}");
         input.encrypted_operation = Some(op.clone());
+        input.control_object = "control/projection.json".into();
         let generated = generate(&input).unwrap();
         let check = |identity: &str| {
             let mut doc: Value = serde_json::from_slice(&generated.profile).unwrap();
@@ -5204,6 +5227,7 @@ mod tests {
         let mut input = current(7);
         input.reader_app_id = format!("{SUB}/containerApps/{name}");
         input.encrypted_operation = Some(op.clone());
+        input.control_object = "control/projection.json".into();
         let generated = generate(&input).unwrap();
         let mut doc: Value = serde_json::from_slice(&generated.profile).unwrap();
         let scaling = serde_json::from_slice(&generated.scaling).unwrap();
@@ -5228,6 +5252,10 @@ mod tests {
         refused(check(&doc), "reader_endpoint_invalid");
         doc["schema"] = json!("vlite.reader-profile/1-aca-internal");
         assert_eq!(check(&doc).unwrap().endpoint, origin);
+        let mut changed = doc.clone();
+        changed["files"][1]["content"]["control_projection"]["store"]["object"] =
+            json!("control/sibling.json");
+        refused(check(&changed), "reader_projection_mismatch");
         for bad in [
             format!("https://other.internal.{domain}"),
             format!("https://{name}.{domain}"),
@@ -5269,6 +5297,11 @@ mod tests {
         .as_bytes());
         let reference = format!("k{}-g1", &digest[..16]);
         input.encrypted_operation = Some(op.clone());
+        assert_eq!(
+            generate(&input).err().unwrap().code,
+            "reader_projection_mismatch"
+        );
+        input.control_object = "control/projection.json".into();
         let generated = generate(&input).unwrap();
         let case = generated_case(&generated);
         let mut loaded = case.loaded();

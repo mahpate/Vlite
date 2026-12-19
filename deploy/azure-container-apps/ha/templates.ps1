@@ -822,8 +822,13 @@ function New-VLiteHaReaderTemplate {
 # SiblingPrefixes is the operator's asserted-complete inventory of other
 # tenant prefixes on the account (not discovered); nested/equal prefixes are
 # refused in either direction because StringStartsWith on 'a/' would also
-# match 'a/b/'. Target.client_id is accepted but unused: assignments bind the
-# principal object ID.
+# match 'a/b/'. Assignments bind the principal object ID, not the client ID.
+# Opt-in ControlProjection is the generated encrypted
+# tenant reader's control projection target on the same account, deployment
+# namespace and identity, in containers separate from the archive;
+# it adds one Storage Blob Data Reader assignment whose condition allows only a
+# read of '<control-prefix>control/projection.json' (no list, write or other path).
+# Without it the output is unchanged.
 function Assert-VLiteHaBlobPrefix {
     param([string]$Prefix, [string]$Label)
     # Same rule as cloud_backup.rs Target::validate; also excludes quotes, so a
@@ -843,7 +848,10 @@ function New-VLiteHaReaderStorageGrants {
         [Parameter(Mandatory)][string]$ResourceGroup,
         [Parameter(Mandatory)][hashtable]$Target,
         [Parameter(Mandatory)][string]$PrincipalId,
-        [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$SiblingPrefixes
+        [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$SiblingPrefixes,
+        # Opt-in: the generated tenant reader's approved control projection
+        # target. Adds a read of exactly '<control-prefix>control/projection.json'.
+        [AllowNull()][object]$ControlProjection
     )
     # \z, not $: .NET '$' also matches before a trailing newline.
     $guid = '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z'
@@ -854,10 +862,10 @@ function New-VLiteHaReaderStorageGrants {
     }
     $allowed = $script:VLiteHaBlobTargetFields
     if ($Target.ContainsKey('shared_key_file')) { throw 'Reader grants refuse shared_key_file; shared account keys are never used.' }
-    foreach ($key in $Target.Keys) {
-        if ($key -cnotin $allowed) { throw "Target.$key is not a reader target field." }
+    foreach ($key in $Target.psbase.Keys) {
+        if ($key -isnot [string] -or [array]::IndexOf($allowed, $key) -lt 0) { throw 'Unknown reader target field.' }
     }
-    if ($Target.auth -cne 'managed_identity') { throw 'Target.auth must be managed_identity.' }
+    if (-not [object]::Equals($Target.auth, 'managed_identity')) { throw 'Target.auth must be managed_identity.' }
     if ($Target.account -isnot [string] -or $Target.account -cnotmatch '^[a-z0-9]{3,24}\z') {
         throw 'Target.account must be a storage account name (3..24 lowercase letters/digits).'
     }
@@ -869,13 +877,60 @@ function New-VLiteHaReaderStorageGrants {
     if ($Target.container -ceq $Target.coordination_container) {
         throw 'Target.container and Target.coordination_container must be distinct.'
     }
-    $prefix = [string]$Target.prefix
+    if ($Target.prefix -isnot [string]) { throw 'Target.prefix must be a string.' }
+    $prefix = $Target.prefix
     Assert-VLiteHaBlobPrefix $prefix 'Target'
+    $namespace = $prefix
+    if ($PSBoundParameters.ContainsKey('ControlProjection')) {
+        if ($prefix -cnotmatch '\Atenants/[a-z0-9][a-z0-9-]{0,62}/') {
+            throw 'With ControlProjection, Target.prefix must use the preallocated tenants/<deployment>/ prefix.'
+        }
+        $namespace = $Matches[0]
+    }
     foreach ($sibling in $SiblingPrefixes) {
         Assert-VLiteHaBlobPrefix $sibling 'Sibling'
-        if ($sibling.StartsWith($prefix, [StringComparison]::Ordinal) -or
-            $prefix.StartsWith($sibling, [StringComparison]::Ordinal)) {
-            throw "Sibling prefix '$sibling' and '$prefix' nest or are equal; a prefix condition cannot separate them."
+        if ($sibling.StartsWith($namespace, [StringComparison]::Ordinal) -or
+            $namespace.StartsWith($sibling, [StringComparison]::Ordinal)) {
+            throw "Sibling prefix '$sibling' and '$namespace' nest or are equal; a prefix condition cannot separate them."
+        }
+    }
+    $control = $null
+    if ($PSBoundParameters.ContainsKey('ControlProjection')) {
+        if ($ControlProjection -isnot [Collections.IDictionary]) { throw 'ControlProjection must be a dictionary.' }
+        $control = @{}
+        foreach ($entry in $ControlProjection.GetEnumerator()) {
+            if ($entry.Key -isnot [string] -or [array]::IndexOf($allowed, $entry.Key) -lt 0) {
+                throw 'Unknown key is not a control projection field.'
+            }
+            if ($entry.Value -isnot [string]) { throw "ControlProjection.$($entry.Key) must be a string." }
+            $control.Add($entry.Key, $entry.Value)
+        }
+        Assert-VLiteHaBlobPrefix $control['prefix'] 'ControlProjection'
+        if (-not $control['prefix'].StartsWith($namespace, [StringComparison]::Ordinal)) {
+            throw 'ControlProjection.prefix must use the same preallocated deployment namespace as Target.prefix.'
+        }
+        if ($Target['client_id'] -isnot [string] -or $Target['client_id'] -cnotmatch $guid) {
+            throw 'With ControlProjection, Target.client_id must be the reader managed identity client ID (a lowercase GUID).'
+        }
+        if (-not [object]::Equals($control['auth'], 'managed_identity')) {
+            throw 'ControlProjection.auth must be managed_identity.'
+        }
+        foreach ($field in 'account', 'client_id') {
+            if (-not [object]::Equals($control[$field], $Target[$field])) {
+                throw "ControlProjection.$field must match Target.$field."
+            }
+        }
+        foreach ($field in 'container', 'coordination_container') {
+            if ($field -eq 'coordination_container' -and -not $control.Contains($field)) { continue }
+            if (-not $control.Contains($field) -or $control[$field] -cnotmatch '^[a-z0-9](?!.*--)[a-z0-9-]{1,61}[a-z0-9]\z') {
+                throw "ControlProjection.$field must be a Blob container name."
+            }
+            if ($control[$field] -ceq $Target.container -or $control[$field] -ceq $Target.coordination_container) {
+                throw "ControlProjection.$field must not overlap the archive containers."
+            }
+        }
+        if ($control.Contains('coordination_container') -and $control['container'] -ceq $control['coordination_container']) {
+            throw 'ControlProjection.container and ControlProjection.coordination_container must be distinct.'
         }
     }
 
@@ -907,6 +962,35 @@ function New-VLiteHaReaderStorageGrants {
     # Built-in Storage Blob Data Reader; its delegation-key action is
     # account-level and unusable from this container scope.
     $blobDataReader = '2a2b9908-6ea1-4ae2-8e65-a410df84e7d1'
+    $assignments = @(
+        [ordered]@{
+            name = (& $assignmentName "$containers/$coordination" "$roleIds/$roleGuid")
+            roleDefinitionId = "$roleIds/$roleGuid"; scope = "$containers/$coordination"
+            principalId = $PrincipalId; principalType = 'ServicePrincipal'
+            conditionVersion = '2.0'; condition = $pinCondition
+        },
+        [ordered]@{
+            # Read-only role: the data container never accepts a reader write.
+            name = (& $assignmentName "$containers/$($Target.container)" "$roleIds/$blobDataReader")
+            roleDefinitionId = "$roleIds/$blobDataReader"; scope = "$containers/$($Target.container)"
+            principalId = $PrincipalId; principalType = 'ServicePrincipal'
+            conditionVersion = '2.0'; condition = (& $read $Target.container)
+        }
+    )
+    if ($null -ne $control) {
+        # One exact-path read of the approved control projection object; the
+        # second clause refuses every list, so no sibling path is discoverable.
+        $controlContainer = if ($control.Contains('coordination_container')) { $control['coordination_container'] } else { $control['container'] }
+        $assignments += [ordered]@{
+            name = (& $assignmentName "$containers/$controlContainer" "$roleIds/$blobDataReader")
+            roleDefinitionId = "$roleIds/$blobDataReader"; scope = "$containers/$controlContainer"
+            principalId = $PrincipalId; principalType = 'ServicePrincipal'
+            conditionVersion = '2.0'
+            condition = "((!(ActionMatches{'$blobs/read'} AND NOT SubOperationMatches{'Blob.List'})) OR " +
+                "($name '$controlContainer' AND @Resource[$($blobs):path] StringEquals '$($control.prefix)control/projection.json')) AND " +
+                "(!(ActionMatches{'$blobs/read'} AND SubOperationMatches{'Blob.List'}))"
+        }
+    }
     [ordered]@{
         schema = 'vlite-ha-reader-storage-grants/1'
         qualification = 'offline_template_effective_access_unqualified'
@@ -919,21 +1003,7 @@ function New-VLiteHaReaderStorageGrants {
             dataActions = @("$blobs/read", "$blobs/write", "$blobs/add/action", "$blobs/delete")
             assignableScopes = @($group)
         }
-        assignments = @(
-            [ordered]@{
-                name = (& $assignmentName "$containers/$coordination" "$roleIds/$roleGuid")
-                roleDefinitionId = "$roleIds/$roleGuid"; scope = "$containers/$coordination"
-                principalId = $PrincipalId; principalType = 'ServicePrincipal'
-                conditionVersion = '2.0'; condition = $pinCondition
-            },
-            [ordered]@{
-                # Read-only role: the data container never accepts a reader write.
-                name = (& $assignmentName "$containers/$($Target.container)" "$roleIds/$blobDataReader")
-                roleDefinitionId = "$roleIds/$blobDataReader"; scope = "$containers/$($Target.container)"
-                principalId = $PrincipalId; principalType = 'ServicePrincipal'
-                conditionVersion = '2.0'; condition = (& $read $Target.container)
-            }
-        )
+        assignments = $assignments
     }
 }
 

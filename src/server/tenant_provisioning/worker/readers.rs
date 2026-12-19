@@ -1772,6 +1772,7 @@ pub(super) mod tests {
         let submit = |key: &str, max: u32, log: &str| {
             let pair = generated(tenant, &app, log, |spec| {
                 spec.encrypted_operation = Some(origin.clone());
+                spec.control_object = "control/projection.json".into();
                 spec.projection_deployment_id = Some("contoso".into());
                 spec.token_secret_ref = "backend-token-g1".into();
                 spec.audience.clone_from(&route.audience);

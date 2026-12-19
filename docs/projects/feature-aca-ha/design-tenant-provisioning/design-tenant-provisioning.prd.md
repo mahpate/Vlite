@@ -7459,3 +7459,27 @@ not demonstrate live ACA DNS, TLS, pull or readiness. The actual reader
 worker still needs the released writer activation, qualified storage,
 identity attachment, serving freshness, effective permissions and fleet
 evidence. No customer route was enabled.
+
+**ITEM-008: reader control object (partial, 2026-12-19).** The effective
+access check formerly required prefix reads and lists on both control
+containers, while the offline template omitted control access entirely.
+Regressions reproduced acceptance of those broad rights and of a reapproved
+encrypted reader naming an object its writer never publishes. Evidence now
+binds one exact read in the effective control coordination container (data
+container if omitted). Encrypted readers require `control/projection.json`;
+other profiles retain their validated relative object. Archive reads,
+prefixed lists and isolated pin mutations are unchanged.
+
+`New-VLiteHaReaderStorageGrants -ControlProjection` adds the corresponding
+third assignment with ordinal field and identity checks. Feeding it actual
+paired file contents caught an incorrect assumption that the archive and
+control prefixes were identical. Both must belong to the same preallocated
+deployment namespace, but only the control prefix determines the object.
+The PowerShell suites passed on Linux and the pinned 7.4 runtime. Native
+provisioning passed 1,514 tests (seven ignored); separate generated and
+non-root installer checks used recorded ARM. Local HTTPS/Azurite run
+`c616908fa47e40159c3af47137fe73b4` again reached reserved writer and
+accepted reader with the original keys, without delivery or routing.
+These are not live Azure grants or evidence of enforcement, propagation,
+identity association or absence of other permissions. ITEM-008 remains
+blocked on authenticated effective access.
