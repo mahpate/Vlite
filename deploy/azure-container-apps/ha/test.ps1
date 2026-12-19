@@ -509,6 +509,106 @@ foreach ($case in @(
 $noSiblings = $grantArgs.Clone(); $noSiblings.SiblingPrefixes = @()
 Assert ((New-VLiteHaReaderStorageGrants @noSiblings).assignments.Count -eq 2) 'An explicit empty sibling inventory must be accepted.'
 
+# Opt-in control projection GET (ITEM-008): a generated encrypted tenant reader
+# reads exactly '<prefix>control/projection.json' from its approved control
+# projection; no list, sibling path or write. Absent, output is unchanged.
+$tenantClient = '00000000-0000-4000-8000-0000000000c1'
+$tenantTarget = @{
+    account = 'teststorage'; container = 'test-data'; coordination_container = 'test-coordination'
+    prefix = 'tenants/contoso/'; auth = 'managed_identity'; client_id = $tenantClient
+}
+$projection = [ordered]@{
+    account = 'teststorage'; auth = 'managed_identity'; client_id = $tenantClient
+    container = 'test-reader-control'; coordination_container = 'test-reader-control-coordination'; prefix = 'tenants/contoso/'
+}
+$projArgs = @{
+    SubscriptionId = $grantSub; ResourceGroup = 'test-rg'; Target = $tenantTarget
+    PrincipalId = $grantPrincipal; SiblingPrefixes = @('tenants/other/', 'tenants/contoso-b/')
+}
+$baseJson = New-VLiteHaReaderStorageGrants @projArgs | ConvertTo-Json -Depth 10 -Compress
+$withProj = New-VLiteHaReaderStorageGrants @projArgs -ControlProjection $projection
+Assert (@($withProj.assignments).Count -eq 3) 'Control projection must add exactly one assignment.'
+$withProjBase = [ordered]@{}
+foreach ($key in $withProj.Keys) { $withProjBase[$key] = $withProj[$key] }
+$withProjBase.assignments = @($withProj.assignments[0], $withProj.assignments[1])
+Assert ((ConvertTo-Json $withProjBase -Depth 10 -Compress) -ceq $baseJson) 'Control projection changed the archive/pin grants or role.'
+Assert-ReaderGrantStructure (New-VLiteHaReaderStorageGrants @projArgs) $grantSub $tenantTarget $grantPrincipal $projArgs.SiblingPrefixes
+$controlGrant = $withProj.assignments[2]
+$expectedControl = "((!(ActionMatches{'$blobs/read'} AND NOT SubOperationMatches{'Blob.List'})) OR " +
+    "($containerName 'test-reader-control-coordination' AND @Resource[$($blobs):path] StringEquals 'tenants/contoso/control/projection.json')) AND " +
+    "(!(ActionMatches{'$blobs/read'} AND SubOperationMatches{'Blob.List'}))"
+Assert ((@($controlGrant.Keys) -join ',') -ceq 'name,roleDefinitionId,scope,principalId,principalType,conditionVersion,condition' -and
+    $controlGrant.scope -ceq "$accountScope/test-reader-control-coordination" -and
+    $controlGrant.roleDefinitionId -ceq "$roleIds/2a2b9908-6ea1-4ae2-8e65-a410df84e7d1" -and
+    $controlGrant.principalId -ceq $grantPrincipal -and $controlGrant.principalType -ceq 'ServicePrincipal' -and
+    $controlGrant.conditionVersion -ceq '2.0' -and $controlGrant.condition -ceq $expectedControl -and
+    $controlGrant.name -cmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z' -and
+    $controlGrant.name -cnotin @($withProj.assignments[0].name, $withProj.assignments[1].name)) "Control projection grant drifted: $($controlGrant | ConvertTo-Json -Compress)"
+Assert ($controlGrant.condition -cnotmatch 'write|add/action|delete|StringStartsWith|@Request') 'Control grant must not allow writes, prefix paths or lists.'
+Assert ((ConvertTo-Json (New-VLiteHaReaderStorageGrants @projArgs -ControlProjection $projection) -Depth 10 -Compress) -ceq
+    (ConvertTo-Json $withProj -Depth 10 -Compress)) 'Control projection grants must replay deterministically.'
+$plainProjection = @{}
+foreach ($key in $projection.Keys) { $plainProjection[$key] = $projection[$key] }
+Assert ((ConvertTo-Json (New-VLiteHaReaderStorageGrants @projArgs -ControlProjection $plainProjection) -Depth 10 -Compress) -ceq
+    (ConvertTo-Json $withProj -Depth 10 -Compress)) 'Control projection output must not depend on dictionary order.'
+$fallback = [ordered]@{}
+foreach ($key in $projection.Keys) { if ($key -cne 'coordination_container') { $fallback[$key] = $projection[$key] } }
+$fallbackGrant = (New-VLiteHaReaderStorageGrants @projArgs -ControlProjection $fallback).assignments[2]
+Assert ($fallbackGrant.scope -ceq "$accountScope/test-reader-control" -and
+    $fallbackGrant.condition -ceq $expectedControl.Replace("'test-reader-control-coordination'", "'test-reader-control'") -and
+    $fallbackGrant.name -cne $controlGrant.name) 'Without coordination_container the GET must bind the control container.'
+foreach ($case in @(
+        @{ Edit = { param($p) $p.account = 'otherstorage' }; Pattern = 'account' },
+        @{ Edit = { param($p) $p.auth = 'shared_key' }; Pattern = 'managed_identity' },
+        @{ Edit = { param($p) $p.client_id = '00000000-0000-4000-8000-0000000000c2' }; Pattern = 'client_id' },
+        @{ Edit = { param($p) $p.client_id = $tenantClient.ToUpperInvariant() }; Pattern = 'client_id' },
+        @{ Edit = { param($p) $p.client_id = "$tenantClient`n" }; Pattern = 'client_id' },
+        @{ Edit = { param($p) $p.prefix = 'tenants/other/' }; Pattern = 'prefix' },
+        @{ Edit = { param($p) $p.prefix = 'tenants/contoso/control/' }; Pattern = 'prefix' },
+        @{ Edit = { param($p) $p.container = 'test-data' }; Pattern = 'overlap' },
+        @{ Edit = { param($p) $p.container = 'test-coordination' }; Pattern = 'overlap' },
+        @{ Edit = { param($p) $p.coordination_container = 'test-data' }; Pattern = 'overlap' },
+        @{ Edit = { param($p) $p.coordination_container = 'test-coordination' }; Pattern = 'overlap' },
+        @{ Edit = { param($p) $p.coordination_container = 'test-reader-control' }; Pattern = 'distinct' },
+        @{ Edit = { param($p) $p.container = "test-reader-control`n" }; Pattern = 'container' },
+        @{ Edit = { param($p) $p.container = "x' OR 'a" }; Pattern = 'container' },
+        @{ Edit = { param($p) $p.coordination_container = $null }; Pattern = 'string' },
+        @{ Edit = { param($p) $p.account = @('teststorage') }; Pattern = 'string' },
+        @{ Edit = { param($p) $p.Remove('client_id') }; Pattern = 'client_id' },
+        @{ Edit = { param($p) $p.Remove('container') }; Pattern = 'container' },
+        @{ Edit = { param($p) $p.shared_key_file = '/run/key' }; Pattern = 'not a control projection field' },
+        @{ Edit = { param($p) $p.endpoint = 'http://127.0.0.1:10000' }; Pattern = 'not a control projection field' },
+        @{ Edit = { param($p) $p.Remove('account'); $p.Account = 'teststorage' }; Pattern = 'not a control projection field' })) {
+    $bad = [ordered]@{}
+    foreach ($key in $projection.Keys) { $bad[$key] = $projection[$key] }
+    & $case.Edit $bad
+    Assert-Throws { New-VLiteHaReaderStorageGrants @projArgs -ControlProjection $bad } $case.Pattern
+}
+$caseKeys = [Collections.Generic.Dictionary[object, object]]::new()
+foreach ($key in $projection.Keys) { $caseKeys[$key] = $projection[$key] }
+$caseKeys[1] = 'x'
+Assert-Throws { New-VLiteHaReaderStorageGrants @projArgs -ControlProjection $caseKeys } 'not a control projection field'
+foreach ($badProjection in @($null, 'tenants/contoso/', @($projection))) {
+    Assert-Throws { New-VLiteHaReaderStorageGrants @projArgs -ControlProjection $badProjection } 'ControlProjection must be a dictionary'
+}
+foreach ($case in @(
+        @{ Key = 'prefix'; Value = 'test/tenant/'; Pattern = 'tenants/' },
+        @{ Key = 'prefix'; Value = 'tenants/'; Pattern = 'prefix' },
+        @{ Key = 'prefix'; Value = 'tenants/contoso/sub/'; Pattern = 'tenants/' },
+        @{ Key = 'client_id'; Value = 'test-reader-client'; Pattern = 'client_id' })) {
+    $bad = $projArgs.Clone(); $bad.Target = $tenantTarget.Clone(); $bad.Target[$case.Key] = $case.Value
+    $badProj = [ordered]@{}
+    foreach ($key in $projection.Keys) { $badProj[$key] = $projection[$key] }
+    $badProj[$case.Key] = $case.Value
+    Assert-Throws { New-VLiteHaReaderStorageGrants @bad -ControlProjection $badProj } $case.Pattern
+}
+$nested = $projArgs.Clone(); $nested.SiblingPrefixes = @('tenants/contoso/x/')
+Assert-Throws { New-VLiteHaReaderStorageGrants @nested -ControlProjection $projection } 'nest'
+# The historical pre-ITEM-008 target (non-GUID client_id, non-tenants prefix)
+# is still accepted unchanged when no projection is requested.
+Assert ((New-VLiteHaReaderStorageGrants @grantArgs | ConvertTo-Json -Depth 10 -Compress) -ceq
+    ($grants | ConvertTo-Json -Depth 10 -Compress)) 'Grants without a control projection drifted.'
+
 $templates = @{}
 foreach ($role in @('Gateway', 'Writer', 'Reader')) {
     $templates[$role] = & "New-VLiteHa${role}Template" $config $environmentId (New-TestSecrets $role) 'g7-test'
