@@ -30,6 +30,7 @@ Pass the signed-in administrator's principal (user:<32 lowercase hex> or admin_t
 not the token itself) and the lowercase v4 UUID to use in Planned request UUID.
 Supply a trusted local server executable and a digest already verified to be for the
 Linux writer image. ImagePlatform is an operator assertion, not image verification.
+Optionally supply ImageRegistryServer for a private ACR pulled by the writer identity.
 Supply the intended storage child and its account/share: AzureFile (SMB, ReadWrite,
 the default) or, with -WriterStorageType NfsAzureFile, an NFS Azure Files child whose
 expected readback is server <account>.file.core.windows.net and share /<account>/<share>.
@@ -55,6 +56,7 @@ function New-VLiteHaTenantInstallerProfile {
         [Parameter(Mandatory)][string]$Dimensions,
         [Parameter(Mandatory)][ValidatePattern('(?-i)\Alinux/amd64\z')][string]$ImagePlatform,
         [Parameter(Mandatory)][ValidatePattern('(?-i)\A[a-z0-9][a-z0-9./:_-]*@sha256:[0-9a-f]{64}\z')][string]$Image,
+        [AllowEmptyString()][string]$ImageRegistryServer,
         [Parameter(Mandatory)][ValidatePattern('(?-i)\A[a-z0-9]+\z')][string]$Location,
         [Parameter(Mandatory)][string]$EnvironmentId,
         [Parameter(Mandatory)][string]$StorageId,
@@ -76,6 +78,9 @@ function New-VLiteHaTenantInstallerProfile {
     )
 
     $utf8 = [Text.UTF8Encoding]::new($false, $true)
+    if ($PSBoundParameters.ContainsKey('ImageRegistryServer')) {
+        Assert-VLiteHaImageRegistry $ImageRegistryServer $Image
+    }
     if ($TenantName -match '\p{Cc}' -or $utf8.GetByteCount($TenantName) -gt 64) {
         throw 'TenantName must be 1..64 UTF-8 bytes without control characters.'
     }
@@ -200,6 +205,9 @@ function New-VLiteHaTenantInstallerProfile {
                 )
             }
         }
+    }
+    if ($PSBoundParameters.ContainsKey('ImageRegistryServer')) {
+        Add-VLiteHaImageRegistry @{ ImageRegistryServer = $ImageRegistryServer } $writer.properties.configuration $WriterIdentityId
     }
     $profile = [ordered]@{
         resources = @(

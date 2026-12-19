@@ -317,11 +317,7 @@ function Test-VLiteHaParameters {
         throw 'Config.Image must be an explicit image digest reference (...@sha256:<64 hex>); tags and default images are prohibited.'
     }
     if ($Config.ContainsKey('ImageRegistryServer')) {
-        $registry = $Config.ImageRegistryServer
-        if ($registry -isnot [string] -or $registry -cnotmatch '^[a-z0-9]{5,50}\.azurecr\.io\z' -or
-            -not $Config.Image.StartsWith("$registry/", [StringComparison]::Ordinal)) {
-            throw 'Config.ImageRegistryServer must be the private <name>.azurecr.io registry that Config.Image is pulled from.'
-        }
+        Assert-VLiteHaImageRegistry $Config.ImageRegistryServer $Config.Image
     }
     if ($Config.DeploymentId -isnot [string] -or $Config.DeploymentId -cnotmatch '^[a-z0-9][a-z0-9-]{0,62}$') {
         throw 'Config.DeploymentId must be a short opaque lowercase identifier (1..63 characters).'
@@ -758,9 +754,16 @@ function New-VLiteHaAppTemplate {
 
 # A private registry (Config.ImageRegistryServer) is pulled with the role's own
 # user-assigned identity, so no extra identity is attached to any app or Job.
-function Add-VLiteHaImageRegistry([hashtable]$Config, [hashtable]$Configuration, [string]$IdentityId) {
-    if ($Config.ContainsKey('ImageRegistryServer')) {
-        $Configuration.registries = @(@{ server = $Config.ImageRegistryServer; identity = $IdentityId })
+function Assert-VLiteHaImageRegistry($Registry, [string]$Image) {
+    if ($Registry -isnot [string] -or $Registry -cnotmatch '\A[a-z0-9]{5,50}\.azurecr\.io\z' -or
+        -not $Image.StartsWith("$Registry/", [StringComparison]::Ordinal)) {
+        throw 'ImageRegistryServer must be the private <name>.azurecr.io registry that Image is pulled from.'
+    }
+}
+
+function Add-VLiteHaImageRegistry([Collections.IDictionary]$Config, [Collections.IDictionary]$Configuration, [string]$IdentityId) {
+    if ($Config.Contains('ImageRegistryServer')) {
+        $Configuration['registries'] = @([ordered]@{ server = $Config.ImageRegistryServer; identity = $IdentityId })
     }
 }
 

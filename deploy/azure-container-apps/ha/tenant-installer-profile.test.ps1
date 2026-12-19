@@ -96,12 +96,14 @@ Assert ($runtime.name -ceq 'vlite-runtime' -and $runtime.storageType -ceq 'Secre
     ($runtime.secrets.path -join ',') -ceq 'trust.json,public-keys.json,control-target.json,archive-target.json,archive-policy.json' -and
     ($runtime.secrets.secretRef -join ',') -ceq 'r3a8769073487bc72-g1,re6a40a15cbbc9f12-g1,rff47a38743710e79-g1,rfa19d843f24eac59-g1,r851dd6fafc97d328-g1') 'Expected a main-only operation-bound runtime.'
 Assert (-not $owned.body.properties.configuration.Contains('secrets') -and $form.writer -cnotmatch '"value"|"accountKey"|VLITE_AUTH_TOKEN') 'Profile contains extra secret material.'
+Assert (-not $owned.body.properties.configuration.Contains('registries')) 'A registry must not appear by default.'
 
 $hash = Get-FileHash -InputStream ([IO.MemoryStream]::new([Text.Encoding]::UTF8.GetBytes($form.writer)))
 Assert ($plan.Principal -ceq $user -and $plan.OperationId -ceq $operation -and
     $submit.idempotency_key -ceq $key -and $form.archiveRequestId -ceq $key -and
     $request.kind -ceq 'create' -and $request.name -ceq 'Contoso' -and $request.max_vectors -eq 1000 -and
     $request.writer_profile -ceq $hash.Hash.ToLowerInvariant() -and
+    $request.writer_profile -ceq '378f3cbc8c64b1e64ad91df1ba7687f02c8c491c83dfe4a97b20f99288d88e57' -and
     $request.initialization -ceq 'f47759c8ab98ab18e8e4ec62a359342097106147b22eee50871ab614bfd21686' -and
     (Json $submit.contents) -ceq (Json @($form.writer, '{"mode":"empty"}')) -and
     ($request.resources -join "`n") -ceq "$writerId`n$storageId" -and $form.resources -ceq "$writerId`n$storageId" -and
@@ -119,6 +121,17 @@ Assert ((Get-Command New-VLiteHaTenantInstallerProfile).Parameters['ControlAccou
     (Get-Command New-VLiteHaTenantInstallerProfile).Parameters['ControlPrefix'].Attributes.Where({ $_ -is [Parameter] }).Mandatory -and
     -not (Get-Command New-VLiteHaTenantInstallerProfile).Parameters['ControlCoordinationContainer'].Attributes.Where({ $_ -is [Parameter] }).Mandatory) 'The control projection target is required; its coordination container is optional.'
 Assert ((Json (New-VLiteHaTenantInstallerProfile @params)) -ceq (Json $plan)) 'The same inputs must give identical retained text and digests.'
+$privateParams = $params.Clone(); $privateParams.ImageRegistryServer = 'example.azurecr.io'
+$private = New-VLiteHaTenantInstallerProfile @privateParams
+$privateBody = ($private.Submission.contents[0] | ConvertFrom-Json -AsHashtable).resources[0].body
+$privateConfig = $privateBody.properties.configuration
+Assert ($privateConfig.registries.Count -eq 1 -and
+    (Json $privateConfig.registries[0]) -ceq (Json ([ordered]@{ server = 'example.azurecr.io'; identity = $params.WriterIdentityId })) -and
+    $privateBody.identity.userAssignedIdentities.Count -eq 1 -and
+    $privateBody.identity.userAssignedIdentities.Contains($params.WriterIdentityId) -and
+    $privateBody.properties.template.initContainers[0].image -ceq $params.Image -and
+    $private.Submission.request.writer_profile -ceq (Get-VLiteHaTenantTextDigest $private.Submission.contents[0]) -and
+    (Json (New-VLiteHaTenantInstallerProfile @privateParams)) -ceq (Json $private)) 'Private writer must bind only its identity, including init, deterministically.'
 $explicitSmb = $params.Clone(); $explicitSmb.WriterStorageType = 'AzureFile'
 Assert ((Json (New-VLiteHaTenantInstallerProfile @explicitSmb)) -ceq (Json $plan)) 'AzureFile (SMB) must remain the default shape.'
 
@@ -176,6 +189,15 @@ foreach ($case in @(
     @('StorageId', "$envId/storages/vlite-data", 'StorageId'),
     @('StorageId', "${storageId}?x=y", 'StorageId'),
     @('Image', 'example.azurecr.io/vlite:latest', 'Image'),
+    @('ImageRegistryServer', '', 'ImageRegistryServer'),
+    @('ImageRegistryServer', $null, 'ImageRegistryServer'),
+    @('ImageRegistryServer', 'EXAMPLE.azurecr.io', 'ImageRegistryServer'),
+    @('ImageRegistryServer', 'example.example.com', 'ImageRegistryServer'),
+    @('ImageRegistryServer', 'abcd.azurecr.io', 'ImageRegistryServer'),
+    @('ImageRegistryServer', (('a' * 51) + '.azurecr.io'), 'ImageRegistryServer'),
+    @('ImageRegistryServer', 'other01.azurecr.io', 'ImageRegistryServer'),
+    @('ImageRegistryServer', 'example.azurecr.io/', 'ImageRegistryServer'),
+    @('ImageRegistryServer', "example.azurecr.io$([char]0xad)", 'ImageRegistryServer'),
     @('ImagePlatform', 'windows/amd64', 'ImagePlatform'),
     @('Dimensions', '65537', 'Dimensions'),
     @('Dimensions', '1.5', 'Dimensions'),
@@ -197,12 +219,17 @@ foreach ($case in @(
     @('ControlCoordinationContainer', 'coordination', 'isolated from the archive'),
     @('SecretVersions', @('other-secret'), 'SecretVersions'),
     @('TrustFile', 'trust.json', 'TrustFile')
+    @('ImageRegistryPassword', 'not-a-secret', 'ImageRegistryPassword')
 )) {
     $changed = $params.Clone()
     $changed[$case[0]] = $case[1]
     Refuses { New-VLiteHaTenantInstallerProfile @changed } $case[2]
 }
 Assert ($script:calls.Count -eq $count) 'Invalid inputs must be refused before invoking the CLI.'
+$foreignImage = $privateParams.Clone()
+$foreignImage.Image = 'example.azurecr.io.evil/vlite@sha256:' + ('a' * 64)
+Refuses { New-VLiteHaTenantInstallerProfile @foreignImage } 'ImageRegistryServer'
+Assert ($script:calls.Count -eq $count) 'A foreign image must be refused before invoking the CLI.'
 
 foreach ($edit in @(
     { param($r) $r.principal = 'cli:tenant-deployment' },

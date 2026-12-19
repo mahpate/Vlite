@@ -78,6 +78,7 @@ $expected = @"
 }
 "@
 Assert ($result.ReaderProfile -ceq ($expected -replace '\s', '')) 'Unexpected reader profile JSON.'
+Assert (-not (($result.ReaderProfile | ConvertFrom-Json -AsHashtable).resources[1].body.properties.configuration.Contains('registries'))) 'A registry must not appear by default.'
 $expectedScale = '{"max_replicas":2,"min_replicas":1,"reader_app_id":"' + $appId + '","schema":"vlite.reader-scaling/1"}'
 Assert ($result.ScalingRule -ceq $expectedScale) 'Unexpected scaling JSON.'
 
@@ -116,6 +117,18 @@ $body = $submitted.Submission
 Assert ($body.contents.Count -eq 2 -and $body.contents[0] -ceq $result.ReaderProfile -and $body.contents[1] -ceq $result.ScalingRule) 'Contents must be the exact documents in order.'
 $retry = New-VLiteHaTenantReaderProfile @fixture -IncludeSubmission
 Assert ((SubmissionJson $retry) -ceq (SubmissionJson $submitted) -and $retry.Path -ceq $submitted.Path) 'A retry must resend the identical request under the same key.'
+$privateFixture = $fixture.Clone()
+$privateFixture.Image = 'example.azurecr.io/vlite@sha256:' + ('a' * 64)
+$privateFixture.ImageRegistryServer = 'example.azurecr.io'
+$private = New-VLiteHaTenantReaderProfile @privateFixture -IncludeSubmission
+$privateBody = ($private.Submission.contents[0] | ConvertFrom-Json -AsHashtable).resources[1].body
+$privateRegistry = $privateBody.properties.configuration.registries
+$privateDigest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($private.Submission.contents[0]))).ToLowerInvariant()
+Assert ($privateRegistry.Count -eq 1 -and $privateRegistry[0].Count -eq 2 -and
+    $privateRegistry[0].server -ceq 'example.azurecr.io' -and $privateRegistry[0].identity -ceq $readerIdentity -and
+    $privateBody.identity.userAssignedIdentities.Count -eq 1 -and $privateBody.identity.userAssignedIdentities.Contains($readerIdentity) -and
+    $private.Submission.request.fleet.reader_profile -ceq $privateDigest -and
+    (SubmissionJson (New-VLiteHaTenantReaderProfile @privateFixture -IncludeSubmission)) -ceq (SubmissionJson $private)) 'Private reader must bind only its own identity deterministically.'
 $scaledSubmission = New-VLiteHaTenantReaderProfile @scale -IncludeSubmission
 Assert ($scaledSubmission.Path -ceq $readersPath) 'Scaling uses the same readers route.'
 Assert ((SubmissionJson $scaledSubmission) -ceq (Get-ExpectedSubmission $scaled $scale.RequestId 1 '68807fbf2c0f7aa0d363f83c3f70b844b8eb9ec3906c52cad4e1ba9e0c6b30f6' 'c91a183ba0839e47d4fd2b20422669dcf0bcad06b8ed0d748fad402b07e5f4fb')) 'Unexpected scale submission.'
@@ -173,6 +186,12 @@ Assert-Refused @{ ReadRouting = 'reader_preferred' } 'ReadRouting'
 Assert-Refused @{ EnvironmentId = "$envId/storages/data" } 'EnvironmentId'
 Assert-Refused @{ Image = 'registry.example/vlite:latest' } 'Image'
 Assert-Refused @{ Image = $image.Replace('registry.example/', 'registry.example//') } 'Image'
+foreach ($server in @('', $null, 'EXAMPLE.azurecr.io', 'example.example.com', 'abcd.azurecr.io',
+    (('a' * 51) + '.azurecr.io'), 'other01.azurecr.io',
+    'example.azurecr.io/', "example.azurecr.io$([char]0xad)")) {
+    Assert-Refused @{ Image = $privateFixture.Image; ImageRegistryServer = $server } 'ImageRegistryServer'
+}
+Assert-Refused @{ Image = 'example.azurecr.io.evil/vlite@sha256:' + ('a' * 64); ImageRegistryServer = 'example.azurecr.io' } 'ImageRegistryServer'
 Assert-Refused @{ ProjectionDeploymentId = 'Dashboard-HA' } 'ProjectionDeploymentId'
 Assert-Refused @{ Generation = 10000 } 'Generation'
 Assert-Refused @{ MinReplicas = 0 } 'MinReplicas'
@@ -208,5 +227,6 @@ Assert-Refused @{ GatewayVerificationBundle = @{
     Schema_version = 1; delivery_generation = 1; keys = $publicBundle['keys']
 } } 'Unexpected'
 Assert-Refused @{ EncryptionKeyHex = 'synthetic-forbidden' } 'cannot be found'
+Assert-Refused @{ ImageRegistryPassword = 'not-a-secret' } 'cannot be found'
 
 Write-Output 'Tenant reader profile tests passed.'

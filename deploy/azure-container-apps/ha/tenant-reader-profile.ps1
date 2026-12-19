@@ -1,5 +1,7 @@
 #Requires -Version 7.2
 
+. (Join-Path $PSScriptRoot 'templates.ps1')
+
 function New-VLiteHaTenantReaderProfile {
     <#
     .SYNOPSIS
@@ -20,6 +22,7 @@ function New-VLiteHaTenantReaderProfile {
     archive binding to also prepare a separate ApprovalDraft for operator review.
     This is not the reader secret generation.
     The private endpoint and identity bindings are declarations, not verified here.
+    Optionally supply ImageRegistryServer for a private ACR pulled by the reader identity.
     #>
     [CmdletBinding(PositionalBinding = $false)]
     param(
@@ -31,6 +34,7 @@ function New-VLiteHaTenantReaderProfile {
         [Parameter(Mandatory)][string]$Location,
         [Parameter(Mandatory)][string]$Endpoint,
         [Parameter(Mandatory)][string]$Image,
+        [AllowEmptyString()][string]$ImageRegistryServer,
         [Parameter(Mandatory)][string]$ProjectionDeploymentId,
         [Parameter(Mandatory)][object]$Generation,
         [Parameter(Mandatory)][object]$MinReplicas,
@@ -107,6 +111,9 @@ function New-VLiteHaTenantReaderProfile {
     $pinned = [regex]::Match($Image, $imagePattern)
     if (-not $pinned.Success -or [int]$pinned.Groups['registryPort'].Value -gt 65535) {
         throw 'Image must be a repository pinned by a lowercase sha256 digest.'
+    }
+    if ($PSBoundParameters.ContainsKey('ImageRegistryServer')) {
+        Assert-VLiteHaImageRegistry $ImageRegistryServer $Image
     }
     Assert-Syntax $ProjectionDeploymentId '\A[a-z0-9][a-z0-9-]{0,62}\z' 'ProjectionDeploymentId'
     Assert-Syntax $Memory '\A(?!0(?:\.0{1,9})?(?:Mi|Gi)\z)(?:0|[1-9][0-9]{0,8})(?:\.[0-9]{1,9})?(?:Mi|Gi)\z' 'Memory'
@@ -298,6 +305,9 @@ function New-VLiteHaTenantReaderProfile {
                 )
             }
         }
+    }
+    if ($PSBoundParameters.ContainsKey('ImageRegistryServer')) {
+        Add-VLiteHaImageRegistry @{ ImageRegistryServer = $ImageRegistryServer } $body.properties.configuration $ReaderIdentityResourceId
     }
     $profile = [ordered]@{
         audience = $audience
