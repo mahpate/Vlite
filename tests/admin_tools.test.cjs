@@ -1742,6 +1742,7 @@ async function tenantDeploymentWriteTests() {
   // come only from the command line's flags and its --admin-dir lock: no route takes an admin directory or command-line flags.
   // deployment_operation_mismatch and seed_handoff_unconfigured (ITEM-024/010 writer custody) come only from the seed-writer and
   // deliver-writer-key verbs (the command line, or the server's own admin routes for those verbs), which this panel never calls.
+  // reader_trust_unavailable requires the paired helper's explicit reader_trust=true. The panel submits ordinary creates.
   // The ready route reads the seed handoff as optional, so a missing handoff never raises seed_handoff_unconfigured there.
   // validator_signer_unproven is raised only by route activation (the worker and the command line). The ready route reports an
   // activation refusal as text in its success answer, never as an error, and without a qualified clock it names
@@ -1752,7 +1753,7 @@ async function tenantDeploymentWriteTests() {
     "control_state_clock_unavailable", "control_state_exists", "credential_delivery_unacknowledged", "deployment_operation_mismatch", "directory_invalid", "invalid_arguments",
     "lifecycle_cancellation_requested", "lifecycle_guard_held",
     "lifecycle_managed_tenant", "lifecycle_target_mismatch", "migration_source_released", "not_a_transfer", "operation_suffix_only",
-    "qualification_missing", "rollback_requires_reconciliation", "seed_handoff_unconfigured", "suffix_headless",
+    "qualification_missing", "reader_trust_unavailable", "rollback_requires_reconciliation", "seed_handoff_unconfigured", "suffix_headless",
     "tenant_migration_ack_required", "transfer_acknowledgement_mismatch", "transfer_dispatched", "transfer_indeterminate", "transfer_not_landed", "transfer_refused",
     "transfer_target_not_managed", "validator_signer_unproven"]);
   assert.ok(raised.size > 40, "the error code scan found too few codes; check the pattern");
@@ -1799,9 +1800,9 @@ async function tenantDeploymentWriteTests() {
   assert.match(READY_HINTS.seed_install_unauthorized, /Do not edit records by hand/);
   assert.match(deploymentExplain(fail(409, "validator_unbound"), READY_HINTS), /^HTTP 409: validator_unbound: x\nThat validator credential ID is not/);
   // The explicit pending publisher's refusals are checked as the readiness form shows them (Wiring, below).
-  // The custody verbs behind deployment_operation_mismatch and seed_handoff_unconfigured are never called from the dashboard.
+  // The panel does not call the custody verbs or request paired installer trust.
   for (const file of fs.readdirSync("src/dashboard").filter((name) => name.endsWith(".js")))
-    assert.doesNotMatch(fs.readFileSync(`src/dashboard/${file}`, "utf8"), /\/(?:seed-writer|deliver-writer-key)\b/, file);
+    assert.doesNotMatch(fs.readFileSync(`src/dashboard/${file}`, "utf8"), /\/(?:seed-writer|deliver-writer-key)\b|\breader_trust\b/, file);
   const readyOp = "0123456789abcdef0123456789abcdef";
   const readyApp = "/subscriptions/s/resourceGroups/rg/providers/Microsoft.App/containerApps/w-1";
   assert.deepEqual(JSON.parse(JSON.stringify(utils.deploymentReadyRequest(readyOp, ` ${readyApp} `, " abcdefgh2345 "))),
