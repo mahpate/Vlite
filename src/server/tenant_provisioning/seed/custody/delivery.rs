@@ -454,19 +454,19 @@ pub(in crate::server::tenant_provisioning) fn deliver(
             return Err(install_unproven());
         }
         seed::check_installer_storage(&profile, writer, |id| arm.storage(id))?;
-        ops.holds(&intent.operation_id, fence)?;
-        let bound = bound_installer(ops, &loaded, &profile, body)?;
-        // ITEM-010: before any journal step, intent, file or request that
-        // could carry a secret, one read proves the writer's retained,
-        // declared identity mapped (the installer create needs it).
-        arm.associate(
-            &writer_url(writer)?,
-            &installer_identity(ops, &loaded, &profile, body)?,
-        )?;
+        let identity = installer_identity(ops, &loaded, &profile, body)?;
+        let bound = runtime::bind(ops, &intent.operation_id, &identity)?;
+        arm.associate(&writer_url(writer)?, &identity)?;
+        // A management read can outlive the reservation. Rendering files
+        // commits reader trust, so check before it as well as before authorize.
+        let check = || {
+            let (_, snapshot) = candidate_seed(ops, deployments.objects(), intent)?;
+            check_validator(ops, &snapshot, intent, &pending)?;
+            ops.holds(&intent.operation_id, fence)
+        };
+        check()?;
         let files = custody.writer_files(ops, &bound)?;
-        let (_, snapshot) = candidate_seed(ops, deployments.objects(), intent)?;
-        check_validator(ops, &snapshot, intent, &pending)?;
-        ops.holds(&intent.operation_id, fence)?;
+        check()?;
         Some((files, bound, pending))
     } else {
         None

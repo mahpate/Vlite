@@ -3416,6 +3416,10 @@ mod linux {
                     let cancelled_dir = seed_tests::private_dir();
                     let cancelled = open(&Arc::new(Memory::default()), cancelled_dir.path());
                     let create = seed_dashboard(&cancelled, &plan);
+                    let trust = cancelled
+                        .ops
+                        .name(&create.operation_id, "reader-trust.json");
+                    assert!(cancelled.ops.get(&trust).unwrap().is_none());
                     let racing = Racing {
                         arm: Arm {
                             storage: arm.storage.clone(),
@@ -3440,6 +3444,7 @@ mod linux {
                     assert_eq!(error.code, "operation_not_provisionable");
                     assert!(racing.arm.sent.borrow().is_empty());
                     assert_eq!(unresolved(&cancelled, &create.operation_id), 0);
+                    assert!(cancelled.ops.get(&trust).unwrap().is_none());
                 }
                 let result = deliver(&d, "contoso", &fence(&d), &arm, None, None, |target| {
                     Ok(cloud_backup::Sets::new(
