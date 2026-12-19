@@ -110,18 +110,19 @@ foreach ($name in $result.PSObject.Properties.Name) {
     Assert ($submitted.$name -ceq $result.$name) "Requesting a submission must not change $name."
 }
 Assert ($submitted.Path -ceq $readersPath) 'Unexpected readers route.'
-Assert ($submitted.Submission -ceq (Get-ExpectedSubmission $result $fixture.RequestId 2 '5c19c975a2ae7c6ef0f3683c9f98bdfd90b9f25a82e073a76e150d75187255f4' 'de653a438bad4bef0ef02e4ba3ac01683fe8725deb167ccce53f9475b3f5e71a')) 'Unexpected set_readers submission.'
-$body = $submitted.Submission | ConvertFrom-Json -AsHashtable
+function SubmissionJson($Built) { ConvertTo-Json -InputObject $Built.Submission -Depth 8 -Compress }
+Assert ((SubmissionJson $submitted) -ceq (Get-ExpectedSubmission $result $fixture.RequestId 2 '5c19c975a2ae7c6ef0f3683c9f98bdfd90b9f25a82e073a76e150d75187255f4' 'de653a438bad4bef0ef02e4ba3ac01683fe8725deb167ccce53f9475b3f5e71a')) 'Unexpected set_readers submission.'
+$body = $submitted.Submission
 Assert ($body.contents.Count -eq 2 -and $body.contents[0] -ceq $result.ReaderProfile -and $body.contents[1] -ceq $result.ScalingRule) 'Contents must be the exact documents in order.'
 $retry = New-VLiteHaTenantReaderProfile @fixture -IncludeSubmission
-Assert ($retry.Submission -ceq $submitted.Submission -and $retry.Path -ceq $submitted.Path) 'A retry must resend the identical request under the same key.'
+Assert ((SubmissionJson $retry) -ceq (SubmissionJson $submitted) -and $retry.Path -ceq $submitted.Path) 'A retry must resend the identical request under the same key.'
 $scaledSubmission = New-VLiteHaTenantReaderProfile @scale -IncludeSubmission
 Assert ($scaledSubmission.Path -ceq $readersPath) 'Scaling uses the same readers route.'
-Assert ($scaledSubmission.Submission -ceq (Get-ExpectedSubmission $scaled $scale.RequestId 1 '68807fbf2c0f7aa0d363f83c3f70b844b8eb9ec3906c52cad4e1ba9e0c6b30f6' 'c91a183ba0839e47d4fd2b20422669dcf0bcad06b8ed0d748fad402b07e5f4fb')) 'Unexpected scale submission.'
+Assert ((SubmissionJson $scaledSubmission) -ceq (Get-ExpectedSubmission $scaled $scale.RequestId 1 '68807fbf2c0f7aa0d363f83c3f70b844b8eb9ec3906c52cad4e1ba9e0c6b30f6' 'c91a183ba0839e47d4fd2b20422669dcf0bcad06b8ed0d748fad402b07e5f4fb')) 'Unexpected scale submission.'
 $variant = $fixture.Clone()
 $variant.Image = 'registry.example/vlite@sha256:' + ('b' * 64)
 $reimaged = New-VLiteHaTenantReaderProfile @variant -IncludeSubmission
-Assert ($reimaged.Submission -ceq (Get-ExpectedSubmission $reimaged $fixture.RequestId 2 'fd21ae036e2e0129386fd1018242738e3d40127d4f85d2992963dba1b234ae3a' 'de653a438bad4bef0ef02e4ba3ac01683fe8725deb167ccce53f9475b3f5e71a')) 'Each digest must follow its own exact document.'
+Assert ((SubmissionJson $reimaged) -ceq (Get-ExpectedSubmission $reimaged $fixture.RequestId 2 'fd21ae036e2e0129386fd1018242738e3d40127d4f85d2992963dba1b234ae3a' 'de653a438bad4bef0ef02e4ba3ac01683fe8725deb167ccce53f9475b3f5e71a')) 'Each digest must follow its own exact document.'
 
 $variant = $fixture.Clone()
 $variant.Principal = 'admin_token'

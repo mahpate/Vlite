@@ -846,6 +846,98 @@ mod linux {
     }
 
     #[test]
+    fn paired_create_returns_only_the_installer_public_bundle_under_seed_custody() {
+        let dir = seed_tests::private_dir();
+        let mut served = fixture_with(false, Some(TOKEN));
+        let mut d = open(&served.memory, dir.path());
+        let admin = dir.path().to_owned();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .on_thread_start(move || model_overlay(&admin))
+            .enable_all()
+            .build()
+            .unwrap();
+        let key = "paired";
+        let op = Operations::operation_id("admin_token", key);
+        let input = request_for("admin_token", key, |p| bound_installer(p, &op));
+        let path = "/v1/admin/tenant-deployments?reader_trust=true";
+        served.app = crate::server::configured_routes(
+            served.service.clone().with_tenant_deployments(Arc::new(d)),
+        );
+        let (status, _) = runtime.block_on(served.call("POST", path, Some(input.clone())));
+        assert_eq!(status, StatusCode::CONFLICT);
+        served.app = Router::new();
+        d = open(&served.memory, dir.path());
+        d.auto_seed_installer = true;
+        let d = Arc::new(d);
+        assert!(d.ops.load(&op).is_err());
+        served.app = crate::server::configured_routes(
+            served.service.clone().with_tenant_deployments(d.clone()),
+        );
+        let before = served.memory.names();
+        let control = served.memory.raw(CONTROL);
+        let tenants = || {
+            served
+                .service
+                .admin
+                .tenants
+                .as_ref()
+                .unwrap()
+                .snapshot()
+                .unwrap()
+        };
+        let count = tenants().len();
+        for query in ["reader_trust=yes", "reader_trust=true&reader_trust=false"] {
+            let path = format!("/v1/admin/tenant-deployments?{query}");
+            let (status, reply) = runtime.block_on(served.call("POST", &path, Some(input.clone())));
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(reply["error"]["code"], "invalid_query");
+            assert_eq!(served.memory.names(), before);
+        }
+        let mut unlinked = input.clone();
+        unlinked["request"]["archive_target"]
+            .as_object_mut()
+            .unwrap()
+            .remove("control_projection");
+        for unsupported in [request_for("admin_token", "key-only", |_| {}), unlinked] {
+            let (status, reply) = runtime.block_on(served.call("POST", path, Some(unsupported)));
+            assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+            assert_eq!(reply["error"]["code"], "reader_trust_unavailable");
+            assert_eq!(served.memory.names(), before);
+            assert_eq!(served.memory.raw(CONTROL), control);
+            assert_eq!(tenants().len(), count);
+        }
+        let (first, retry) = runtime.block_on(async {
+            tokio::join!(
+                served.call("POST", path, Some(input.clone())),
+                served.call("POST", path, Some(input.clone()))
+            )
+        });
+        assert_eq!(first.0, StatusCode::ACCEPTED, "{}", first.1);
+        assert_eq!(retry.0, StatusCode::ACCEPTED, "{}", retry.1);
+        assert_ne!(first.1["duplicate"], retry.1["duplicate"]);
+        assert_eq!(first.1["reader_trust"], retry.1["reader_trust"]);
+        let tenant = first.1["operation"]["tenant_id"].as_str().unwrap();
+        let mut expected: Value = serde_json::from_slice(
+            &fs::read(dir.path().join("tenant-gateway-public.json")).unwrap(),
+        )
+        .unwrap();
+        let validator = d.custody().unwrap().validator(&d.ops, tenant).unwrap();
+        expected["keys"]
+            .as_array_mut()
+            .unwrap()
+            .push(validator.public);
+        assert_eq!(first.1["reader_trust"], expected);
+        assert!(d.ops.delivery(&op).unwrap().is_none());
+        assert_eq!(d.ops.journal(&op).unwrap().steps.len(), 1);
+        let signing = dir.path().join(format!("tenant-validator-{tenant}.key"));
+        fs::rename(&signing, dir.path().join("withheld.key")).unwrap();
+        let (status, reply) = runtime.block_on(served.call("POST", path, Some(input)));
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(reply.get("reader_trust").is_none());
+        assert!(!signing.exists());
+    }
+
+    #[test]
     fn authenticated_installer_submission_can_seed_once_without_an_arm_call() {
         let dir = seed_tests::private_dir();
         let mut served = fixture_with(false, Some(TOKEN));
@@ -891,6 +983,7 @@ mod linux {
         for (status, body) in [first, second] {
             assert_eq!(status, StatusCode::ACCEPTED, "{body}");
             assert_eq!(body["operation"]["operation_id"], op);
+            assert!(body.get("reader_trust").is_none());
             assert_eq!(
                 body["operation"]["request_digest"],
                 d.ops.load(&op).unwrap().intent.request_digest
@@ -3075,6 +3168,34 @@ mod linux {
                 assert_eq!(unresolved(&d, &op), 0);
                 assert!(!seed::custody::delivery::recorded(&d.ops, &op).unwrap());
             }
+        }
+
+        #[test]
+        fn paired_gateway_rotation_refuses_replay_and_writer_dispatch() {
+            use crate::server::principal_envelope::tests::{public_bundle, signer};
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let intent = stage_installer(&d);
+            let original = installer_reader_trust(&d, &intent).unwrap();
+            let path = dir.path().join("tenant-gateway-public.json");
+            fs::write(&path, public_bundle(&[&signer("gateway", 9)], 1)).unwrap();
+            let arm = Arm::default();
+            assert_eq!(
+                installer_reader_trust(&d, &intent).unwrap_err().code,
+                "reader_trust_mismatch"
+            );
+            assert_eq!(run(&d, &arm).unwrap_err().code, "reader_trust_mismatch");
+            assert!(methods(&arm).is_empty());
+            assert_eq!(unresolved(&d, &intent.operation_id), 0);
+            assert!(
+                d.ops
+                    .get(&d.ops.name(&intent.operation_id, DELIVERY))
+                    .unwrap()
+                    .is_none()
+            );
+            fs::write(&path, public_bundle(&[&signer("gateway", 8)], 1)).unwrap();
+            assert_eq!(installer_reader_trust(&d, &intent).unwrap(), original);
         }
 
         #[test]

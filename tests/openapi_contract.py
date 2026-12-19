@@ -140,6 +140,21 @@ class OpenApiTests(unittest.TestCase):
             for status in ("200", "202"):
                 answer = responses[status]["content"]["application/json"]["schema"]
                 self.assertEqual(answer, {"$ref": "#/components/schemas/TenantDeploymentAccepted"})
+        create = paths["/v1/admin/tenant-deployments"]["post"]
+        option, = create["parameters"]
+        self.assertEqual((option["name"], option["in"], option["schema"]),
+                         ("reader_trust", "query", {"type": "boolean", "default": False}))
+        self.assertIn("reader_trust_unavailable", create["responses"]["409"]["description"])
+        accepted = schemas["TenantDeploymentAccepted"]
+        self.assertNotIn("reader_trust", accepted["required"])
+        bundle = schemas["TenantReaderTrust"]
+        self.assertEqual(accepted["properties"]["reader_trust"], {"$ref": "#/components/schemas/TenantReaderTrust"})
+        self.assertFalse(bundle["additionalProperties"])
+        self.assertEqual(set(bundle["required"]), {"schema_version", "delivery_generation", "keys"})
+        keys = bundle["properties"]["keys"]
+        self.assertEqual((keys["minItems"], keys["maxItems"]), (2, 2))
+        self.assertFalse(keys["items"]["additionalProperties"])
+        self.assertEqual(set(keys["items"]["properties"]), {"kid", "public_key"})
         # ITEM-010: ready names only the writer app and validator; every file comes from the server's config.
         ready = paths["/v1/admin/tenant-deployment-operations/{operation}/ready"]["post"]
         request = body("/v1/admin/tenant-deployment-operations/{operation}/ready")

@@ -7357,3 +7357,50 @@ without that evidence need an explicit policy, not retroactive approval.
 Reconciliation of a dispatched T and handoff of a landed T must not depend
 on re-creating pre-T evidence. This is a missing contract, not a change to
 the dispatch or recovery rules.
+
+**ITEM-010 / ITEM-024: paired requests and encrypted installation (2026-12-19).
+Intent submission complete; managed ACA deployment still open.** The
+[paired command](../../../HA-ACA.md#paired-writer-and-reader-requests)
+submits the reader before writer dispatch using the allocated tenant and
+the installer's public verification bundle. The create stores the digest
+once; changed trust refuses writer dispatch and encrypted reader credentials.
+Neither approval is implied. The REST-only build now serves the HTTP/2 it
+advertises during TLS negotiation. Normal Chromium exercised create, issue,
+acknowledge and reader submission against a local controller.
+
+- **Managed, local HTTPS and Azurite.** Run `237d6176b124470d853d1863fbdae681`
+  allocated `518efc14e50e1b3d8e2a90adbd2a950a`. Two independent PowerShell
+  processes matched the offline IDs, reserved one writer, seeded once,
+  accepted one reader and preserved both original private keys on replay.
+  All five reader file hashes and the writer's public commitment matched
+  retained content. The helper granted nothing. After the server released
+  the lock, the CLI stored the independently checked reader approval;
+  an exact retry returned a duplicate and left identical bytes bound to
+  the create digest. No writer delivery or route. Receipt SHA-256
+  `cbd05ae7be97df505a87bf697878ba04278da64541e3bba95c43c274524a2745`.
+- **Installed processes, local Docker.** The early reader intent and its
+  generated approval matched the Rust resolver. The encrypted non-root
+  writer and reader started, served signed Pending validation and withdrew.
+  A changed writer trust record refused before reader token creation.
+  ARM was recorded, not live. Reader preparation used a fork with a
+  test-only succeeded writer predecessor; the real reservation stayed unrouted.
+- **Separate operator-managed ACA installation, not that tenant.** On
+  `0ca327b0`, a disposable RootSquash NFS share backed one writer alongside
+  one reader and two gateway replicas. Eleven seed and 44 churn checks
+  passed; 26 strict reader responses matched epoch 1, sequence 18.
+  The independent read-only check returned GET 200, PUT 403, GET 200
+  with unchanged data and maximum confirmation age 151 ms. All eight
+  owned workloads were retired, 13 Blob objects conditionally removed
+  and four scoped prefixes verified empty. Protected inventory and storage
+  matched baseline at `2026-12-19T01:52:37.2368586Z`. Closed installation
+  `307402770b1c45de80c5577a721336e8`, seal SHA-256
+  `9f6b0211a18e6b36253decbc9cd2ffac596b01b0ee67d45c3ffcb093ff269114`,
+  `qualified=false`.
+
+The storage assessment (`d5e561fb`) found no supported production storage
+path for a first encrypted installer. Both generated Azure Files modes
+remain unqualified. Dedicated NFS is a candidate for durability and
+mount-exclusion qualification, not proof; disposable-v1 is not an encrypted
+replacement. Manual failover does not supply isolation, create-only safety,
+effective reader pin permissions, independent fleet evidence or a qualified
+serving clock. These exercises do not authorize customer routing.

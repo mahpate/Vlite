@@ -1783,6 +1783,26 @@ Optional startup settings in `--tenant-deployments-file` (not request fields):
 
 Submission responses are 202 while the operation is not terminal; an
 identical retry of an ended operation returns 200 with its recorded state.
+For [paired onboarding](HA-ACA.md#paired-writer-and-reader-requests), use
+`POST /v1/admin/tenant-deployments?reader_trust=true` with the normal create
+body. This option defaults to `false`. An eligible 202 adds `reader_trust`
+beside `operation` and `duplicate`: `schema_version: 1`, `delivery_generation`
+and two public `keys` (`kid`, `public_key`), operator first and
+`validator-<tenant_id>` second. It never returns a private key, startup
+token or credential. Ordinary submissions, terminal replays and status
+queries omit the bundle.
+
+Automatic encrypted seeding, a linked installer with a bound writer identity
+and control projection, original key custody and a live, undelivered
+reservation are required. Malformed or repeated `reader_trust` gives 400
+`invalid_query`. Ineligible profiles give 409 `reader_trust_unavailable`
+before acceptance. The same code can mean delivery has already started.
+Seed or custody failures can follow reservation. A changed bundle gives
+409 `reader_trust_mismatch`; reconcile the original operation and inputs
+rather than generating new UUIDs or keys. A linked create's
+`operation.request_digest` identifies the request for independent review;
+it is not an approval.
+
 Status (including list entries) reports `observed.release_pending: true`
 only when the cancellation is sealed but the operation still holds its own
 cancelled, unreceipted reservation. A fresh `cancel` using the current

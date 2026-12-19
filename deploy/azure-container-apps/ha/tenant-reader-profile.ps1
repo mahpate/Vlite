@@ -11,11 +11,14 @@ function New-VLiteHaTenantReaderProfile {
     GatewayVerificationBundle is a parsed public bundle, not a path or a signer.
     For a scale request supply a fresh RequestId and the original reader's
     ReaderCreateOperation. Only the replica bounds may change.
-    IncludeSubmission also returns Submission, the exact JSON body the dashboard
+    IncludeSubmission also returns Submission, the request object the dashboard
     POSTs to Path for this request: RequestId as the idempotency key (so,
     submitted as Principal, the server's operation is OperationId), the
     set_readers fleet with each document's SHA-256, and the two documents. It
     builds the body only; it sends nothing and approves nothing.
+    With IncludeSubmission, supply ApprovalArchiveGeneration from the writer's
+    archive binding to also prepare a separate ApprovalDraft for operator review.
+    This is not the reader secret generation.
     The private endpoint and identity bindings are declarations, not verified here.
     #>
     [CmdletBinding(PositionalBinding = $false)]
@@ -44,7 +47,8 @@ function New-VLiteHaTenantReaderProfile {
         [Parameter(Mandatory)][System.Collections.IDictionary[]]$WriterIdentities,
         [Parameter(Mandatory)][System.Collections.IDictionary]$GatewayVerificationBundle,
         [string]$ReadRouting = 'writer_only',
-        [switch]$IncludeSubmission
+        [switch]$IncludeSubmission,
+        [object]$ApprovalArchiveGeneration
     )
 
     function Assert-Syntax($Value, [string]$Pattern, [string]$Field) {
@@ -118,6 +122,10 @@ function New-VLiteHaTenantReaderProfile {
     }
 
     $Generation = Get-Unsigned $Generation 9999 'Generation' # archive-target-g<N> must fit 20 characters.
+    if ($PSBoundParameters.ContainsKey('ApprovalArchiveGeneration')) {
+        if (-not $IncludeSubmission) { throw 'ApprovalArchiveGeneration requires IncludeSubmission.' }
+        $ApprovalArchiveGeneration = Get-Unsigned $ApprovalArchiveGeneration 1000000 'ApprovalArchiveGeneration'
+    }
     $generationText = $Generation.ToString([Globalization.CultureInfo]::InvariantCulture)
     $MinReplicas = Get-Unsigned $MinReplicas ([uint32]::MaxValue) 'MinReplicas'
     $MaxReplicas = Get-Unsigned $MaxReplicas ([uint32]::MaxValue) 'MaxReplicas'
@@ -345,7 +353,7 @@ function New-VLiteHaTenantReaderProfile {
         KeySecretRef = $keySecretRef
     }
     if ($IncludeSubmission) {
-        $submission = [ordered]@{
+        $output.Submission = [ordered]@{
             idempotency_key = $RequestId
             request = [ordered]@{
                 kind = 'set_readers'
@@ -361,8 +369,37 @@ function New-VLiteHaTenantReaderProfile {
             }
             contents = @($output.ReaderProfile, $output.ScalingRule)
         }
-        $output.Submission = ConvertTo-Json -InputObject $submission -Depth 20 -Compress -ErrorAction Stop
         $output.Path = "/v1/admin/tenant-deployments/$TenantId/readers"
+        if ($PSBoundParameters.ContainsKey('ApprovalArchiveGeneration')) {
+            # The resolver hashes compact, key-sorted JSON, not the file wrapper.
+            # Each content dictionary above is already in that order.
+            $digests = [ordered]@{}
+            foreach ($file in $profile.files) {
+                $text = ConvertTo-Json -InputObject $file.content -Depth 20 -Compress -ErrorAction Stop
+                $digests[$file.path] = Get-Digest @($text)
+            }
+            $deliveryHashes = [ordered]@{}
+            foreach ($secret in $body.properties.template.volumes[0].secrets) {
+                $deliveryHashes[$secret.secretRef] = $digests["$mount/$($secret.path)"]
+            }
+            $output.ApprovalDraft = [ordered]@{
+                deployment_id = $ProjectionDeploymentId
+                generation = $ApprovalArchiveGeneration
+                approval = [ordered]@{
+                    reader_profile = $output.Submission.request.fleet.reader_profile
+                    scaling_rule = $output.Submission.request.fleet.scaling_rule
+                    tenant_id = $TenantId
+                    reader_app_id = $readerAppId
+                    environment_id = $EnvironmentId
+                    endpoint = $Endpoint
+                    audience = $audience
+                    token_secret_ref = "backend-token-g$generationText"
+                    key_secret_ref = $keySecretRef
+                    delivery = $deliveryHashes
+                    identity = [ordered]@{ resource_id = $ReaderIdentityResourceId; client_id = $ReaderIdentityClientId }
+                }
+            }
+        }
     }
     [pscustomobject]$output
 }

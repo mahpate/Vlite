@@ -1511,6 +1511,87 @@ the backend's monotonic clock refuses admission until restart. `ready` publishes
 checked witness and checks the live installation receipt and lineage. This
 does not by itself provide continuous refresh, activate a route or qualify a reader fleet.
 
+#### Paired writer and reader requests
+
+Use `Invoke-VLiteHaTenantOnboarding` **before writer delivery** to submit
+both intents for one new tenant. This is not an ACA deployment. Enable
+`auto_seed_installer` as described below, install the gateway public file
+above and start with no delivery approvals. Use PowerShell 7.4 or later.
+
+`$writer` is the parameter dictionary for `New-VLiteHaTenantInstallerProfile`,
+not its output. Use `Principal = 'admin_token'`, a trusted local `ServerPath`
+and a saved lowercase v4 `CreateKey`. Preallocate distinct archive and
+control storage under `tenants/<DeploymentId>/`. The helper inherits the
+writer's image, environment, location, storage targets and writer identity
+declarations. The reader needs its own identity, private HTTPS origin and
+a **different** saved lowercase v4 UUID. Supply the independently verified
+one-key operator public bundle as a dictionary, not the signing key.
+
+```powershell
+. .\deploy\azure-container-apps\ha\tenant-onboarding.ps1
+$reader = @{
+    RequestId = $savedReaderUuid
+    Endpoint = 'https://reader.private.example'
+    Generation = 1; MinReplicas = 1; MaxReplicas = 2
+    Cpu = 0.5; Memory = '1Gi'; CapacityBytes = 1073741824
+    StalenessBoundMs = 10000; ReaderPollIntervalMs = 1000
+    ReaderIdentityResourceId = $readerIdentityId
+    ReaderIdentityClientId = $readerClientId
+    GatewayVerificationBundle = $operatorPublicBundle
+}
+$pair = @{ Controller = 'https://admin.private.example'; Writer = $writer; Reader = $reader }
+$plan = Invoke-VLiteHaTenantOnboarding @pair
+# Review both predicted operation and app IDs before making any request.
+$result = Invoke-VLiteHaTenantOnboarding @pair -Execute -AdminToken (Read-Host -AsSecureString)
+```
+
+Replace both example origins. Preview is offline and does not verify
+permissions, DNS or Azure resources. Execution checks controller capabilities,
+then submits `create` via `POST /v1/admin/tenant-deployments?reader_trust=true`.
+It checks the returned gateway ID, public key and generation against the
+operator input and requires a distinct `validator-<allocated tenant>` key.
+Both keys go into the actual reader profile. The helper submits `set_readers`
+for that tenant with `writer_only` routing. `Stage = IntentsOnly` means the
+writer is `reserved` and the reader is `accepted`, **not** reserved. Reader
+work still needs the succeeded writer receipt and released lifecycle slot.
+
+The POSTs are not atomic. There are no automatic retries or redirects.
+On an uncertain response, inspect both operation IDs on the same controller.
+An exact retry uses the same principal, UUIDs and inputs. Do not replay a
+terminal operation or try to reconstruct delivered trust from current files.
+The first render (paired request or fresh writer bootstrap) stores a digest
+of the two-key public bundle in the create's `reader-trust.json`. A changed
+key or generation refuses replay and fresh dispatch. Before giving a new
+encrypted reader its database key or startup token, the controller checks
+the approved bundle against that same tenant and create. A missing or
+different pin gives `reader_trust_mismatch`. An older delivery without a
+pin cannot authorize a new encrypted reader; do not backfill it from the
+reader or current operator file. Recorded writer delivery stays read-only.
+
+Review `$result.WriterRequestDigest` independently against the retained
+create. `$result.ReaderApprovalDraft` is a separate, unsubmitted request.
+Verify the tenant, app, identity, endpoint, profile, scaling rule and five
+projected file digests against the retained inputs. The outer generation is
+the **archive** generation; the reader's `Generation` selects runtime secret
+names. To prepare these artifacts separately, the reader generator accepts
+`-IncludeSubmission -ApprovalArchiveGeneration <archive generation>` and
+returns `Submission`, `Path` and `ApprovalDraft` in addition to the profiles.
+
+Only after independent review, save the approved draft as private UTF-8 JSON
+(`ConvertTo-Json -Depth 20`). In a controlled window release the controller's
+admin-directory lock, then use the same store and directory:
+
+```powershell
+& $writer.ServerPath tenant-deployment approve-readers --request-file $approvedDraftFile `
+    --target-file $targetFile --object $controlObject --admin-dir $adminDir
+```
+
+Check the receipt's create ID, tenant, generation and both input digests.
+An exact repeat returns `duplicate: true`. Restart the controller with its
+reviewed settings. Reader approval neither issues credentials nor authorizes
+writer delivery. The separate steps below and all storage, isolation,
+fleet and freshness checks still apply, even with manual failover.
+
 #### Approved installer worker
 
 The following settings in `--tenant-deployments-file` are optional and

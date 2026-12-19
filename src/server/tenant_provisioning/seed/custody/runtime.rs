@@ -1,14 +1,18 @@
 //! Nonsecret config for the exact encrypted legacy seed-installer launch.
-//! Binding reads the existing operation journal and locked admin directory;
-//! rendering does no I/O.
+//! Pure rendering is separate from custody, which pins the public bundle
+//! for both roles in the operation store.
 use super::*;
 use crate::server::cloud_backup::{AuthMode, Target};
-use crate::server::tenant_provisioning::{archive_target, reader_inputs::Identity};
+use crate::server::tenant_provisioning::{
+    archive_target,
+    reader_inputs::{FileKind, Identity, ProjectedFile},
+};
 use crate::server::{backup_policy, control_state, gateway_trust, principal_envelope};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
 const TRUST: &str = "trust.json";
-const VERIFY: &str = "public-keys.json";
+pub(super) const VERIFY: &str = "public-keys.json";
+const READER_TRUST: &str = "reader-trust.json";
 const CONTROL: &str = "control-target.json";
 const ARCHIVE: &str = "archive-target.json";
 const POLICY: &str = "archive-policy.json";
@@ -104,8 +108,60 @@ impl Directory {
             max_lifetime_ms: 60_000,
             readiness_propagation_ms: 5_000,
         };
-        writer.generate(&trust, &self.validator(ops, writer.tenant())?)
+        let files = writer.generate(&trust, &self.validator(ops, writer.tenant())?)?;
+        // Either the paired submission or a concurrent first delivery can
+        // render first. Only the same public bundle may win both paths.
+        let bundle = files
+            .iter()
+            .find(|file| file.filename == VERIFY)
+            .ok_or_else(|| refused("missing public verification bundle"))?;
+        let name = ops.name(&writer.operation, READER_TRUST);
+        let record = trust_record(&writer.operation, writer.tenant(), &bundle.bytes)?;
+        if !ops.create(&name, &record)? && ops.get(&name)?.ok_or_else(indeterminate)?.0 != record {
+            return Err(trust_mismatch());
+        }
+        Ok(files)
     }
+}
+
+fn trust_record(operation: &str, tenant: &str, bundle: &[u8]) -> Result<Vec<u8>, ApiError> {
+    encode(&json!({
+        "schema": "vlite.reader-trust/1",
+        "operation_id": operation,
+        "tenant_id": tenant,
+        "sha256": sha256_hex(bundle),
+    }))
+}
+
+fn trust_mismatch() -> ApiError {
+    conflict(
+        "reader_trust_mismatch",
+        "the public verification bundle does not match the one bound to this create",
+    )
+}
+
+/// A reader may verify the writer's pin, never establish or repair it.
+pub(super) fn verify_reader_trust(
+    ops: &Operations,
+    create: &Intent,
+    files: &[ProjectedFile],
+) -> Result<(), ApiError> {
+    let file = files
+        .iter()
+        .find(|file| file.kind == FileKind::PublicKeyBundle)
+        .ok_or_else(trust_mismatch)?;
+    // Reader delivery hashes sorted JSON. Reconstruct the writer's typed
+    // encoding without changing the approved bytes sent to the reader.
+    let bundle: Bundle = serde_json::from_slice(&file.bytes).map_err(|_| trust_mismatch())?;
+    let op = &create.operation_id;
+    let expected = trust_record(op, &create.tenant_id, &encode(&bundle)?)?;
+    if !ops
+        .get(&ops.name(op, READER_TRUST))?
+        .is_some_and(|(record, _)| record == expected)
+    {
+        return Err(trust_mismatch());
+    }
+    Ok(())
 }
 
 /// Re-read the authenticated create and archive binding via the supplied
@@ -139,24 +195,12 @@ pub(in crate::server::tenant_provisioning) fn bind(
         .and_then(|app| profile.bodies().get(&app.resource))
         .filter(|body| aca::seed_install_operation(body).as_deref() == Some(operation))
         .ok_or_else(|| refused("the exact seeded installer launch is required"))?;
-    let expected = json!({"identity": {"type": "UserAssigned",
-        "userAssignedIdentities": { (&identity.resource_id): {} }}});
-    let declared = body
-        .pointer("/identity/userAssignedIdentities")
-        .and_then(Value::as_object);
-    if !identity.valid()
+    if !matches_identity(body, identity)
         || !archive.writer_identities.iter().any(|bound| {
             bound
                 .resource_id
                 .eq_ignore_ascii_case(&identity.resource_id)
                 && bound.client_id == identity.client_id
-        })
-        || aca::identity_drift(Some(&expected), body)
-        || !declared.is_some_and(|ids| {
-            ids.len() == 1
-                && ids
-                    .values()
-                    .all(|value| value.as_object().is_some_and(|v| v.is_empty()))
         })
     {
         return Err(refused(
@@ -188,6 +232,25 @@ pub(in crate::server::tenant_provisioning) fn bind(
         archive: archive_target,
         control,
     })
+}
+
+pub(in crate::server::tenant_provisioning) fn matches_identity(
+    body: &Value,
+    identity: &Identity,
+) -> bool {
+    let expected = json!({"identity": {"type": "UserAssigned",
+        "userAssignedIdentities": { (&identity.resource_id): {} }}});
+    let declared = body
+        .pointer("/identity/userAssignedIdentities")
+        .and_then(Value::as_object);
+    identity.valid()
+        && !aca::identity_drift(Some(&expected), body)
+        && declared.is_some_and(|ids| {
+            ids.len() == 1
+                && ids
+                    .values()
+                    .all(|value| value.as_object().is_some_and(|v| v.is_empty()))
+        })
 }
 
 #[derive(Serialize, Deserialize)]
@@ -423,6 +486,39 @@ mod tests {
             max_lifetime_ms: 60_000,
             readiness_propagation_ms: 0,
         }
+    }
+
+    #[test]
+    fn reader_cannot_establish_or_change_the_writers_verification_keys() {
+        let target = archive_target::tests::linked(1);
+        let identity = target.writer_identities[0].clone();
+        let (ops, op) = accepted("reader-trust", target, true, true);
+        let writer = bind(&ops, &op, &identity).unwrap();
+        let create = ops.load(&op).unwrap().intent;
+        let validator = validator(writer.tenant());
+        let render = |key, generation| {
+            let bundle = public_bundle(&[&signer("gateway", key)], generation);
+            let files = writer.generate(&trust(&bundle), &validator).unwrap();
+            files[1].bytes.clone()
+        };
+        let check = |bytes: &[u8]| {
+            let sorted: Value = serde_json::from_slice(bytes).unwrap();
+            let file = ProjectedFile {
+                path: format!("{MOUNT}/{VERIFY}"),
+                kind: FileKind::PublicKeyBundle,
+                bytes: encode(&sorted).unwrap(),
+            };
+            verify_reader_trust(&ops, &create, &[file])
+        };
+        let original = render(8, 5);
+        assert_eq!(check(&original).unwrap_err().code, "reader_trust_mismatch");
+        let record = trust_record(&op, writer.tenant(), &original).unwrap();
+        assert!(ops.create(&ops.name(&op, READER_TRUST), &record).unwrap());
+        check(&original).unwrap();
+        for different in [render(7, 5), render(8, 6)] {
+            assert_eq!(check(&different).unwrap_err().code, "reader_trust_mismatch");
+        }
+        check(&original).unwrap();
     }
 
     #[test]

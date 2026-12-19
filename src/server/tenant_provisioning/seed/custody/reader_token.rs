@@ -99,6 +99,7 @@ impl Directory {
                 {
                     return Err(delivery::provenance_unproven());
                 }
+                runtime::verify_reader_trust(ops, &create.intent, &resolved.files)?;
                 let original = self.original(ops, &create, &profile, None)?;
                 if original.writer_binding()["projected_sha256"] != installed.projected_sha256 {
                     return Err(delivery::provenance_unproven());

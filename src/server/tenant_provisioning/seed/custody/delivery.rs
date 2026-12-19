@@ -646,6 +646,28 @@ pub(in crate::server::tenant_provisioning) fn deliver(
     }
 }
 
+pub(in crate::server::tenant_provisioning) fn reader_trust(
+    deployments: &Deployments,
+    intent: &Intent,
+) -> Result<Value, ApiError> {
+    let ops = deployments.ops();
+    let loaded = ops.load(&intent.operation_id)?;
+    if loaded.intent != *intent {
+        return Err(mismatch());
+    }
+    let profile = aca::Profile::resolve(&loaded)?;
+    let body = profile
+        .installer_body(&intent.operation_id)
+        .ok_or_else(launch)?;
+    let bound = bound_installer(ops, &loaded, &profile, body)?;
+    let files = deployments.custody()?.writer_files(ops, &bound)?;
+    let bundle = files
+        .iter()
+        .find(|file| file.filename == runtime::VERIFY)
+        .ok_or_else(launch)?;
+    serde_json::from_slice(&bundle.bytes).map_err(|_| launch())
+}
+
 fn bound_installer(
     ops: &Operations,
     loaded: &Loaded,

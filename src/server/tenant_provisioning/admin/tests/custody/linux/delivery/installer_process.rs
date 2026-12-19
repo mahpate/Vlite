@@ -108,6 +108,9 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
     let intent = seed_dashboard(&d, plan);
     let op = &intent.operation_id;
     let tenant = &intent.tenant_id;
+    let trust_bundle = installer_reader_trust(&d, &intent).unwrap();
+    let reader_intent = reader_submission(&d, &intent, &trust_bundle.to_string());
+    assert!(pending_create(&d.objects.read().unwrap().0, &intent));
     let key = std::env::var("VLITE_AZURITE_ACCOUNT_KEY").unwrap();
     let connect = |target: &Target| {
         azure::connect_with(
@@ -153,6 +156,14 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
         .unwrap();
     assert_eq!(secrets.len(), 8);
     let value = |i: usize| secrets[i]["value"].as_str().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(value(4)).unwrap(),
+        trust_bundle
+    );
+    assert_eq!(
+        installer_reader_trust(&d, &intent).unwrap_err().code,
+        "reader_trust_unavailable"
+    );
     let data = seed_tests::private_dir();
     let bundle = seed_tests::private_dir();
     let token = seed_tests::private_dir();
@@ -438,7 +449,8 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
         .ops
         .release(&installed.objects, &intent, wall_ms())
         .unwrap();
-    let (reader, reader_op) = reader_create(&installed, &intent, &fork, dir.path(), value(4));
+    let reader = reader_create(&installed, &intent, &fork, dir.path(), &reader_intent);
+    let reader_op = &reader_intent.operation_id;
     d.locked_admin = installed.locked_admin.take();
     let delivered = &reader["properties"]["configuration"]["secrets"];
     assert_eq!(delivered.as_array().unwrap().len(), 7);
@@ -612,7 +624,7 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
     assert_eq!(status["generation"], generation);
     let witness = crate::server::secret_projection::SecretProjection::for_test(
         "contoso",
-        &aca::bound_app_name(&reader_op, "reader").unwrap(),
+        &aca::bound_app_name(reader_op, "reader").unwrap(),
         "reader",
         "1",
         runtime.path(),
@@ -703,14 +715,7 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
     Container::create(&mut cmd).expect_unproven();
 }
 
-fn reader_create(
-    d: &Deployments,
-    create: &Intent,
-    memory: &Memory,
-    dir: &Path,
-    bundle: &str,
-) -> (Value, String) {
-    use crate::server::tenant_provisioning::arm::{ReaderRequest, record_reader_create};
+fn reader_submission(d: &Deployments, create: &Intent, bundle: &str) -> Intent {
     const REQUEST: &str = "abcdef01-2345-4678-8abc-0123456789ab";
     let tenant = &create.tenant_id;
     let actor = &create.principal;
@@ -735,7 +740,8 @@ fn reader_create(
                 WriterIdentities = @(@{resource_id=$params.WriterIdentityId; client_id=$params.WriterClientId})
                 GatewayVerificationBundle = $env:TEST_PUBLIC | ConvertFrom-Json -AsHashtable
             }
-            New-VLiteHaTenantReaderProfile @inputs | ConvertTo-Json -Compress
+            New-VLiteHaTenantReaderProfile @inputs -IncludeSubmission -ApprovalArchiveGeneration 1 |
+                ConvertTo-Json -Depth 8 -Compress
         "#])
         .env("TEST_ACTOR", actor)
         .env("TEST_REQUEST", REQUEST)
@@ -749,21 +755,22 @@ fn reader_create(
         .map(|field| plan[field].as_str().unwrap().as_bytes().to_vec());
     let doc: Value = serde_json::from_slice(&content[0]).unwrap();
     let app = plan["ReaderAppId"].as_str().unwrap();
-    let payload = Payload::SetReaders {
-        tenant_id: tenant.clone(),
-        fleet: Fleet::Present {
-            min_replicas: 1,
-            max_replicas: 2,
-            reader_profile: sha256_hex(&content[0]),
-            scaling_rule: sha256_hex(&content[1]),
-            read_routing: control_state::ReadRouting::WriterOnly,
-        },
-    };
-    let intent = d
-        .ops
-        .accept(actor, REQUEST, &payload, &content, wall_ms())
-        .unwrap()
-        .intent;
+    assert_eq!(
+        plan["Path"],
+        format!("/v1/admin/tenant-deployments/{tenant}/readers")
+    );
+    let submission: Submission = serde_json::from_value(plan["Submission"].clone()).unwrap();
+    assert_eq!(submission.idempotency_key, REQUEST);
+    let intent = accept(
+        d,
+        actor,
+        Kind::SetReaders,
+        Some(tenant),
+        submission,
+        wall_ms(),
+    )
+    .unwrap()
+    .intent;
     let op = &intent.operation_id;
     assert_eq!(*op, plan["OperationId"]);
     let approval = reader_inputs::Approval {
@@ -786,17 +793,35 @@ fn reader_create(
         approval.key_secret_ref.as_deref(),
         plan["KeySecretRef"].as_str()
     );
-    archive_target::approve_readers(
-        &d.ops,
-        &archive_target::ApprovalRequest {
-            deployment_id: "contoso".into(),
-            generation: 1,
-            approval,
-        },
-    )
-    .unwrap();
+    let draft: archive_target::ApprovalRequest =
+        serde_json::from_value(plan["ApprovalDraft"].clone()).unwrap();
+    assert_eq!(draft.deployment_id, "contoso");
+    assert_eq!(draft.generation, 1);
+    assert_eq!(draft.approval, approval);
+    for duplicate in [false, true] {
+        let (receipt, created) = archive_target::approve_readers(&d.ops, &draft).unwrap();
+        assert_ne!(created, duplicate);
+        assert_eq!(receipt["duplicate"], duplicate);
+        assert_eq!(receipt["operation_id"], create.operation_id);
+        assert_eq!(receipt["tenant_id"], *tenant);
+    }
+    intent
+}
+
+fn reader_create(
+    d: &Deployments,
+    create: &Intent,
+    memory: &Memory,
+    dir: &Path,
+    intent: &Intent,
+) -> Value {
+    use crate::server::tenant_provisioning::arm::{ReaderRequest, record_reader_create};
+    let tenant = &create.tenant_id;
+    let op = &intent.operation_id;
     let loaded = d.ops.load(op).unwrap();
-    let stored = archive_target::for_reader(&d.ops, &intent).unwrap();
+    assert_eq!(&loaded.intent, intent);
+    let stored = archive_target::for_reader(&d.ops, intent).unwrap();
+    let app = &stored.approval.as_ref().unwrap().reader_app_id;
     let class = reader_inputs::classify(&d.objects.read().unwrap().0, tenant);
     let (resolved, _) = reader_inputs::dispatch(class, &loaded, &stored, None, None).unwrap();
     let source = d.reader_source().unwrap();
@@ -817,6 +842,17 @@ fn reader_create(
     memory.set_raw(&record, &serde_json::to_vec(&changed).unwrap());
     assert_eq!(probe().err().unwrap().code, "seed_key_provenance_unproven");
     memory.set_raw(&record, &original);
+    let trust = d.ops.name(&create.operation_id, "reader-trust.json");
+    let original = memory.raw(&trust).unwrap();
+    let mut changed: Value = serde_json::from_slice(&original).unwrap();
+    changed["sha256"] = json!("0".repeat(64));
+    memory.set_raw(&trust, &serde_json::to_vec(&changed).unwrap());
+    assert_eq!(probe().err().unwrap().code, "reader_trust_mismatch");
+    assert!(
+        !dir.join(format!("tenant-reader-token-{tenant}.key"))
+            .exists()
+    );
+    memory.set_raw(&trust, &original);
     let commitment = d.ops.name(&create.operation_id, "seed-key-custody.json");
     let original = memory.raw(&commitment).unwrap();
     let mut changed: Value = serde_json::from_slice(&original).unwrap();
@@ -839,5 +875,5 @@ fn reader_create(
             file.sha256
         );
     }
-    (request, op.clone())
+    request
 }

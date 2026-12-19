@@ -1726,13 +1726,12 @@ fn now() -> u64 {
 
 async fn submit(
     service: Service,
-    role: Option<Extension<Role>>,
-    principal: Option<Extension<users::Principal>>,
+    actor: String,
     kind: Kind,
     tenant: Option<String>,
     input: Result<Json<Submission>, JsonRejection>,
+    reader_trust: bool,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let actor = rest_actor(&service, role, principal)?;
     let input = body(input)?;
     let deployments = configured(&service)?;
     let store = match kind {
@@ -1748,7 +1747,13 @@ async fn submit(
     let now = now();
     let accepted = {
         let (deployments, actor) = (deployments.clone(), actor.clone());
-        blocking(move || accept(&deployments, &actor, kind, tenant.as_deref(), input, now)).await?
+        blocking(move || {
+            if reader_trust {
+                check_reader_trust(&deployments, &actor, &input)?;
+            }
+            accept(&deployments, &actor, kind, tenant.as_deref(), input, now)
+        })
+        .await?
     };
     let intent = accepted.intent.clone();
     let ended = {
@@ -1777,7 +1782,7 @@ async fn submit(
         record(&service, accepted_event(&actor, &accepted));
     }
     let log = service.admin.audit_log.clone();
-    let view = blocking(move || {
+    let response = blocking(move || {
         if !ended
             && deployments.auto_seed_installer
             && let Err(error) =
@@ -1792,7 +1797,14 @@ async fn submit(
             );
             return Err(error);
         }
-        view(&deployments, &intent)
+        let mut response = json!({
+            "duplicate": accepted.duplicate,
+            "operation": view(&deployments, &intent)?,
+        });
+        if reader_trust && !ended {
+            response["reader_trust"] = installer_reader_trust(&deployments, &intent)?;
+        }
+        Ok(response)
     })
     .await?;
     let status = if ended {
@@ -1800,19 +1812,33 @@ async fn submit(
     } else {
         StatusCode::ACCEPTED
     };
-    Ok((
-        status,
-        Json(json!({"duplicate": accepted.duplicate, "operation": view})),
-    ))
+    Ok((status, Json(response)))
+}
+
+#[derive(Deserialize)]
+pub(super) struct CreateQuery {
+    #[serde(default)]
+    reader_trust: bool,
 }
 
 pub(super) async fn create(
     State(service): State<Service>,
     role: Option<Extension<Role>>,
     principal: Option<Extension<users::Principal>>,
+    query: Result<Query<CreateQuery>, QueryRejection>,
     input: Result<Json<Submission>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    submit(service, role, principal, Kind::Create, None, input).await
+    let actor = rest_actor(&service, role, principal)?;
+    let Query(query) = query.map_err(|_| invalid_query("invalid reader_trust option"))?;
+    submit(
+        service,
+        actor,
+        Kind::Create,
+        None,
+        input,
+        query.reader_trust,
+    )
+    .await
 }
 
 pub(super) async fn readers(
@@ -1822,15 +1848,8 @@ pub(super) async fn readers(
     principal: Option<Extension<users::Principal>>,
     input: Result<Json<Submission>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    submit(
-        service,
-        role,
-        principal,
-        Kind::SetReaders,
-        Some(tenant),
-        input,
-    )
-    .await
+    let actor = rest_actor(&service, role, principal)?;
+    submit(service, actor, Kind::SetReaders, Some(tenant), input, false).await
 }
 
 pub(super) async fn migrate(
@@ -1840,7 +1859,8 @@ pub(super) async fn migrate(
     principal: Option<Extension<users::Principal>>,
     input: Result<Json<Submission>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    submit(service, role, principal, Kind::Migrate, Some(tenant), input).await
+    let actor = rest_actor(&service, role, principal)?;
+    submit(service, actor, Kind::Migrate, Some(tenant), input, false).await
 }
 
 pub(super) async fn retire(
@@ -1850,7 +1870,8 @@ pub(super) async fn retire(
     principal: Option<Extension<users::Principal>>,
     input: Result<Json<Submission>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    submit(service, role, principal, Kind::Retire, Some(tenant), input).await
+    let actor = rest_actor(&service, role, principal)?;
+    submit(service, actor, Kind::Retire, Some(tenant), input, false).await
 }
 
 pub(super) async fn operation_status(
@@ -3090,6 +3111,76 @@ fn seed_reserved_installer(
     }
     seed_writer(deployments, log, actor, deployment, Some(op))?;
     Ok(())
+}
+
+/// Reject incompatible profiles before `accept` retains anything. Ordinary
+/// creates do not require an installer or a linked control projection.
+fn check_reader_trust(
+    deployments: &Deployments,
+    actor: &str,
+    input: &Submission,
+) -> Result<(), ApiError> {
+    let unavailable = || {
+        conflict(
+            "reader_trust_unavailable",
+            "paired reader trust requires a linked, automatically seeded installer with a control projection",
+        )
+    };
+    let Payload::Create {
+        writer_profile,
+        archive_target: Some(target),
+        ..
+    } = &input.request
+    else {
+        return Err(unavailable());
+    };
+    if !deployments.auto_seed_installer
+        || target.deployment_id.is_none()
+        || target.control_projection.is_none()
+    {
+        return Err(unavailable());
+    }
+    let op = Operations::operation_id(actor, &input.idempotency_key);
+    let bytes = input
+        .contents
+        .iter()
+        .find(|text| sha256_hex(text.as_bytes()) == *writer_profile)
+        .ok_or_else(|| invalid("the writer profile is missing"))?;
+    let profile = aca::Profile::parse(bytes.as_bytes())?;
+    let body = profile.installer_body(&op).ok_or_else(unavailable)?;
+    if !target
+        .writer_identities
+        .iter()
+        .any(|id| seed::custody::runtime::matches_identity(body, id))
+    {
+        return Err(unavailable());
+    }
+    profile.require_bound_creates(&op)
+}
+
+/// A reader requested before delivery needs the same tenant validator as
+/// the writer. Never infer an installed bundle from current operator files.
+fn installer_reader_trust(deployments: &Deployments, intent: &Intent) -> Result<Value, ApiError> {
+    let op = &intent.operation_id;
+    let lock = deployments.seed_lock(op)?;
+    let _guard = lock.lock().map_err(crate::server::internal)?;
+    let ops = &deployments.ops;
+    let fence = seed_fence(ops, op)?;
+    let check = || {
+        if !pending_create(&deployments.objects.read()?.0, intent)
+            || seed::custody::delivery::recorded(ops, op)?
+        {
+            return Err(conflict(
+                "reader_trust_unavailable",
+                "reader trust requires an undelivered, reserved installer",
+            ));
+        }
+        ops.holds(op, &fence)
+    };
+    check()?;
+    let bundle = seed::custody::delivery::reader_trust(deployments, intent)?;
+    check()?;
+    Ok(bundle)
 }
 
 pub(super) fn pending_create(snapshot: &Snapshot, intent: &Intent) -> bool {
