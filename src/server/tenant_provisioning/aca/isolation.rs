@@ -17,9 +17,10 @@
 //! and role-definition listings for each surface and over-approximates
 //! effective rights. A permission block grants a privileged action when
 //! any `actions` pattern matches it and no `notActions` pattern does;
-//! conditions are ignored (treated as granted). A paged listing, an unknown
-//! role definition, a malformed principal or a group/unknown principal type
-//! outside the trusted set refuses `isolation_unproven`. Only principals
+//! conditions are ignored when checking for disallowed grants. A paged
+//! listing, an unknown role definition, a malformed principal or a
+//! group/unknown principal type outside the trusted set refuses
+//! `isolation_unproven`. Only principals
 //! holding a role-assignment write (trusted, by this check) can change the
 //! result after the read, which is what makes the read a usable fence.
 //!
@@ -33,7 +34,10 @@
 //! that can match a `Microsoft.App/` action not ending in `/read` grants
 //! it, and `notActions` are not credited against this class (fail closed).
 //! The actuator may hold only exact `containerApps/write` and
-//! `managedEnvironments/join/action` literals.
+//! `managedEnvironments/join/action` literals. To prove create access, the
+//! provisioning group listing must show an active, unconditional assignment
+//! that grants app write at exactly that group. PIM eligibility contributes
+//! only to the check for disallowed grants.
 //!
 //! The surfaces are the provisioning group, the actuator identity, each
 //! declared host (a container app the identity is attached to, such as the
@@ -66,8 +70,8 @@
 //! the exact-literal grants, but only when ARM reports the definition as a
 //! `BuiltInRole`, it carries no privileged action, the holder is the
 //! actuator as a service principal, and the grant's scope is the
-//! provisioning group or a resource in it; a grant at the group itself is
-//! the actuator's create right. The same role anywhere else (a sibling
+//! provisioning group or a resource in it. The same create proof requirement
+//! applies to this role. The same role anywhere else (a sibling
 //! group, a host's group, the subscription, a management group, `/` or no
 //! scope), held by any other principal, or an unlisted or custom role
 //! refuses as before. The relaxed actuator may also delete, restart, exec
@@ -325,6 +329,7 @@ struct GrantProperties {
     principal_type: Option<String>,
     #[serde(default)]
     scope: Option<String>,
+    condition: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -397,6 +402,20 @@ fn granted(definition: &Definition) -> BTreeSet<&'static str> {
         rights.insert(exact.unwrap_or(APP_CONTROL));
     }
     rights
+}
+
+fn permits_app_write(definition: &Definition, relaxed: bool) -> bool {
+    // Container Apps Contributor's published pattern includes top-level PUT
+    // in ARM (verified in the provisioning design); don't widen strict literals.
+    const CAC_WRITE: &str = "Microsoft.App/containerApps/*/write";
+    definition.properties.permissions.iter().any(|p| {
+        p.actions.iter().any(|a| {
+            a.eq_ignore_ascii_case(APP_WRITE) || (relaxed && a.eq_ignore_ascii_case(CAC_WRITE))
+        }) && !p
+            .not_actions
+            .iter()
+            .any(|n| glob(n, APP_WRITE) || n.eq_ignore_ascii_case(CAC_WRITE))
+    })
 }
 
 /// Read-only Microsoft.Authorization GETs: `path` is a checked scope plus a
@@ -655,19 +674,28 @@ pub(in super::super) fn evaluate(
             let key = definition_key(&definition.id)
                 .ok_or_else(|| unproven("a role definition ID is invalid"))?;
             let rights = granted(&definition);
-            let built_in = definition.properties.role_type.as_deref() == Some("BuiltInRole");
-            if definitions.insert(key, (rights, built_in)).is_some() {
+            let relaxed_role = definition.properties.role_type.as_deref() == Some("BuiltInRole")
+                && relaxed.contains(&key)
+                && rights.iter().all(|r| RELAXED_MAY.contains(r));
+            let app_write = permits_app_write(&definition, relaxed_role);
+            if definitions
+                .insert(key, (rights, relaxed_role, app_write))
+                .is_some()
+            {
                 return Err(unproven("a role definition is listed twice"));
             }
         }
-        let mut grants = listing::<Grant>(surface.assignments)?;
-        grants.extend(listing::<Grant>(surface.eligibilities)?);
-        for grant in grants {
+        let assignments = listing::<Grant>(surface.assignments)?;
+        let eligibilities = listing::<Grant>(surface.eligibilities)?;
+        for (grant, active) in assignments
+            .into_iter()
+            .map(|grant| (grant, true))
+            .chain(eligibilities.into_iter().map(|grant| (grant, false)))
+        {
             let p = grant.properties;
             let principal =
                 guid(&p.principal_id).ok_or_else(|| unproven("a principal ID is invalid"))?;
-            let key = definition_key(&p.role_definition_id);
-            let (rights, built_in) = key
+            let (rights, relaxed_role, app_write) = definition_key(&p.role_definition_id)
                 .as_ref()
                 .and_then(|key| definitions.get(key))
                 .ok_or_else(|| unproven("an assignment's role definition was not read"))?;
@@ -687,27 +715,24 @@ pub(in super::super) fn evaluate(
                 ));
             }
             let service_principal = p.principal_type.as_deref() == Some("ServicePrincipal");
-            if *built_in
-                && service_principal
-                && key.as_ref().is_some_and(|key| relaxed.contains(key))
-                && rights.iter().all(|r| RELAXED_MAY.contains(r))
-            {
-                let at_group = p
-                    .scope
-                    .as_deref()
-                    .and_then(|s| within(s, &group))
-                    .ok_or_else(|| {
-                        unproven("the actuator holds a relaxed role outside the provisioning group")
-                    })?;
-                actuator_creates |= at_group;
-                continue;
-            }
-            if !service_principal || rights.iter().any(|r| !ACTUATOR_MAY.contains(r)) {
-                return Err(unproven(
-                    "the actuator holds more than container app write and environment join, or is not a service principal",
-                ));
-            }
-            actuator_creates |= rights.contains(APP_WRITE);
+            let scope = p.scope.as_deref();
+            let at_group = if *relaxed_role && service_principal {
+                scope.and_then(|s| within(s, &group)).ok_or_else(|| {
+                    unproven("the actuator holds a relaxed role outside the provisioning group")
+                })?
+            } else {
+                if !service_principal || rights.iter().any(|r| !ACTUATOR_MAY.contains(r)) {
+                    return Err(unproven(
+                        "the actuator holds more than container app write and environment join, or is not a service principal",
+                    ));
+                }
+                scope.is_some_and(|s| s.eq_ignore_ascii_case(&group))
+            };
+            actuator_creates |= active
+                && at_group
+                && surface.scope.eq_ignore_ascii_case(&group)
+                && p.condition.is_none()
+                && *app_write;
         }
     }
     if !actuator_creates {
@@ -1139,6 +1164,83 @@ mod tests {
                 .digest,
             relax
         );
+    }
+
+    #[test]
+    fn create_proof_requires_an_unconditional_group_assignment_on_the_group_surface() {
+        let upper = RG.to_uppercase();
+        let child = format!("{RG}/providers/Microsoft.App/containerApps/writer-1");
+        let none = scoped(&[]);
+        let defs = relaxed_defs(Some("BuiltInRole"), &[]);
+        for (boundary, role) in [(boundary(), WRITER), (relaxed(&[CAC]), CAC)] {
+            let active = scoped(&[(MI, "ServicePrincipal", role, Some(&upper))]);
+            judge_with(&boundary, &active, &none, &defs).unwrap();
+            let mut conditioned: Value = serde_json::from_slice(&active).unwrap();
+            conditioned["value"][0]["properties"]["condition"] = json!("false");
+            let conditioned = serde_json::to_vec(&conditioned).unwrap();
+            let child_only = scoped(&[(MI, "ServicePrincipal", role, Some(&child))]);
+            for (assignments, eligibilities, host, why) in [
+                (&conditioned, &none, &none, "conditional assignment"),
+                (&child_only, &none, &none, "child assignment"),
+                (&none, &active, &none, "eligible only"),
+                (
+                    &child_only,
+                    &active,
+                    &none,
+                    "child assignment and group eligibility",
+                ),
+                (&none, &none, &active, "group grant on an unrelated surface"),
+            ] {
+                let result = evaluate(
+                    &boundary,
+                    &[
+                        Surface {
+                            scope: RG,
+                            assignments,
+                            eligibilities,
+                            definitions: &defs,
+                        },
+                        Surface {
+                            scope: HOST,
+                            assignments: host,
+                            eligibilities: &none,
+                            definitions: &defs,
+                        },
+                    ],
+                );
+                assert!(result.is_err(), "{role}: {why}");
+            }
+        }
+        for scope in [None, Some(""), Some(SUBSCRIPTION), Some(HOST)] {
+            let a = scoped(&[(MI, "ServicePrincipal", WRITER, scope)]);
+            assert!(judge(&boundary(), &a, &none).is_err(), "{scope:?}");
+        }
+    }
+
+    #[test]
+    fn deny_rights_are_not_positive_write_evidence() {
+        let none = scoped(&[]);
+        let role = "aaaaaaaa-0000-0000-0000-000000000005";
+        let excluded = definitions(&[(role, &[APP_WRITE], &["Microsoft.App/containerApps/*"])]);
+        let a = scoped(&[(MI, "ServicePrincipal", role, Some(RG))]);
+        assert!(judge_with(&boundary(), &a, &none, &excluded).is_err());
+        let foreign = scoped(&[(OTHER, "User", role, Some(RG))]);
+        assert!(judge_with(&boundary(), &with_base(&[]), &foreign, &excluded).is_err());
+
+        let grant = scoped(&[(MI, "ServicePrincipal", CAC, Some(RG))]);
+        for (actions, not_actions) in [
+            (CAC_ACTIONS, &[APP_WRITE][..]),
+            (&[ENVIRONMENT_JOIN][..], &[][..]),
+        ] {
+            let defs = serde_json::to_vec(&json!({"value": [{
+                "id": def_id(CAC),
+                "properties": {"type": "BuiltInRole", "permissions": [
+                    {"actions": actions, "notActions": not_actions}
+                ]}
+            }]}))
+            .unwrap();
+            assert!(judge_with(&relaxed(&[CAC]), &grant, &none, &defs).is_err());
+        }
     }
 
     #[test]
