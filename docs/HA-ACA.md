@@ -1515,8 +1515,12 @@ pair on submission. Bind one writer identity, its archive and a separate
 tenant control projection. The writer's `/data` volume must name the verified
 environment storage child. For `NfsAzureFile`, verify `ReadWrite`, server
 `<account>.file.core.windows.net` and share `/<account>/<share>`. Do not
-apply the `AzureFile` SMB mount options to NFS. Matching declarations do not
-prove mount exclusion or durability.
+apply the `AzureFile` SMB mount options to NFS. The delivery and readiness
+identities need read access to the approved NFS storage child. Before a new
+installer delivery and again after signed readiness, the controller reads
+that child from ARM and compares its server, share and access mode with the
+accepted profile. An unreadable or changed mapping blocks the operation.
+This does not prove which share is mounted, exclusive access or durability.
 
 1. Place `tenant-gateway-public.json` in the locked `VLITE_ADMIN_DIR`: a
    private, single-link regular file of at most 64 KiB with exactly one
@@ -1543,6 +1547,28 @@ startup token at `/run/vlite-token/backend.token`, and five files under
 `/run/vlite`: `trust.json`, `public-keys.json`, `control-target.json`,
 `archive-target.json` and `archive-policy.json`. Key-only delivery still
 supplies just the key.
+
+After checking the original encrypted seed and storage destination, but
+before rendering runtime files, authorizing a new installation step or
+sending an app request, the adapter reads the writer's declared
+user-assigned identity once. It sends one GET of
+`Microsoft.ManagedIdentity/userAssignedIdentities`, API version
+`2023-01-31`, with the isolation actuator's management token. The body must
+declare exactly that one retained identity. The response must name the same
+resource, type and client ID, a valid principal that is neither the token's
+object nor the actuator, and the token's own valid directory tenant. The
+installer PUT requires the same management object and directory, even
+after token refresh. A missing, malformed, ambiguous, mismatched or
+failed read, or an invalid identity, declaration or token claim, refuses
+`identity_association_unproven` and sends no PUT. An absent or non-actuator
+token keeps its existing refusal.
+One delivery reads the identity at most once; a later delivery reads it
+again. The actuator needs read access to the identity resource; nothing
+grants it. This is point-in-time evidence of the mapping only. It proves
+no role assignment, effective permission, pull access or fence. The token
+claims are decoded from the adapter's own managed-identity token, not
+signature-verified. Key-only delivery and reconciliation of a recorded
+intent do not read the identity.
 
 For `ready`, use the generated `backend-<tenant_id>` audience, projection
 object `control/projection.json` under the bound control prefix, and
@@ -1628,6 +1654,22 @@ the approved bundle against that same tenant and create. A missing or
 different pin gives `reader_trust_mismatch`. An older delivery without a
 pin cannot authorize a new encrypted reader; do not backfill it from the
 reader or current operator file. Recorded writer delivery stays read-only.
+
+Staging a new reader requires exactly the resolved identity in the app
+body; otherwise it refuses `reader_secret_source_unproven`. For an
+encrypted reader the worker also checks the live identity mapping before
+opening the original database key or issuing a startup token. A failed
+mapping blocks the attempt with `identity_association_unproven`, before
+any new claim, journal step or app PUT. The worker rechecks the operation
+after the GET and before claiming. A token refresh must preserve the
+management object and directory at PUT. A change detected at that later
+point refuses the already journaled dispatch (`cloud_action_failed`).
+
+A plan or prerequisite check alone does not mean the create was sent.
+Once the exact create has a journal entry, recovery polls or reads back
+without staging credentials, repeating the identity GET or resending the
+PUT. Scaling an existing reader does not stage secrets. Legacy token-only
+readers do not require a live identity GET.
 
 Review `$result.WriterRequestDigest` independently against the retained
 create. `$result.ReaderApprovalDraft` is a separate, unsubmitted request.
@@ -2872,6 +2914,7 @@ blocked dispatch. Writer archive admission applies to disposable writers only.
 | `reader_materialization_conflict` | 409 | A well-formed recorded materialization binds the generation or operation differently. | Inspect the existing operation/generation binding. Do not overwrite or adopt the conflicting record for a retry. |
 | `reader_materialization_invalid` | 503 | A recorded materialization is invalid. | Preserve the record and escalate coordination-state recovery; do not delete and recreate it to force a retry. |
 | `reader_profile_invalid` | 400 | The reader profile fails schema, resource or delivery-layout validation. | Correct the reported profile error and obtain controller approval for changed retained inputs. |
+| `identity_association_unproven` | 409 | The declared workload identity could not be verified in the management directory, or the management subject changed before dispatch. No app PUT was sent. A reader mapping refusal blocks before credential acquisition or a new claim. A later subject mismatch at reader dispatch settles the recorded step as failed (`cloud_action_failed`). | Check the retained resource and client IDs, directory, actuator and identity read access. A matching mapping does not prove assignment or workload permissions. |
 
 Statuses and meanings come from `src/server/archive_admission.rs`,
 `src/server/authority.rs`, `src/server/writer_authority/disposable.rs`,
@@ -2882,8 +2925,10 @@ drill and restore refusals, and `Runtime::open_attempt`, its status from
 `src/server/tenant_provisioning/seed/bootstrap.rs` (the seed-publish
 refusals, using `tenant_provisioning.rs::conflict`),
 `src/server/reader_apply/strict.rs` (using
-`follower.rs::error`) and `src/server/tenant_provisioning/reader_inputs.rs`
-(using `tenant_provisioning.rs::conflict`), with the
+`follower.rs::error`), `src/server/tenant_provisioning/reader_inputs.rs`
+(using `tenant_provisioning.rs::conflict`) and
+`src/server/tenant_provisioning/arm.rs` (the identity association
+refusal), with the
 [S2 interface](projects/feature-aca-ha/design-tenant-provisioning/dd009-s2-interface.md),
 [S3 admission](projects/feature-aca-ha/design-tenant-provisioning/dd009-s3-admission.md)
 and [S4 strict-reader](projects/feature-aca-ha/design-tenant-provisioning/dd009-s4-strict-reader.md)

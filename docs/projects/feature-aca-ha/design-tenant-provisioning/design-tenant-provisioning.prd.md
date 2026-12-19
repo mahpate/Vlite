@@ -7543,3 +7543,59 @@ Conditional and eligible grants still count for disallowed privileges.
 The worker evaluates live listings; the regression tests use recorded
 inputs. This check grants no Azure rights, does not authorize identity
 attachment and does not fence outstanding ARM operations.
+
+**ITEM-010 / ITEM-012: declared identity association before secret-bearing creates (partial, 2026-12-19).**
+Writer and reader intents bound an identity resource and client ID, but
+the declaration did not prove that Azure maps them. A new generated
+installer create and a new encrypted reader create now first make one
+authenticated, bounded GET of the declared user-assigned identity at the
+pinned `2023-01-31` API. A token refresh must preserve both the management
+object and directory at PUT. The body must declare exactly that retained
+identity. The response must name the same resource, type and client ID, a valid principal
+distinct from the token's object and the deployment actuator, and the
+token's own valid directory tenant. Otherwise the adapter refuses
+`identity_association_unproven` and sends no PUT; an absent or
+non-actuator token keeps its existing refusal. One create reads the
+identity at most once; a later attempt reads it again. Nothing is logged
+from the read and no new dependency, route or grant is added.
+
+The writer check follows original seed custody and storage validation.
+It precedes runtime file rendering, new installation authorization and
+app requests. The worker rechecks the reservation before committing
+reader trust. Encrypted reader staging checks the declaration and live
+mapping before opening the original key or issuing a startup token. It
+rechecks the operation after the GET and again before the claim. A
+mapping refusal blocks without a new claim or step. A management subject
+change at dispatch instead fails the recorded step without sending a PUT.
+Only the exact create action suppresses staging on recovery: a plan or
+prerequisite verify alone can still precede a new create. Recorded creates
+reconcile without another identity GET, credential acquisition or PUT.
+
+Scripted loopback tests drive the real adapter through matching proof and
+absent, forbidden, failed, dropped, non-JSON, duplicate-key, mismatched or
+missing-field, actuator or token principal, cross-tenant, invalid token
+claim, ambiguous fields, nil GUID and undeclared identity cases. The
+installed-process regression denies the reader identity read and separately
+withdraws the operation during the GET. Neither acquires credentials,
+claims the change or sends a PUT. The accepted path creates once and
+resumes observation without reopening credentials. Custody tests assert
+that a refused installer records nothing.
+
+This is point-in-time evidence of the identity mapping only. It proves no
+role assignment, effective permission, image pull access or fence. Token
+claims are decoded from the adapter's own managed-identity token without
+signature verification, and the actuator needs read access to the
+identity. Key-only writer delivery and legacy token-only readers do not
+need a live identity GET. Manual failover is unchanged.
+
+**ITEM-010: encrypted writer NFS mapping (partial, 2026-12-19).**
+The app and its revisions can still name the approved storage child after
+that child is repointed to another share. Resolve the child from the
+retained installer profile and read it through the authenticated ARM client
+before a new installer step and again during final writer inventory. A
+different share must prevent bootstrap, delivery and readiness. An existing
+delivery intent still reconciles by app GET only; it cannot resend secrets.
+The regression uses scripted ARM and an installed encrypted writer. A
+matching mapping is not proof of a physical mount, exclusive use, crash
+durability or protection against later changes. Azure Files qualification
+remains closed.

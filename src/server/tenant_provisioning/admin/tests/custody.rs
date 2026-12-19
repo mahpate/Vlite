@@ -1297,6 +1297,7 @@ mod linux {
 
     mod delivery {
         use super::*;
+        use crate::server::tenant_provisioning::reader_inputs::Identity;
         use crate::server::tenant_provisioning::seed::custody::delivery::{
             Delivery, Recording, Reply, Transport, deliver,
         };
@@ -1310,16 +1311,27 @@ mod linux {
         type Sent = (String, String, Option<String>, Option<Vec<u8>>);
 
         /// Records every request in memory; answers from a script and
-        /// fails, without answering, any request beyond it.
+        /// fails, without answering, any request beyond it. Records each
+        /// identity association asked (sending nothing) and refuses it when
+        /// `unassociated`.
         #[derive(Default)]
         struct Arm {
             replies: RefCell<VecDeque<Result<Reply, ApiError>>>,
             sent: RefCell<Vec<Sent>>,
+            associated: RefCell<Vec<(String, Identity)>>,
+            unassociated: bool,
+            storage: Option<Value>,
         }
 
         impl Recording for Arm {}
 
         impl Transport for Arm {
+            fn storage(&self, id: &str) -> Result<Option<Value>, String> {
+                let child = self.storage.as_ref().expect("unexpected storage GET");
+                assert_eq!(child["id"], id);
+                Ok(Some(child.clone()))
+            }
+
             fn send(&self, request: reqwest::blocking::Request) -> Result<Reply, ApiError> {
                 self.sent.borrow_mut().push((
                     request.method().to_string(),
@@ -1334,6 +1346,16 @@ mod linux {
                     .borrow_mut()
                     .pop_front()
                     .unwrap_or_else(|| Err(conflict("unscripted", "unscripted request")))
+            }
+
+            fn associate(&self, url: &reqwest::Url, identity: &Identity) -> Result<(), ApiError> {
+                self.associated
+                    .borrow_mut()
+                    .push((url.to_string(), identity.clone()));
+                if self.unassociated {
+                    return Err(conflict("identity_association_unproven", "unassociated"));
+                }
+                Ok(())
             }
         }
 
@@ -2586,6 +2608,44 @@ mod linux {
             assert!(d.ops.get(&d.ops.name(&op, DELIVERY)).unwrap().is_none());
         }
 
+        /// ITEM-010: the generated installer's writer identity is proven
+        /// once, before any journal step, intent, file or request; an
+        /// unproven one records and sends nothing.
+        #[test]
+        fn installer_proves_its_writer_identity_before_recording_or_sending() {
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let intent = stage_installer(&d);
+            let journal = d.ops.journal(&intent.operation_id).unwrap().steps.len();
+            let arm = Arm {
+                unassociated: true,
+                ..arm([status(404), status(201)])
+            };
+            assert_eq!(
+                run(&d, &arm).unwrap_err().code,
+                "identity_association_unproven"
+            );
+            assert!(methods(&arm).is_empty());
+            assert_eq!(
+                *arm.associated.borrow(),
+                [(
+                    format!("https://management.azure.com{WRITER}?api-version=2026-07-01"),
+                    linked(1).writer_identities[0].clone()
+                )]
+            );
+            assert_eq!(unresolved(&d, &intent.operation_id), 0);
+            assert_eq!(
+                d.ops.journal(&intent.operation_id).unwrap().steps.len(),
+                journal
+            );
+            assert!(
+                memory
+                    .raw(&d.ops.name(&intent.operation_id, DELIVERY))
+                    .is_none()
+            );
+        }
+
         #[test]
         fn installer_projection_is_pending_for_the_bound_writer_and_validator() {
             use crate::server::tenant_provisioning::projection;
@@ -2622,6 +2682,13 @@ mod linux {
             })
             .unwrap();
             assert_eq!(result, Delivery::Dispatched);
+            assert_eq!(
+                *arm.associated.borrow(),
+                [(
+                    arm.sent.borrow()[0].1.clone(),
+                    linked(1).writer_identities[0].clone()
+                )]
+            );
             assert_eq!(
                 AuthorityStore::new(archive.clone(), expected.prefix)
                     .read()
@@ -3282,6 +3349,19 @@ mod linux {
                 .collect()
         }
 
+        fn nfs_mapping(plan: &Value) -> Value {
+            json!({
+                "id": plan["Submission"]["request"]["resources"][1],
+                "type": "Microsoft.App/managedenvironments/storages",
+                "name": "tenant-a-data",
+                "properties": {"nfsAzureFile": {
+                    "accessMode": "ReadWrite",
+                    "server": "tenantsmb.file.core.windows.net",
+                    "shareName": "/tenantsmb/tenant-a-share"
+                }}
+            })
+        }
+
         fn seed_dashboard(d: &Deployments, plan: &Value) -> Intent {
             let empty = tempfile::tempdir().unwrap();
             let credentials = credentials::Store::load(empty.path()).unwrap();
@@ -3310,7 +3390,62 @@ mod linux {
                 let memory = Arc::new(Memory::default());
                 let d = open(&memory, dir.path());
                 let intent = seed_dashboard(&d, &plan);
-                let arm = arm([status(404), status(201)]);
+                let mut arm = arm([status(404), status(201)]);
+                let profile: Value =
+                    serde_json::from_str(plan["Dashboard"]["writer"].as_str().unwrap()).unwrap();
+                if profile["resources"][1]["body"]["properties"]
+                    .get("nfsAzureFile")
+                    .is_some()
+                {
+                    let before = d.ops.journal(&intent.operation_id).unwrap();
+                    let mut moved = nfs_mapping(&plan);
+                    moved["properties"]["nfsAzureFile"]["shareName"] = json!("/tenantsmb/other");
+                    arm.storage = Some(moved);
+                    let error = deliver(&d, "contoso", &fence(&d), &arm, None, None, |_| {
+                        panic!("bootstrap before checking the mapping")
+                    })
+                    .unwrap_err();
+                    assert_eq!(error.code, "seed_destination_mismatch");
+                    assert!(methods(&arm).is_empty());
+                    assert_eq!(d.ops.journal(&intent.operation_id).unwrap(), before);
+                    assert!(
+                        !seed::custody::delivery::recorded(&d.ops, &intent.operation_id).unwrap()
+                    );
+                    arm.storage = Some(nfs_mapping(&plan));
+                    // A successful management read can outlive the reservation.
+                    let cancelled_dir = seed_tests::private_dir();
+                    let cancelled = open(&Arc::new(Memory::default()), cancelled_dir.path());
+                    let create = seed_dashboard(&cancelled, &plan);
+                    let trust = cancelled
+                        .ops
+                        .name(&create.operation_id, "reader-trust.json");
+                    assert!(cancelled.ops.get(&trust).unwrap().is_none());
+                    let racing = Racing {
+                        arm: Arm {
+                            storage: arm.storage.clone(),
+                            ..Arm::default()
+                        },
+                        at: 0,
+                        race: RefCell::new(Some(Box::new(|| {
+                            request_cancel(&cancelled.ops, &cancelled.objects, &create, NOW)
+                                .unwrap()
+                        }))),
+                    };
+                    let error = deliver(
+                        &cancelled,
+                        "contoso",
+                        &fence(&cancelled),
+                        &racing,
+                        None,
+                        None,
+                        |_| panic!("bootstrap after cancellation"),
+                    )
+                    .unwrap_err();
+                    assert_eq!(error.code, "operation_not_provisionable");
+                    assert!(racing.arm.sent.borrow().is_empty());
+                    assert_eq!(unresolved(&cancelled, &create.operation_id), 0);
+                    assert!(cancelled.ops.get(&trust).unwrap().is_none());
+                }
                 let result = deliver(&d, "contoso", &fence(&d), &arm, None, None, |target| {
                     Ok(cloud_backup::Sets::new(
                         memory.clone(),
@@ -3708,12 +3843,12 @@ mod linux {
             use crate::server::tenant_provisioning::arm::record_writer_inventory;
             let mut wrong_names = app.clone();
             wrong_names["properties"]["configuration"]["secrets"] = json!([]);
-            assert!(record_writer_inventory(&op, &p, &fqdn, &wrong_names, &[]).is_err());
+            assert!(record_writer_inventory(&op, &p, &fqdn, &wrong_names, &[], None).is_err());
             let mut moved = app.clone();
             moved["properties"]["configuration"]["ingress"]["fqdn"] =
                 json!(format!("{name}.internal.other.example.org"));
             assert!(p.observed(&moved));
-            assert!(record_writer_inventory(&op, &p, &fqdn, &moved, &[]).is_err());
+            assert!(record_writer_inventory(&op, &p, &fqdn, &moved, &[], None).is_err());
             // A field absent from the approved template is invisible to the subset digest.
             let mut changed = app.clone();
             changed["properties"]["template"]["initContainers"][0]["workingDir"] = json!("/other");
@@ -3723,7 +3858,7 @@ mod linux {
             );
             let old = &changed["properties"]["template"];
             for revision in [(true, 0, old), (false, 1, old)] {
-                let observed = record_writer_inventory(&op, &p, &fqdn, &app, &[revision])
+                let observed = record_writer_inventory(&op, &p, &fqdn, &app, &[revision], None)
                     .unwrap()
                     .unwrap();
                 assert_eq!(observed.revisions, aca::Revisions::Incomplete);
@@ -3769,6 +3904,7 @@ mod linux {
                             served_fqdn,
                             &app,
                             &[(false, 0, old), (true, 1, &app["properties"]["template"])],
+                            None,
                         )
                         .map_err(|_| aca::unknown())
                     },
@@ -4217,6 +4353,16 @@ mod linux {
         impl Recording for Racing<'_> {}
 
         impl Transport for Racing<'_> {
+            fn storage(&self, id: &str) -> Result<Option<Value>, String> {
+                let child = self.arm.storage(id)?;
+                if self.at == 0
+                    && let Some(race) = self.race.borrow_mut().take()
+                {
+                    race();
+                }
+                Ok(child)
+            }
+
             fn send(&self, request: reqwest::blocking::Request) -> Result<Reply, ApiError> {
                 let race = (self.arm.sent.borrow().len() == self.at)
                     .then(|| self.race.borrow_mut().take())
@@ -4225,6 +4371,10 @@ mod linux {
                     race();
                 }
                 self.arm.send(request)
+            }
+
+            fn associate(&self, url: &reqwest::Url, identity: &Identity) -> Result<(), ApiError> {
+                self.arm.associate(url, identity)
             }
         }
 

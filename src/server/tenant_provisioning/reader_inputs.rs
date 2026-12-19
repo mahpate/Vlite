@@ -309,6 +309,9 @@ pub(super) fn key_reference(operation: &str, tenant: &str, app: &str) -> Result<
 /// ARM resource ID (compared case-insensitively) and client ID (a lowercase
 /// GUID, compared exactly). Which client ID belongs to which resource is
 /// what the trusted caller asserts; nothing here verifies it on Azure.
+/// ITEM-010: the ARM adapter reads it once, GET-only, before a new
+/// encrypted reader's or generated installer's secret-bearing create, and
+/// refuses that create unless Azure maps it as declared.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Identity {
@@ -2288,7 +2291,7 @@ fn nested(a: &str, b: &str) -> bool {
 }
 
 /// A canonical 8-4-4-4-12 hexadecimal GUID.
-fn guid(v: &str) -> bool {
+pub(super) fn guid(v: &str) -> bool {
     v.len() == 36
         && v.bytes().enumerate().all(|(i, c)| match i {
             8 | 13 | 18 | 23 => c == b'-',
@@ -2346,7 +2349,7 @@ fn identity_name(v: &str) -> bool {
 /// (ha-reader-identity-contract). Anything else, including a system-assigned
 /// identity, a second identity or none, is refused: the reader's storage
 /// targets name one identity and nothing else may stand beside it.
-fn identity(body: &Value) -> Result<String, ApiError> {
+pub(super) fn identity(body: &Value) -> Result<String, ApiError> {
     let bad = || {
         profile_invalid(
             "a reader profile must declare exactly one user-assigned managed identity and no other",

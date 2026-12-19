@@ -121,7 +121,9 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
             azure::IdentitySource::Imds,
         )
     };
-    let transport = arm([status(404), status(201)]);
+    let mut transport = arm([status(404), status(201)]);
+    let mapping = nfs_mapping(plan);
+    transport.storage = Some(mapping.clone());
     let delivery = d.ops.delivery(op).unwrap().unwrap();
     d.ops
         .acknowledge_delivery(op, delivery.generation, &delivery.credential_id)
@@ -400,6 +402,20 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
             .send()
             .unwrap()
     };
+    let revisions = [(true, 1, &app["properties"]["template"])];
+    let mut moved = mapping.clone();
+    moved["properties"]["nfsAzureFile"]["shareName"] = json!("/tenantsmb/other");
+    assert!(
+        arm::record_writer_inventory(
+            op,
+            &provenance,
+            &served.fqdn,
+            &app,
+            &revisions,
+            Some(&moved),
+        )
+        .is_err()
+    );
     let prove_writer = |clock: Option<&projection::ClockProof>| {
         ready_create(
             &d.ops,
@@ -428,7 +444,8 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
                     &provenance,
                     fqdn,
                     &app,
-                    &[(true, 1, &app["properties"]["template"])],
+                    &revisions,
+                    Some(&mapping),
                 )
                 .map_err(|_| aca::unknown())
             },
@@ -560,8 +577,7 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
     );
     assert!(d.objects.read().unwrap().0.record_for(tenant).is_none());
 
-    let (reader, resolved, source) =
-        reader_create(&installed, &intent, &fork, dir.path(), &reader_intent);
+    let (reader, resolved) = reader_create(&installed, &intent, &fork, dir.path(), &reader_intent);
     assert!(installed.ops.terminal(reader_op).unwrap().is_none());
     assert_eq!(
         installed.objects.read().unwrap().0.record_for(tenant),
@@ -822,15 +838,20 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
         };
         Ok(aca::FleetObservation::for_test(record, vec![replica]))
     });
-    arm::record_reader_attempt(reader_op, &resolved, source, true, |adapter| {
-        let applied = reader_attempt(&installed, reader_op, observe, adapter);
-        assert_eq!(
-            applied.outcome,
-            worker::Outcome::Applied,
-            "{:?}",
-            applied.error.map(|e| e.code)
-        );
-    });
+    arm::record_reader_attempt(
+        reader_op,
+        &resolved,
+        arm::ReaderAttempt::Resume,
+        |adapter| {
+            let applied = reader_attempt(&installed, reader_op, observe, adapter);
+            assert_eq!(
+                applied.outcome,
+                worker::Outcome::Applied,
+                "{:?}",
+                applied.error.map(|e| e.code)
+            );
+        },
+    );
     let route = Route {
         reader: Some(resolved.endpoint),
         ..route
@@ -1064,7 +1085,7 @@ fn reader_create(
     memory: &Memory,
     dir: &Path,
     intent: &Intent,
-) -> (Value, reader_inputs::Resolved, arm::ReaderTokens) {
+) -> (Value, reader_inputs::Resolved) {
     use crate::server::tenant_provisioning::arm::ReaderRequest;
     let tenant = &create.tenant_id;
     let op = &intent.operation_id;
@@ -1115,28 +1136,89 @@ fn reader_create(
     fs::rename(&path, &moved).unwrap();
     assert_eq!(probe().err().unwrap().code, "seed_key_custody_unproven");
     assert!(!path.exists());
+    let blocked = |d: &Deployments, attempt, expected| {
+        let journal = d.ops.journal(op).unwrap();
+        assert!(journal.attempt.is_none() && journal.steps.is_empty());
+        let before = slot(d, op);
+        arm::record_reader_attempt(op, &resolved, attempt, |adapter| {
+            let refused = reader_attempt(
+                d,
+                op,
+                Box::new(|_| panic!("unexpected observation")),
+                adapter,
+            );
+            assert_eq!(refused.outcome, worker::Outcome::Blocked);
+            assert_eq!(refused.error.unwrap().code, expected);
+        });
+        assert_eq!(d.ops.journal(op).unwrap(), journal);
+        assert_eq!(slot(d, op), before);
+        assert!(d.ops.terminal(op).unwrap().is_none());
+        assert!(
+            d.ops
+                .get(&format!("{PREFIX}/reader-tokens/{tenant}.json"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !dir.join(format!("tenant-reader-token-{tenant}.key"))
+                .exists()
+        );
+    };
+    let control = memory.raw(CONTROL).unwrap();
+    blocked(
+        d,
+        arm::ReaderAttempt::Refused,
+        "identity_association_unproven",
+    );
+    assert!(memory.raw(CONTROL).unwrap() == control);
+    // Withdraw on a separate copy while the identity GET is in flight.
+    let copy = Arc::new(Memory::default());
+    for name in memory.names() {
+        copy.set_raw(&name, &memory.raw(&name).unwrap());
+    }
+    let cancelled = Deployments::new(copy.clone(), CONTROL, PREFIX);
+    let withdrawing = intent.clone();
+    blocked(
+        &cancelled,
+        arm::ReaderAttempt::Withdraw(Box::new(move || {
+            let other = Deployments::new(copy, CONTROL, PREFIX);
+            crate::server::tenant_provisioning::request_cancel(
+                &other.ops,
+                &other.objects,
+                &withdrawing,
+                wall_ms(),
+            )
+            .unwrap();
+        })),
+        "operation_not_provisionable",
+    );
     fs::rename(&moved, &path).unwrap();
-    let request = arm::record_reader_attempt(op, &resolved, source.clone(), false, |adapter| {
-        let waiting = reader_attempt(
-            d,
-            op,
-            Box::new(|_| {
-                Err(ApiError::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "reader_not_started",
-                    "no installed reader yet",
-                ))
-            }),
-            adapter,
-        );
-        assert_eq!(
-            waiting.outcome,
-            worker::Outcome::Failed,
-            "{:?}",
-            waiting.error.as_ref().map(|e| e.code)
-        );
-        assert_eq!(waiting.error.unwrap().code, "reader_not_started");
-    })
+    let request = arm::record_reader_attempt(
+        op,
+        &resolved,
+        arm::ReaderAttempt::Create(source),
+        |adapter| {
+            let waiting = reader_attempt(
+                d,
+                op,
+                Box::new(|_| {
+                    Err(ApiError::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "reader_not_started",
+                        "no installed reader yet",
+                    ))
+                }),
+                adapter,
+            );
+            assert_eq!(
+                waiting.outcome,
+                worker::Outcome::Failed,
+                "{:?}",
+                waiting.error.as_ref().map(|e| e.code)
+            );
+            assert_eq!(waiting.error.unwrap().code, "reader_not_started");
+        },
+    )
     .unwrap();
     assert_eq!(
         request["properties"]["configuration"]["registries"],
@@ -1150,5 +1232,5 @@ fn reader_create(
             file.sha256
         );
     }
-    (request, resolved, source)
+    (request, resolved)
 }

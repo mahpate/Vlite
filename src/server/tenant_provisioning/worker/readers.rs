@@ -2,9 +2,8 @@
 //! worker's gate-first composition of one accepted, present `set_readers`
 //! change.
 //!
-//! It adds no trust and no state machine. Every gate refuses before the
-//! claim, so before ARM is called (all but the last before the adapter is
-//! built):
+//! Every gate refuses before a new claim or cloud mutation. Encrypted
+//! staging can read the declared identity from ARM before the claim:
 //!
 //! 1. the change has not ended, been withdrawn or had a cancellation
 //!    requested (`operation_not_provisionable`), and no other attempt
@@ -37,15 +36,15 @@
 //!    these bytes (`reader_materialization_conflict`, malformed or other
 //!    records `reader_materialization_invalid`, unreadable
 //!    `operation_store_unavailable`);
-//! 9. once the adapter is built (it sends nothing; `ArmClient`'s
-//!    `reader_secret_source_unproven` refusal precedes this): a change
+//! 9. once the adapter is built, a new encrypted reader requires a verified
+//!    identity mapping before credential acquisition. A change
 //!    with no journaled step has nothing to recover, only the plan's new
 //!    reader action, refused when the adapter cannot make it: a create of
 //!    the profile's reader app (none planned) `create_primitive_unproven`
 //!    ([`aca::Arm::dispatches_new_creates`]), an in-place update of the
 //!    planned one `update_fence_unproven`
-//!    ([`aca::Arm::dispatches_new_updates`]); `ArmClient` can make
-//!    neither. So is one this attempt already claimed whose every step is
+//!    ([`aca::Arm::dispatches_new_updates`]). So is one this attempt
+//!    already claimed whose every step is
 //!    a settled read-only verify of its plan or of a verified profile
 //!    resource ([`aca::reader_steps_read_only`]): it still needs that same
 //!    new action, and whatever earlier runs recorded, reserved or withdrew
@@ -158,12 +157,11 @@ fn blocked(error: ApiError) -> (Outcome, ApiError) {
     (Outcome::Blocked, error)
 }
 
-type Startable = (bool, Fence, reader_inputs::ReaderClass, Option<u64>);
+type Startable = (Journal, Fence, reader_inputs::ReaderClass, Option<u64>);
 
 /// The gates every reader attempt shares, before any evidence is read.
-/// Returns whether this attempt already holds the claim (see
-/// [`unclaimed`]) and the fence it would hold once it claims: evidence
-/// bound to any other generation is refused before the claim.
+/// Returns the current journal and the fence this attempt would hold
+/// once it claims. Evidence bound to another generation is refused.
 fn startable(
     objects: &Objects,
     ops: &Operations,
@@ -211,12 +209,13 @@ fn startable(
             "the worker runs only a present reader fleet; a removal is not composed here",
         )));
     }
+    let fence = Fence {
+        attempt: attempt.to_owned(),
+        epoch: journal.claim_epoch(attempt),
+    };
     Ok((
-        journal.attempt.as_deref() == Some(attempt),
-        Fence {
-            attempt: attempt.to_owned(),
-            epoch: journal.claim_epoch(attempt),
-        },
+        journal,
+        fence,
         reader_inputs::classify(&snapshot, &intent.tenant_id),
         snapshot
             .record_for(&intent.tenant_id)
@@ -277,7 +276,8 @@ pub(super) fn run(
     now: u64,
 ) -> Result<(), (Outcome, ApiError)> {
     let intent = &loaded.intent;
-    let (held, fence, class, binding_generation) = startable(objects, ops, loaded, attempt)?;
+    let (initial, fence, class, binding_generation) = startable(objects, ops, loaded, attempt)?;
+    let held = initial.attempt.as_deref() == Some(attempt);
     let reader = archive_target::for_reader(ops, intent).map_err(blocked)?;
     let (resolved, verified) = reader_inputs::dispatch_change(
         ops,
@@ -311,7 +311,7 @@ pub(super) fn run(
         blocked(error)
     })?;
     scope.check(intent, &fence).map_err(blocked)?;
-    let app = resolved.reader.resource;
+    let app = &resolved.reader.resource;
     // Only its presence is checked here: the driver calls it after the
     // change, never before.
     let observe = evidence.observe.as_ref().ok_or_else(|| {
@@ -326,7 +326,7 @@ pub(super) fn run(
     })?;
     aca::readers_precheck(ops, objects, intent, Some(&endpoint)).map_err(blocked)?;
     let (checked, action) =
-        anchored(ops, objects, loaded, &reader.writer_apps, &app, &endpoint).map_err(blocked)?;
+        anchored(ops, objects, loaded, &reader.writer_apps, app, &endpoint).map_err(blocked)?;
     let scale = resolved
         .reader_create_operation
         .as_ref()
@@ -340,19 +340,39 @@ pub(super) fn run(
         )));
     }
     materialization.check(ops).map_err(blocked)?;
-    // Built after every input gate. Only an operation-bound adapter with the
-    // admin's reader-token custody stages a reader's declared secrets (each
-    // checked against its digest and the body's names); any other refuses
-    // here (`reader_secret_source_unproven`). Staging sends nothing.
     let arm = adapter(bound, &bodies).map_err(blocked)?;
-    if !scale {
+    let journal = ops.journal(&intent.operation_id).map_err(blocked)?;
+    // A plan or prerequisite verify alone can still precede a fresh PUT.
+    // A create step, even if uncertain, can only be reconciled read-only.
+    let create = aca::create_action(intent, &resolved.reader);
+    if matches!(action, ReaderAction::Create)
+        && !journal.steps.iter().any(|step| step.action == create)
+    {
+        // The identity GET can outlive the attempt. Do not acquire credentials
+        // for a withdrawn change or one another executor has advanced.
+        let recheck = || {
+            let (current, owner, _, generation) =
+                startable(objects, ops, loaded, attempt).map_err(|(_, error)| error)?;
+            if owner != fence || current != journal || generation != binding_generation {
+                return Err(conflict(
+                    "operation_not_provisionable",
+                    "the reader change moved during identity verification",
+                ));
+            }
+            scope.check(intent, &fence)
+        };
         arm.stage_reader_secrets(
-            &app,
+            app,
             &intent.tenant_id,
             &resolved.token_secret_ref,
             &resolved.secrets,
+            &resolved.identity,
+            &recheck,
         )
         .map_err(blocked)?;
+        if resolved.key_secret_ref.is_some() {
+            recheck().map_err(blocked)?;
+        }
     }
     // A change with no journaled step has nothing to recover: it can only
     // dispatch the plan's new create or in-place update, so one the
@@ -367,7 +387,6 @@ pub(super) fn run(
     // unknown, and the driver refuses a later new action unrecorded
     // (`blocked`, its claim standing). Each refusal writes nothing, so a
     // same-attempt executor running meanwhile is unaffected by it.
-    let journal = ops.journal(&intent.operation_id).map_err(blocked)?;
     let held_now = journal.attempt.as_deref() == Some(attempt);
     let untouched = if journal.steps.is_empty() {
         // A same-attempt claim with no step stands; the refusal made no
@@ -453,7 +472,7 @@ pub(super) fn run(
             .record_enrollment(ops, driver.fence(), verified)
             .map_err(claimed)?;
     }
-    // Recorded before any effect: no reservation, route or ARM call
+    // Recorded before any effect: no reservation, route or ARM mutation
     // precedes it (ha-reader-materialization-journal).
     materialization
         .record(ops, driver.fence())
@@ -2522,6 +2541,7 @@ pub(super) mod tests {
     #[test]
     fn an_update_observes_the_revision_it_created_after_its_put() {
         let (w, arm, first) = created();
+        let staged = arm.staged_readers();
         let old = active(&arm, &first.app).unwrap();
         let reader = accept(&w, &first.tenant, &reader_app(), "debug");
         let calls = arm.calls();
@@ -2544,6 +2564,7 @@ pub(super) mod tests {
         assert_eq!(sent[0].resource, reader_app());
         let new = active(&arm, &reader.app).unwrap();
         assert_ne!(new, old);
+        assert_eq!(arm.staged_readers(), staged);
         assert_eq!(*log.borrow(), vec![calls + 1]);
         assert_eq!(route_reader(&w, &reader.tenant).as_deref(), Some(ENDPOINT));
     }
@@ -3005,6 +3026,7 @@ pub(super) mod tests {
         assert_eq!(one(&done), (Outcome::Applied, None));
         // Polled and read back, never sent again.
         assert_eq!(arm.calls(), calls + 1);
+        assert_eq!(arm.staged_readers().len(), 1);
         assert_eq!(*log.borrow(), vec![calls + 1]);
         assert_eq!(route_reader(&w, &reader.tenant).as_deref(), Some(ENDPOINT));
     }
@@ -3039,6 +3061,7 @@ pub(super) mod tests {
         // Never reported refused or safe, never sent again.
         refused(&done, Outcome::Unknown, "cloud_outcome_unknown");
         assert_eq!(arm.calls(), calls + 1);
+        assert_eq!(arm.staged_readers().len(), 1);
         assert_eq!(w.ops.journal(&reader.id).unwrap(), journal);
         assert_eq!(route_reader(&w, &reader.tenant), None);
         assert!(log.borrow().is_empty());
@@ -3142,6 +3165,7 @@ pub(super) mod tests {
         refused(&done, Outcome::Blocked, "actuator_fence_unproven");
         // Once the adapter can create, the holder resumes on its plan.
         arm.refuse_new_creates(false);
+        let staged = arm.staged_readers().len();
         let done = attempt(
             &w,
             (&full(), &evidence),
@@ -3152,6 +3176,7 @@ pub(super) mod tests {
         );
         assert_eq!(one(&done), (Outcome::Applied, None));
         assert_eq!(arm.calls(), calls + 1);
+        assert_eq!(arm.staged_readers().len(), staged + 1);
         assert_eq!(route_reader(&w, &reader.tenant).as_deref(), Some(ENDPOINT));
     }
 

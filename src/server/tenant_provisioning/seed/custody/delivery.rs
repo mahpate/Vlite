@@ -82,12 +82,24 @@ pub(in crate::server::tenant_provisioning) mod sealed {
 #[cfg(all(test, target_os = "linux"))]
 pub(in crate::server::tenant_provisioning) use sealed::Sealed as Recording;
 
-/// One ARM request for the target writer app. An adapter must authorize only
-/// that app, bound the reply, and never redirect, retry or list secret values.
+/// Read the declared storage child and send requests only to the bound writer.
+/// Bound the replies and never redirect, retry or list secret values.
 pub(in crate::server::tenant_provisioning) trait Transport:
     sealed::Sealed
 {
+    fn storage(&self, id: &str) -> Result<Option<Value>, String>;
     fn send(&self, request: Request) -> Result<Reply, ApiError>;
+
+    /// ITEM-010: proves, by one authenticated GET-only read, that the
+    /// writer app `url` addresses declares `identity`, mapped on Azure to
+    /// its client ID and a distinct principal in the management tenant;
+    /// the adapter refuses its secret-bearing installer create otherwise.
+    /// Sends nothing else.
+    fn associate(
+        &self,
+        url: &Url,
+        identity: &crate::server::tenant_provisioning::reader_inputs::Identity,
+    ) -> Result<(), ApiError>;
 }
 
 pub(in crate::server::tenant_provisioning) struct Reply {
@@ -441,11 +453,20 @@ pub(in crate::server::tenant_provisioning) fn deliver(
         {
             return Err(install_unproven());
         }
-        let bound = bound_installer(ops, &loaded, &profile, body)?;
+        seed::check_installer_storage(&profile, writer, |id| arm.storage(id))?;
+        let identity = installer_identity(ops, &loaded, &profile, body)?;
+        let bound = runtime::bind(ops, &intent.operation_id, &identity)?;
+        arm.associate(&writer_url(writer)?, &identity)?;
+        // A management read can outlive the reservation. Rendering files
+        // commits reader trust, so check before it as well as before authorize.
+        let check = || {
+            let (_, snapshot) = candidate_seed(ops, deployments.objects(), intent)?;
+            check_validator(ops, &snapshot, intent, &pending)?;
+            ops.holds(&intent.operation_id, fence)
+        };
+        check()?;
         let files = custody.writer_files(ops, &bound)?;
-        let (_, snapshot) = candidate_seed(ops, deployments.objects(), intent)?;
-        check_validator(ops, &snapshot, intent, &pending)?;
-        ops.holds(&intent.operation_id, fence)?;
+        check()?;
         Some((files, bound, pending))
     } else {
         None
@@ -675,17 +696,27 @@ fn bound_installer(
     profile: &aca::Profile,
     body: &Value,
 ) -> Result<runtime::BoundWriter, ApiError> {
+    let identity = installer_identity(ops, loaded, profile, body)?;
+    runtime::bind(ops, &loaded.intent.operation_id, &identity)
+}
+
+/// The retained writer identity the installer body declares.
+fn installer_identity(
+    ops: &Operations,
+    loaded: &Loaded,
+    profile: &aca::Profile,
+    body: &Value,
+) -> Result<crate::server::tenant_provisioning::reader_inputs::Identity, ApiError> {
     let archive = archive_target::writer(ops, loaded, profile)?;
     let ids = body
         .pointer("/identity/userAssignedIdentities")
         .and_then(Value::as_object)
         .ok_or_else(launch)?;
-    let identity = archive
+    archive
         .writer_identities
-        .iter()
+        .into_iter()
         .find(|i| ids.keys().any(|id| id.eq_ignore_ascii_case(&i.resource_id)))
-        .ok_or_else(launch)?;
-    runtime::bind(ops, &loaded.intent.operation_id, identity)
+        .ok_or_else(launch)
 }
 
 /// Verify a consumed installer intent against the retained original. A
@@ -887,7 +918,7 @@ pub(in crate::server::tenant_provisioning) fn provenance_unproven() -> ApiError 
 pub(in crate::server::tenant_provisioning) struct KeyProvenance {
     operation_id: String,
     writer: String,
-    body: Value,
+    profile: aca::Profile,
     owner: String,
     environment: String,
     secret_name: String,
@@ -903,9 +934,16 @@ pub(in crate::server::tenant_provisioning) struct KeyProvenance {
 }
 
 impl KeyProvenance {
+    pub(in crate::server::tenant_provisioning) fn check_storage(
+        &self,
+        read: impl FnOnce(&str) -> Result<Option<Value>, String>,
+    ) -> Result<(), ApiError> {
+        seed::check_installer_storage(&self.profile, &self.writer, read)
+    }
+
     /// The retained, value-free launch against which ARM revisions are projected.
     pub(in crate::server::tenant_provisioning) fn body(&self) -> &Value {
-        &self.body
+        &self.profile.bodies()[&self.writer]
     }
 
     pub(in crate::server::tenant_provisioning) fn read_bound_writer(
@@ -918,7 +956,7 @@ impl KeyProvenance {
             directory,
             &self.operation_id,
             &self.writer,
-            &self.body,
+            self.body(),
         )?;
         self.read_writer(&client.key_delivery(&self.owner)?)
     }
@@ -961,7 +999,7 @@ impl KeyProvenance {
     pub(in crate::server::tenant_provisioning) fn observed(&self, app: &Value) -> bool {
         bound(
             app,
-            &self.body,
+            self.body(),
             &self.writer,
             &self.owner,
             &self.environment,
@@ -1087,9 +1125,9 @@ pub(in crate::server::tenant_provisioning) fn provenance(
         projected_sha256: text("projected_sha256").to_owned(),
         operation_id: intent.operation_id.clone(),
         writer: writer.to_owned(),
-        body: body.clone(),
         owner: format!("{}:{}", aca::OWNER_TAG, intent.tenant_id),
         environment: environment.to_owned(),
+        profile,
         secret_name: secret_name.to_owned(),
         seed: manifest.receipt.seed(),
     }))

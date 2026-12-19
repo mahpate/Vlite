@@ -1093,6 +1093,73 @@ pub(super) fn configured_destination(profile: &aca::Profile) -> Result<Destinati
     Destination::new(writer, storage)
 }
 
+pub(super) fn check_installer_storage(
+    profile: &aca::Profile,
+    writer: &str,
+    read: impl FnOnce(&str) -> Result<Option<Value>, String>,
+) -> Result<(), ApiError> {
+    // Profile validation permits NFS only on a generated installer with one
+    // Verified storage child. The destination check also binds its /data mount.
+    let bodies = profile.bodies();
+    let nfs_path = "/properties/nfsAzureFile";
+    if !bodies.values().any(|body| body.pointer(nfs_path).is_some()) {
+        return Ok(());
+    }
+
+    let mismatch = || {
+        conflict(
+            "seed_destination_mismatch",
+            "the installer storage observation does not match the accepted create",
+        )
+    };
+    let destination = configured_destination(profile)?;
+    if !writer.eq_ignore_ascii_case(&destination.writer) {
+        return Err(mismatch());
+    }
+    let approved = bodies[&destination.storage]
+        .pointer(nfs_path)
+        .ok_or_else(mismatch)?;
+    let (_, name) = resource_id::parse(&destination.storage).ok_or_else(mismatch)?;
+    let live = read(&destination.storage)
+        .map_err(|_| mismatch())?
+        .ok_or_else(mismatch)?;
+    let get = |path: &[&str]| aca::at(&live, path).map_err(|_| mismatch());
+    for (field, expected) in [
+        ("id", destination.storage.as_str()),
+        ("name", name),
+        ("type", "Microsoft.App/managedEnvironments/storages"),
+    ] {
+        if !get(&[field])?
+            .and_then(Value::as_str)
+            .is_some_and(|value| value.eq_ignore_ascii_case(expected))
+        {
+            return Err(mismatch());
+        }
+    }
+    if get(&["properties", "nfsAzureFile"])? != Some(approved)
+        || get(&["properties", "azureFile"])?.is_some()
+    {
+        return Err(mismatch());
+    }
+    for path in [
+        &["properties", "provisioningState"][..],
+        &["provisioningState"][..],
+    ] {
+        if get(path)?.is_some_and(|state| state.as_str() != Some("Succeeded")) {
+            return Err(mismatch());
+        }
+    }
+    match get(&["tags"])? {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(tags))
+            if !tags
+                .keys()
+                .any(|key| key.eq_ignore_ascii_case(aca::OWNER_TAG)) => {}
+        _ => return Err(mismatch()),
+    }
+    Ok(())
+}
+
 fn installer_storage_binding(app: &Value, storage: &Value, storage_id: &str) -> bool {
     // ARM can interpret another-case spellings of a field; never choose one
     // spelling while leaving another to the platform.
@@ -1221,6 +1288,126 @@ mod installer_destination_tests {
             json!([aca::seed_install_init(OP, &template["containers"][0]).unwrap()]);
     }
 
+    fn nfs_document() -> Value {
+        let mut doc = document();
+        doc["resources"][0]["body"]["properties"]["template"]["volumes"][0]["storageType"] =
+            json!("NfsAzureFile");
+        doc["resources"][1]["body"]["properties"] = json!({"nfsAzureFile": {
+            "server":"account.file.core.windows.net","shareName":"/account/tenant-data","accessMode":"ReadWrite"
+        }});
+        doc
+    }
+
+    fn live_nfs() -> Value {
+        json!({
+            "id": STORAGE.to_ascii_lowercase(),
+            "name": "tenant-data",
+            "type": "microsoft.app/managedenvironments/storages",
+            "properties": {"nfsAzureFile": {
+                "server": "account.file.core.windows.net",
+                "shareName": "/account/tenant-data",
+                "accessMode": "ReadWrite"
+            }}
+        })
+    }
+
+    fn profile(doc: &Value) -> aca::Profile {
+        aca::Profile::parse(&serde_json::to_vec(doc).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn installer_reads_the_retained_child_and_accepts_the_arm_get_shape() {
+        let profile = profile(&nfs_document());
+        let mut called = false;
+        check_installer_storage(&profile, &WRITER.to_ascii_uppercase(), |id| {
+            assert_eq!(id, STORAGE);
+            called = true;
+            Ok(Some(live_nfs()))
+        })
+        .unwrap();
+        assert!(called);
+
+        let mut live = live_nfs();
+        live["properties"]["provisioningState"] = json!("Succeeded");
+        live["tags"] = json!({"unrelated": "tag"});
+        check_installer_storage(&profile, WRITER, |_| Ok(Some(live))).unwrap();
+    }
+
+    #[test]
+    fn installer_refuses_missing_unknown_or_mismatched_storage_observations() {
+        let profile = profile(&nfs_document());
+        let observations = [
+            ("missing", Ok(None)),
+            ("unknown", Err("private transport detail".to_owned())),
+            ("not an object", Ok(Some(json!([])))),
+            (
+                "only a configuration body",
+                Ok(Some(nfs_document()["resources"][1]["body"].clone())),
+            ),
+        ];
+        for (case, observation) in observations {
+            let err = check_installer_storage(&profile, WRITER, |_| observation).unwrap_err();
+            assert_eq!(err.code, "seed_destination_mismatch", "{case}");
+            assert!(!err.message.contains("private transport detail"));
+        }
+
+        for (parent, field, value) in [
+            ("", "id", json!(WRITER)),
+            ("", "type", json!("Microsoft.App/managedEnvironments")),
+            ("", "name", json!("other")),
+            ("", "Id", json!(STORAGE)),
+            ("", "Properties", json!({})),
+            ("", "Tags", json!({})),
+            ("", "provisioningState", json!("Failed")),
+            ("/properties", "provisioningState", json!("Updating")),
+            ("/properties", "ProvisioningState", json!("Succeeded")),
+            ("/properties", "NfsAzureFile", json!({})),
+            ("/properties", "AzureFile", Value::Null),
+            ("/properties/nfsAzureFile", "server", json!("other")),
+            (
+                "/properties/nfsAzureFile",
+                "shareName",
+                json!("/account/other"),
+            ),
+            ("/properties/nfsAzureFile", "accessMode", json!("ReadOnly")),
+            ("/properties/nfsAzureFile", "Server", json!("other")),
+            ("", "tags", json!({"VLITE-TENANT": "owner"})),
+            ("", "tags", json!("unknown")),
+        ] {
+            let mut live = live_nfs();
+            live.pointer_mut(parent).unwrap()[field] = value;
+            let err = check_installer_storage(&profile, WRITER, |_| Ok(Some(live))).unwrap_err();
+            assert_eq!(err.code, "seed_destination_mismatch", "{parent}/{field}");
+        }
+    }
+
+    #[test]
+    fn installer_reads_nothing_for_skipped_or_unbound_profiles() {
+        let no_read = |_: &str| panic!("unexpected storage read");
+        check_installer_storage(&profile(&document()), WRITER, no_read).unwrap();
+
+        let mut key_only = document();
+        let template = &mut key_only["resources"][0]["body"]["properties"]["template"];
+        template.as_object_mut().unwrap().remove("initContainers");
+        template["volumes"] = json!([]);
+        template["containers"][0]["volumeMounts"] = json!([]);
+        key_only["resources"].as_array_mut().unwrap().truncate(1);
+        check_installer_storage(&profile(&key_only), WRITER, no_read).unwrap();
+        key_only
+            .as_object_mut()
+            .unwrap()
+            .remove("seed_configuration");
+        check_installer_storage(&profile(&key_only), WRITER, no_read).unwrap();
+
+        let mut nfs = nfs_document();
+        let err = check_installer_storage(&profile(&nfs), STORAGE, no_read).unwrap_err();
+        assert_eq!(err.code, "seed_destination_mismatch");
+        nfs["resources"][0]["body"]["properties"]["template"]["volumes"][0]["storageName"] =
+            json!("other");
+        let err = check_installer_storage(&profile(&nfs), WRITER, no_read).unwrap_err();
+        assert_eq!(err.code, "seed_destination_unconfigured");
+    }
+
     #[test]
     fn installer_binds_azure_file_to_the_storage_arm_child() {
         let document = document();
@@ -1253,12 +1440,7 @@ mod installer_destination_tests {
 
     #[test]
     fn installer_binds_nfs_to_the_same_environment_storage_child() {
-        let mut doc = document();
-        doc["resources"][0]["body"]["properties"]["template"]["volumes"][0]["storageType"] =
-            json!("NfsAzureFile");
-        doc["resources"][1]["body"]["properties"] = json!({"nfsAzureFile": {
-            "server":"account.file.core.windows.net","shareName":"/account/tenant-data","accessMode":"ReadWrite"
-        }});
+        let mut doc = nfs_document();
         assert!(check(&doc).is_ok());
         doc["resources"][0]["body"]["properties"]["template"]["volumes"][0]["storageName"] =
             json!("other");
