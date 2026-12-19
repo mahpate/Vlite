@@ -91,6 +91,33 @@ Assert (-not [string]::Equals($scaled.OperationId, $result.OperationId, [StringC
 Assert ($scaled.ReaderProfile -ceq $result.ReaderProfile.Replace('"maxReplicas":2', '"maxReplicas":1')) 'Scaling must retain the original reader runtime and key.'
 Assert ($scaled.ScalingRule -ceq $expectedScale.Replace('"max_replicas":2', '"max_replicas":1')) 'Scaling must retain the original app.'
 
+$internal = $fixture.Clone()
+$internal.Remove('Endpoint')
+$domain = 'blue-1.westus3.azurecontainerapps.io'
+$internal.EnvironmentDefaultDomain = $domain
+$endpoint = "https://reader-3024687a1286daf0.internal.$domain"
+$aca = New-VLiteHaTenantReaderProfile @internal
+$expectedInternal = $result.ReaderProfile.Replace($fixture.Endpoint, $endpoint).
+    Replace('"body":{"location":"westus3"}', ('"body":{"location":"westus3","properties":{"defaultDomain":"' + $domain + '"}}')).
+    Replace('"vlite.reader-profile/1"', '"vlite.reader-profile/1-aca-internal"')
+Assert ($aca.ReaderProfile -ceq $expectedInternal -and $aca.ScalingRule -ceq $expectedScale -and
+    $aca.OperationId -ceq $result.OperationId -and $aca.ReaderAppId -ceq $appId -and
+    $aca.KeySecretRef -ceq $keyRef) 'Internal origins must change only the endpoint, verified environment and profile schema.'
+$internalScale = $internal.Clone()
+$internalScale.RequestId = $scale.RequestId
+$internalScale.ReaderCreateOperation = $aca.OperationId
+$internalScale.MaxReplicas = 1
+$acaScaled = New-VLiteHaTenantReaderProfile @internalScale -IncludeSubmission -ApprovalArchiveGeneration 1
+Assert ($acaScaled.OperationId -ceq $scaled.OperationId -and $acaScaled.ReaderAppId -ceq $appId -and
+    $acaScaled.ReaderProfile -ceq $expectedInternal.Replace('"maxReplicas":2', '"maxReplicas":1') -and
+    $acaScaled.ScalingRule -ceq $scaled.ScalingRule -and $acaScaled.ApprovalDraft.approval.endpoint -ceq $endpoint) 'Internal scaling must keep the original app and origin, including in the approval draft.'
+foreach ($label in @('a', ('a' + ('-' * 61) + 'z'))) {
+    $boundary = $internal.Clone()
+    $boundary.EnvironmentDefaultDomain = "$label.westus3.azurecontainerapps.io"
+    $boundaryProfile = (New-VLiteHaTenantReaderProfile @boundary).ReaderProfile | ConvertFrom-Json -AsHashtable
+    Assert ($boundaryProfile.resources[0].body.properties.defaultDomain -ceq $boundary.EnvironmentDefaultDomain) 'Accept DNS labels of length 1 and 63.'
+}
+
 # The dashboard's exact set_readers POST body. Digests computed independently with
 # Python hashlib over each exact UTF-8 document; the documents are ASCII without
 # backslashes, so escaping quotes is their complete JSON string encoding.
@@ -163,8 +190,8 @@ $variant.ControlProjection.prefix = 'tenants/dashboard-ha/control/'
 $preallocated = (New-VLiteHaTenantReaderProfile @variant).ReaderProfile | ConvertFrom-Json -AsHashtable
 Assert ($preallocated.files[2].content.prefix -ceq 'tenants/dashboard-ha/') 'The writer preallocates the archive before tenant ID assignment.'
 
-function Assert-Refused([hashtable]$Override, [string]$Pattern) {
-    $params = $fixture.Clone()
+function Assert-Refused([hashtable]$Override, [string]$Pattern, [hashtable]$Base = $fixture) {
+    $params = $Base.Clone()
     foreach ($name in $Override.Keys) { $params[$name] = $Override[$name] }
     $emitted = [Collections.Generic.List[object]]::new()
     $failure = $null
@@ -203,8 +230,23 @@ Assert-Refused @{ CapacityBytes = 1073741825 } 'CapacityBytes'
 Assert-Refused @{ ReaderPollIntervalMs = 30000 } 'ReaderPollIntervalMs'
 foreach ($origin in @('http://reader.private.example', 'https://reader.private.example/',
     'https://reader.private.example:443', 'https://reader.private.example:65536', 'https://192.0.2.1',
-    'https://reader.private.example?x=1', 'https://user@reader.private.example', 'https://reader.internal.azurecontainerapps.io')) {
+    'https://reader.private.example?x=1', 'https://user@reader.private.example', 'https://reader.internal.azurecontainerapps.io',
+    'https://azurecontainerapps.io', $endpoint, $null, (,$fixture.Endpoint))) {
     Assert-Refused @{ Endpoint = $origin } 'Endpoint'
+}
+Assert-Refused @{ EnvironmentDefaultDomain = $domain } 'exactly one.*Endpoint.*EnvironmentDefaultDomain'
+Assert-Refused @{ Endpoint = $null; EnvironmentDefaultDomain = $domain } 'exactly one.*Endpoint.*EnvironmentDefaultDomain'
+$neither = $internal.Clone()
+$neither.Remove('EnvironmentDefaultDomain')
+Assert-Refused @{} 'exactly one.*Endpoint.*EnvironmentDefaultDomain' $neither
+foreach ($badDomain in @($null, '', (,$domain), 123, "https://$domain", "$domain/", "$domain.",
+    "$domain`n", "$domain$([char]0xad)", "blue-1.westus$([char]0xad)3.azurecontainerapps.io",
+    'blue-1.westus2.azurecontainerapps.io', 'blue-1.WESTUS3.azurecontainerapps.io',
+    'Blue-1.westus3.azurecontainerapps.io', 'blue-1.westus3.AzureContainerApps.io',
+    'blue.1.westus3.azurecontainerapps.io', '-blue.westus3.azurecontainerapps.io',
+    'blue-.westus3.azurecontainerapps.io', 'blue_1.westus3.azurecontainerapps.io',
+    (('a' * 64) + '.westus3.azurecontainerapps.io'), 'westus3.azurecontainerapps.io', 'reader.private.example')) {
+    Assert-Refused @{ EnvironmentDefaultDomain = $badDomain } 'EnvironmentDefaultDomain' $internal
 }
 Assert-Refused @{ ReaderIdentityResourceId = $fixture.WriterIdentities[0].resource_id.ToUpperInvariant() } 'distinct'
 Assert-Refused @{ ReaderIdentityClientId = $fixture.WriterIdentities[0].client_id } 'distinct'
