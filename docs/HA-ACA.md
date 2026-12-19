@@ -1860,9 +1860,14 @@ the following, once:
    declared resource group, actuator identity, host apps and environments.
    Without a bound adapter a new create refuses `create_primitive_unproven`;
    a declared but unproven boundary refuses `isolation_unproven`. The
-   optional built-in Container Apps Contributor role must be explicitly
-   declared for the isolated group. It neither attests inherited admins nor
-   grants managed-identity attachment. Do not grant it on a shared group.
+   provisioning group's own listing must show an active, unconditional
+   app-write assignment to the actuator at that exact group. A grant on
+   an existing app or eligibility to activate a role is not enough.
+   Conditional grants and eligible roles still count when checking for
+   disallowed privileges. The optional built-in Container Apps Contributor
+   role must be explicitly declared for the isolated group. It neither
+   attests inherited admins nor grants managed-identity attachment.
+   Do not grant it on a shared group.
    These checks do not authorize an in-place update, stop or delete.
    An unclaimed, uncancelled create remains eligible for selection.
    To run a different one, pass `--operation`, or cancel the refused one.
