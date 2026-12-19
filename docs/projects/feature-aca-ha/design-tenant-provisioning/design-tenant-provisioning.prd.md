@@ -7543,3 +7543,41 @@ Conditional and eligible grants still count for disallowed privileges.
 The worker evaluates live listings; the regression tests use recorded
 inputs. This check grants no Azure rights, does not authorize identity
 attachment and does not fence outstanding ARM operations.
+
+**ITEM-010 / ITEM-012: declared identity association before secret-bearing creates (partial, 2026-12-19).**
+Writer and reader intents bound an identity resource and client ID, but
+the declaration did not prove that Azure maps them. A new generated
+installer create and a new encrypted reader create now first make one
+authenticated, bounded GET of the declared user-assigned identity at the
+pinned `2023-01-31` API, with the management token that would send the
+PUT. The body must declare exactly that retained identity. The response
+must name the same resource, type and client ID, a valid principal
+distinct from the token's object and the deployment actuator, and the
+token's own valid directory tenant. Otherwise the adapter refuses
+`identity_association_unproven` and sends no PUT; an absent or
+non-actuator token keeps its existing refusal. One create reads the
+identity at most once; a later attempt reads it again. Nothing is logged
+from the read and no new dependency, route or grant is added.
+
+The writer check runs after the installer is bound locally, before any
+custody file read, journal step, intent or app request. The installer PUT
+also requires the proven tenant in its token. Reader secret staging
+requires the body to declare only the resolved identity before acquiring
+the reader credential. The reader's identity GET runs in the create after
+the worker journals the step and stages that credential, but before the
+PUT. A refusal settles the step as failed. Reconciliation of recorded
+intents and resumed steps stays read-only and does not read the identity.
+
+Scripted loopback tests drive the real adapter through matching proof and
+absent, forbidden, failed, dropped, non-JSON, duplicate-key, mismatched or
+missing-field, actuator or token principal, cross-tenant, invalid token
+claim and undeclared identity cases. They assert one identity GET, no PUT
+on refusal and no second identity read or create.
+Custody tests assert that a refused installer records nothing.
+
+This is point-in-time evidence of the identity mapping only. It proves no
+role assignment, effective permission, image pull access or fence. Token
+claims are decoded from the adapter's own managed-identity token without
+signature verification, and the actuator needs read access to the
+identity. Key-only writer delivery, reader creates without staged secrets
+and manual failover are unchanged.

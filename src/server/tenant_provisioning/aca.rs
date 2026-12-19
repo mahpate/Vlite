@@ -227,13 +227,16 @@ pub(super) trait Arm {
     /// anything, so a refusal records nothing. Adapters that never send
     /// secret values (fakes) accept and ignore it; one that sends them
     /// ([`super::arm::ArmClient`]) refuses unless the set is exactly the
-    /// body's declared one and its token source is custody-backed.
+    /// body's declared one and its token source is custody-backed, and
+    /// (ITEM-010) unless the body declares exactly `identity`; its create
+    /// then proves that identity mapped on Azure before the PUT.
     fn stage_reader_secrets(
         &self,
         _app: &str,
         _tenant: &str,
         _token_ref: &str,
         _secrets: &[super::reader_inputs::SecretFile],
+        _identity: &super::reader_inputs::Identity,
     ) -> Result<(), ApiError> {
         Ok(())
     }

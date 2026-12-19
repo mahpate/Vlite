@@ -1544,6 +1544,26 @@ startup token at `/run/vlite-token/backend.token`, and five files under
 `archive-target.json` and `archive-policy.json`. Key-only delivery still
 supplies just the key.
 
+Before a fresh installer delivery records a journal step or intent, reads
+the writer's custody files or sends any app request, the adapter reads the
+writer's declared user-assigned identity once. It sends one GET of
+`Microsoft.ManagedIdentity/userAssignedIdentities`, API version
+`2023-01-31`, with the isolation actuator's management token. The body must
+declare exactly that one retained identity. The response must name the same
+resource, type and client ID, a valid principal that is neither the token's
+object nor the actuator, and the token's own valid directory tenant. The
+installer PUT then requires that tenant in its token. A missing, malformed,
+duplicate-key, mismatched or failed read, or an invalid identity,
+declaration or token claim, refuses `identity_association_unproven` and
+sends nothing; an absent or non-actuator token keeps its existing refusal.
+One delivery reads the identity at most once; a later delivery reads it
+again. The actuator needs read access to the identity resource; nothing
+grants it. This is point-in-time evidence of the mapping only. It proves
+no role assignment, effective permission, pull access or fence. The token
+claims are decoded from the adapter's own managed-identity token, not
+signature-verified. Key-only delivery and reconciliation of a recorded
+intent do not read the identity.
+
 For `ready`, use the generated `backend-<tenant_id>` audience, projection
 object `control/projection.json` under the bound control prefix, and
 `s_ctl_ms: 10000`. The backend polls on startup. Without clock proof, only
@@ -1628,6 +1648,17 @@ the approved bundle against that same tenant and create. A missing or
 different pin gives `reader_trust_mismatch`. An older delivery without a
 pin cannot authorize a new encrypted reader; do not backfill it from the
 reader or current operator file. Recorded writer delivery stays read-only.
+
+Staging a new encrypted reader's secrets also requires its body to declare
+exactly the resolved reader identity, before the reader token is acquired;
+otherwise it refuses `reader_secret_source_unproven`. Its create then makes
+the same single identity read as the installer, with the same management
+token as its PUT, after the worker journals the step and before the PUT.
+Without proof it refuses `identity_association_unproven`: no PUT is sent,
+the step settles as `failed:identity_association_unproven` and the call
+returns `cloud_action_failed`. A resumed step only reads the app back and
+does not read the identity. Reader creates without staged secrets are
+unchanged.
 
 Review `$result.WriterRequestDigest` independently against the retained
 create. `$result.ReaderApprovalDraft` is a separate, unsubmitted request.
@@ -2872,6 +2903,7 @@ blocked dispatch. Writer archive admission applies to disposable writers only.
 | `reader_materialization_conflict` | 409 | A well-formed recorded materialization binds the generation or operation differently. | Inspect the existing operation/generation binding. Do not overwrite or adopt the conflicting record for a retry. |
 | `reader_materialization_invalid` | 503 | A recorded materialization is invalid. | Preserve the record and escalate coordination-state recovery; do not delete and recreate it to force a retry. |
 | `reader_profile_invalid` | 400 | The reader profile fails schema, resource or delivery-layout validation. | Correct the reported profile error and obtain controller approval for changed retained inputs. |
+| `identity_association_unproven` | 409 | Before a new generated installer's or encrypted reader's secret-bearing create, one pinned GET of its declared user-assigned identity did not prove that resource, type and client ID mapped to a valid principal distinct from the actuator and token object in the management token's directory tenant, or the read failed. Nothing was sent. The installer returns this code; a reader's journaled create step instead settles as `failed:identity_association_unproven` and its call returns `cloud_action_failed`. This is not evidence of permissions. | Verify the identity's resource ID and client ID against the retained inputs, and confirm the actuator can read that identity, before any retry. Never weaken the declared identity, grant broader rights, or bypass the check to get past the refusal. |
 
 Statuses and meanings come from `src/server/archive_admission.rs`,
 `src/server/authority.rs`, `src/server/writer_authority/disposable.rs`,
@@ -2882,8 +2914,10 @@ drill and restore refusals, and `Runtime::open_attempt`, its status from
 `src/server/tenant_provisioning/seed/bootstrap.rs` (the seed-publish
 refusals, using `tenant_provisioning.rs::conflict`),
 `src/server/reader_apply/strict.rs` (using
-`follower.rs::error`) and `src/server/tenant_provisioning/reader_inputs.rs`
-(using `tenant_provisioning.rs::conflict`), with the
+`follower.rs::error`), `src/server/tenant_provisioning/reader_inputs.rs`
+(using `tenant_provisioning.rs::conflict`) and
+`src/server/tenant_provisioning/arm.rs` (the identity association
+refusal), with the
 [S2 interface](projects/feature-aca-ha/design-tenant-provisioning/dd009-s2-interface.md),
 [S3 admission](projects/feature-aca-ha/design-tenant-provisioning/dd009-s3-admission.md)
 and [S4 strict-reader](projects/feature-aca-ha/design-tenant-provisioning/dd009-s4-strict-reader.md)

@@ -88,6 +88,17 @@ pub(in crate::server::tenant_provisioning) trait Transport:
     sealed::Sealed
 {
     fn send(&self, request: Request) -> Result<Reply, ApiError>;
+
+    /// ITEM-010: proves, by one authenticated GET-only read, that the
+    /// writer app `url` addresses declares `identity`, mapped on Azure to
+    /// its client ID and a distinct principal in the management tenant;
+    /// the adapter refuses its secret-bearing installer create otherwise.
+    /// Sends nothing else.
+    fn associate(
+        &self,
+        url: &Url,
+        identity: &crate::server::tenant_provisioning::reader_inputs::Identity,
+    ) -> Result<(), ApiError>;
 }
 
 pub(in crate::server::tenant_provisioning) struct Reply {
@@ -442,6 +453,13 @@ pub(in crate::server::tenant_provisioning) fn deliver(
             return Err(install_unproven());
         }
         let bound = bound_installer(ops, &loaded, &profile, body)?;
+        // ITEM-010: before any journal step, intent, file or request that
+        // could carry a secret, one read proves the writer's retained,
+        // declared identity mapped (the installer create needs it).
+        arm.associate(
+            &writer_url(writer)?,
+            &installer_identity(ops, &loaded, &profile, body)?,
+        )?;
         let files = custody.writer_files(ops, &bound)?;
         let (_, snapshot) = candidate_seed(ops, deployments.objects(), intent)?;
         check_validator(ops, &snapshot, intent, &pending)?;
@@ -675,17 +693,27 @@ fn bound_installer(
     profile: &aca::Profile,
     body: &Value,
 ) -> Result<runtime::BoundWriter, ApiError> {
+    let identity = installer_identity(ops, loaded, profile, body)?;
+    runtime::bind(ops, &loaded.intent.operation_id, &identity)
+}
+
+/// The retained writer identity the installer body declares.
+fn installer_identity(
+    ops: &Operations,
+    loaded: &Loaded,
+    profile: &aca::Profile,
+    body: &Value,
+) -> Result<crate::server::tenant_provisioning::reader_inputs::Identity, ApiError> {
     let archive = archive_target::writer(ops, loaded, profile)?;
     let ids = body
         .pointer("/identity/userAssignedIdentities")
         .and_then(Value::as_object)
         .ok_or_else(launch)?;
-    let identity = archive
+    archive
         .writer_identities
-        .iter()
+        .into_iter()
         .find(|i| ids.keys().any(|id| id.eq_ignore_ascii_case(&i.resource_id)))
-        .ok_or_else(launch)?;
-    runtime::bind(ops, &loaded.intent.operation_id, identity)
+        .ok_or_else(launch)
 }
 
 /// Verify a consumed installer intent against the retained original. A

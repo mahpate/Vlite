@@ -351,6 +351,7 @@ pub(super) fn run(
             &intent.tenant_id,
             &resolved.token_secret_ref,
             &resolved.secrets,
+            &resolved.identity,
         )
         .map_err(blocked)?;
     }

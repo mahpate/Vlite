@@ -899,6 +899,7 @@ mod tests {
             _: &str,
             _: &str,
             _: &[super::super::reader_inputs::SecretFile],
+            _: &super::super::reader_inputs::Identity,
         ) -> Result<(), ApiError> {
             self.0.lock().unwrap().staged_readers.push(app.to_owned());
             Ok(())

@@ -93,6 +93,14 @@ const CODE_MAX: usize = 128;
 const NAME_MAX: usize = 128;
 /// The ARM resource type of a listed revision.
 const REVISION_TYPE: &str = "Microsoft.App/containerApps/revisions";
+/// ITEM-010: the pinned `Microsoft.ManagedIdentity` api-version of the one
+/// identity read before a new secret-bearing create, and the ARM resource
+/// type it must answer with.
+const IDENTITY_API_VERSION: &str = "2023-01-31";
+const IDENTITY_TYPE: &str = "Microsoft.ManagedIdentity/userAssignedIdentities";
+/// The refusal of a new secret-bearing create whose declared identity
+/// was not proven mapped ([`ArmClient::associated`]).
+const ASSOCIATION_UNPROVEN: &str = "identity_association_unproven";
 
 const ASYNC: &str = "async:";
 const LOCATION: &str = "location:";
@@ -147,10 +155,13 @@ use super::seed::custody::reader_token::ReaderCredentials;
 pub(super) type ReaderTokens =
     std::sync::Arc<dyn Fn(ReaderRequest<'_>) -> Result<ReaderCredentials, ApiError> + Send + Sync>;
 
-/// Staged `(name, value)` secrets, wiped on drop.
+/// Staged `(name, value)` secrets, wiped on drop, and the identity the
+/// body declares alone for them (ITEM-010: proven on Azure before the
+/// one create that carries them).
 struct Staged {
     owner: String,
     values: Vec<(String, String)>,
+    identity: super::reader_inputs::Identity,
 }
 
 impl Drop for Staged {
@@ -513,6 +524,54 @@ impl ArmClient {
         }
     }
 
+    /// ITEM-010: the management token's directory tenant when one pinned
+    /// ([`IDENTITY_API_VERSION`]), bounded GET of the user-assigned identity
+    /// `identity`, which `declared` declares alone ([`declares_only`]),
+    /// answers exactly that resource and type with its client ID, a valid
+    /// principal that is neither the token's object nor the actuator, in
+    /// the token's own valid directory tenant. `None` (no read, when the
+    /// identity, declaration or token claims are invalid) otherwise; never
+    /// retried, and nothing is logged. A point-in-time read of the mapping
+    /// only: it proves no role, permission or fence.
+    fn associated(
+        &self,
+        token: &str,
+        identity: &super::reader_inputs::Identity,
+        declared: &Value,
+    ) -> Option<String> {
+        use super::reader_inputs::guid;
+        if !identity.valid() || !declares_only(declared, identity) {
+            return None;
+        }
+        let claims = claims(token)?;
+        let claim = |name: &str| {
+            claims
+                .get(name)
+                .and_then(Value::as_str)
+                .filter(|value| guid(value))
+        };
+        let (oid, tid) = (claim("oid")?, claim("tid")?);
+        let url = self.url_version(&identity.resource_id, "", IDENTITY_API_VERSION);
+        let reply = self.fetch(&url, token, None)?;
+        let found = (reply.status == 200).then(|| reply.json()).flatten()?;
+        let text = |pointer: &str| found.pointer(pointer).and_then(Value::as_str);
+        let is = |pointer: &str, want: &str| {
+            text(pointer).is_some_and(|value| guid(value) && value.eq_ignore_ascii_case(want))
+        };
+        let principal = text("/properties/principalId").filter(|value| guid(value))?;
+        let distinct = !principal.eq_ignore_ascii_case(oid)
+            && !self
+                .actuator
+                .as_deref()
+                .is_some_and(|actuator| principal.eq_ignore_ascii_case(actuator));
+        (text("/id").is_some_and(|id| id.eq_ignore_ascii_case(&identity.resource_id))
+            && text("/type").is_some_and(|kind| kind.eq_ignore_ascii_case(IDENTITY_TYPE))
+            && is("/properties/clientId", &identity.client_id)
+            && distinct
+            && is("/properties/tenantId", tid))
+        .then(|| tid.to_owned())
+    }
+
     /// Read-only: one GET of the container app `id`, `None` when it does not
     /// exist, else why it is unknown. It sends nothing but that GET (and the
     /// token request).
@@ -554,7 +613,14 @@ impl ArmClient {
     /// document no conditional header for either; that proves nothing
     /// either way). Between such a GET and the mutation a replacement could
     /// be overwritten, deleted or stopped, and readback could not tell.
-    fn admit(&self, call: &Call) -> Result<Vec<u8>, ArmError> {
+    ///
+    /// ITEM-010: an admitted create of staged reader secrets also returns
+    /// the identity they were staged for, proven before its PUT
+    /// ([`Self::create`]).
+    fn admit(
+        &self,
+        call: &Call,
+    ) -> Result<(Vec<u8>, Option<super::reader_inputs::Identity>), ArmError> {
         let (kind, name) = match resource_id::parse(&call.resource) {
             Some(parsed) => parsed,
             None => return Err(refused("resource_id_invalid")),
@@ -591,7 +657,7 @@ impl ArmClient {
                     });
                 }
                 if !aca::secret_volume(body) && !matches!(aca::reader_delivery(body), Ok(Some(_))) {
-                    return Ok(sent);
+                    return Ok((sent, None));
                 }
                 // A declared secret is sent only from the staged, checked set.
                 let staged = self.staged.lock().map_err(|_| ArmError::Unknown)?;
@@ -601,7 +667,10 @@ impl ArmClient {
                 if secrets.owner != call.owner {
                     return Err(refused("reader_secret_source_unproven"));
                 }
-                with_secrets(sent, &secrets.values)
+                Ok((
+                    with_secrets(sent, &secrets.values)?,
+                    Some(secrets.identity.clone()),
+                ))
             }
             Verb::Update { config_digest } => {
                 sendable(config_digest)?;
@@ -618,7 +687,17 @@ impl ArmClient {
     /// coded ARM rejection. Any other outcome (no response, a 5xx, an
     /// uncoded reply) is unknown: the handle reads the resource back, and
     /// only an exact readback with our provenance settles it.
-    fn create(&self, call: &Call, body: Vec<u8>) -> Result<String, ArmError> {
+    ///
+    /// ITEM-010: a create carrying staged reader secrets for `identity` is
+    /// refused (`identity_association_unproven`), with no PUT, unless one
+    /// pinned GET of that identity with the same token proves it mapped
+    /// ([`Self::associated`]).
+    fn create(
+        &self,
+        call: &Call,
+        body: Vec<u8>,
+        identity: Option<&super::reader_inputs::Identity>,
+    ) -> Result<String, ArmError> {
         let started = self
             .clock
             .now()
@@ -646,6 +725,14 @@ impl ArmClient {
             if !oid.is_some_and(|oid| oid.eq_ignore_ascii_case(actuator)) {
                 return Err(refused("actuator_identity_mismatch"));
             }
+        }
+        if let Some(identity) = identity
+            && self
+                .body(&call.resource)
+                .and_then(|declared| self.associated(&token, identity, declared))
+                .is_none()
+        {
+            return Err(refused(ASSOCIATION_UNPROVEN));
         }
         // A slow identity lookup can leave even the first readback out of time.
         // Only refuse before dispatch; expiry after sending cannot undo a PUT.
@@ -952,12 +1039,19 @@ impl Arm for ArmClient {
     /// exactly the body's declared ones ([`aca::reader_secret_names`]), and
     /// every file's bytes are UTF-8 matching its digest. No error repeats a
     /// value.
+    ///
+    /// ITEM-010: also refused unless `identity` is a valid user-assigned
+    /// identity and the body declares it alone ([`declares_only`]), checked
+    /// before the reader credential is acquired. Staging reads nothing on
+    /// Azure (it also runs on resume); the create proves the association
+    /// ([`Self::associated`]) before its one PUT.
     fn stage_reader_secrets(
         &self,
         app: &str,
         tenant: &str,
         token_ref: &str,
         secrets: &[super::reader_inputs::SecretFile],
+        identity: &super::reader_inputs::Identity,
     ) -> Result<(), ApiError> {
         self.staged
             .lock()
@@ -971,6 +1065,9 @@ impl Arm for ArmClient {
             .body(app)
             .filter(|_| self.bound_app(app))
             .ok_or_else(reader_source_refused)?;
+        if !identity.valid() || !declares_only(body, identity) {
+            return Err(reader_source_refused());
+        }
         let delivery = match aca::reader_delivery(body) {
             Ok(Some(delivery)) => delivery,
             _ => return Err(reader_source_refused()),
@@ -1000,6 +1097,7 @@ impl Arm for ArmClient {
         let mut staged = Staged {
             owner: format!("{}:{tenant}", aca::OWNER_TAG),
             values: Vec::with_capacity(want.len()),
+            identity: identity.clone(),
         };
         for file in secrets {
             if !names.insert(file.name.clone()) || super::sha256_hex(&file.bytes) != file.sha256 {
@@ -1043,8 +1141,8 @@ impl Arm for ArmClient {
     /// [`Self::admit`]) except an admitted bound create, sent once
     /// ([`Self::create`]); handles persisted earlier still poll.
     fn begin(&self, call: &Call) -> Result<String, ArmError> {
-        let body = self.admit(call)?;
-        self.create(call, body)
+        let (body, identity) = self.admit(call)?;
+        self.create(call, body, identity.as_ref())
     }
 
     fn poll(&self, operation: &str) -> Result<Poll, ArmError> {
@@ -1672,6 +1770,8 @@ impl ArmClient {
             writer: std::sync::OnceLock::new(),
             absent: std::sync::atomic::AtomicBool::new(false),
             put: std::sync::atomic::AtomicBool::new(false),
+            asked: std::sync::atomic::AtomicBool::new(false),
+            associated: std::sync::OnceLock::new(),
         })
     }
 }
@@ -1682,16 +1782,46 @@ impl ArmClient {
 /// after this adapter read it absent, sends exactly the mapped profile body
 /// with our owner tag and the exact key-only or installer secret inventory,
 /// with a token of the proven actuator. Nothing is retried, redirected or resent.
+///
+/// ITEM-010: an installer's PUT is sent only after this adapter's one
+/// identity read ([`super::seed::custody::delivery::Transport::associate`])
+/// proved the writer's declared identity mapped, in the PUT token's tenant.
 pub(super) struct KeyDelivery<'a> {
     arm: &'a ArmClient,
     owner: String,
     writer: std::sync::OnceLock<String>,
     absent: std::sync::atomic::AtomicBool,
     put: std::sync::atomic::AtomicBool,
+    /// Whether the one identity read was asked for.
+    asked: std::sync::atomic::AtomicBool,
+    /// The management directory tenant the identity read proved.
+    associated: std::sync::OnceLock<String>,
 }
 
 fn delivery_refused(detail: &'static str) -> ApiError {
     super::conflict("writer_key_delivery_refused", detail)
+}
+
+fn association_unproven() -> ApiError {
+    super::conflict(
+        ASSOCIATION_UNPROVEN,
+        "the declared identity was not proven mapped to a distinct principal in the management tenant; nothing was sent",
+    )
+}
+
+/// ITEM-010: whether `body` declares exactly the one user-assigned identity
+/// `identity` (by resource ID, in any letter case) and nothing else.
+fn declares_only(body: &Value, identity: &super::reader_inputs::Identity) -> bool {
+    body.pointer("/identity/type").and_then(Value::as_str) == Some("UserAssigned")
+        && body
+            .pointer("/identity/userAssignedIdentities")
+            .and_then(Value::as_object)
+            .is_some_and(|declared| {
+                declared.len() == 1
+                    && declared
+                        .keys()
+                        .all(|id| id.eq_ignore_ascii_case(&identity.resource_id))
+            })
 }
 
 /// Whether `value` holds a `secretRef` naming `name`.
@@ -1921,6 +2051,24 @@ impl KeyDelivery<'_> {
                 "the management token does not carry the proven isolation actuator; nothing was sent",
             ));
         }
+        // ITEM-010: an installer is created only in the directory tenant
+        // its identity read proved, with this adapter's (cached) token.
+        if self
+            .arm
+            .body(writer)
+            .and_then(aca::seed_install_operation)
+            .is_some()
+        {
+            let tid = claims(&token)
+                .and_then(|c| c.get("tid").and_then(Value::as_str).map(str::to_owned));
+            let proven = self.associated.get().is_some_and(|proven| {
+                tid.is_some_and(|tid| tid.eq_ignore_ascii_case(proven))
+            });
+            if !proven {
+                crate::crypto::wipe(&mut bytes);
+                return Err(association_unproven());
+            }
+        }
         // The client consumes and drops the body; reqwest cannot wipe it.
         let response = self
             .arm
@@ -1956,6 +2104,45 @@ impl super::seed::custody::delivery::Transport for KeyDelivery<'_> {
             status: reply.status,
             bytes: reply.body.unwrap_or_default(),
         })
+    }
+
+    /// ITEM-010: the one identity read of this adapter, by
+    /// [`ArmClient::associated`] with a token of the proven actuator, for
+    /// the writer app `url` addresses; asked again, refused unread. Nothing
+    /// else is sent; an installer's PUT needs it to have passed.
+    fn associate(
+        &self,
+        url: &Url,
+        identity: &super::reader_inputs::Identity,
+    ) -> Result<(), ApiError> {
+        use std::sync::atomic::Ordering;
+        let writer = self.writer(url)?;
+        let declared = self
+            .arm
+            .body(writer)
+            .ok_or_else(|| delivery_refused("the writer has no mapped profile body"))?;
+        if self.asked.swap(true, Ordering::SeqCst) {
+            return Err(delivery_refused("the identity is read once"));
+        }
+        let token = self.arm.token().ok_or_else(|| {
+            super::conflict("token_unavailable", "no management token; nothing was sent")
+        })?;
+        let actuator = self.arm.actuator.as_deref().unwrap_or_default();
+        if !claims(&token)
+            .and_then(|c| c.get("oid").and_then(Value::as_str).map(str::to_owned))
+            .is_some_and(|oid| oid.eq_ignore_ascii_case(actuator))
+        {
+            return Err(super::conflict(
+                "actuator_identity_mismatch",
+                "the management token does not carry the proven isolation actuator; nothing was sent",
+            ));
+        }
+        let tid = self
+            .arm
+            .associated(&token, identity, declared)
+            .ok_or_else(association_unproven)?;
+        let _ = self.associated.set(tid);
+        Ok(())
     }
 }
 
@@ -6144,10 +6331,16 @@ mod tests {
         app(&aca::bound_app_name(BOUND_OP, "writer").unwrap())
     }
 
-    /// The management token as IMDS issues it: a JWT naming our principal.
+    /// The management token as IMDS issues it: a JWT naming our principal
+    /// in its directory tenant.
     fn jwt_token() -> Step {
+        jwt_with(
+            json!({"oid": "99999999-0000-0000-0000-000000000000", "appid": PRINCIPAL, "tid": DIRECTORY}),
+        )
+    }
+
+    fn jwt_with(claims: Value) -> Step {
         use base64::Engine;
-        let claims = json!({"oid": "99999999-0000-0000-0000-000000000000", "appid": PRINCIPAL});
         let payload =
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string().as_bytes());
         on(
@@ -6157,6 +6350,135 @@ mod tests {
                 "expires_on": "99999999999"}),
             ),
         )
+    }
+
+    // ------------------------------------- ITEM-010 identity association
+
+    /// The management token's (fake) directory tenant.
+    const DIRECTORY: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    /// A fake user-assigned identity a secret-bearing body declares.
+    const MI_ID: &str = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-1/providers/Microsoft.ManagedIdentity/userAssignedIdentities/mi-1";
+    const MI_CLIENT: &str = "0a0a0a0a-1b1b-2c2c-3d3d-4e4e4e4e4e4e";
+    const MI_PRINCIPAL: &str = "5f5f5f5f-6a6a-7b7b-8c8c-9d9d9d9d9d9d";
+
+    /// The retained authorized identity: `MI_ID` and its client ID.
+    fn mi() -> super::super::reader_inputs::Identity {
+        super::super::reader_inputs::Identity {
+            resource_id: MI_ID.into(),
+            client_id: MI_CLIENT.into(),
+        }
+    }
+
+    /// A body's declaration of exactly `MI_ID`.
+    fn declared() -> Value {
+        json!({"type": "UserAssigned", "userAssignedIdentities": {MI_ID: {}}})
+    }
+
+    /// The one pinned identity read.
+    fn mi_line() -> String {
+        format!("GET {MI_ID}?api-version=2023-01-31")
+    }
+
+    /// `MI_ID` as ARM answers it: a recased ID and server-filled fields.
+    fn mi_found() -> Value {
+        json!({
+            "id": MI_ID.replace("resourceGroups", "resourcegroups"),
+            "name": "mi-1",
+            "type": "Microsoft.ManagedIdentity/userAssignedIdentities",
+            "location": "westus2",
+            "tags": {},
+            "properties": {"clientId": MI_CLIENT, "principalId": MI_PRINCIPAL, "tenantId": DIRECTORY}
+        })
+    }
+
+    /// Every identity read that does not prove `mi()` mapped to a distinct
+    /// principal in the token's directory tenant, each with its reason.
+    fn unassociated() -> Vec<(&'static str, Step)> {
+        let edited = |edit: &dyn Fn(&mut Value)| {
+            let mut found = mi_found();
+            edit(&mut found);
+            ok(found)
+        };
+        let field = |name: &'static str, value: Value| {
+            edited(&move |f: &mut Value| f["properties"][name] = value.clone())
+        };
+        let removed = |name: &'static str| {
+            edited(&move |f: &mut Value| {
+                f["properties"].as_object_mut().unwrap().remove(name);
+            })
+        };
+        let other = "12121212-3434-5656-7878-909090909090";
+        let duplicate = mi_found()
+            .to_string()
+            .replacen('{', &format!("{{\"id\":{},", json!(MI_ID)), 1);
+        vec![
+            ("absent", on(mi_line(), status(404))),
+            ("forbidden", on(mi_line(), status(403))),
+            ("server error", on(mi_line(), status(500))),
+            ("no response", dropped(mi_line())),
+            ("not json", on(mi_line(), reply(200, &[], "not json"))),
+            ("ambiguous json", on(mi_line(), reply(200, &[], &duplicate))),
+            (
+                "another identity",
+                on(
+                    mi_line(),
+                    edited(&|f| f["id"] = json!(MI_ID.replace("mi-1", "mi-2"))),
+                ),
+            ),
+            (
+                "no id",
+                on(
+                    mi_line(),
+                    edited(&|f| {
+                        f.as_object_mut().unwrap().remove("id");
+                    }),
+                ),
+            ),
+            (
+                "another type",
+                on(
+                    mi_line(),
+                    edited(&|f| f["type"] = json!("Microsoft.App/containerApps")),
+                ),
+            ),
+            (
+                "no type",
+                on(
+                    mi_line(),
+                    edited(&|f| {
+                        f.as_object_mut().unwrap().remove("type");
+                    }),
+                ),
+            ),
+            (
+                "no properties",
+                on(
+                    mi_line(),
+                    edited(&|f| {
+                        f.as_object_mut().unwrap().remove("properties");
+                    }),
+                ),
+            ),
+            ("another client", on(mi_line(), field("clientId", json!(other)))),
+            ("no client", on(mi_line(), removed("clientId"))),
+            ("malformed client", on(mi_line(), field("clientId", json!("client")))),
+            (
+                "actuator principal",
+                on(mi_line(), field("principalId", json!(ACTUATOR))),
+            ),
+            ("no principal", on(mi_line(), removed("principalId"))),
+            ("null principal", on(mi_line(), field("principalId", Value::Null))),
+            (
+                "malformed principal",
+                on(mi_line(), field("principalId", json!(&MI_PRINCIPAL[1..]))),
+            ),
+            ("another tenant", on(mi_line(), field("tenantId", json!(other)))),
+            ("no tenant", on(mi_line(), removed("tenantId"))),
+            (
+                "malformed tenant",
+                on(mi_line(), field("tenantId", json!(format!("{DIRECTORY}0")))),
+            ),
+        ]
     }
 
     fn bound_adapter(base: &str, id: &str) -> ArmClient {
@@ -6437,11 +6759,12 @@ mod tests {
     const READER_TOKEN: &str = "ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12";
 
     /// A reader body at generation 3 whose container takes its token from
-    /// the secret `reader-token`.
+    /// the secret `reader-token`, declaring exactly the identity `mi()`.
     fn reader_body() -> Value {
         let mut body = delivered(desired(IMAGE), 3);
         body["properties"]["template"]["containers"][0]["env"] =
             json!([{"name": "VLITE_AUTH_TOKEN", "secretRef": "reader-token"}]);
+        body["identity"] = declared();
         body
     }
 
@@ -6490,6 +6813,7 @@ mod tests {
         let digest = digest::config_digest(&body);
         let mut live = found(IMAGE, Some(OWNER));
         live["properties"]["template"] = body["properties"]["template"].clone();
+        live["identity"] = body["identity"].clone();
         let fake = serve(listener, vec![token(), on(line("GET", &id), ok(live))]);
         let mut arm = ArmClient::reader_at(
             &base,
@@ -6505,7 +6829,7 @@ mod tests {
         .unwrap();
         TestClock::install(&mut arm, START);
         assert_eq!(
-            arm.stage_reader_secrets(&id, "t-1", "reader-token", &reader_files())
+            arm.stage_reader_secrets(&id, "t-1", "reader-token", &reader_files(), &mi())
                 .unwrap_err()
                 .code,
             "reader_secret_source_unproven"
@@ -6622,9 +6946,26 @@ mod tests {
         // the settled create must not send the credentials a second time.
         let mut steps = vec![jwt_token(), get_env()];
         if !resume {
+            // ITEM-010: the declared identity is read once, just before the PUT.
+            let identity = json!({
+                "id": resolved.identity.resource_id,
+                "type": "Microsoft.ManagedIdentity/userAssignedIdentities",
+                "properties": {
+                    "clientId": resolved.identity.client_id,
+                    "principalId": MI_PRINCIPAL,
+                    "tenantId": DIRECTORY,
+                },
+            });
             steps.extend([
                 get_env(),
                 on(line("GET", id), status(404)),
+                on(
+                    format!(
+                        "GET {}?api-version=2023-01-31",
+                        resolved.identity.resource_id
+                    ),
+                    ok(identity),
+                ),
                 on(line("PUT", id), reply(201, &[], "{}")),
                 get_app(),
                 get_app(),
@@ -6668,6 +7009,9 @@ mod tests {
     /// The reader secret source: a bound create of a reader body sends the
     /// staged, digest-checked projections and the tenant's reader token as
     /// exactly its `configuration.secrets`, once; restaging replaces them.
+    /// ITEM-010: only after one pinned read of the staged declared identity
+    /// proves it is that client ID, a distinct principal, in the token's
+    /// directory tenant.
     #[test]
     fn a_bound_reader_create_sends_exactly_its_staged_secrets() {
         let (listener, base) = bind();
@@ -6676,6 +7020,7 @@ mod tests {
             listener,
             vec![
                 jwt_token(),
+                on(mi_line(), ok(mi_found())),
                 on(
                     line("PUT", &id),
                     reply(
@@ -6688,10 +7033,10 @@ mod tests {
         );
         let arm = reader_adapter(&base, &id, Some(READER_TOKEN));
         let files = reader_files();
-        arm.stage_reader_secrets(&id, "t-1", "reader-token", &files)
+        arm.stage_reader_secrets(&id, "t-1", "reader-token", &files, &mi())
             .unwrap();
         // Restaging replaces the one entry.
-        arm.stage_reader_secrets(&id, "t-1", "reader-token", &files)
+        arm.stage_reader_secrets(&id, "t-1", "reader-token", &files, &mi())
             .unwrap();
         assert_eq!(arm.staged.lock().unwrap().len(), 1);
         let mut foreign = call(&id, reader_create());
@@ -6702,8 +7047,15 @@ mod tests {
         );
         arm.begin(&call(&id, reader_create())).unwrap();
         let seen = fake.finish();
-        assert_eq!(seen.len(), 2);
-        let sent: Value = serde_json::from_slice(&seen[1].body).unwrap();
+        assert_eq!(seen.len(), 3);
+        assert!(seen[1].body.is_empty());
+        assert!(
+            seen[1]
+                .header("authorization")
+                .unwrap()
+                .starts_with("Bearer eyJ")
+        );
+        let sent: Value = serde_json::from_slice(&seen[2].body).unwrap();
         let mut expected: Value =
             serde_json::from_slice(&tagged(&reader_body(), OWNER).unwrap()).unwrap();
         let mut secrets: Vec<Value> = files
@@ -6713,6 +7065,90 @@ mod tests {
         secrets.push(json!({"name": "reader-token", "value": READER_TOKEN}));
         expected["properties"]["configuration"]["secrets"] = json!(secrets);
         assert_eq!(sent, expected);
+    }
+
+    /// ITEM-010: a staged reader create sends no secret unless one pinned,
+    /// bounded GET of its declared identity proves exactly that resource
+    /// and client ID, a valid principal distinct from the actuator, in the
+    /// management token's own valid directory tenant. Anything else (a
+    /// failed, missing, ambiguous, malformed or mismatched read, or a token
+    /// naming no valid tenant) refuses with no PUT; the read is never
+    /// retried and no refusal repeats a token or reply.
+    #[test]
+    fn a_bound_reader_create_sends_nothing_unless_its_identity_is_associated() {
+        let id = bound_app();
+        let files = reader_files();
+        let mut cases: Vec<(&'static str, Vec<Step>)> = unassociated()
+            .into_iter()
+            .map(|(why, read)| (why, vec![jwt_token(), read]))
+            .collect();
+        cases.extend([
+            ("opaque token", vec![token()]),
+            (
+                "token without tenant",
+                vec![jwt_with(json!({"oid": ACTUATOR, "appid": PRINCIPAL}))],
+            ),
+            (
+                "token with a malformed tenant",
+                vec![jwt_with(
+                    json!({"oid": ACTUATOR, "appid": PRINCIPAL, "tid": "contoso"}),
+                )],
+            ),
+            (
+                "token without object",
+                vec![jwt_with(json!({"appid": PRINCIPAL, "tid": DIRECTORY}))],
+            ),
+        ]);
+        for (why, steps) in cases {
+            let (listener, base) = bind();
+            let fake = serve(listener, steps);
+            let arm = reader_adapter(&base, &id, Some(READER_TOKEN));
+            arm.stage_reader_secrets(&id, "t-1", "reader-token", &files, &mi())
+                .unwrap();
+            let error = arm.begin(&call(&id, reader_create())).unwrap_err();
+            assert_eq!(error, refused("identity_association_unproven"), "{why}");
+            assert!(!format!("{error:?}").contains("eyJ"), "{why}");
+            let seen = fake.finish();
+            assert!(
+                seen.iter().all(|request| !request.line.starts_with("PUT")),
+                "{why}"
+            );
+        }
+        // The actuator's own principal is never the declared identity's,
+        // even when the adapter is bound to that actuator.
+        let (listener, base) = bind();
+        let mut found = mi_found();
+        found["properties"]["principalId"] = json!(ACTUATOR.to_ascii_uppercase());
+        let fake = serve(listener, vec![jwt_token(), on(mi_line(), ok(found))]);
+        let arm = reader_adapter(&base, &id, Some(READER_TOKEN)).with_actuator(ACTUATOR);
+        arm.stage_reader_secrets(&id, "t-1", "reader-token", &files, &mi())
+            .unwrap();
+        assert_eq!(
+            arm.begin(&call(&id, reader_create())),
+            Err(refused("identity_association_unproven"))
+        );
+        assert_eq!(fake.finish().len(), 2);
+        // A refused create left nothing to resend: the next attempt reads
+        // the identity again before its one PUT.
+        let (listener, base) = bind();
+        let fake = serve(
+            listener,
+            vec![
+                jwt_token(),
+                on(mi_line(), status(404)),
+                on(mi_line(), ok(mi_found())),
+                on(line("PUT", &id), reply(201, &[], "{}")),
+            ],
+        );
+        let arm = reader_adapter(&base, &id, Some(READER_TOKEN)).with_actuator(ACTUATOR);
+        arm.stage_reader_secrets(&id, "t-1", "reader-token", &files, &mi())
+            .unwrap();
+        assert_eq!(
+            arm.begin(&call(&id, reader_create())),
+            Err(refused("identity_association_unproven"))
+        );
+        arm.begin(&call(&id, reader_create())).unwrap();
+        assert_eq!(fake.finish().len(), 4);
     }
 
     /// Nothing is staged or sent, and no value is repeated, unless every
@@ -6832,7 +7268,7 @@ mod tests {
         ];
         for (at, (arm, app_id, token_ref, files)) in cases.into_iter().enumerate() {
             let error = arm
-                .stage_reader_secrets(&app_id, "t-1", token_ref, &files)
+                .stage_reader_secrets(&app_id, "t-1", token_ref, &files, &mi())
                 .unwrap_err();
             assert_eq!(
                 (error.status, error.code),
@@ -6860,15 +7296,71 @@ mod tests {
         }));
         let arm = arm.with_bound_creates(BOUND_OP).unwrap();
         assert_eq!(
-            arm.stage_reader_secrets(&id, "t-1", "reader-token", &files)
+            arm.stage_reader_secrets(&id, "t-1", "reader-token", &files, &mi())
                 .unwrap_err()
                 .code,
             "reader_token_custody_unproven"
         );
         assert!(arm.staged.lock().unwrap().is_empty());
+        // ITEM-010: the identity staged with the secrets must be well formed
+        // and exactly the one the body declares, alone; else nothing is
+        // staged and no reader credential is acquired.
+        let unacquired: ReaderTokens =
+            Arc::new(|_| -> Result<ReaderCredentials, ApiError> {
+                panic!("no reader credential is acquired")
+            });
+        let identity = |edit: fn(&mut super::super::reader_inputs::Identity)| {
+            let mut identity = mi();
+            edit(&mut identity);
+            identity
+        };
+        let body = |edit: fn(&mut Value)| {
+            let mut body = reader_body();
+            edit(&mut body);
+            body
+        };
+        let identity_cases = vec![
+            (reader_body(), identity(|i| i.client_id.make_ascii_uppercase())),
+            (reader_body(), identity(|i| i.client_id = "client".into())),
+            (reader_body(), identity(|i| i.resource_id = bound_app())),
+            (
+                reader_body(),
+                identity(|i| i.resource_id = i.resource_id.replace("mi-1", "mi-2")),
+            ),
+            (
+                body(|b| {
+                    b["identity"]["userAssignedIdentities"][MI_ID.replace("mi-1", "mi-2")] =
+                        json!({})
+                }),
+                mi(),
+            ),
+            (
+                body(|b| b["identity"]["type"] = json!("SystemAssigned, UserAssigned")),
+                mi(),
+            ),
+            (
+                body(|b| {
+                    b.as_object_mut().unwrap().remove("identity");
+                }),
+                mi(),
+            ),
+        ];
+        for (at, (body, identity)) in identity_cases.into_iter().enumerate() {
+            let mut arm = adapter(&base, vec![(id.clone(), body)], None);
+            arm.reader_tokens = Some(unacquired.clone());
+            let arm = arm.with_bound_creates(BOUND_OP).unwrap();
+            assert_eq!(
+                arm.stage_reader_secrets(&id, "t-1", "reader-token", &files, &identity)
+                    .unwrap_err()
+                    .code,
+                "reader_secret_source_unproven",
+                "identity case {at}"
+            );
+            assert!(arm.staged.lock().unwrap().is_empty(), "identity case {at}");
+        }
         // Staged, an update is still unfenced.
         let arm = reader_adapter(&base, &id, Some(READER_TOKEN));
-        arm.stage_reader_secrets(&id, "t-1", "reader-token", &files)
+        arm.stage_reader_secrets(&id, "t-1", "reader-token", &files, &mi())
             .unwrap();
         let update = Verb::Update {
             config_digest: digest::config_digest(&reader_body()),
@@ -6881,7 +7373,7 @@ mod tests {
         // not leave the last valid generation available to a later create.
         assert!(arm.admit(&call(&id, reader_create())).is_ok());
         assert!(
-            arm.stage_reader_secrets(&id.to_ascii_uppercase(), "t-1", "reader-token", &files[1..])
+            arm.stage_reader_secrets(&id.to_ascii_uppercase(), "t-1", "reader-token", &files[1..], &mi())
                 .is_err()
         );
         assert_eq!(
@@ -7682,6 +8174,7 @@ mod tests {
         ]);
         template["initContainers"] =
             json!([aca::seed_install_init(BOUND_OP, &template["containers"][0]).unwrap()]);
+        body["identity"] = declared();
         assert_eq!(
             aca::seed_install_operation(&body).as_deref(),
             Some(BOUND_OP)
@@ -7689,9 +8182,23 @@ mod tests {
         (body, key)
     }
 
+    /// The installer adapter's associate step, as `delivery::deliver`
+    /// asks it, for the writer `id`'s public URL.
+    fn associate(
+        delivery: &KeyDelivery<'_>,
+        id: &str,
+        identity: &super::super::reader_inputs::Identity,
+    ) -> Result<(), String> {
+        use super::super::seed::custody::delivery::Transport;
+        delivery
+            .associate(key_request(Method::GET, id, None).url(), identity)
+            .map_err(|error| error.code.to_string())
+    }
+
     /// An installer profile's one create carries exactly the bound key
     /// first, the bound bundle second and its writer's distinct inert
     /// startup token third, then exactly the bound configuration files.
+    /// ITEM-010: only after one pinned read proved its declared identity.
     #[test]
     fn key_delivery_of_an_installer_sends_exactly_the_key_and_its_bundle() {
         let id = bound_app();
@@ -7704,6 +8211,7 @@ mod tests {
             vec![
                 jwt_token(),
                 on(line("GET", &id), status(404)),
+                on(mi_line(), ok(mi_found())),
                 on(
                     line("PUT", &id),
                     reply(
@@ -7725,6 +8233,7 @@ mod tests {
                 .0,
             404
         );
+        associate(&delivery, &id, &mi()).unwrap();
         let put = |mut secrets: Value| {
             let mut sent: Value = serde_json::from_slice(&tagged(&body, OWNER).unwrap()).unwrap();
             secrets.as_array_mut().unwrap().extend(
@@ -7826,8 +8335,9 @@ mod tests {
             201
         );
         let seen = fake.finish();
+        assert!(seen[2].body.is_empty());
         assert_eq!(
-            serde_json::from_slice::<Value>(&seen[2].body).unwrap(),
+            serde_json::from_slice::<Value>(&seen[3].body).unwrap(),
             good
         );
 
@@ -7860,6 +8370,149 @@ mod tests {
             );
         }
         fake.finish();
+    }
+
+    /// ITEM-010: an installer's one secret-bearing create is sent only after
+    /// one pinned read of its declared identity proved exactly that
+    /// resource and client ID, a valid principal distinct from the actuator,
+    /// in the management token's own valid directory tenant. Anything else
+    /// refuses with no PUT, ever, from that adapter; nothing is retried and
+    /// no refusal repeats a token or reply. A key-only create is unchanged.
+    #[test]
+    fn key_delivery_of_an_installer_sends_nothing_unless_its_identity_is_associated() {
+        let id = bound_app();
+        let (body, key) = installer_body();
+        let secrets = json!([
+            {"name": key, "value": SEED},
+            {"name": aca::seed_bundle_name(BOUND_OP).unwrap(), "value": "{\"schema\":\"x\"}"},
+            {"name": aca::seed_token_name(BOUND_OP).unwrap(), "value": "f".repeat(64)},
+        ]);
+        let mut good: Value = serde_json::from_slice(&tagged(&body, OWNER).unwrap()).unwrap();
+        good["properties"]["configuration"]["secrets"] = secrets;
+        good["properties"]["configuration"]["secrets"]
+            .as_array_mut()
+            .unwrap()
+            .extend(
+                super::super::seed::custody::runtime::layout(BOUND_OP)
+                    .map(|(_, name)| json!({"name": name, "value": "{\"field\":1}"})),
+            );
+        let installer = |base: &str| {
+            adapter(base, vec![(id.clone(), body.clone())], None)
+                .with_bound_creates(BOUND_OP)
+                .unwrap()
+                .with_actuator(ACTUATOR)
+        };
+        fn unproven<T>() -> Result<T, String> {
+            Err("identity_association_unproven".to_owned())
+        }
+        // (why, token, identity read if any, identity asked for)
+        let mut cases: Vec<(&'static str, Step, Option<Step>, _)> = unassociated()
+            .into_iter()
+            .map(|(why, read)| (why, jwt_token(), Some(read), mi()))
+            .collect();
+        let mut upper = mi();
+        upper.client_id.make_ascii_uppercase();
+        let mut undeclared = mi();
+        undeclared.resource_id = MI_ID.replace("mi-1", "mi-2");
+        cases.extend([
+            ("invalid identity", jwt_token(), None, upper),
+            ("undeclared identity", jwt_token(), None, undeclared),
+            (
+                "token without tenant",
+                jwt_with(json!({"oid": ACTUATOR, "appid": PRINCIPAL})),
+                None,
+                mi(),
+            ),
+            (
+                "token with a malformed tenant",
+                jwt_with(json!({"oid": ACTUATOR, "appid": PRINCIPAL, "tid": "contoso"})),
+                None,
+                mi(),
+            ),
+        ]);
+        for (why, token, read, identity) in cases {
+            let (listener, base) = bind();
+            let mut steps = vec![token, on(line("GET", &id), status(404))];
+            steps.extend(read);
+            let fake = serve(listener, steps);
+            let arm = installer(&base);
+            let delivery = arm.key_delivery(OWNER).unwrap();
+            sent(&delivery, key_request(Method::GET, &id, None)).unwrap();
+            assert_eq!(associate(&delivery, &id, &identity), unproven(), "{why}");
+            assert_eq!(
+                sent(&delivery, key_request(Method::PUT, &id, Some(&good))),
+                unproven(),
+                "{why}"
+            );
+            // The one create is consumed: nothing is ever sent after.
+            assert_eq!(
+                sent(&delivery, key_request(Method::PUT, &id, Some(&good))),
+                Err("writer_key_delivery_refused".into()),
+                "{why}"
+            );
+            let seen = fake.finish();
+            assert!(
+                seen.iter().all(|request| !request.line.starts_with("PUT")),
+                "{why}"
+            );
+        }
+        // Never asked: the create refuses, and a later ask is too late.
+        let (listener, base) = bind();
+        let fake = serve(
+            listener,
+            vec![jwt_token(), on(line("GET", &id), status(404))],
+        );
+        let arm = installer(&base);
+        let delivery = arm.key_delivery(OWNER).unwrap();
+        sent(&delivery, key_request(Method::GET, &id, None)).unwrap();
+        assert_eq!(
+            sent(&delivery, key_request(Method::PUT, &id, Some(&good))),
+            unproven()
+        );
+        assert_eq!(fake.finish().len(), 2);
+        // Asked once only: a second read is refused, the first stands.
+        let (listener, base) = bind();
+        let fake = serve(
+            listener,
+            vec![
+                jwt_token(),
+                on(line("GET", &id), status(404)),
+                on(mi_line(), ok(mi_found())),
+                on(line("PUT", &id), reply(201, &[], "{}")),
+            ],
+        );
+        let arm = installer(&base);
+        let delivery = arm.key_delivery(OWNER).unwrap();
+        sent(&delivery, key_request(Method::GET, &id, None)).unwrap();
+        associate(&delivery, &id, &mi()).unwrap();
+        assert_eq!(
+            associate(&delivery, &id, &mi()),
+            Err("writer_key_delivery_refused".into())
+        );
+        assert_eq!(
+            sent(&delivery, key_request(Method::PUT, &id, Some(&good)))
+                .unwrap()
+                .0,
+            201
+        );
+        assert_eq!(fake.finish().len(), 4);
+        // Under another actuator's token, nothing is read.
+        let (listener, base) = bind();
+        let fake = serve(
+            listener,
+            vec![jwt_token(), on(line("GET", &id), status(404))],
+        );
+        let arm = adapter(&base, vec![(id.clone(), body.clone())], None)
+            .with_bound_creates(BOUND_OP)
+            .unwrap()
+            .with_actuator("88888888-0000-0000-0000-000000000000");
+        let delivery = arm.key_delivery(OWNER).unwrap();
+        sent(&delivery, key_request(Method::GET, &id, None)).unwrap();
+        assert_eq!(
+            associate(&delivery, &id, &mi()),
+            Err("actuator_identity_mismatch".into())
+        );
+        assert_eq!(fake.finish().len(), 2);
     }
 
     /// A token for any identity other than the proven actuator sends no PUT.

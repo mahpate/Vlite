@@ -1297,6 +1297,7 @@ mod linux {
 
     mod delivery {
         use super::*;
+        use crate::server::tenant_provisioning::reader_inputs::Identity;
         use crate::server::tenant_provisioning::seed::custody::delivery::{
             Delivery, Recording, Reply, Transport, deliver,
         };
@@ -1310,11 +1311,15 @@ mod linux {
         type Sent = (String, String, Option<String>, Option<Vec<u8>>);
 
         /// Records every request in memory; answers from a script and
-        /// fails, without answering, any request beyond it.
+        /// fails, without answering, any request beyond it. Records each
+        /// identity association asked (sending nothing) and refuses it when
+        /// `unassociated`.
         #[derive(Default)]
         struct Arm {
             replies: RefCell<VecDeque<Result<Reply, ApiError>>>,
             sent: RefCell<Vec<Sent>>,
+            associated: RefCell<Vec<(String, Identity)>>,
+            unassociated: bool,
         }
 
         impl Recording for Arm {}
@@ -1334,6 +1339,16 @@ mod linux {
                     .borrow_mut()
                     .pop_front()
                     .unwrap_or_else(|| Err(conflict("unscripted", "unscripted request")))
+            }
+
+            fn associate(&self, url: &reqwest::Url, identity: &Identity) -> Result<(), ApiError> {
+                self.associated
+                    .borrow_mut()
+                    .push((url.to_string(), identity.clone()));
+                if self.unassociated {
+                    return Err(conflict("identity_association_unproven", "unassociated"));
+                }
+                Ok(())
             }
         }
 
@@ -2586,6 +2601,44 @@ mod linux {
             assert!(d.ops.get(&d.ops.name(&op, DELIVERY)).unwrap().is_none());
         }
 
+        /// ITEM-010: the generated installer's writer identity is proven
+        /// once, before any journal step, intent, file or request; an
+        /// unproven one records and sends nothing.
+        #[test]
+        fn installer_proves_its_writer_identity_before_recording_or_sending() {
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let intent = stage_installer(&d);
+            let journal = d.ops.journal(&intent.operation_id).unwrap().steps.len();
+            let arm = Arm {
+                unassociated: true,
+                ..arm([status(404), status(201)])
+            };
+            assert_eq!(
+                run(&d, &arm).unwrap_err().code,
+                "identity_association_unproven"
+            );
+            assert!(methods(&arm).is_empty());
+            assert_eq!(
+                *arm.associated.borrow(),
+                [(
+                    format!("https://management.azure.com{WRITER}?api-version=2026-07-01"),
+                    linked(1).writer_identities[0].clone()
+                )]
+            );
+            assert_eq!(unresolved(&d, &intent.operation_id), 0);
+            assert_eq!(
+                d.ops.journal(&intent.operation_id).unwrap().steps.len(),
+                journal
+            );
+            assert!(
+                memory
+                    .raw(&d.ops.name(&intent.operation_id, DELIVERY))
+                    .is_none()
+            );
+        }
+
         #[test]
         fn installer_projection_is_pending_for_the_bound_writer_and_validator() {
             use crate::server::tenant_provisioning::projection;
@@ -2622,6 +2675,13 @@ mod linux {
             })
             .unwrap();
             assert_eq!(result, Delivery::Dispatched);
+            assert_eq!(
+                *arm.associated.borrow(),
+                [(
+                    arm.sent.borrow()[0].1.clone(),
+                    linked(1).writer_identities[0].clone()
+                )]
+            );
             assert_eq!(
                 AuthorityStore::new(archive.clone(), expected.prefix)
                     .read()
@@ -4225,6 +4285,10 @@ mod linux {
                     race();
                 }
                 self.arm.send(request)
+            }
+
+            fn associate(&self, url: &reqwest::Url, identity: &Identity) -> Result<(), ApiError> {
+                self.arm.associate(url, identity)
             }
         }
 
