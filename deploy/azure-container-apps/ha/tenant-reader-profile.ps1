@@ -21,7 +21,9 @@ function New-VLiteHaTenantReaderProfile {
     With IncludeSubmission, supply ApprovalArchiveGeneration from the writer's
     archive binding to also prepare a separate ApprovalDraft for operator review.
     This is not the reader secret generation.
-    The private endpoint and identity bindings are declarations, not verified here.
+    Supply either an explicit private Endpoint or EnvironmentDefaultDomain to derive
+    the ACA internal endpoint from the operation-bound app name. These and the
+    identity bindings are declarations, not verified here.
     Optionally supply ImageRegistryServer for a private ACR pulled by the reader identity.
     #>
     [CmdletBinding(PositionalBinding = $false)]
@@ -32,7 +34,8 @@ function New-VLiteHaTenantReaderProfile {
         [object]$ReaderCreateOperation,
         [Parameter(Mandatory)][string]$EnvironmentId,
         [Parameter(Mandatory)][string]$Location,
-        [Parameter(Mandatory)][string]$Endpoint,
+        [object]$Endpoint,
+        [object]$EnvironmentDefaultDomain,
         [Parameter(Mandatory)][string]$Image,
         [AllowEmptyString()][string]$ImageRegistryServer,
         [Parameter(Mandatory)][string]$ProjectionDeploymentId,
@@ -119,13 +122,25 @@ function New-VLiteHaTenantReaderProfile {
     Assert-Syntax $Memory '\A(?!0(?:\.0{1,9})?(?:Mi|Gi)\z)(?:0|[1-9][0-9]{0,8})(?:\.[0-9]{1,9})?(?:Mi|Gi)\z' 'Memory'
 
     $label = '[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?'
-    $origin = [regex]::Match($Endpoint, "\Ahttps://(?<dns>$label(?:\.$label)+)(?::(?<port>[1-9][0-9]{0,4}))?\z")
-    $dns = $origin.Groups['dns'].Value
-    $port = $origin.Groups['port'].Value
-    if (-not $origin.Success -or $dns.Length -gt 253 -or ($dns.Split('.')[-1] -cnotmatch '[a-z]') -or
-        $dns -ceq 'azurecontainerapps.io' -or $dns.EndsWith('.azurecontainerapps.io', [StringComparison]::Ordinal) -or
-        ($port -and ([int]$port -eq 443 -or [int]$port -gt 65535))) {
-        throw 'Endpoint must be an explicit, non-generated private HTTPS origin.'
+    $internal = $PSBoundParameters.ContainsKey('EnvironmentDefaultDomain')
+    if ($internal -eq $PSBoundParameters.ContainsKey('Endpoint')) {
+        throw 'Supply exactly one of Endpoint and EnvironmentDefaultDomain.'
+    }
+    if ($internal) {
+        Assert-Syntax $Location '\A[a-z][a-z0-9]{0,62}\z' 'Location'
+        Assert-Syntax $EnvironmentDefaultDomain "\A$label\.$Location\.azurecontainerapps\.io\z" 'EnvironmentDefaultDomain'
+    } else {
+        if ($Endpoint -isnot [string]) {
+            throw 'Endpoint must be an explicit, non-generated private HTTPS origin.'
+        }
+        $explicitOrigin = [regex]::Match($Endpoint, "\Ahttps://(?<dns>$label(?:\.$label)+)(?::(?<port>[1-9][0-9]{0,4}))?\z")
+        $dns = $explicitOrigin.Groups['dns'].Value
+        $port = $explicitOrigin.Groups['port'].Value
+        if (-not $explicitOrigin.Success -or $dns.Length -gt 253 -or ($dns.Split('.')[-1] -cnotmatch '[a-z]') -or
+            $dns -ceq 'azurecontainerapps.io' -or $dns.EndsWith('.azurecontainerapps.io', [StringComparison]::Ordinal) -or
+            ($port -and ([int]$port -eq 443 -or [int]$port -gt 65535))) {
+            throw 'Endpoint must be an explicit, non-generated private HTTPS origin.'
+        }
     }
 
     $Generation = Get-Unsigned $Generation 9999 'Generation' # archive-target-g<N> must fit 20 characters.
@@ -238,6 +253,14 @@ function New-VLiteHaTenantReaderProfile {
         $origin = $ReaderCreateOperation
     }
     $appName = 'reader-' + (Get-Digest @('vlite.app-name/1', $origin, 'reader')).Substring(0, 16)
+    $readerEndpoint = $Endpoint
+    $environmentBody = [ordered]@{ location = $Location }
+    $profileSchema = 'vlite.reader-profile/1'
+    if ($internal) {
+        $readerEndpoint = "https://$appName.internal.$EnvironmentDefaultDomain"
+        $environmentBody.properties = [ordered]@{ defaultDomain = $EnvironmentDefaultDomain }
+        $profileSchema = 'vlite.reader-profile/1-aca-internal'
+    }
     $readerAppId = ($EnvironmentId.Split('/')[0..6] -join '/') + "/containerApps/$appName"
     $keySecretRef = 'k' + (Get-Digest @('vlite.reader-key/1', $origin, $TenantId, $readerAppId.ToLowerInvariant())).Substring(0, 16) + '-g1'
     $audience = "backend-$TenantId"
@@ -311,7 +334,7 @@ function New-VLiteHaTenantReaderProfile {
     }
     $profile = [ordered]@{
         audience = $audience
-        endpoint = $Endpoint
+        endpoint = $readerEndpoint
         environment_id = $EnvironmentId
         files = @(
             [ordered]@{ content = [ordered]@{
@@ -343,10 +366,10 @@ function New-VLiteHaTenantReaderProfile {
         )
         reader_app_id = $readerAppId
         resources = @(
-            [ordered]@{ body = [ordered]@{ location = $Location }; id = $EnvironmentId; ownership = 'verified' }
+            [ordered]@{ body = $environmentBody; id = $EnvironmentId; ownership = 'verified' }
             [ordered]@{ body = $body; id = $readerAppId; ownership = 'owned' }
         )
-        schema = 'vlite.reader-profile/1'
+        schema = $profileSchema
         tenant_id = $TenantId
     }
     $scaling = [ordered]@{
@@ -401,7 +424,7 @@ function New-VLiteHaTenantReaderProfile {
                     tenant_id = $TenantId
                     reader_app_id = $readerAppId
                     environment_id = $EnvironmentId
-                    endpoint = $Endpoint
+                    endpoint = $readerEndpoint
                     audience = $audience
                     token_secret_ref = "backend-token-g$generationText"
                     key_secret_ref = $keySecretRef

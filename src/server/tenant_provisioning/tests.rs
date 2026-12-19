@@ -2210,6 +2210,7 @@ mod epic_004 {
     #[derive(Default)]
     struct MockArm {
         resources: Mutex<BTreeMap<String, Observed>>,
+        reader_origin: Mutex<Option<String>>,
         calls: Mutex<Vec<Call>>,
         begins: Mutex<VecDeque<Begin>>,
         polls: Mutex<VecDeque<Result<Poll, ArmError>>>,
@@ -2324,6 +2325,11 @@ mod epic_004 {
     }
 
     impl Arm for MockArm {
+        fn reader_origin(&self, id: &str, owner: &str) -> Option<String> {
+            assert_eq!(self.get(id)?.owner.as_deref(), Some(owner));
+            self.reader_origin.lock().unwrap().clone()
+        }
+
         /// The offline fake models an adapter with a create primitive, so
         /// the driver's create paths stay exercised here.
         fn dispatches_new_creates(&self) -> bool {
@@ -8321,6 +8327,99 @@ mod epic_004 {
                 );
                 assert!(!held_receipt(&w));
             }
+        }
+
+        #[test]
+        fn internal_reader_origin_requires_readback_before_observation_and_on_replay() {
+            let w = world();
+            let arm = MockArm::default();
+            activated_writer(&w, &arm);
+            let intent = readers(&w, "internal-reader", present(1, 2));
+            let d = driver(&w, &arm, &intent);
+            let origin = "https://r1.internal.blue-1.westus2.azurecontainerapps.io";
+            d.reserve_readers(&w.objects, Some(origin), NOW).unwrap();
+            assert!(aca::reader_apps(&w.ops, &w.objects, &intent, Some(ENDPOINT)).is_err());
+            for _ in 0..2 {
+                let result = d.set_readers_observing(
+                    &w.objects,
+                    Some(&reader_app("v1")),
+                    Some(&PinScope::for_test()),
+                    &|_| panic!("observed unverified reader origin"),
+                    NOW,
+                );
+                assert_eq!(result.err().unwrap().code, "served_endpoint_unproven");
+                assert_writer_unchanged(&w, None);
+                assert!(!held_receipt(&w));
+            }
+            *arm.reader_origin.lock().unwrap() = Some(origin.into());
+            let result = d.set_readers_observing(
+                &w.objects,
+                Some(&reader_app("v1")),
+                Some(&PinScope::for_test()),
+                &|_| {
+                    *arm.reader_origin.lock().unwrap() = Some(origin.replace("blue-1", "blue-2"));
+                    Ok(fleet(1))
+                },
+                NOW,
+            );
+            assert_eq!(result.err().unwrap().code, "served_endpoint_unproven");
+            assert_writer_unchanged(&w, None);
+            assert!(!held_receipt(&w));
+            *arm.reader_origin.lock().unwrap() = Some(origin.into());
+            d.set_readers_observing(
+                &w.objects,
+                Some(&reader_app("v1")),
+                Some(&PinScope::for_test()),
+                &|_| Ok(fleet(1)),
+                NOW,
+            )
+            .unwrap();
+            assert_writer_unchanged(&w, Some(origin));
+            assert_eq!(
+                arm.calls()
+                    .iter()
+                    .filter(|call| call.resource == READER)
+                    .count(),
+                1
+            );
+        }
+
+        #[test]
+        fn internal_reader_origin_rechecks_settled_environment_before_dispatch() {
+            let w = world();
+            let arm = MockArm::default();
+            activated_writer(&w, &arm);
+            let intent = readers(&w, "internal-environment", present(1, 2));
+            let d = driver(&w, &arm, &intent);
+            let origin = "https://r1.internal.blue-1.westus2.azurecontainerapps.io";
+            let env = READER_STORAGE.split_once("/storages/").unwrap().0;
+            let environment = desired(env, false, Ownership::Verified);
+            let profile = ready(vec![
+                environment.clone(),
+                desired(READER, true, Ownership::Owned),
+            ]);
+            d.reserve_readers(&w.objects, Some(origin), NOW).unwrap();
+            let attempt = || {
+                d.set_readers_observing(
+                    &w.objects,
+                    Some(&profile),
+                    Some(&PinScope::for_test()),
+                    &|_| panic!("unverified origin"),
+                    NOW,
+                )
+            };
+            arm.put(env, plain(None, &environment.config_digest));
+            assert_eq!(attempt().err().unwrap().code, "served_endpoint_unproven");
+            arm.put(env, plain(None, &sha(b"another domain")));
+            assert_eq!(attempt().err().unwrap().code, "prerequisite_mismatch");
+            assert_writer_unchanged(&w, None);
+            assert_eq!(
+                arm.calls()
+                    .iter()
+                    .filter(|call| call.resource == READER)
+                    .count(),
+                1
+            );
         }
 
         #[test]

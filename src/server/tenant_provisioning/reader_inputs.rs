@@ -1,11 +1,11 @@
 //! design-tenant-provisioning EPIC-005 ITEM-012/013 (input slice): the pure,
 //! strict resolution of a `set_readers` operation's retained
-//! `Fleet::Present` inputs, the reader profile (`vlite.reader-profile/1`)
+//! `Fleet::Present` inputs, the reader profile (explicit or ACA internal)
 //! and its manual scaling rule (`vlite.reader-scaling/1`).
 //!
 //! Resolution reads only the operation's verified retained content and
 //! caller-supplied context. It contacts no store, cloud, DNS or file system,
-//! derives no hostname and has no effect: [`Resolved`] is data for a later
+//! verifies declarations only and has no effect: [`Resolved`] is data for a later
 //! composition, never a preflight, qualification, pin-scope or routing
 //! permission. The PinScope (ITEM-008), qualification, quota, budget
 //! (OD-006), observed-fleet and activation gates are unchanged, and the
@@ -156,7 +156,12 @@ pub(super) fn dispatch(
 }
 
 fn retained_archive_target(profile: &[u8]) -> Result<Vec<u8>, ApiError> {
-    let doc: ProfileDoc = document(profile, MAX_PROFILE_BYTES, PROFILE_SCHEMA, profile_invalid)?;
+    let doc: ProfileDoc = document(
+        profile,
+        MAX_PROFILE_BYTES,
+        &[PROFILE_SCHEMA],
+        profile_invalid,
+    )?;
     let mut applies = doc
         .files
         .iter()
@@ -213,6 +218,7 @@ pub(super) fn legacy_for_test() -> Legacy {
 }
 
 pub(super) const PROFILE_SCHEMA: &str = "vlite.reader-profile/1";
+const INTERNAL_SCHEMA: &str = "vlite.reader-profile/1-aca-internal";
 pub(super) const SCALING_SCHEMA: &str = "vlite.reader-scaling/1";
 /// Bounds on the retained documents and each projected file (the reader
 /// runtime's own configuration bound).
@@ -538,13 +544,13 @@ fn resolve_profile(
     let scaling: ScalingDoc = document(
         scaling_bytes,
         MAX_SCALING_BYTES,
-        SCALING_SCHEMA,
+        &[SCALING_SCHEMA],
         scaling_invalid,
     )?;
     let doc: ProfileDoc = document(
         profile_bytes,
         MAX_PROFILE_BYTES,
-        PROFILE_SCHEMA,
+        &[PROFILE_SCHEMA, INTERNAL_SCHEMA],
         profile_invalid,
     )?;
     if scaling.min_replicas == 0 || scaling.min_replicas > scaling.max_replicas {
@@ -560,7 +566,9 @@ fn resolve_profile(
             "the reader audience must be 1..=2048 printable characters",
         ));
     }
-    endpoint(&doc.endpoint)?;
+    if doc.schema == PROFILE_SCHEMA {
+        endpoint(&doc.endpoint)?;
+    }
     if !matches!(
         resource_id::parse(&doc.reader_app_id),
         Some((resource_id::Type::ContainerApp, _))
@@ -616,6 +624,14 @@ fn resolve_profile(
     }
     let body = &bodies[&doc.reader_app_id];
     let mut process = app(body, &doc, scaling.min_replicas, scaling.max_replicas)?;
+    if doc.schema == INTERNAL_SCHEMA
+        && (process.key_secret_ref.is_none()
+            || !internal_endpoint(&doc, body, &bodies[&doc.environment_id])?)
+    {
+        return Err(endpoint_invalid(
+            "the encrypted reader's internal origin must match its app and verified environment domain",
+        ));
+    }
     let resource_id = identity(body)?;
     if process.key_secret_ref.is_some() && !aca::image_registry_matches(body, &resource_id) {
         return Err(role_unsafe(
@@ -1560,12 +1576,11 @@ fn pinned(image: &str) -> bool {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProfileDoc {
-    #[allow(dead_code)]
     schema: String,
     tenant_id: String,
     reader_app_id: String,
     environment_id: String,
-    /// The reader's private origin, stated explicitly (never derived).
+    /// The approved origin, pinned before dispatch even for an internal ACA app.
     endpoint: String,
     audience: String,
     resources: Vec<Value>,
@@ -1636,7 +1651,7 @@ struct ProjectionDoc {
 fn document<T: serde::de::DeserializeOwned>(
     bytes: &[u8],
     max: usize,
-    schema: &str,
+    schemas: &[&str],
     error: fn(&'static str) -> ApiError,
 ) -> Result<T, ApiError> {
     if bytes.len() > max {
@@ -1644,7 +1659,11 @@ fn document<T: serde::de::DeserializeOwned>(
     }
     let UniqueJson(value) = serde_json::from_slice(bytes)
         .map_err(|_| error("the reader input is not a JSON document without duplicate keys"))?;
-    if value.get("schema").and_then(Value::as_str) != Some(schema) {
+    if !value
+        .get("schema")
+        .and_then(Value::as_str)
+        .is_some_and(|s| schemas.contains(&s))
+    {
         return Err(error("the reader input schema version is unsupported"));
     }
     serde_json::from_value(value).map_err(|_| error("the reader input does not match its schema"))
@@ -2376,6 +2395,38 @@ fn posix(path: &str) -> bool {
 }
 
 // ---------------------------------------------------------- the endpoint
+
+/// This is a prediction for the journal, not permission to use an address.
+/// The operation-specific app name is also checked by `key_reference`.
+fn internal_endpoint(
+    doc: &ProfileDoc,
+    body: &Value,
+    environment: &Value,
+) -> Result<bool, ApiError> {
+    let Some(domain) = get(environment, &["properties", "defaultDomain"])?.and_then(Value::as_str)
+    else {
+        return Ok(false);
+    };
+    let Some(location) = get(body, &["location"])?.and_then(Value::as_str) else {
+        return Ok(false);
+    };
+    let Some((label, suffix)) = domain.split_once('.') else {
+        return Ok(false);
+    };
+    let name = doc.reader_app_id.rsplit('/').next().unwrap_or_default();
+    let fqdn = format!("{name}.internal.{domain}");
+    Ok(
+        get(environment, &["location"])?.and_then(Value::as_str) == Some(location)
+            && location.starts_with(|c: char| c.is_ascii_lowercase())
+            && location
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            && !label.is_empty()
+            && suffix == format!("{location}.azurecontainerapps.io")
+            && Served::internal_fqdn(name, &fqdn).is_some()
+            && doc.endpoint == format!("https://{fqdn}"),
+    )
+}
 
 /// An explicit `https` origin: a lowercase DNS name of at least two labels
 /// (never an IP literal or a generated Container Apps name) and an optional
@@ -5144,6 +5195,64 @@ mod tests {
             check(&input.archive.writer_identities[0].resource_id),
             "reader_role_unsafe",
         );
+    }
+
+    #[test]
+    fn internal_reader_origin_binds_the_encrypted_app_and_verified_domain() {
+        let op = "a".repeat(32);
+        let name = aca::bound_app_name(&op, "reader").unwrap();
+        let mut input = current(7);
+        input.reader_app_id = format!("{SUB}/containerApps/{name}");
+        input.encrypted_operation = Some(op.clone());
+        let generated = generate(&input).unwrap();
+        let mut doc: Value = serde_json::from_slice(&generated.profile).unwrap();
+        let scaling = serde_json::from_slice(&generated.scaling).unwrap();
+        let check = |doc: &Value| {
+            let case = Case::new(doc, &scaling);
+            let mut loaded = case.loaded();
+            loaded.intent.operation_id.clone_from(&op);
+            let mut approval = case.approval();
+            approval.key_secret_ref =
+                Some(key_reference(&op, TENANT, &input.reader_app_id).unwrap());
+            resolve(
+                &loaded,
+                &case.writers,
+                case.archive.as_ref(),
+                Some(&approval),
+            )
+        };
+        let domain = "blue-1.westeurope.azurecontainerapps.io";
+        let origin = format!("https://{name}.internal.{domain}");
+        doc["endpoint"] = json!(origin);
+        doc["resources"][0]["body"]["properties"] = json!({"defaultDomain": domain});
+        refused(check(&doc), "reader_endpoint_invalid");
+        doc["schema"] = json!("vlite.reader-profile/1-aca-internal");
+        assert_eq!(check(&doc).unwrap().endpoint, origin);
+        for bad in [
+            format!("https://other.internal.{domain}"),
+            format!("https://{name}.{domain}"),
+            format!("{origin}:443"),
+            format!("{origin}.example"),
+            origin.replace("blue-1", "other"),
+            "https://reader.contoso.example".into(),
+        ] {
+            let mut changed = doc.clone();
+            changed["endpoint"] = json!(bad);
+            refused(check(&changed), "reader_endpoint_invalid");
+        }
+        for bad in [
+            "bad.extra.westeurope.azurecontainerapps.io",
+            "blue-1.westus2.azurecontainerapps.io",
+            "blue-1.westeurope.example",
+            "-bad.westeurope.azurecontainerapps.io",
+        ] {
+            let mut changed = doc.clone();
+            changed["endpoint"] = json!(format!("https://{name}.internal.{bad}"));
+            changed["resources"][0]["body"]["properties"]["defaultDomain"] = json!(bad);
+            refused(check(&changed), "reader_endpoint_invalid");
+        }
+        doc["resources"][0]["body"]["properties"] = json!({});
+        refused(check(&doc), "reader_endpoint_invalid");
     }
 
     #[test]

@@ -133,6 +133,59 @@ Assert ($draft.deployment_id -ceq $params.DeploymentId -and $draft.generation -e
 $writerDefault = ($requests[1].body | ConvertFrom-Json -AsHashtable).contents[0] | ConvertFrom-Json -AsHashtable
 Assert (-not $writerDefault.resources[0].body.properties.configuration.Contains('registries') -and
     -not $profile.resources[1].body.properties.configuration.Contains('registries')) 'Neither submitted profile gets a registry by default.'
+Assert ($profile.schema -ceq 'vlite.reader-profile/1' -and $profile.endpoint -ceq $reader.Endpoint -and
+    $draft.approval.endpoint -ceq $reader.Endpoint -and $profile.resources[0].body.Count -eq 1 -and
+    $profile.resources[0].body.location -ceq $params.Location) 'Explicit origins must retain the v1 profile and approval.'
+
+$explicitWriter = $requests[1].body
+$requests.Clear()
+$internalReader = $reader.Clone()
+$internalReader.Remove('Endpoint')
+$domain = 'blue-1.westus2.azurecontainerapps.io'
+$internalReader.EnvironmentDefaultDomain = $domain
+$pair.Reader = $internalReader
+$internalPreview = Invoke-VLiteHaTenantOnboarding @pair
+Assert ($requests.Count -eq 0 -and (Json $internalPreview) -ceq (Json $preview)) 'Internal origin preview must remain offline with identical operation and app IDs.'
+$internalResult = & $submitPair
+$null = & $submitPair
+Assert ($requests.Count -eq 6 -and $requests[1].body -ceq $explicitWriter -and
+    $requests[1].body -ceq $requests[4].body -and $requests[2].body -ceq $requests[5].body) 'Internal origin submissions must preserve the writer and replay byte-for-byte.'
+$internalSent = $requests[2].body | ConvertFrom-Json -AsHashtable
+$internalProfile = $internalSent.contents[0] | ConvertFrom-Json -AsHashtable
+$internalDraft = $internalResult.ReaderApprovalDraft.approval
+$endpoint = "https://reader-0274b7bcdce04863.internal.$domain"
+Assert ($internalProfile.schema -ceq 'vlite.reader-profile/1-aca-internal' -and
+    $internalProfile.endpoint -ceq $endpoint -and $internalProfile.reader_app_id -ceq $preview.ReaderAppId -and
+    (Json $internalProfile.resources[0]) -ceq (Json ([ordered]@{
+        body = [ordered]@{ location = 'westus2'; properties = [ordered]@{ defaultDomain = $domain } }
+        id = $envId; ownership = 'verified'
+    })) -and (Json $internalProfile.resources[1]) -ceq (Json $profile.resources[1]) -and
+    (Json $internalProfile.files) -ceq (Json $profile.files) -and
+    $internalSent.contents[1] -ceq $sent.contents[1]) 'Only the verified environment, endpoint and schema may change in submitted reader documents.'
+Assert ($internalDraft.endpoint -ceq $endpoint -and
+    $internalDraft.reader_profile -ceq $internalSent.request.fleet.reader_profile -and
+    $internalDraft.reader_profile -ceq (Get-VLiteHaTenantTextDigest $internalSent.contents[0]) -and
+    $internalDraft.scaling_rule -ceq $draft.approval.scaling_rule -and
+    (Json $internalDraft.delivery) -ceq (Json $draft.approval.delivery) -and
+    -not $internalSent.Contains('approval') -and -not $internalSent.request.Contains('approval')) 'The separate approval must bind the submitted internal origin and profile digest.'
+
+$requests.Clear()
+foreach ($badDomain in @($null, (,$domain), 'blue-1.westus3.azurecontainerapps.io', "$domain/",
+    "$domain$([char]0xad)", 'Blue-1.westus2.azurecontainerapps.io', 'reader.private.example')) {
+    $pair.Reader = $internalReader.Clone()
+    $pair.Reader.EnvironmentDefaultDomain = $badDomain
+    Refuses $submitPair 'EnvironmentDefaultDomain'
+}
+$pair.Reader = $internalReader.Clone()
+$pair.Reader.Endpoint = $reader.Endpoint
+$pair.Reader.Remove('Generation') # Still exactly 13 keys.
+Refuses $submitPair 'reader settings'
+$pair.Reader = $reader.Clone()
+$pair.Reader.Remove('Endpoint')
+$pair.Reader.Extra = $domain # Still exactly 13 keys.
+Refuses $submitPair 'reader settings'
+Assert ($requests.Count -eq 0) 'Invalid internal origin settings must fail before contacting the controller.'
+$pair.Reader = $reader
 
 $requests.Clear()
 $params.ImageRegistryServer = 'example.azurecr.io'

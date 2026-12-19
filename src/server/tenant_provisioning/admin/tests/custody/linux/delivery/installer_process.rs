@@ -737,7 +737,7 @@ fn reader_submission(d: &Deployments, create: &Intent, bundle: &str) -> Intent {
                 Principal = $env:TEST_ACTOR; RequestId = $env:TEST_REQUEST; TenantId = $env:TEST_TENANT
                 EnvironmentId = $params.EnvironmentId; Location = $params.Location; Image = $params.Image
                 ImageRegistryServer = 'example.azurecr.io'
-                Endpoint = 'https://reader.private.example'; ProjectionDeploymentId = 'contoso'
+                EnvironmentDefaultDomain = 'blue-1.westus2.azurecontainerapps.io'; ProjectionDeploymentId = 'contoso'
                 Generation = 1; MinReplicas = 1; MaxReplicas = 2; Cpu = 0.5; Memory = '1Gi'
                 CapacityBytes = 1073741824; StalenessBoundMs = 10000; ReaderPollIntervalMs = 1000
                 Archive = @{account=$params.ArchiveAccount; container=$params.ArchiveContainer
@@ -782,13 +782,22 @@ fn reader_submission(d: &Deployments, create: &Intent, bundle: &str) -> Intent {
     .intent;
     let op = &intent.operation_id;
     assert_eq!(*op, plan["OperationId"]);
+    let name = aca::bound_app_name(op, "reader").unwrap();
+    let endpoint = format!("https://{name}.internal.blue-1.westus2.azurecontainerapps.io");
+    assert_eq!(doc["schema"], "vlite.reader-profile/1-aca-internal");
+    assert_eq!(doc["endpoint"], endpoint);
+    assert!(
+        doc["resources"][1]["body"]["properties"]["configuration"]["ingress"]
+            .get("fqdn")
+            .is_none()
+    );
     let approval = reader_inputs::Approval {
         reader_profile: sha256_hex(&content[0]),
         scaling_rule: sha256_hex(&content[1]),
         tenant_id: tenant.clone(),
         reader_app_id: app.into(),
         environment_id: doc["environment_id"].as_str().unwrap().into(),
-        endpoint: "https://reader.private.example".into(),
+        endpoint,
         audience: format!("backend-{tenant}"),
         token_secret_ref: "backend-token-g1".into(),
         key_secret_ref: Some(reader_inputs::key_reference(op, tenant, app).unwrap()),

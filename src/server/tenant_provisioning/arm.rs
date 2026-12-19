@@ -1085,6 +1085,85 @@ impl Arm for ArmClient {
         result
     }
 
+    fn reader_origin(&self, id: &str, owner: &str) -> Option<String> {
+        let desired = self.body(app(id)?)?;
+        let properties = desired.get("properties")?;
+        let env = properties
+            .get("managedEnvironmentId")
+            .or_else(|| properties.get("environmentId"))?
+            .as_str()?;
+        if resource_id::parse(env)?.0 != Type::ManagedEnvironment {
+            return None;
+        }
+        let expected = self.body(env)?;
+        let token = self.token()?;
+        let environment = self.get(env, &token).ok()??;
+        let found = self.get(id, &token).ok()??;
+        for (want, live) in [(expected, &environment), (desired, &found)] {
+            if !aca::at(live, &["properties", "provisioningState"])
+                .ok()??
+                .as_str()?
+                .eq_ignore_ascii_case("Succeeded")
+                || digest::observed_digest(want, live) != digest::config_digest(want)
+                || aca::at(live, &["id"]).is_err()
+                || aca::at(live, &["location"]).is_err()
+                || aca::at(live, &["tags"]).is_err()
+                || aca::storage_drift(Some(want), live)
+            {
+                return None;
+            }
+        }
+        if owner_tag(&environment)
+            .ok()?
+            .is_some_and(|tag| tag.starts_with(OWNER_TAG) && tag != owner)
+            || aca::at(&found, &["systemData", "createdBy"]).is_err()
+            || aca::at(&found, &["systemData", "createdByType"]).is_err()
+            || owner_tag(&found).ok()?? != owner
+            || !creator_matches(&found, &token)
+            || aca::identity_drift(Some(desired), &found)
+            || aca::secret_drift(Some(desired), &found)
+        {
+            return None;
+        }
+        // ACA can echo both environment ID fields. Neither may disagree.
+        for key in ["environmentId", "managedEnvironmentId"] {
+            if let Some(value) = aca::at(&found, &["properties", key]).ok()?
+                && !value.as_str()?.eq_ignore_ascii_case(env)
+            {
+                return None;
+            }
+        }
+        let domain = aca::at(&environment, &["properties", "defaultDomain"])
+            .ok()??
+            .as_str()?;
+        let ingress = aca::at(&found, &["properties", "configuration", "ingress"]).ok()??;
+        // The desired shape omits ACA's HTTP default and optional TCP ports.
+        let transport = match aca::at(ingress, &["transport"]).ok()? {
+            None => "auto",
+            Some(value) => value.as_str()?,
+        };
+        if aca::at(ingress, &["external"]).ok()??.as_bool()?
+            || aca::at(ingress, &["allowInsecure"]).ok()??.as_bool()?
+            || aca::at(ingress, &["targetPort"]).is_err()
+            || !["auto", "http", "http2"]
+                .iter()
+                .any(|mode| transport.eq_ignore_ascii_case(mode))
+            || aca::at(ingress, &["exposedPort"])
+                .ok()?
+                .is_some_and(|port| !port.is_null() && port.as_u64() != Some(0))
+            || aca::at(ingress, &["additionalPortMappings"])
+                .ok()?
+                .is_some_and(|ports| {
+                    !ports.is_null() && !ports.as_array().is_some_and(Vec::is_empty)
+                })
+        {
+            return None;
+        }
+        let fqdn = aca::at(ingress, &["fqdn"]).ok()??.as_str()?;
+        let name = id.rsplit('/').next()?;
+        (fqdn == format!("{name}.internal.{domain}")).then(|| format!("https://{fqdn}"))
+    }
+
     fn read(&self, resource: &str) -> Result<Option<Observed>, ArmError> {
         let (kind, _) = resource_id::parse(resource).ok_or(ArmError::Unknown)?;
         let token = self.token().ok_or(ArmError::Unknown)?;
@@ -6069,6 +6148,116 @@ mod tests {
         echo["name"] = json!(name);
         echo["systemData"] = json!({"createdBy": creator, "createdByType": "Application", "lastModifiedBy": creator});
         echo
+    }
+
+    #[test]
+    fn internal_reader_origin_requires_matching_arm_environment_and_ingress() {
+        let name = aca::bound_app_name(BOUND_OP, "reader").unwrap();
+        let id = app(&name);
+        let env = format!("{SCOPE}/managedEnvironments/env-1");
+        let domain = "blue-1.westus2.azurecontainerapps.io";
+        let fqdn = format!("{name}.internal.{domain}");
+        let expected_env = json!({"location":"westus2","properties":{"defaultDomain":domain}});
+        let environment = json!({"id":env,"location":"West US 2","properties":{
+            "defaultDomain":domain,"provisioningState":"Succeeded"
+        }});
+        let mut body = desired(IMAGE);
+        body["properties"]["configuration"]["ingress"] =
+            json!({"external":false,"allowInsecure":false,"targetPort":8080});
+        let mut live = bound_found(&id, Some(OWNER), PRINCIPAL);
+        live["properties"]["configuration"]["ingress"] =
+            body["properties"]["configuration"]["ingress"].clone();
+        live["properties"]["configuration"]["ingress"]["fqdn"] = json!(fqdn);
+        let check = |environment: &Value, live: &Value| {
+            let (listener, base) = bind();
+            let fake = serve(
+                listener,
+                vec![
+                    jwt_token(),
+                    on(line("GET", &env), ok(environment.clone())),
+                    on(line("GET", &id), ok(live.clone())),
+                ],
+            );
+            let arm = adapter(
+                &base,
+                vec![
+                    (id.clone(), body.clone()),
+                    (env.clone(), expected_env.clone()),
+                ],
+                None,
+            )
+            .with_bound_creates(BOUND_OP)
+            .unwrap();
+            let origin = arm.reader_origin(&id, OWNER);
+            assert_eq!(fake.finish().len(), 3);
+            origin
+        };
+        assert_eq!(check(&environment, &live), Some(format!("https://{fqdn}")));
+        let mut defaults = live.clone();
+        let ingress = &mut defaults["properties"]["configuration"]["ingress"];
+        ingress["transport"] = json!("Auto");
+        ingress["additionalPortMappings"] = json!([]);
+        ingress["exposedPort"] = json!(0);
+        assert_eq!(
+            check(&environment, &defaults),
+            Some(format!("https://{fqdn}"))
+        );
+        for (key, value) in [
+            ("transport", json!("tcp")),
+            ("transport", json!(false)),
+            ("Transport", json!("auto")),
+            ("exposedPort", json!(9000)),
+            (
+                "additionalPortMappings",
+                json!([{"targetPort":9000,"exposedPort":9000,"external":true}]),
+            ),
+            ("additionalPortMappings", json!({})),
+        ] {
+            let mut changed = defaults.clone();
+            changed["properties"]["configuration"]["ingress"][key] = value;
+            assert_eq!(check(&environment, &changed), None, "{key}");
+        }
+        let mut mounted = live.clone();
+        mounted["properties"]["template"]["volumes"] = json!([{"name":"unapproved"}]);
+        assert_eq!(check(&environment, &mounted), None);
+        let mut foreign = environment.clone();
+        foreign["tags"] = json!({"vlite-tenant":"vlite-tenant:another"});
+        assert_eq!(check(&foreign, &live), None);
+        for (path, value) in [
+            ("/id", json!(app("other"))),
+            ("/systemData/createdBy", json!("foreign")),
+            ("/properties/environmentId", json!(format!("{env}-other"))),
+            ("/properties/configuration/ingress/external", json!(true)),
+            (
+                "/properties/configuration/ingress/allowInsecure",
+                json!(true),
+            ),
+            ("/properties/configuration/ingress/fqdn", Value::Null),
+            (
+                "/properties/configuration/ingress/fqdn",
+                json!(format!("other.internal.{domain}")),
+            ),
+            (
+                "/properties/configuration/ingress/fqdn",
+                json!(fqdn.replace("blue-1", "blue-2")),
+            ),
+        ] {
+            let mut changed = live.clone();
+            *changed.pointer_mut(path).unwrap() = value;
+            assert_eq!(check(&environment, &changed), None, "{path}");
+        }
+        let mut ambiguous = live.clone();
+        ambiguous["properties"]["configuration"]["ingress"]["FQDN"] = json!(fqdn);
+        assert_eq!(check(&environment, &ambiguous), None);
+        let mut conflicting = live.clone();
+        conflicting["properties"]["managedEnvironmentId"] = json!(format!("{env}-other"));
+        assert_eq!(check(&environment, &conflicting), None);
+        let mut changed = environment;
+        changed["properties"]["defaultDomain"] = json!("blue-2.westus2.azurecontainerapps.io");
+        assert_eq!(check(&changed, &live), None);
+        changed["properties"]["defaultDomain"] = json!(domain);
+        changed["properties"]["ProvisioningState"] = json!("Failed");
+        assert_eq!(check(&changed, &live), None);
     }
 
     #[test]

@@ -7429,3 +7429,33 @@ including both pull identities. The isolated registry disables anonymous and
 admin pulls; only one retained identity's `AcrPull` grant was confirmed.
 This is not a live managed pull or evidence of identity attachment, qualified
 storage, reader permissions, routing or failover.
+
+**ITEM-010: verified internal reader address (2026-12-19).** The paired
+command and reader generator take exactly one of `Endpoint` (v1, still no
+generated ACA hosts) or `EnvironmentDefaultDomain`. The encrypted
+`vlite.reader-profile/1-aca-internal` profile pins the managed environment
+ID, region and `<label>.<location>.azurecontainerapps.io` domain. The
+approval and retained profile name the same HTTPS origin, using the original
+reader app name even when scaling. The owned app PUT omits `fqdn`.
+
+A settled verification step no longer masks a changed prerequisite on retry.
+Before fleet observation and each publication CAS, the controller reads the
+environment and app from ARM. It requires successful provisioning, matching
+configuration, owner and creator, and the exact private HTTPS address.
+Scripted ARM and driver regressions caught ambiguous provisioning state,
+TCP ingress, a changed environment and address drift during observation.
+Missing or inconsistent origin evidence refuses `served_endpoint_unproven`;
+restoring the exact address allowed publication without a second create.
+The generator also rejects a 64-character region label.
+
+Local HTTPS/Azurite run `a698acf1b66d426a9fb00980a153afce` verified the
+retained environment, ingress, derived origin, duplicate intents and separate
+approval (receipt SHA-256
+`37609249c036e8acfae2627411aa37a93fd640dda011b8ea6825438f20983ed9`).
+The provisioning suite passed 1,513 tests with seven ignored. Separate
+generated-profile and non-root encrypted process runs used recorded ARM
+and a test-only successful writer predecessor for reader delivery. They do
+not demonstrate live ACA DNS, TLS, pull or readiness. The actual reader
+worker still needs the released writer activation, qualified storage,
+identity attachment, serving freshness, effective permissions and fleet
+evidence. No customer route was enabled.

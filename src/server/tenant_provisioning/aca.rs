@@ -249,6 +249,12 @@ pub(super) trait Arm {
     fn poll(&self, operation: &str) -> Result<Poll, ArmError>;
     /// The resource, or None when it does not exist.
     fn read(&self, resource: &str) -> Result<Option<Observed>, ArmError>;
+
+    /// Only a readback of the owned app and its verified environment
+    /// can confirm a platform-issued internal HTTPS origin.
+    fn reader_origin(&self, _app: &str, _owner: &str) -> Option<String> {
+        None
+    }
 }
 
 // --------------------------------------------------------------- profile
@@ -2138,7 +2144,7 @@ fn command_token_has_secret(token: &str) -> bool {
 /// may read a key in another letter case, so every key on the path must be
 /// spelled exactly and without another-case twin: a body never states one
 /// value to these checks and another to ARM.
-fn at<'a>(mut value: &'a Value, path: &[&str]) -> Result<Option<&'a Value>, ApiError> {
+pub(super) fn at<'a>(mut value: &'a Value, path: &[&str]) -> Result<Option<&'a Value>, ApiError> {
     for key in path {
         let Value::Object(map) = value else {
             return Ok(None);
@@ -2835,15 +2841,7 @@ impl<'a> Driver<'a> {
         Ok(())
     }
 
-    fn verify(&self, desired: &Desired) -> Result<(), ApiError> {
-        let action = self.action(&desired.resource, VERIFY, &desired.config_digest, false);
-        if let Some(Step {
-            outcome: StepOutcome::Settled { .. },
-            ..
-        }) = self.step(&action)?
-        {
-            return Ok(());
-        }
+    fn prerequisite(&self, desired: &Desired) -> Result<Observed, ApiError> {
         let found = self.read(&desired.resource)?.ok_or_else(|| {
             conflict(
                 "prerequisite_missing",
@@ -2863,6 +2861,19 @@ impl<'a> Driver<'a> {
                 "a pre-existing prerequisite does not match the profile",
             ));
         }
+        Ok(found)
+    }
+
+    fn verify(&self, desired: &Desired) -> Result<(), ApiError> {
+        let action = self.action(&desired.resource, VERIFY, &desired.config_digest, false);
+        if let Some(Step {
+            outcome: StepOutcome::Settled { .. },
+            ..
+        }) = self.step(&action)?
+        {
+            return Ok(());
+        }
+        self.prerequisite(desired)?;
         match self.ops.record_fenced(self.op(), &self.fence, &action)? {
             Decision::Dispatch(n) | Decision::Reconcile(n) => self.settle(n, "verified"),
             Decision::Settled(_) => Ok(()),
@@ -3576,6 +3587,9 @@ pub(super) fn reader_apps(
     }
     .ok_or_else(readers_unverified)?;
     let parsed = ReaderPlan::parse(&planned).ok_or_else(readers_unverified)?;
+    if parsed.endpoint.as_deref() != endpoint {
+        return Err(readers_unverified());
+    }
     let (readers, mut writers): (Vec<App>, Vec<App>) =
         parsed.apps.into_iter().partition(|app| app.reader);
     // The serialized app list also grants retirement authority. Keep the
@@ -4114,13 +4128,7 @@ impl Driver<'_> {
                     if desired.ownership == Ownership::Verified {
                         self.verify(desired)?;
                         // Re-read on every call: a settled verify is skipped.
-                        let found = self.read(&desired.resource)?.ok_or_else(|| {
-                            conflict(
-                                "prerequisite_missing",
-                                "a prerequisite the profile names as pre-existing does not exist",
-                            )
-                        })?;
-                        storage_free(&found)?;
+                        storage_free(&self.prerequisite(desired)?)?;
                     }
                 }
                 let mut existing = plan.readers();
@@ -4150,6 +4158,25 @@ impl Driver<'_> {
                     None => self.create(reader)?,
                 }
                 self.holding(objects)?;
+                // A plan pins an expectation, not an observed address. The fleet
+                // observation itself can outlive the readback that preceded it.
+                let endpoint = plan.endpoint.as_deref().ok_or_else(readers_unverified)?;
+                let confirm_origin = || {
+                    if endpoint.ends_with(".azurecontainerapps.io")
+                        && self
+                            .arm
+                            .reader_origin(&reader.resource, &self.owner())
+                            .as_deref()
+                            != Some(endpoint)
+                    {
+                        return Err(conflict(
+                            "served_endpoint_unproven",
+                            "the reader app and environment do not confirm the approved internal origin",
+                        ));
+                    }
+                    Ok(())
+                };
+                confirm_origin()?;
                 let fresh;
                 let (observed, at) = match observe {
                     Observe::Given(observed) => (observed, entered),
@@ -4183,6 +4210,7 @@ impl Driver<'_> {
                     (plan.endpoint.as_deref(), Some(&proof)),
                     now,
                     || {
+                        confirm_origin()?;
                         scope.check(self.intent, &self.fence)?;
                         if let Some(observed) = observed {
                             observed.current()?;

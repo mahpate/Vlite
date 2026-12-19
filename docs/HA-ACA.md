@@ -987,6 +987,28 @@ evidence does **not** add the writer to the reader plan's stop targets.
 Reader creation uses the retained database key and a distinct startup
 token. Neither belongs in the form.
 
+Choose exactly one reader address source, both here and in the paired command:
+
+- `Endpoint` keeps `vlite.reader-profile/1`. Supply an explicit private HTTPS
+  origin. This form still rejects generated `azurecontainerapps.io` names.
+- `EnvironmentDefaultDomain` selects `vlite.reader-profile/1-aca-internal`.
+  Check `properties.defaultDomain` on the intended managed environment.
+  Supply the bare value, for example `blue-1.westus2.azurecontainerapps.io`:
+  one lowercase DNS label, the exact `Location`, then `azurecontainerapps.io`.
+  The encrypted profile and approval pin the environment ID, region and
+  `https://<reader-app>.internal.<defaultDomain>`. The app name comes from the
+  original reader create operation. Do not set `fqdn` on the app.
+
+The controller checks the environment again before applying the change.
+For an internal address it reads the environment and app from ARM before
+fleet observation and again before each attempt to publish the address.
+The resources must have finished provisioning, match the approved configuration
+and identify the expected app owner, creator and private HTTPS ingress.
+TCP transport, an exposed TCP port or extra port mappings fail this check.
+An unconfirmed address stops publication (`served_endpoint_unproven`).
+This does not prove DNS resolution, TLS connectivity, replica readiness or
+permission to route customer reads. A replay cannot substitute a new address.
+
 To scale, pass the **original reader creation operation ID** (32 lowercase
 hex digits) as `-ReaderCreateOperation` and in the dashboard's scaling
 field. Use a new request UUID. Only the minimum and maximum replicas may
@@ -1546,7 +1568,7 @@ to a new app is separate from permission to pull the image.
 . .\deploy\azure-container-apps\ha\tenant-onboarding.ps1
 $reader = @{
     RequestId = $savedReaderUuid
-    Endpoint = 'https://reader.private.example'
+    EnvironmentDefaultDomain = 'blue-1.westus2.azurecontainerapps.io'
     Generation = 1; MinReplicas = 1; MaxReplicas = 2
     Cpu = 0.5; Memory = '1Gi'; CapacityBytes = 1073741824
     StalenessBoundMs = 10000; ReaderPollIntervalMs = 1000
@@ -1560,7 +1582,9 @@ $plan = Invoke-VLiteHaTenantOnboarding @pair
 $result = Invoke-VLiteHaTenantOnboarding @pair -Execute -AdminToken (Read-Host -AsSecureString)
 ```
 
-Replace both example origins. Preview is offline and does not verify
+Replace the example environment domain and controller origin. For a
+non-ACA hostname, replace `EnvironmentDefaultDomain` with `Endpoint`.
+Preview is offline and does not verify
 permissions, DNS or Azure resources. Execution checks controller capabilities,
 then submits `create` via `POST /v1/admin/tenant-deployments?reader_trust=true`.
 It checks the returned gateway ID, public key and generation against the

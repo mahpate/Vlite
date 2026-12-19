@@ -29,12 +29,16 @@ function Invoke-VLiteHaTenantOnboarding {
     if (-not [object]::Equals($Writer['Principal'], 'admin_token')) {
         throw 'This helper requires the bootstrap administrator (Principal = admin_token).'
     }
-    $allowed = [string[]]@('RequestId','Endpoint','Generation','MinReplicas','MaxReplicas','Cpu','Memory',
+    $required = [string[]]@('RequestId','Generation','MinReplicas','MaxReplicas','Cpu','Memory',
         'CapacityBytes','StalenessBoundMs','ReaderPollIntervalMs','ReaderIdentityResourceId',
         'ReaderIdentityClientId','GatewayVerificationBundle')
-    if ($Reader.Count -ne $allowed.Length -or
-        @($Reader.psbase.Keys).Where({ [array]::IndexOf($allowed, $_) -lt 0 }).Count) {
-        throw "Supply exactly these reader settings: $($allowed -join ', ')."
+    $originFields = [string[]]@('Endpoint', 'EnvironmentDefaultDomain')
+    $allowed = $required + $originFields
+    $keys = @($Reader.psbase.Keys)
+    if ($Reader.Count -ne ($required.Length + 1) -or
+        $keys.Where({ [array]::IndexOf($allowed, $_) -lt 0 }).Count -or
+        $keys.Where({ [array]::IndexOf($originFields, $_) -ge 0 }).Count -ne 1) {
+        throw "Supply exactly these reader settings: $($required -join ', '), and exactly one of Endpoint and EnvironmentDefaultDomain."
     }
     $create = New-VLiteHaTenantInstallerProfile @Writer
     $binding = $create.Submission.request.archive_target
