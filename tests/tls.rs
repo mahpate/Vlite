@@ -27,23 +27,24 @@ fn leaf(ca: &CertifiedIssuer<'_, KeyPair>) -> (String, String) {
         .unwrap();
     (cert.pem(), key.serialize_pem())
 }
-fn client(ca: &str) -> TlsConnector {
+fn client(ca: &str, alpn: &[&[u8]]) -> TlsConnector {
     let mut roots = rustls::RootCertStore::empty();
     for cert in rustls_pemfile::certs(&mut std::io::Cursor::new(ca)) {
         roots.add(cert.unwrap()).unwrap();
     }
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()
     .with_root_certificates(roots)
     .with_no_client_auth();
+    config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
     TlsConnector::from(Arc::new(config))
 }
 async fn get(address: std::net::SocketAddr, ca: &str) -> (Vec<u8>, String) {
     let stream = tokio::net::TcpStream::connect(address).await.unwrap();
-    let mut stream = client(ca)
+    let mut stream = client(ca, &[])
         .connect("localhost".try_into().unwrap(), stream)
         .await
         .unwrap();
@@ -58,6 +59,25 @@ async fn get(address: std::net::SocketAddr, ca: &str) -> (Vec<u8>, String) {
     stream.read_to_end(&mut bytes).await.unwrap();
     (cert, String::from_utf8(bytes).unwrap())
 }
+
+async fn browser_handshake(address: std::net::SocketAddr, ca: &str) {
+    let socket = tokio::net::TcpStream::connect(address).await.unwrap();
+    let mut stream = client(ca, &[b"h2", b"http/1.1"])
+        .connect("localhost".try_into().unwrap(), socket)
+        .await
+        .unwrap();
+    assert_eq!(stream.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+    // After negotiating h2 the server must answer with SETTINGS, not close
+    // the connection or parse the browser's preface as an HTTP/1 request.
+    stream
+        .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0")
+        .await
+        .unwrap();
+    let mut header = [0; 9];
+    stream.read_exact(&mut header).await.unwrap();
+    assert_eq!(&header[3..], &[4, 0, 0, 0, 0, 0]);
+}
+
 async fn reload(app: &Router) -> u16 {
     let response = app
         .clone()
@@ -112,6 +132,12 @@ async fn rest_tls_reload_is_transactional_and_bad_handshakes_do_not_block_health
         .await
         .unwrap();
     assert!(response.starts_with("HTTP/1.1 200"));
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        browser_handshake(address, &ca.pem()),
+    )
+    .await
+    .unwrap();
     let (new_cert, new_key) = leaf(&ca);
     std::fs::write(&cp, &new_cert).unwrap();
     std::fs::write(&kp, &new_key).unwrap();

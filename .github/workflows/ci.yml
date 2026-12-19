@@ -157,7 +157,7 @@ jobs:
       - name: Graph CLI with json only (FOLLOWUP-001; without tools or server)
         run: cargo test --locked --features json --test graph_cli
       - name: Server without grpc or mcp (ITEM-027..030; catches cfg gaps hidden by --all-features)
-        run: cargo test --locked --features server --test graph_server_surfaces --test rest_graph
+        run: cargo test --locked --features server --test graph_server_surfaces --test rest_graph --test tls
       - name: Default features compile check on every other platform (the all-features suite already ran the tests there)
         if: matrix.os != 'ubuntu-latest' || matrix.toolchain != 'stable'
         run: cargo check --locked --workspace --all-targets
