@@ -7404,3 +7404,28 @@ mount-exclusion qualification, not proof; disposable-v1 is not an encrypted
 replacement. Manual failover does not supply isolation, create-only safety,
 effective reader pin permissions, independent fleet evidence or a qualified
 serving clock. These exercises do not authorize customer routing.
+
+**ITEM-010: private registry bindings for generated installers and readers
+(2026-12-19).** The paired command inherits the optional `ImageRegistryServer`
+from the writer. Each profile names its own existing identity and the exact
+registry host of the pinned image. The writer init and main images match.
+Omission preserves the previous generated documents. No registry password,
+new identity or role assignment is involved.
+
+Before the change, native admission accepted a different registry on a
+writer and the writer's pull identity on a reader. Readback also accepted
+undeclared credentials or an added registry. The controller now refuses
+those changes. ACA's paired empty `username` and `passwordSecretRef` fields
+remain valid on a managed pull. A mismatched writer readback neither settles
+delivery nor resends the original key.
+
+Local HTTPS/Azurite run `580a3fe9e6bc441082fd1409ea6974cc` checked the two
+distinct bindings in retained content, original seed and validator custody,
+all five projections, duplicate submissions and separate CLI approval.
+Receipt SHA-256 `bc1b3c0bd96b4a1160eba681960969f1eaef5071153b44de9933891dacf6d037`.
+The provisioning suite passed 1,509 tests with seven ignored. Separate
+generated-profile and installed-process runs exercised recorded ARM requests,
+including both pull identities. The isolated registry disables anonymous and
+admin pulls; only one retained identity's `AcrPull` grant was confirmed.
+This is not a live managed pull or evidence of identity attachment, qualified
+storage, reader permissions, routing or failover.

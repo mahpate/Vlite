@@ -1518,11 +1518,12 @@ pub(super) fn storage_drift(desired: Option<&Value>, found: &Value) -> bool {
 }
 
 /// ha-reader-identity-contract: where `desired` states a top-level
-/// `identity` (a reader's), whether the live `found` declares any other: its
+/// `identity`, whether the live `found` declares any other: its
 /// `identity` missing or spelled twice, another `type`, or another set of
 /// `userAssignedIdentities` (IDs compared case-insensitively; ARM's echoed
 /// principal and client IDs ignored). The subset digest cannot see an
-/// identity added out of band. A body stating no identity is not compared.
+/// identity or registry credentials added out of band. A body stating
+/// no identity is not compared.
 /// Declaration consistency only: never proof of what the identity may access.
 pub(super) fn identity_drift(desired: Option<&Value>, found: &Value) -> bool {
     fn assigned(identity: &Value) -> Option<(&Value, BTreeSet<String>)> {
@@ -1532,13 +1533,88 @@ pub(super) fn identity_drift(desired: Option<&Value>, found: &Value) -> bool {
             ids.keys().map(|id| id.to_ascii_lowercase()).collect(),
         ))
     }
-    let Some(want) = desired.and_then(|body| body.get("identity")) else {
+    let Some(body) = desired else {
+        return false;
+    };
+    let Some(want) = body.get("identity") else {
         return false;
     };
     match (assigned(want), one(found, "identity").and_then(assigned)) {
-        (Some(want), Some(found)) => want != found,
+        (Some(want), Some(actual)) => want != actual || registry_drift(body, found),
         _ => true,
     }
+}
+
+const REGISTRIES: &[&str] = &["properties", "configuration", "registries"];
+
+/// A managed pull may read back with ACA's empty credential fields.
+/// Legacy password-based registries retain the normal digest comparison.
+fn registry_drift(body: &Value, found: &Value) -> bool {
+    let entries = match at(body, REGISTRIES) {
+        Ok(Some(Value::Array(entries))) => entries,
+        // An identity-only comparison (no app properties) has no pull policy.
+        Ok(None) if body.get("properties").is_some() => {
+            return match at(found, REGISTRIES) {
+                Ok(None | Some(Value::Null)) => false,
+                Ok(Some(Value::Array(entries))) => !entries.is_empty(),
+                _ => true,
+            };
+        }
+        _ => return false,
+    };
+    let [want] = entries.as_slice() else {
+        return false;
+    };
+    let Some(identity) = want.get("identity").and_then(Value::as_str) else {
+        return false;
+    };
+    let Ok(Some(Value::Array(live))) = at(found, REGISTRIES) else {
+        return true;
+    };
+    let [Value::Object(entry)] = live.as_slice() else {
+        return true;
+    };
+    entry.get("server") != want.get("server")
+        || entry
+            .get("identity")
+            .and_then(Value::as_str)
+            .is_none_or(|id| !id.eq_ignore_ascii_case(identity))
+        || !(entry.len() == 2
+            || (entry.len() == 4
+                && entry.get("username").and_then(Value::as_str) == Some("")
+                && entry.get("passwordSecretRef").and_then(Value::as_str) == Some("")))
+}
+
+/// Encrypted installers and readers may pull their pinned image with the
+/// app's sole identity. A declaration is not evidence of an AcrPull grant.
+pub(super) fn image_registry_matches(body: &Value, identity: &str) -> bool {
+    let entries = match at(body, REGISTRIES) {
+        Ok(None) => return true,
+        Ok(Some(Value::Array(entries))) => entries,
+        _ => return false,
+    };
+    let [Value::Object(entry)] = entries.as_slice() else {
+        return false;
+    };
+    let Some((server, repository)) = body
+        .pointer("/properties/template/containers/0/image")
+        .and_then(Value::as_str)
+        .and_then(|image| image.split_once('/'))
+    else {
+        return false;
+    };
+    server.strip_suffix(".azurecr.io").is_some_and(|name| {
+        (5..=50).contains(&name.len())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    }) && repository.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && entry.len() == 2
+        && entry.get("server").and_then(Value::as_str) == Some(server)
+        && entry
+            .get("identity")
+            .and_then(Value::as_str)
+            .is_some_and(|id| id.eq_ignore_ascii_case(identity))
 }
 
 /// `key` of the object `value`, spelled once in any letter case.

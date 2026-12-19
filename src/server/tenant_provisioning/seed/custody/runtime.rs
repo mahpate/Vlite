@@ -245,6 +245,7 @@ pub(in crate::server::tenant_provisioning) fn matches_identity(
         .and_then(Value::as_object);
     identity.valid()
         && !aca::identity_drift(Some(&expected), body)
+        && aca::image_registry_matches(body, &identity.resource_id)
         && declared.is_some_and(|ids| {
             ids.len() == 1
                 && ids
@@ -486,6 +487,32 @@ mod tests {
             max_lifetime_ms: 60_000,
             readiness_propagation_ms: 0,
         }
+    }
+
+    #[test]
+    fn installer_registry_uses_only_the_bound_writer_identity_and_image() {
+        let target = archive_target::tests::linked(1);
+        let identity = target.writer_identities[0].clone();
+        let (ops, op) = accepted("registry", target, true, true);
+        let profile = aca::Profile::resolve(&ops.load(&op).unwrap()).unwrap();
+        let mut body = profile.installer_body(&op).unwrap().clone();
+        assert!(matches_identity(&body, &identity));
+        let registry = json!({"server":"example.azurecr.io","identity":identity.resource_id});
+        body["properties"]["configuration"]["registries"] = json!([registry]);
+        assert!(matches_identity(&body, &identity));
+        for bad in [
+            json!([{"server":"other.azurecr.io","identity":identity.resource_id}]),
+            json!([{"server":"example.azurecr.io","identity":"system"}]),
+            json!([{"server":"example.azurecr.io","identity":identity.resource_id,"username":"user"}]),
+            json!([registry, registry]),
+            Value::Null,
+        ] {
+            body["properties"]["configuration"]["registries"] = bad;
+            assert!(!matches_identity(&body, &identity));
+        }
+        body["properties"]["configuration"]["registries"] = json!([registry]);
+        body["properties"]["configuration"]["Registries"] = json!([]);
+        assert!(!matches_identity(&body, &identity));
     }
 
     #[test]

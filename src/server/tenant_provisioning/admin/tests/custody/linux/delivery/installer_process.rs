@@ -151,6 +151,12 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
     let app_id = url.path();
     let sent: Value =
         serde_json::from_slice(transport.sent.borrow()[1].3.as_ref().unwrap()).unwrap();
+    let writer_identity =
+        &plan["Submission"]["request"]["archive_target"]["writer_identities"][0]["resource_id"];
+    assert_eq!(
+        sent["properties"]["configuration"]["registries"],
+        json!([{"server":"example.azurecr.io","identity":writer_identity}])
+    );
     let secrets = sent["properties"]["configuration"]["secrets"]
         .as_array()
         .unwrap();
@@ -450,6 +456,8 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
         .release(&installed.objects, &intent, wall_ms())
         .unwrap();
     let reader = reader_create(&installed, &intent, &fork, dir.path(), &reader_intent);
+    let reader_identity = &reader["properties"]["configuration"]["registries"][0]["identity"];
+    assert_ne!(writer_identity, reader_identity);
     let reader_op = &reader_intent.operation_id;
     d.locked_admin = installed.locked_admin.take();
     let delivered = &reader["properties"]["configuration"]["secrets"];
@@ -728,6 +736,7 @@ fn reader_submission(d: &Deployments, create: &Intent, bundle: &str) -> Intent {
             $inputs = @{
                 Principal = $env:TEST_ACTOR; RequestId = $env:TEST_REQUEST; TenantId = $env:TEST_TENANT
                 EnvironmentId = $params.EnvironmentId; Location = $params.Location; Image = $params.Image
+                ImageRegistryServer = 'example.azurecr.io'
                 Endpoint = 'https://reader.private.example'; ProjectionDeploymentId = 'contoso'
                 Generation = 1; MinReplicas = 1; MaxReplicas = 2; Cpu = 0.5; Memory = '1Gi'
                 CapacityBytes = 1073741824; StalenessBoundMs = 10000; ReaderPollIntervalMs = 1000
@@ -867,6 +876,10 @@ fn reader_create(
     assert!(!path.exists());
     fs::rename(&moved, &path).unwrap();
     let request = record_reader_create(op, &resolved, source);
+    assert_eq!(
+        request["properties"]["configuration"]["registries"],
+        json!([{"server":"example.azurecr.io","identity":resolved.identity.resource_id}])
+    );
     for (index, file) in resolved.secrets.iter().enumerate() {
         let sent = &request["properties"]["configuration"]["secrets"][index];
         assert_eq!(sent["name"], file.name);

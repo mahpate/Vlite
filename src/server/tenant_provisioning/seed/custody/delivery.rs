@@ -298,6 +298,7 @@ fn bound(
             .and_then(Value::as_str)
             .is_some_and(|t| t.eq_ignore_ascii_case("Microsoft.App/containerApps"))
         && found.pointer("/properties/configuration/secrets") == Some(&secret_names(name, body))
+        && !aca::identity_drift(Some(body), found)
         && init_bound(found, body)
         && found.pointer("/properties/template/volumes")
             == body.pointer("/properties/template/volumes")

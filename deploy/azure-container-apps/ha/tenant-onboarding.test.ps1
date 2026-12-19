@@ -130,6 +130,41 @@ Assert ($draft.deployment_id -ceq $params.DeploymentId -and $draft.generation -e
     $draft.approval.tenant_id -ceq $tenant -and $draft.approval.reader_profile -ceq $sent.request.fleet.reader_profile -and
     $draft.approval.scaling_rule -ceq $sent.request.fleet.scaling_rule -and $draft.approval.delivery.Count -eq 5 -and
     -not $sent.Contains('approval') -and -not $sent.request.Contains('approval')) 'The review draft must stay separate from both requests.'
+$writerDefault = ($requests[1].body | ConvertFrom-Json -AsHashtable).contents[0] | ConvertFrom-Json -AsHashtable
+Assert (-not $writerDefault.resources[0].body.properties.configuration.Contains('registries') -and
+    -not $profile.resources[1].body.properties.configuration.Contains('registries')) 'Neither submitted profile gets a registry by default.'
+
+$requests.Clear()
+$params.ImageRegistryServer = 'example.azurecr.io'
+$null = & $submitPair
+$null = & $submitPair
+Assert ($requests.Count -eq 6 -and $requests[1].body -ceq $requests[4].body -and
+    $requests[2].body -ceq $requests[5].body) 'Private paired submissions must repeat byte-for-byte.'
+$writerSent = $requests[1].body | ConvertFrom-Json -AsHashtable
+$readerSent = $requests[2].body | ConvertFrom-Json -AsHashtable
+$writerBody = ($writerSent.contents[0] | ConvertFrom-Json -AsHashtable).resources[0].body
+$readerBody = ($readerSent.contents[0] | ConvertFrom-Json -AsHashtable).resources[1].body
+foreach ($item in @(
+    @{ body = $writerBody; identity = $params.WriterIdentityId },
+    @{ body = $readerBody; identity = $reader.ReaderIdentityResourceId }
+)) {
+    $registries = $item.body.properties.configuration.registries
+    Assert ($registries.Count -eq 1 -and $registries[0].Count -eq 2 -and
+        $registries[0].server -ceq $params.ImageRegistryServer -and $registries[0].identity -ceq $item.identity -and
+        $item.body.identity.userAssignedIdentities.Count -eq 1 -and
+        $item.body.identity.userAssignedIdentities.Contains($item.identity)) 'Each submitted app must pull with only its own UAMI.'
+}
+Assert ($params.WriterIdentityId -cne $reader.ReaderIdentityResourceId -and
+    $writerBody.properties.template.initContainers[0].image -ceq $params.Image -and
+    $writerSent.request.writer_profile -ceq (Get-VLiteHaTenantTextDigest $writerSent.contents[0]) -and
+    $readerSent.request.fleet.reader_profile -ceq (Get-VLiteHaTenantTextDigest $readerSent.contents[0])) 'Submitted hashes must cover the respective profiles and writer init image.'
+$requests.Clear()
+foreach ($server in @('', $null, 'EXAMPLE.azurecr.io', 'other01.azurecr.io', 'example.azurecr.io.evil')) {
+    $params.ImageRegistryServer = $server
+    Refuses $submitPair 'ImageRegistryServer'
+}
+Assert ($requests.Count -eq 0) 'Invalid registry settings must fail before contacting the controller.'
+$null = $params.Remove('ImageRegistryServer')
 
 $capabilityFaults = @('actor','disabled','no-tenants','identity-array','features-array')
 foreach ($fault in $capabilityFaults + @('operation','operation-array','observed-array','tenant','binding','uncertain','routed','cancel','release','digest',
@@ -150,6 +185,7 @@ foreach ($override in @(
     @{ GatewayVerificationBundle = @{ schema_version = 1; delivery_generation = 1; keys = @($reserved) } },
     @{ GatewayVerificationBundle = @{ schema_version = 1; delivery_generation = 1; keys = @($reader.GatewayVerificationBundle['keys'][0], $reserved) } },
     @{ RequestId = $key }, @{ TenantId = $tenant }, @{ ReaderCreateOperation = 'a' * 32 },
+    @{ ImageRegistryServer = 'example.azurecr.io' },
     @{ ReaderIdentityClientId = $params.WriterClientId }, @{ Endpoint = 'https://reader.azurecontainerapps.io' }
 )) {
     $bad = $reader.Clone()

@@ -1527,6 +1527,21 @@ declarations. The reader needs its own identity, private HTTPS origin and
 a **different** saved lowercase v4 UUID. Supply the independently verified
 one-key operator public bundle as a dictionary, not the signing key.
 
+For a private Azure Container Registry (ACR), set
+`$writer.ImageRegistryServer = 'example.azurecr.io'` **before preview**,
+using the exact lowercase hostname of your digest-pinned `Image`. Do not
+set it on `$reader`: the paired command inherits the registry, not the
+writer's pull identity. Each app pulls with its own user-assigned identity;
+the writer's init container uses the same image as its main container.
+Both profile generators also accept `-ImageRegistryServer` when run
+separately. Omitting it leaves the profile unchanged.
+
+Verify pull access for **each** identity (`AcrPull` on a registry using
+legacy RBAC, or the applicable repository pull permission). Generating a
+profile neither grants access nor proves a live pull. It adds no password,
+registry secret or additional identity. Permission to attach the identity
+to a new app is separate from permission to pull the image.
+
 ```powershell
 . .\deploy\azure-container-apps\ha\tenant-onboarding.ps1
 $reader = @{

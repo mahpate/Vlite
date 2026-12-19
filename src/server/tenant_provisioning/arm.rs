@@ -4438,8 +4438,10 @@ mod tests {
         let id = app("app-1");
         let list = format!("{id}/revisions");
         let identity = |found: &mut Value, value: Value| found["identity"] = value;
+        let registry = json!([{"server": "example.azurecr.io", "identity": MI}]);
         let live = |change: &dyn Fn(&mut Value)| {
             let mut found = found(IMAGE, Some(OWNER));
+            found["properties"]["configuration"]["registries"] = registry.clone();
             identity(
                 &mut found,
                 json!({"type": "UserAssigned", "userAssignedIdentities": {
@@ -4454,6 +4456,13 @@ mod tests {
         let steps: Vec<(String, Change)> = vec![
             // Exactly as declared, with ARM's echoed IDs.
             ("same".into(), Box::new(|_| {})),
+            (
+                "registry password".into(),
+                Box::new(|f| {
+                    f["properties"]["configuration"]["registries"][0]["passwordSecretRef"] =
+                        json!("other")
+                }),
+            ),
             // The identity key recased by ARM.
             (
                 "recased".into(),
@@ -4506,6 +4515,7 @@ mod tests {
         answers.push(on(line("GET", &list), current()));
         let fake = serve(listener, answers);
         let mut body = desired(IMAGE);
+        body["properties"]["configuration"]["registries"] = registry;
         identity(
             &mut body,
             json!({"type": "UserAssigned", "userAssignedIdentities": {MI: {}}}),

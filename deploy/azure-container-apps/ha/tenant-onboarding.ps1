@@ -53,6 +53,9 @@ function Invoke-VLiteHaTenantOnboarding {
         ProjectionDeploymentId = $binding.deployment_id; Archive = $archive
         ControlProjection = $binding.control_projection; WriterIdentities = $binding.writer_identities
     }
+    if ($app.properties.configuration.Contains('registries')) {
+        $common.ImageRegistryServer = $app.properties.configuration.registries[0].server
+    }
     # Validate both plans before consuming a reservation. App and operation
     # names depend only on the principal and request UUID, not the tenant.
     $preview = New-VLiteHaTenantReaderProfile @common @Reader -TenantId ('0' * 32)

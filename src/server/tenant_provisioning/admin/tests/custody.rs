@@ -3243,7 +3243,8 @@ mod linux {
                         $params.Principal = $principal
                         foreach ($storage in 'AzureFile', 'NfsAzureFile') {
                             $params.WriterStorageType = $storage
-                            New-VLiteHaTenantInstallerProfile @params | ConvertTo-Json -Depth 32 -Compress
+                            $pull = if ($storage -eq 'NfsAzureFile') { @{ ImageRegistryServer = 'example.azurecr.io' } } else { @{} }
+                            New-VLiteHaTenantInstallerProfile @params @pull | ConvertTo-Json -Depth 32 -Compress
                         }
                     }
                 "#])
@@ -4689,6 +4690,61 @@ mod linux {
                 .unwrap()
                 .unwrap();
             assert!(!provenance.observed(app), "{case}");
+        }
+
+        #[test]
+        fn installer_without_a_registry_refuses_an_added_pull_binding() {
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let (op, body) = installed(&d, json!({"cpu": 0.5, "memory": "1Gi"}));
+            let mut app = live(&body);
+            app["properties"]["configuration"]["registries"] =
+                json!([{"server":"example.azurecr.io","identity":"system"}]);
+            unproven(&d, &op, &app, "unexpected registry");
+            app["properties"]["configuration"]["registries"] = json!([]);
+            let readback = arm([found(&app)]);
+            assert_eq!(run(&d, &readback).unwrap(), Delivery::NamesPresent);
+            assert_eq!(methods(&readback), ["GET"]);
+        }
+
+        #[test]
+        fn installer_registry_readback_allows_only_empty_aca_credential_defaults() {
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let op = Operations::operation_id(CLI_ACTOR, "contoso");
+            let accepted = reserved_with(&d, "contoso", |p| {
+                seed_tests::create::installer_for(p, &op);
+                p["resources"][0]["body"]["properties"]["configuration"]["registries"] = json!([{
+                    "server": "example.azurecr.io",
+                    "identity": linked(1).writer_identities[0].resource_id
+                }]);
+            });
+            seed_writer(&d, None, CLI_ACTOR, "contoso", None).unwrap();
+            issue_validator(&d, &accepted.intent);
+            let first = arm([status(404), status(201)]);
+            assert_eq!(run(&d, &first).unwrap(), Delivery::Dispatched);
+            let mut app =
+                live(&serde_json::from_slice(first.sent.borrow()[1].3.as_ref().unwrap()).unwrap());
+            let registry = &mut app["properties"]["configuration"]["registries"][0];
+            registry["username"] = json!("");
+            registry["passwordSecretRef"] = json!("");
+            for (field, value) in [
+                ("username", "other"),
+                ("passwordSecretRef", "other"),
+                ("Identity", "system"),
+            ] {
+                let mut changed = app.clone();
+                changed["properties"]["configuration"]["registries"][0][field] = json!(value);
+                unproven(&d, &op, &changed, field);
+            }
+            let mut extra = app.clone();
+            extra["identity"]["userAssignedIdentities"]["other"] = json!({});
+            unproven(&d, &op, &extra, "additional identity");
+            let readback = arm([found(&app)]);
+            assert_eq!(run(&d, &readback).unwrap(), Delivery::NamesPresent);
+            assert_eq!(methods(&readback), ["GET"]);
         }
 
         /// ITEM-010: ACA adds its default `resources.ephemeralStorage` to a

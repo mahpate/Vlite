@@ -617,6 +617,11 @@ fn resolve_profile(
     let body = &bodies[&doc.reader_app_id];
     let mut process = app(body, &doc, scaling.min_replicas, scaling.max_replicas)?;
     let resource_id = identity(body)?;
+    if process.key_secret_ref.is_some() && !aca::image_registry_matches(body, &resource_id) {
+        return Err(role_unsafe(
+            "the encrypted reader's registry must match its image and use only the reader identity",
+        ));
+    }
     let (files, client_id, staleness_bound_ms) = files(&doc, &process, archive, bound, verified)?;
     let identity = Identity {
         resource_id,
@@ -5107,6 +5112,38 @@ mod tests {
             projection_deployment_id: Some(template()["deployment_id"].as_str().unwrap().into()),
             ..spec(generation)
         }
+    }
+
+    #[test]
+    fn encrypted_reader_registry_cannot_use_the_writer_identity() {
+        let op = "a".repeat(32);
+        let name = aca::bound_app_name(&op, "reader").unwrap();
+        let mut input = current(7);
+        input.reader_app_id = format!("{SUB}/containerApps/{name}");
+        input.encrypted_operation = Some(op.clone());
+        let generated = generate(&input).unwrap();
+        let check = |identity: &str| {
+            let mut doc: Value = serde_json::from_slice(&generated.profile).unwrap();
+            generated_body(&mut doc)["properties"]["configuration"]["registries"] =
+                json!([{"server":"contoso.azurecr.io","identity":identity}]);
+            let case = Case::new(&doc, &serde_json::from_slice(&generated.scaling).unwrap());
+            let mut loaded = case.loaded();
+            loaded.intent.operation_id.clone_from(&op);
+            let mut approval = case.approval();
+            approval.key_secret_ref =
+                Some(key_reference(&op, TENANT, &input.reader_app_id).unwrap());
+            resolve(
+                &loaded,
+                &case.writers,
+                case.archive.as_ref(),
+                Some(&approval),
+            )
+        };
+        check(&input.identity.resource_id).unwrap();
+        refused(
+            check(&input.archive.writer_identities[0].resource_id),
+            "reader_role_unsafe",
+        );
     }
 
     #[test]
