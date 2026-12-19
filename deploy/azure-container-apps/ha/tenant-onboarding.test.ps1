@@ -247,6 +247,7 @@ foreach ($override in @(
     @{ GatewayVerificationBundle = @{ schema_version = 1; delivery_generation = 1; keys = @($reader.GatewayVerificationBundle['keys'][0], $reserved) } },
     @{ RequestId = $key }, @{ TenantId = $tenant }, @{ ReaderCreateOperation = 'a' * 32 },
     @{ ImageRegistryServer = 'example.azurecr.io' },
+    @{ ReaderIdentityClientId = [guid]::Empty.ToString() },
     @{ ReaderIdentityClientId = $params.WriterClientId }, @{ Endpoint = 'https://reader.azurecontainerapps.io' }
 )) {
     $bad = $reader.Clone()

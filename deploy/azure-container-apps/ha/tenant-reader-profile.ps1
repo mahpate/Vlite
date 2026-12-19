@@ -100,6 +100,9 @@ function New-VLiteHaTenantReaderProfile {
         Assert-Syntax $ResourceId '\A[\x21-\x7e]+\z' 'identity resource_id'
         Assert-Syntax $ResourceId.ToLowerInvariant() $identityPattern 'identity resource_id'
         Assert-Syntax $ClientId "\A$guid\z" 'identity client_id'
+        if ([guid]$ClientId -eq [guid]::Empty) {
+            throw 'The managed identity client_id must not be the all-zero GUID.'
+        }
     }
 
     Assert-Syntax $TenantId '\A[0-9a-f]{32}\z' 'TenantId'

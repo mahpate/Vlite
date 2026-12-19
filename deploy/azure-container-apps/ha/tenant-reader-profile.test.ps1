@@ -252,6 +252,8 @@ foreach ($badDomain in @($null, '', (,$domain), 123, "https://$domain", "$domain
 }
 Assert-Refused @{ ReaderIdentityResourceId = $fixture.WriterIdentities[0].resource_id.ToUpperInvariant() } 'distinct'
 Assert-Refused @{ ReaderIdentityClientId = $fixture.WriterIdentities[0].client_id } 'distinct'
+Assert-Refused @{ ReaderIdentityClientId = [guid]::Empty.ToString() } 'identity client_id'
+Assert-Refused @{ WriterIdentities = @(@{ resource_id = $fixture.WriterIdentities[0].resource_id; client_id = [guid]::Empty.ToString() }) } 'identity client_id'
 Assert-Refused @{ Archive = $archive + @{ endpoint = 'https://custom.example' } } 'Unexpected'
 Assert-Refused @{ Archive = @{ account = 'tenantstore'; container = 'sets'; prefix = 'shared/' } } 'scope'
 Assert-Refused @{ Archive = @{ account = 'tenantstore'; container = 'sets'; prefix = 'tenants/dashboard-ha-other/' } } 'scope'

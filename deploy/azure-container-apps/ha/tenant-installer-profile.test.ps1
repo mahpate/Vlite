@@ -188,6 +188,7 @@ foreach ($case in @(
     @('StorageId', $storageId.Replace('tenant-env', 'other-env'), 'StorageId'),
     @('StorageId', "$envId/storages/vlite-data", 'StorageId'),
     @('StorageId', "${storageId}?x=y", 'StorageId'),
+    @('WriterClientId', [guid]::Empty.ToString(), 'WriterClientId'),
     @('Image', 'example.azurecr.io/vlite:latest', 'Image'),
     @('ImageRegistryServer', '', 'ImageRegistryServer'),
     @('ImageRegistryServer', $null, 'ImageRegistryServer'),

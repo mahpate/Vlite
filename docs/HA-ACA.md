@@ -1594,7 +1594,9 @@ and a saved lowercase v4 `CreateKey`. Preallocate distinct archive and
 control storage under `tenants/<DeploymentId>/`. The helper inherits the
 writer's image, environment, location, storage targets and writer identity
 declarations. The reader needs its own identity, private HTTPS origin and
-a **different** saved lowercase v4 UUID. Supply the independently verified
+a **different** saved lowercase v4 UUID. Both identity client IDs must be
+nonzero lowercase GUIDs. The helper rejects an all-zero placeholder before
+contacting the controller. Supply the independently verified
 one-key operator public bundle as a dictionary, not the signing key.
 
 For a private Azure Container Registry (ACR), set

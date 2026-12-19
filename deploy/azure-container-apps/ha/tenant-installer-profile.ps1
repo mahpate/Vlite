@@ -122,6 +122,9 @@ function New-VLiteHaTenantInstallerProfile {
     if ($WriterIdentityId -notmatch "\A$scope/Microsoft\.ManagedIdentity/userAssignedIdentities/[a-z0-9][a-z0-9_-]{2,127}\z") {
         throw 'WriterIdentityId must be a user-assigned managed identity resource ID.'
     }
+    if ([guid]$WriterClientId -eq [guid]::Empty) {
+        throw 'WriterClientId must not be the all-zero GUID.'
+    }
 
     $names = Invoke-VLiteHaTenantAppNames -ServerPath $ServerPath -Arguments @(
         'tenant-deployment', 'app-names', '--key', $CreateKey, '--labels', 'writer', '--principal', $Principal
