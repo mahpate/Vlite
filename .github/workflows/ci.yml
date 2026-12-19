@@ -1049,6 +1049,9 @@ jobs:
           name: ha-azurite-logs
           path: ${{ runner.temp }}/ha-azurite-artifact
           if-no-files-found: ignore
+      - name: Exercise encrypted tenant writer and reader installation
+        if: github.event_name != 'workflow_dispatch' || inputs.docker
+        run: python3 tests/ha_tenant_installer.py
 
   wasm:
     needs: changes

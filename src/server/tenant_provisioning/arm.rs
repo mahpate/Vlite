@@ -1935,7 +1935,7 @@ impl super::seed::custody::delivery::Transport for KeyDelivery<'_> {
 }
 
 #[cfg(all(test, target_os = "linux"))]
-pub(super) use tests::record_reader_create;
+pub(super) use tests::record_reader_attempt;
 
 #[cfg(test)]
 mod tests {
@@ -6510,54 +6510,94 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    pub(in crate::server::tenant_provisioning) fn record_reader_create(
+    pub(in crate::server::tenant_provisioning) fn record_reader_attempt(
         operation: &str,
         resolved: &super::super::reader_inputs::Resolved,
         source: ReaderTokens,
-    ) -> Value {
+        resume: bool,
+        run: impl FnOnce(&super::super::worker::Adapter<'_>),
+    ) -> Option<Value> {
         let (listener, base) = bind();
         let id = &resolved.reader.resource;
-        let client = ArmClient::reader_at(
-            &base,
-            resolved.profile.bodies().clone(),
-            IdentitySource::Platform {
-                endpoint: format!("{base}/msi/token"),
-                header: "hdr-secret".into(),
-            },
-            None,
-            Some(source),
-            true,
-        )
-        .unwrap()
-        .with_bound_creates(operation)
-        .unwrap();
-        client
-            .stage_reader_secrets(
-                id,
-                &resolved.tenant_id,
-                &resolved.token_secret_ref,
-                &resolved.secrets,
+        let env = &resolved.environment_id;
+        let bodies = resolved.profile.bodies();
+        let mut environment = bodies[env].clone();
+        environment["id"] = json!(env);
+        environment["properties"]["provisioningState"] = json!("Succeeded");
+        let name = aca::bound_app_name(operation, "reader").unwrap();
+        let owner = format!("{}:{}", aca::OWNER_TAG, resolved.tenant_id);
+        let mut app: Value = serde_json::from_slice(&tagged(&bodies[id], &owner).unwrap()).unwrap();
+        app["id"] = json!(id);
+        app["name"] = json!(name);
+        app["systemData"] = json!({"createdBy": PRINCIPAL, "createdByType": "Application"});
+        app["properties"]["provisioningState"] = json!("Succeeded");
+        let config = &mut app["properties"]["configuration"];
+        config["ingress"]["fqdn"] = json!(format!(
+            "{name}.internal.blue-1.westus2.azurecontainerapps.io"
+        ));
+        config["secrets"] = Value::Array(
+            aca::reader_secret_names(&bodies[id])
+                .unwrap()
+                .into_iter()
+                .map(|name| json!({"name": name}))
+                .collect(),
+        );
+        let get_env = || on(line("GET", env), ok(environment.clone()));
+        let get_app = || on(line("GET", id), ok(app.clone()));
+        let revisions = || {
+            on(
+                line("GET", &format!("{id}/revisions")),
+                ok(json!({"value": [{
+                    "name": format!("{name}--local"),
+                    "properties": {"active": true, "replicas": 1, "template": app["properties"]["template"]}
+                }]})),
             )
-            .unwrap();
-        let mut put = call(
-            id,
-            Verb::Put {
-                config_digest: resolved.reader.config_digest.clone(),
-            },
-        );
-        assert_eq!(
-            client.admit(&put).err(),
-            Some(refused("reader_secret_source_unproven"))
-        );
-        put.owner = format!("{}:{}", aca::OWNER_TAG, resolved.tenant_id);
-        let fake = serve(
-            listener,
-            vec![jwt_token(), on(line("PUT", id), reply(201, &[], "{}"))],
-        );
-        client.begin(&put).unwrap();
+        };
+        // The first observation cannot yet see a running reader. On resume
+        // the settled create must not send the credentials a second time.
+        let mut steps = vec![jwt_token(), get_env()];
+        if !resume {
+            steps.extend([
+                get_env(),
+                on(line("GET", id), status(404)),
+                on(line("PUT", id), reply(201, &[], "{}")),
+                get_app(),
+                get_app(),
+                revisions(),
+            ]);
+        }
+        steps.extend([get_env(), get_app()]);
+        if resume {
+            steps.extend([get_app(), revisions(), get_env(), get_app()]);
+        }
+        let fake = serve(listener, steps);
+        run(&|bound, requested| {
+            assert_eq!(bound, Some(operation));
+            assert_eq!(requested, bodies);
+            let client = ArmClient::reader_at(
+                &base,
+                requested.clone(),
+                IdentitySource::Platform {
+                    endpoint: format!("{base}/msi/token"),
+                    header: "hdr-secret".into(),
+                },
+                None,
+                Some(source.clone()),
+                true,
+            )?
+            .with_bound_creates(operation)?;
+            Ok(Box::new(client))
+        });
         let seen = fake.finish();
-        assert_eq!(seen.len(), 2);
-        serde_json::from_slice(&seen[1].body).unwrap()
+        let mut puts = seen
+            .iter()
+            .filter(|request| request.line == line("PUT", id));
+        let sent = puts
+            .next()
+            .map(|request| serde_json::from_slice(&request.body).unwrap());
+        assert_eq!(sent.is_none(), resume);
+        assert!(puts.next().is_none());
+        sent
     }
 
     /// The reader secret source: a bound create of a reader body sends the
@@ -6589,6 +6629,12 @@ mod tests {
         arm.stage_reader_secrets(&id, "t-1", "reader-token", &files)
             .unwrap();
         assert_eq!(arm.staged.lock().unwrap().len(), 1);
+        let mut foreign = call(&id, reader_create());
+        foreign.owner = "vlite-tenant:other".into();
+        assert_eq!(
+            arm.admit(&foreign).err(),
+            Some(refused("reader_secret_source_unproven"))
+        );
         arm.begin(&call(&id, reader_create())).unwrap();
         let seen = fake.finish();
         assert_eq!(seen.len(), 2);

@@ -1715,6 +1715,18 @@ successful poll cannot clear it. Do not repeat key delivery.
 Pending is for signed validation only, never customer traffic. Active
 admission still requires a qualified serving clock.
 
+**Repeat the local onboarding check.** From the repository root on Ubuntu
+24.04 x64 with Cargo, PowerShell 7.4+, Python 3 and local Docker, run
+`python3 tests/ha_tenant_installer.py`. The HA Azurite CI job runs the
+same command unless a manual dispatch disables Docker. It builds the server,
+uses a fresh loopback Azurite instance and
+starts encrypted writer and reader processes as non-root users. It checks
+that the reader waits for writer activation and that a retry after startup
+does not resend credentials. Only a copy of the controller state activates
+with a test clock. The running processes serve signed Pending requests;
+Azure management responses, identity permissions and fleet inventory are
+modeled. A pass does **not** qualify storage or enable customer routing.
+
 **Installer startup on ACA (TEST only).** An isolated `seed-install` init
 container read its generated bundle from a Secret volume and its key from
 an app secret. On the same replica, a non-root witness verified the database

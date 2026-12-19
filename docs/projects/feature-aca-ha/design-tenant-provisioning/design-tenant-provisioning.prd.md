@@ -7483,3 +7483,34 @@ accepted reader with the original keys, without delivery or routing.
 These are not live Azure grants or evidence of enforcement, propagation,
 identity association or absence of other permissions. ITEM-008 remains
 blocked on authenticated effective access.
+
+**EPIC-005: installed lifecycle regression (partial, 2026-12-19).**
+Requiring a terminal reader receipt exposed the previous direct PUT: the
+reader process could start without the worker ever completing its operation.
+The Linux check now runs `ready_create` against the installed writer's
+signed validation reads and the Azurite archive head. `NamesPresent` alone
+does not imply `settled_install`: the writer journal must also close.
+Clockless activation refuses `serving_freshness_unproven`. An early reader
+attempt returns `readers_unanchored` without constructing ARM, creating a
+token or changing the journal.
+
+Only an isolated copy of the operations, directory and archive guard uses
+the test clock to activate through `activate_create`. The reader worker
+then dispatches one PUT to scripted ARM. The first observation returns
+`reader_not_started`; the slot stays reserved and the writer route has no
+reader. The encrypted non-root reader starts with the captured projections
+and original database key. The same attempt resumes without another PUT,
+checking a signed Pending response's position and the isolated reader pin
+against Azurite authority. Both operations have matching request and route
+digests, succeeded receipts, closed journals and released slots. The copy
+gains the reader endpoint but retains `writer_only`.
+
+`python3 tests/ha_tenant_installer.py` runs both the profile and installed
+process checks in Docker-enabled CI. The original reservation stays
+unrouted, its guard remains reserved, and restarting against an active
+projection without qualified freshness still fails. The pin corroborates
+the set in this isolated fixture, not an independently authenticated fleet.
+Platform inventory, replica association, identity and permission evidence,
+storage qualification and the activation clock are modeled. No production
+activation path, Azure authorization, customer routing or failover is
+enabled by this milestone.

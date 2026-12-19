@@ -64,6 +64,8 @@ use super::*;
 mod readers;
 #[cfg(all(test, target_os = "linux"))]
 pub(super) use readers::tests::exercise_installed_reader;
+#[cfg(all(test, target_os = "linux"))]
+pub(super) use readers::{Evidence as ReaderEvidence, Observer as ReaderObserver, work_readers};
 
 /// Poll budget for one cloud operation. `Driver` does not sleep between
 /// polls, so the production adapter's `poll` must pace itself.

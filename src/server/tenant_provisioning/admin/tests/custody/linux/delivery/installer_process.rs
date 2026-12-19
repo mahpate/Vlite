@@ -1,8 +1,10 @@
 //! Encrypted installation and reader delivery, recording ARM and loopback Blob storage.
 use super::*;
+use crate::server::authority::AuthorityStore;
 use crate::server::cloud_backup::{AuthMode, Target, azure};
 use crate::server::tenant_provisioning::{
-    Served, activate, archive_target, projection, reader_inputs, validator_bound,
+    Guards, Served, activate_create, archive_target, arm, guard, projection, reader_inputs,
+    ready_create, validator_bound,
 };
 use crate::server::{ReaderApply, ReaderApplyConfig};
 use std::io::{BufRead, BufReader};
@@ -224,8 +226,9 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
         .args(["--tmpfs", "/tmp"]);
         if let Some(command) = role.get("command") {
             assert_eq!(command, &json!([executable]));
-            cmd.args(["--entrypoint", executable]);
         }
+        // The test mounts the native binary into a bare, ABI-matched runtime.
+        cmd.args(["--entrypoint", executable]);
         cmd.arg("--mount")
             .arg(format!(
                 "type=bind,src={},dst={executable},readonly",
@@ -361,29 +364,16 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
         .validator(&d.ops, tenant)
         .unwrap()
         .signer;
-    served
-        .observe_install(
-            &signer,
-            &grant,
-            trust["audience"].as_str().unwrap(),
-            served.generation,
-            wall_ms(),
-            &expected,
-            lineage,
-            |url, token| {
-                let reply = client
-                    .get(format!("{base}{}", url.path()))
-                    .header(crate::server::principal_envelope::HEADER, token)
-                    .send()
-                    .unwrap();
-                Ok((
-                    reply.status().as_u16(),
-                    serde_json::from_slice(&reply.bytes().unwrap()).unwrap(),
-                ))
-            },
-        )
+    let readback = arm([found(&app)]);
+    assert_eq!(
+        deliver(&d, "contoso", &fence(&d), &readback, None, None, connect).unwrap(),
+        Delivery::NamesPresent
+    );
+    let provenance = seed::custody::delivery::provenance(&d.ops, d.handoff().unwrap(), op, app_id)
+        .unwrap()
         .unwrap();
-
+    assert!(!provenance.settled_install);
+    assert!(provenance.completion() == Some((expected.as_slice(), lineage)));
     let (store, prefix) = connect(&control).unwrap().coordination();
     let object = trust["control_projection"]["store"]["object"]
         .as_str()
@@ -395,6 +385,171 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
         trust["s_ctl_ms"].as_u64().unwrap(),
     )
     .unwrap();
+    let (coordination, archive_prefix) = sets.coordination();
+    let authority = AuthorityStore::new(coordination, archive_prefix);
+    let guards = Guards::of(&authority);
+    let acknowledged = d.ops.delivered(op).unwrap();
+    let listing = |url: &reqwest::Url, token: &str| {
+        assert_eq!(
+            url.as_str(),
+            format!("https://{}/v1/collections", served.fqdn)
+        );
+        client
+            .get(format!("{base}{}", url.path()))
+            .header(crate::server::principal_envelope::HEADER, token)
+            .send()
+            .unwrap()
+    };
+    let profile = aca::Profile::resolve(&d.ops.load(op).unwrap()).unwrap();
+    let desired = profile
+        .resources()
+        .iter()
+        .find(|r| r.resource.eq_ignore_ascii_case(app_id))
+        .unwrap();
+    let prove_writer = |clock: Option<&projection::ClockProof>| {
+        ready_create(
+            &d.ops,
+            &authority,
+            &intent,
+            &publisher,
+            trust["audience"].as_str().unwrap(),
+            &validator,
+            wall_ms,
+            app_id,
+            |id| {
+                assert_eq!(id, app_id);
+                Ok(Some(app.clone()))
+            },
+            |url| {
+                assert_eq!(url.as_str(), format!("https://{}/ready", served.fqdn));
+                Ok(
+                    serde_json::from_slice(&ready().error_for_status().unwrap().bytes().unwrap())
+                        .unwrap(),
+                )
+            },
+            |id| {
+                assert_eq!(id, app_id);
+                // Only platform inventory is modeled; validate the installed process over HTTP.
+                Ok(Some(aca::Observed {
+                    owner: Some(app["tags"][aca::OWNER_TAG].as_str().unwrap().to_owned()),
+                    config_digest: desired.config_digest.clone(),
+                    succeeded: true,
+                    revisions: aca::Revisions::Complete(vec![aca::Revision {
+                        name: format!("{name}--local"),
+                        active: true,
+                        config_digest: desired.config_digest.clone(),
+                    }]),
+                    mounts: false,
+                }))
+            },
+            |head| Ok(sets.open_archive_ha_at(head)?.head.manifest_sha256),
+            clock,
+            Some(&signer),
+            |url, token| Ok(listing(url, token).status().as_u16()),
+            Some(&provenance),
+            |url, token| {
+                let response = listing(url, token);
+                Ok((
+                    response.status().as_u16(),
+                    serde_json::from_slice(&response.bytes().unwrap()).unwrap(),
+                ))
+            },
+        )
+        .unwrap()
+    };
+    let (causal, route) = prove_writer(None);
+    assert!(causal.authenticated && !causal.clocked);
+    assert_eq!(
+        activate_create(
+            &d.ops,
+            &d.objects,
+            &guards,
+            &intent,
+            &route,
+            &causal,
+            &acknowledged,
+            wall_ms(),
+            || Ok(wall_ms())
+        )
+        .unwrap_err()
+        .code,
+        "serving_freshness_unproven"
+    );
+    assert!(pending_create(&d.objects.read().unwrap().0, &intent));
+    assert!(d.ops.terminal(op).unwrap().is_none());
+    assert_eq!(guards.check_transfer(), Err(guard::Refusal::Reserved));
+    let reader_op = &reader_intent.operation_id;
+    let unclaimed = d.ops.journal(reader_op).unwrap();
+    assert!(unclaimed.attempt.is_none() && unclaimed.steps.is_empty());
+    let early = reader_attempt(
+        &d,
+        reader_op,
+        Box::new(|_| panic!("observed a reader before writer activation")),
+        &|_, _| panic!("constructed ARM before writer activation"),
+    );
+    assert_eq!(early.outcome, worker::Outcome::Blocked);
+    assert_eq!(early.error.unwrap().code, "readers_unanchored");
+    assert_eq!(d.ops.journal(reader_op).unwrap(), unclaimed);
+    assert!(pending_create(&d.objects.read().unwrap().0, &intent));
+    assert!(
+        !dir.path()
+            .join(format!("tenant-reader-token-{tenant}.key"))
+            .exists()
+    );
+    let (proof, clocked_route) = prove_writer(Some(&projection::ClockProof::for_test(50)));
+    assert_eq!(route, clocked_route);
+    assert_eq!(
+        route.writer,
+        format!("https://{name}.internal.blue-1.westus2.azurecontainerapps.io")
+    );
+    assert_eq!(route.lineage, lineage);
+    assert_eq!(route.epoch, Some(head.epoch));
+    assert_eq!(route.read_routing, control_state::ReadRouting::WriterOnly);
+    assert!(route.reader.is_none());
+
+    // Only the isolated copy may activate with the test clock. The real guard
+    // lives beside the archive authority, not in the controller's memory store.
+    let fork = Arc::new(Memory::default());
+    for name in memory.names() {
+        fork.set_raw(&name, &memory.raw(&name).unwrap());
+    }
+    let guard_name = format!("{}{}", authority.prefix(), guard::OBJECT);
+    let original_guard = authority.objects().get(&guard_name, 64 * 1024).unwrap();
+    fork.set_raw(&guard_name, &original_guard.bytes);
+    let copied_guards = Guards::new(fork.clone(), authority.prefix());
+    let mut installed = Deployments {
+        locked_admin: d.locked_admin.take(),
+        ..Deployments::new(fork.clone(), CONTROL, PREFIX)
+    };
+    let sealed = activate_create(
+        &installed.ops,
+        &installed.objects,
+        &copied_guards,
+        &intent,
+        &route,
+        &proof,
+        &acknowledged,
+        wall_ms(),
+        || Ok(wall_ms()),
+    )
+    .unwrap();
+    assert!(
+        matches!(sealed.outcome(), TerminalOutcome::Succeeded { receipt } if receipt.proof_digest == proof.digest)
+    );
+    copied_guards.check_transfer().unwrap();
+    assert_eq!(guards.check_transfer(), Err(guard::Refusal::Reserved));
+    assert_succeeded(&installed, &intent, &route);
+    assert!(
+        seed::custody::delivery::provenance(
+            &installed.ops,
+            installed.handoff().unwrap(),
+            op,
+            app_id
+        )
+        .unwrap()
+        .unwrap()
+        .settled_install
+    );
     publisher.publish(tenant, None, wall_ms).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while ready().status() != 503 {
@@ -415,50 +570,18 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
     );
     assert!(d.objects.read().unwrap().0.record_for(tenant).is_none());
 
-    // Only the delivery fixture needs a previous activation. Fork it from
-    // the settled journal; leave the real pending source unrouted throughout.
-    let readback = arm([found(&app)]);
+    let (reader, resolved, source) =
+        reader_create(&installed, &intent, &fork, dir.path(), &reader_intent);
+    assert!(installed.ops.terminal(reader_op).unwrap().is_none());
     assert_eq!(
-        deliver(&d, "contoso", &fence(&d), &readback, None, None, connect).unwrap(),
-        Delivery::NamesPresent
+        installed.objects.read().unwrap().0.record_for(tenant),
+        Some(&route)
     );
-    let fork = Arc::new(Memory::default());
-    for name in memory.names() {
-        fork.set_raw(&name, &memory.raw(&name).unwrap());
-    }
-    let mut installed = Deployments {
-        locked_admin: d.locked_admin.take(),
-        ..Deployments::new(fork.clone(), CONTROL, PREFIX)
-    };
-    let route = Route {
-        tenant: tenant.clone(),
-        kind: control_state::Kind::Dedicated,
-        writer: format!("https://{name}.internal.blue-1.westus2.azurecontainerapps.io"),
-        reader: None,
-        audience: trust["audience"].as_str().unwrap().into(),
-        lineage,
-        epoch: Some(1),
-        authority_mode: None,
-        binding_generation: 0,
-        read_routing: control_state::ReadRouting::WriterOnly,
-    };
-    activate(
-        &installed.ops,
-        &installed.objects,
-        &intent,
-        &route,
-        &"a".repeat(64),
-        wall_ms(),
-    )
-    .unwrap();
-    installed
-        .ops
-        .release(&installed.objects, &intent, wall_ms())
-        .unwrap();
-    let reader = reader_create(&installed, &intent, &fork, dir.path(), &reader_intent);
+    assert!(
+        matches!(slot(&installed, reader_op), Slot::Reserved { operation_id, .. } if operation_id == *reader_op)
+    );
     let reader_identity = &reader["properties"]["configuration"]["registries"][0]["identity"];
     assert_ne!(writer_identity, reader_identity);
-    let reader_op = &reader_intent.operation_id;
     d.locked_admin = installed.locked_admin.take();
     let delivered = &reader["properties"]["configuration"]["secrets"];
     assert_eq!(delivered.as_array().unwrap().len(), 7);
@@ -514,11 +637,8 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
     assert!(crate::Database::open_read_only(&slot).is_err());
     drop(opened);
     follower.stop();
+    assert!(sets.reader_pins().unwrap().is_empty());
     assert_eq!(ready().status(), 503);
-    assert_eq!(
-        installed.objects.read().unwrap().0.record_for(tenant),
-        Some(&route)
-    );
 
     let runtime = seed_tests::private_dir();
     let startup = seed_tests::private_dir();
@@ -658,7 +778,77 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
             .send()
             .unwrap()
     };
-    assert_eq!(listing().status(), 200);
+    // The signed read reports position, not set ID. In this single-reader
+    // fixture check its actual pin too; this is not a platform fleet proof.
+    let read = client.clone();
+    let reader_url = format!("{reader_base}/v1/collections");
+    let signed = envelope.clone();
+    let app = resolved.reader.resource.clone();
+    let bound_ms = resolved.staleness_bound_ms;
+    let revision_name = format!(
+        "{}--local",
+        aca::bound_app_name(reader_op, "reader").unwrap()
+    );
+    let expected_head = head.clone();
+    let observe = Box::new(move |id: &str| {
+        assert_eq!(id, app);
+        let record = authority.read()?.record;
+        assert_eq!(record.head.as_ref(), Some(&expected_head));
+        let reply = read
+            .get(&reader_url)
+            .header(crate::server::principal_envelope::HEADER, &signed)
+            .send()
+            .unwrap();
+        assert_eq!(reply.status(), 200);
+        let stamp = |name: &str| {
+            reply.headers()[name]
+                .to_str()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+        };
+        assert_eq!(stamp("x-vlite-applied-sequence"), expected_head.sequence);
+        assert_eq!(reply.headers()["x-vlite-lineage"], record.lineage);
+        let pins = sets.reader_pins()?;
+        let [(set_id, pin)] = pins.as_slice() else {
+            panic!("expected the installed reader's isolated pin");
+        };
+        assert_eq!(
+            pin.reason,
+            crate::server::reader_apply::pin_reason("reader-local")
+        );
+        assert_eq!(set_id, &expected_head.set_id);
+        let replica = aca::ReplicaStatus {
+            replica: "reader-local".into(),
+            app: app.clone(),
+            revision: revision_name.clone(),
+            set_id: set_id.clone(),
+            lineage: u64::from_str_radix(&record.lineage, 16).unwrap(),
+            binding_generation: stamp("x-vlite-binding-generation"),
+            epoch: stamp("x-vlite-epoch"),
+            age_ms: stamp("x-vlite-applied-age-ms"),
+            bound_ms,
+            failed: false,
+        };
+        Ok(aca::FleetObservation::for_test(record, vec![replica]))
+    });
+    arm::record_reader_attempt(reader_op, &resolved, source, true, |adapter| {
+        let applied = reader_attempt(&installed, reader_op, observe, adapter);
+        assert_eq!(
+            applied.outcome,
+            worker::Outcome::Applied,
+            "{:?}",
+            applied.error.map(|e| e.code)
+        );
+    });
+    let route = Route {
+        reader: Some(resolved.endpoint),
+        ..route
+    };
+    assert_succeeded(&installed, &reader_intent, &route);
+    assert!(pending_create(&d.objects.read().unwrap().0, &intent));
+    assert_eq!(d.ops.journal(reader_op).unwrap(), unclaimed);
+    assert_eq!(guards.check_transfer(), Err(guard::Refusal::Reserved));
     let slot = replica.path().join("reader-a/database.vlite");
     let opened = crate::Database::open_read_only_encrypted(&slot, &actual).unwrap();
     assert_eq!(opened.lineage(), Some(lineage));
@@ -680,7 +870,14 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
     assert_eq!(d.ops.delivered(op).unwrap().credential_id, validator);
     // The worker is still running when withdrawal wins. Give it another
     // turn, then join it before checking neither backend was re-admitted.
-    publisher.publish(tenant, None, wall_ms).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match publisher.publish(tenant, None, wall_ms) {
+            Ok(_) => break,
+            Err(e) if e.code == "projection_conflict" && Instant::now() < deadline => continue,
+            Err(e) => panic!("failed to withdraw Pending admission: {}", e.code),
+        }
+    }
     let withdrawn = revision();
     let deadline = Instant::now() + Duration::from_secs(5);
     while reader_ready().status() != 503 || ready().status() != 503 {
@@ -721,6 +918,27 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
     .publish(tenant, None, wall_ms)
     .unwrap();
     Container::create(&mut cmd).expect_unproven();
+}
+
+fn assert_succeeded(d: &Deployments, intent: &Intent, route: &Route) {
+    let op = &intent.operation_id;
+    let terminal = d
+        .ops
+        .terminal(op)
+        .unwrap()
+        .expect("missing lifecycle receipt");
+    let TerminalOutcome::Succeeded { receipt } = terminal.outcome else {
+        panic!("the operation did not succeed");
+    };
+    assert_eq!(receipt.operation_id, *op);
+    assert_eq!(receipt.request_digest, intent.request_digest);
+    assert_eq!(receipt.route_digest, control_state::route_digest(route));
+    assert!(d.ops.journal(op).unwrap().closed);
+    assert!(matches!(slot(d, op), Slot::Released { operation_id, .. } if operation_id == *op));
+    assert_eq!(
+        d.objects.read().unwrap().0.record_for(&intent.tenant_id),
+        Some(route)
+    );
 }
 
 fn reader_submission(d: &Deployments, create: &Intent, bundle: &str) -> Intent {
@@ -826,14 +1044,38 @@ fn reader_submission(d: &Deployments, create: &Intent, bundle: &str) -> Intent {
     intent
 }
 
+fn reader_attempt(
+    d: &Deployments,
+    operation: &str,
+    observe: worker::ReaderObserver,
+    adapter: &worker::Adapter<'_>,
+) -> worker::Attempt {
+    let evidence = worker::ReaderEvidence {
+        coordination: None,
+        scope: Some(std::rc::Rc::new(aca::PinScope::for_test())),
+        observe: Some(observe),
+    };
+    worker::work_readers(
+        &d.objects,
+        &d.ops,
+        &worker::installer_test_proofs(),
+        &evidence,
+        adapter,
+        operation,
+        "installed-reader",
+        wall_ms(),
+    )
+    .unwrap()
+}
+
 fn reader_create(
     d: &Deployments,
     create: &Intent,
     memory: &Memory,
     dir: &Path,
     intent: &Intent,
-) -> Value {
-    use crate::server::tenant_provisioning::arm::{ReaderRequest, record_reader_create};
+) -> (Value, reader_inputs::Resolved, arm::ReaderTokens) {
+    use crate::server::tenant_provisioning::arm::ReaderRequest;
     let tenant = &create.tenant_id;
     let op = &intent.operation_id;
     let loaded = d.ops.load(op).unwrap();
@@ -884,7 +1126,28 @@ fn reader_create(
     assert_eq!(probe().err().unwrap().code, "seed_key_custody_unproven");
     assert!(!path.exists());
     fs::rename(&moved, &path).unwrap();
-    let request = record_reader_create(op, &resolved, source);
+    let request = arm::record_reader_attempt(op, &resolved, source.clone(), false, |adapter| {
+        let waiting = reader_attempt(
+            d,
+            op,
+            Box::new(|_| {
+                Err(ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "reader_not_started",
+                    "no installed reader yet",
+                ))
+            }),
+            adapter,
+        );
+        assert_eq!(
+            waiting.outcome,
+            worker::Outcome::Failed,
+            "{:?}",
+            waiting.error.as_ref().map(|e| e.code)
+        );
+        assert_eq!(waiting.error.unwrap().code, "reader_not_started");
+    })
+    .unwrap();
     assert_eq!(
         request["properties"]["configuration"]["registries"],
         json!([{"server":"example.azurecr.io","identity":resolved.identity.resource_id}])
@@ -897,5 +1160,5 @@ fn reader_create(
             file.sha256
         );
     }
-    request
+    (request, resolved, source)
 }
