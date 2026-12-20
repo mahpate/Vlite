@@ -60,10 +60,35 @@ fn http_date() -> String {
 struct Containers {
     endpoint: String,
     key: Vec<u8>,
-    names: [String; 2],
+    names: Vec<String>,
 }
 
 impl Containers {
+    fn provision(endpoint: &str, key: &str, purpose: &str) -> Self {
+        let id = fixture_id();
+        let names = ["data", "coord"].map(|role| format!("vlite-{purpose}-{id}-{role}"));
+        Self::create(endpoint, key, names).expect("expected 201 creating Azurite containers")
+    }
+
+    fn create(endpoint: &str, key: &str, names: [String; 2]) -> Result<Self, u16> {
+        let mut containers = Self {
+            endpoint: endpoint.trim_end_matches('/').into(),
+            key: base64::engine::general_purpose::STANDARD
+                .decode(key.trim())
+                .unwrap(),
+            names: Vec::new(),
+        };
+        for name in names {
+            let status = containers.request(reqwest::Method::PUT, &name);
+            if status != 201 {
+                return Err(status);
+            }
+            // Drop must never delete a container whose creation failed or was uncertain.
+            containers.names.push(name);
+        }
+        Ok(containers)
+    }
+
     fn request(&self, method: reqwest::Method, name: &str) -> u16 {
         let date = http_date();
         let version = "2021-08-06";
@@ -89,6 +114,12 @@ impl Containers {
     }
 }
 
+fn fixture_id() -> String {
+    let mut nonce = [0; 16];
+    getrandom::fill(&mut nonce).unwrap();
+    format!("{:032x}", u128::from_le_bytes(nonce))
+}
+
 impl Drop for Containers {
     fn drop(&mut self) {
         for name in &self.names {
@@ -99,6 +130,22 @@ impl Drop for Containers {
             }
         }
     }
+}
+
+#[test]
+#[ignore = "needs a local Azurite Blob endpoint in VLITE_AZURITE_BLOB_ENDPOINT"]
+fn conflicting_fixture_releases_only_its_own_partial_acquisition() {
+    let endpoint = std::env::var("VLITE_AZURITE_BLOB_ENDPOINT").expect("Azurite endpoint");
+    let key = std::env::var("VLITE_AZURITE_ACCOUNT_KEY").unwrap_or_else(|_| DEVELOPMENT_KEY.into());
+    let owner = Containers::provision(&endpoint, &key, "owner");
+    let partial = format!("vlite-partial-{}", fixture_id());
+    let names = [partial.clone(), owner.names[1].clone()];
+    assert!(matches!(
+        Containers::create(&endpoint, &key, names),
+        Err(409)
+    ));
+    assert_eq!(owner.request(reqwest::Method::HEAD, &partial), 404);
+    assert_eq!(owner.request(reqwest::Method::HEAD, &owner.names[1]), 200);
 }
 
 fn command() -> Command {
@@ -219,23 +266,7 @@ fn runtime_archive_advances_authority_and_failover_restores_the_base() {
         let endpoint = endpoint.trim_end_matches('/').to_owned();
         let key_text =
             std::env::var("VLITE_AZURITE_ACCOUNT_KEY").unwrap_or_else(|_| DEVELOPMENT_KEY.into());
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let containers = Containers {
-            endpoint: endpoint.clone(),
-            key: base64::engine::general_purpose::STANDARD
-                .decode(key_text.trim())
-                .unwrap(),
-            names: [
-                format!("vlite-runtime-{unique:x}-data"),
-                format!("vlite-runtime-{unique:x}-coord"),
-            ],
-        };
-        for name in &containers.names {
-            assert_eq!(containers.request(reqwest::Method::PUT, name), 201);
-        }
+        let containers = Containers::provision(&endpoint, &key_text, "runtime");
         let directory = tempfile::tempdir().unwrap();
         let database = directory.path().join("writer.vlite");
         let db = Database::create_with_format(&database, 2, FormatVersion::V4).unwrap();
@@ -442,23 +473,7 @@ impl ArchiveWriter {
         let endpoint = std::env::var("VLITE_AZURITE_BLOB_ENDPOINT").expect("Azurite endpoint");
         let key_text =
             std::env::var("VLITE_AZURITE_ACCOUNT_KEY").unwrap_or_else(|_| DEVELOPMENT_KEY.into());
-        // Parallel writers can start on the same clock tick.
-        let mut nonce = [0; 16];
-        getrandom::fill(&mut nonce).unwrap();
-        let unique = u128::from_le_bytes(nonce);
-        let containers = Containers {
-            endpoint: endpoint.trim_end_matches('/').into(),
-            key: base64::engine::general_purpose::STANDARD
-                .decode(key_text.trim())
-                .unwrap(),
-            names: [
-                format!("vlite-policy-{unique:x}-data"),
-                format!("vlite-policy-{unique:x}-coord"),
-            ],
-        };
-        for name in &containers.names {
-            assert_eq!(containers.request(reqwest::Method::PUT, name), 201);
-        }
+        let containers = Containers::provision(&endpoint, &key_text, "policy");
         let directory = tempfile::tempdir().unwrap();
         let database = directory.path().join("writer.vlite");
         let db = Database::create_with_options(&database, 2, options).unwrap();
@@ -788,23 +803,7 @@ fn maintenance_restart_publishes_a_fresh_base_from_retained_admin_policy() {
     let endpoint = std::env::var("VLITE_AZURITE_BLOB_ENDPOINT").expect("Azurite endpoint");
     let key_text =
         std::env::var("VLITE_AZURITE_ACCOUNT_KEY").unwrap_or_else(|_| DEVELOPMENT_KEY.into());
-    let unique = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let containers = Containers {
-        endpoint: endpoint.trim_end_matches('/').into(),
-        key: base64::engine::general_purpose::STANDARD
-            .decode(key_text.trim())
-            .unwrap(),
-        names: [
-            format!("vlite-maint-{unique:x}-data"),
-            format!("vlite-maint-{unique:x}-coord"),
-        ],
-    };
-    for name in &containers.names {
-        assert_eq!(containers.request(reqwest::Method::PUT, name), 201);
-    }
+    let containers = Containers::provision(&endpoint, &key_text, "maint");
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("writer.vlite");
     let db = Database::create_with_format(&database, 2, FormatVersion::V5).unwrap();
@@ -893,7 +892,7 @@ fn maintenance_restart_publishes_a_fresh_base_from_retained_admin_policy() {
     }
     let before = operator(&["authority", "show"], &target, &key, &[]);
     assert_eq!(before["head"], first["head"], "no scheduled run is due");
-    let operation = format!("{unique:032x}");
+    let operation = fixture_id();
     let frozen = operator(
         &["maintenance", "freeze"],
         &target,
@@ -975,23 +974,7 @@ fn seed_publish_prints_its_receipt_and_a_rerun_reconstructs_it() {
     let endpoint = std::env::var("VLITE_AZURITE_BLOB_ENDPOINT").expect("Azurite endpoint");
     let key_text =
         std::env::var("VLITE_AZURITE_ACCOUNT_KEY").unwrap_or_else(|_| DEVELOPMENT_KEY.into());
-    let unique = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let containers = Containers {
-        endpoint: endpoint.trim_end_matches('/').into(),
-        key: base64::engine::general_purpose::STANDARD
-            .decode(key_text.trim())
-            .unwrap(),
-        names: [
-            format!("vlite-seed-{unique:x}-data"),
-            format!("vlite-seed-{unique:x}-coord"),
-        ],
-    };
-    for name in &containers.names {
-        assert_eq!(containers.request(reqwest::Method::PUT, name), 201);
-    }
+    let containers = Containers::provision(&endpoint, &key_text, "seed");
     let directory = tempfile::tempdir().unwrap();
     let target_value = json!({
         "account":ACCOUNT,"container":containers.names[0],
@@ -1094,23 +1077,7 @@ fn exclusive_startup_claim_and_idle_fenced_shutdown_across_failover() {
     assert!(endpoint.ends_with(&format!("/{ACCOUNT}")));
     let key_text =
         std::env::var("VLITE_AZURITE_ACCOUNT_KEY").unwrap_or_else(|_| DEVELOPMENT_KEY.into());
-    let unique = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let containers = Containers {
-        endpoint: endpoint.clone(),
-        key: base64::engine::general_purpose::STANDARD
-            .decode(key_text.trim())
-            .unwrap(),
-        names: [
-            format!("vlite-authority-{unique:x}-data"),
-            format!("vlite-authority-{unique:x}-coord"),
-        ],
-    };
-    for name in &containers.names {
-        assert_eq!(containers.request(reqwest::Method::PUT, name), 201);
-    }
+    let containers = Containers::provision(&endpoint, &key_text, "authority");
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("writer.vlite");
     let db = Database::create_with_format(&database, 2, FormatVersion::V4).unwrap();
@@ -1470,7 +1437,7 @@ fn hard_stopped_encrypted_writer_loses_only_unarchived_commits_and_needs_its_key
 fn encrypted_ack_requires_a_published_snapshot_before_binding_the_listener() {
     let mut bytes = [0; 32];
     getrandom::fill(&mut bytes).unwrap();
-    let env = ArchiveWriter::with_options(
+    let mut env = ArchiveWriter::with_options(
         vlite::CreateOptions {
             encryption: Some(vlite::EncryptionKey::from_bytes(bytes)),
             ..Default::default()
@@ -1481,8 +1448,9 @@ fn encrypted_ack_requires_a_published_snapshot_before_binding_the_listener() {
     std::fs::write(&file, bytes).unwrap();
     // The authority is reachable, but the snapshot cannot be uploaded. A
     // competing listener makes premature binding a distinct refusal.
-    let blobs = &env._containers;
-    assert_eq!(blobs.request(reqwest::Method::DELETE, &blobs.names[0]), 202);
+    let blobs = &mut env._containers;
+    let data = blobs.names.remove(0);
+    assert_eq!(blobs.request(reqwest::Method::DELETE, &data), 202);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let mut start = writer_command_at(
         &env.database,
