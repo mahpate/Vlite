@@ -2,6 +2,11 @@
 use super::*;
 use crate::server::authority::AuthorityStore;
 use crate::server::cloud_backup::{AuthMode, Target, azure};
+use crate::server::tenant_provisioning::aca::evidence::{
+    self, Access, ArchiveScope, Binding, EffectiveAccess, Permission, Request, ServingState,
+    Subject,
+    tests::{FleetReads, Permissions, ServingReads, recorded},
+};
 use crate::server::tenant_provisioning::{
     Guards, Served, activate_create, archive_target, arm, guard, projection, reader_inputs,
     ready_create, validator_bound,
@@ -512,10 +517,21 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
     let reader_op = &reader_intent.operation_id;
     let unclaimed = d.ops.journal(reader_op).unwrap();
     assert!(unclaimed.attempt.is_none() && unclaimed.steps.is_empty());
+    // A real scope cannot be collected without a writer route. Even granting
+    // the scope in this negative control must not bypass the lifecycle anchor.
+    assert!(
+        Binding::for_reader(&d.ops, &d.objects, &reader_intent, "installed-reader", None).is_err()
+    );
     let early = reader_attempt(
         &d,
         reader_op,
-        Box::new(|_| panic!("observed a reader before writer activation")),
+        &worker::ReaderEvidence {
+            coordination: None,
+            scope: Some(std::rc::Rc::new(aca::PinScope::for_test())),
+            observe: Some(Box::new(|_| {
+                panic!("observed a reader before writer activation")
+            })),
+        },
         &|_, _| panic!("constructed ARM before writer activation"),
     );
     assert_eq!(early.outcome, worker::Outcome::Blocked);
@@ -808,8 +824,8 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
             .send()
             .unwrap()
     };
-    // The signed read reports position, not set ID. In this single-reader
-    // fixture check its actual pin too; this is not a platform fleet proof.
+    // The signed read reports position, not set ID. Check the installed pin
+    // separately and compare the serving process to the loopback ARM inventory.
     let read = client.clone();
     let reader_url = format!("{reader_base}/v1/collections");
     let signed = envelope.clone();
@@ -820,8 +836,10 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
         aca::bound_app_name(reader_op, "reader").unwrap()
     );
     let expected_head = head.clone();
-    let observe = Box::new(move |id: &str| {
-        assert_eq!(id, app);
+    let observations = std::rc::Rc::new(Cell::new(0));
+    let observed = observations.clone();
+    let serving = ServingReads(move |request: &Request| {
+        assert_eq!(request.binding.app(), app);
         let record = authority.read()?.record;
         assert_eq!(record.head.as_ref(), Some(&expected_head));
         let reply = read
@@ -862,22 +880,79 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
             bound_ms,
             failed: false,
         };
-        Ok(aca::FleetObservation::for_test(record, vec![replica]))
+        observed.set(observed.get() + 1);
+        Ok(recorded(
+            request,
+            ServingState {
+                archive: ArchiveScope {
+                    account: "tenantarchive".into(),
+                    container: "archive".into(),
+                    coordination_container: Some("coordination".into()),
+                    prefix: "tenants/contoso/".into(),
+                },
+                target_generation: 1,
+                authority: record,
+                replicas: vec![replica],
+            },
+        ))
     });
-    arm::record_reader_attempt(
-        reader_op,
-        &resolved,
-        arm::ReaderAttempt::Resume,
-        |adapter| {
-            let applied = reader_attempt(&installed, reader_op, observe, adapter);
-            assert_eq!(
-                applied.outcome,
-                worker::Outcome::Applied,
-                "{:?}",
-                applied.error.map(|e| e.code)
-            );
-        },
+    let binding = reader_binding(&installed, &reader_intent);
+    let desired = resolved.profile.bodies()[binding.app()].clone();
+    let mut applied = reader.clone();
+    applied["properties"]["configuration"]["secrets"] = Value::Array(
+        delivered
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| json!({"name":s["name"]}))
+            .collect(),
     );
+    let listed = std::rc::Rc::new(Cell::new("reader-other"));
+    let inventory = listed.clone();
+    let evidence = worker::ReaderEvidence::collect(
+        &binding,
+        &Permissions(reader_permissions),
+        Box::new(FleetReads(move |request: &Request| {
+            arm::record_reader_fleet(request, &desired, &applied, inventory.get())
+        })),
+        Box::new(serving),
+        None,
+    )
+    .unwrap();
+    let resume = |eligible| {
+        arm::record_reader_attempt(
+            reader_op,
+            &resolved,
+            arm::ReaderAttempt::Resume { eligible },
+            |adapter| {
+                let result = reader_attempt(&installed, reader_op, &evidence, adapter);
+                if eligible {
+                    assert_eq!(
+                        result.outcome,
+                        worker::Outcome::Applied,
+                        "{:?}",
+                        result.error.map(|e| e.code)
+                    );
+                } else {
+                    assert_eq!(result.outcome, worker::Outcome::Failed);
+                    assert_eq!(result.error.unwrap().code, "reader_evidence_unproven");
+                }
+            },
+        );
+    };
+    resume(false);
+    assert_eq!(observations.get(), 1);
+    assert!(installed.ops.terminal(reader_op).unwrap().is_none());
+    assert_eq!(
+        installed.objects.read().unwrap().0.record_for(tenant),
+        Some(&route)
+    );
+    assert!(
+        matches!(super::slot(&installed, reader_op), Slot::Reserved { operation_id, .. } if operation_id == *reader_op)
+    );
+    listed.set("reader-local");
+    resume(true);
+    assert_eq!(observations.get(), 2);
     let route = Route {
         reader: Some(resolved.endpoint),
         ..route
@@ -1081,22 +1156,74 @@ fn reader_submission(d: &Deployments, create: &Intent, bundle: &str) -> Intent {
     intent
 }
 
+fn reader_binding(d: &Deployments, intent: &Intent) -> Binding {
+    Binding::for_reader(&d.ops, &d.objects, intent, "installed-reader", None).unwrap()
+}
+
+// Independent test recording of the installed profile's effective rights.
+// The observer's Reader assignment does not establish any of these grants.
+fn reader_permissions(request: &Request) -> Result<evidence::Read<EffectiveAccess>, ApiError> {
+    let mut permissions = Vec::new();
+    let mut grant = |container: &str, path: &str, access| {
+        permissions.push(Permission {
+            account: "tenantarchive".into(),
+            container: container.into(),
+            path: path.into(),
+            access,
+        })
+    };
+    for container in ["archive", "coordination"] {
+        grant(container, "tenants/contoso/", Access::Read);
+        grant(container, "tenants/contoso/", Access::List);
+    }
+    grant(
+        "control-coordination",
+        "tenants/contoso/control/control/projection.json",
+        Access::ReadObject,
+    );
+    for access in [Access::Write, Access::Add, Access::Delete] {
+        grant("coordination", "tenants/contoso/reader-pins/", access);
+    }
+    Ok(recorded(request, EffectiveAccess {
+        target_generation: 1,
+        subject: Subject {
+            identity: reader_inputs::Identity {
+                resource_id: "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-1/providers/Microsoft.ManagedIdentity/userAssignedIdentities/reader-a".into(),
+                client_id: "11111111-2222-4333-8444-55555555abcd".into(),
+            },
+            directory_tenant: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".into(),
+            principal: "5f5f5f5f-6a6a-7b7b-8c8c-9d9d9d9d9d9d".into(),
+        },
+        permissions,
+    }))
+}
+
+fn before_reader_start(
+    d: &Deployments,
+    intent: &Intent,
+    observe: worker::ReaderObserver,
+) -> worker::ReaderEvidence {
+    let scope =
+        evidence::collect_scope(&reader_binding(d, intent), &Permissions(reader_permissions))
+            .unwrap();
+    worker::ReaderEvidence {
+        coordination: None,
+        scope: Some(std::rc::Rc::new(scope)),
+        observe: Some(observe),
+    }
+}
+
 fn reader_attempt(
     d: &Deployments,
     operation: &str,
-    observe: worker::ReaderObserver,
+    evidence: &worker::ReaderEvidence,
     adapter: &worker::Adapter<'_>,
 ) -> worker::Attempt {
-    let evidence = worker::ReaderEvidence {
-        coordination: None,
-        scope: Some(std::rc::Rc::new(aca::PinScope::for_test())),
-        observe: Some(observe),
-    };
     worker::work_readers(
         &d.objects,
         &d.ops,
         &worker::installer_test_proofs(),
-        &evidence,
+        evidence,
         adapter,
         operation,
         "installed-reader",
@@ -1170,7 +1297,7 @@ fn reader_create(
             let refused = reader_attempt(
                 d,
                 op,
-                Box::new(|_| panic!("unexpected observation")),
+                &before_reader_start(d, intent, Box::new(|_| panic!("unexpected observation"))),
                 adapter,
             );
             assert_eq!(refused.outcome, worker::Outcome::Blocked);
@@ -1227,13 +1354,17 @@ fn reader_create(
             let waiting = reader_attempt(
                 d,
                 op,
-                Box::new(|_| {
-                    Err(ApiError::new(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "reader_not_started",
-                        "no installed reader yet",
-                    ))
-                }),
+                &before_reader_start(
+                    d,
+                    intent,
+                    Box::new(|_| {
+                        Err(ApiError::new(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "reader_not_started",
+                            "no installed reader yet",
+                        ))
+                    }),
+                ),
                 adapter,
             );
             assert_eq!(

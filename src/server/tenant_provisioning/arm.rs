@@ -72,6 +72,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+pub(super) mod observer;
+
 /// The public-cloud management endpoint.
 const BASE: &str = "https://management.azure.com";
 /// The `Microsoft.App` api-version of every URL the adapter builds.
@@ -157,9 +159,9 @@ pub(super) type ReaderTokens =
 
 /// The management credential may refresh between the identity GET and PUT.
 #[derive(Clone, PartialEq, Eq)]
-struct ManagementSubject {
-    object: String,
-    directory: String,
+pub(super) struct ManagementSubject {
+    pub(super) object: String,
+    pub(super) directory: String,
 }
 
 fn identity_guid<'a>(value: &'a Value, path: &[&str]) -> Option<&'a str> {
@@ -170,10 +172,35 @@ fn identity_guid<'a>(value: &'a Value, path: &[&str]) -> Option<&'a str> {
 
 impl ManagementSubject {
     fn of(token: &str) -> Option<Self> {
-        let claims = claims(token)?;
+        Self::from_claims(&claims(token)?)
+    }
+
+    fn from_claims(claims: &Value) -> Option<Self> {
         Some(Self {
-            object: identity_guid(&claims, &["oid"])?.to_ascii_lowercase(),
-            directory: identity_guid(&claims, &["tid"])?.to_ascii_lowercase(),
+            object: identity_guid(claims, &["oid"])?.to_ascii_lowercase(),
+            directory: identity_guid(claims, &["tid"])?.to_ascii_lowercase(),
+        })
+    }
+
+    /// Authenticate the resource and client against an ARM identity GET,
+    /// leaving the caller to compare the resulting principal and directory.
+    pub(super) fn mapped(found: &Value, identity: &super::reader_inputs::Identity) -> Option<Self> {
+        let text = |key| {
+            aca::at(found, &[key])
+                .ok()
+                .flatten()
+                .and_then(Value::as_str)
+        };
+        let guid = |key| identity_guid(found, &["properties", key]);
+        if !text("id")?.eq_ignore_ascii_case(&identity.resource_id)
+            || !text("type")?.eq_ignore_ascii_case(IDENTITY_TYPE)
+            || !guid("clientId")?.eq_ignore_ascii_case(&identity.client_id)
+        {
+            return None;
+        }
+        Some(Self {
+            object: guid("principalId")?.to_ascii_lowercase(),
+            directory: guid("tenantId")?.to_ascii_lowercase(),
         })
     }
 }
@@ -576,19 +603,9 @@ impl ArmClient {
             .filter(|reply| reply.status == 200)
             .and_then(|reply| reply.json())
             .ok_or_else(association_unproven)?;
-        let text = |key| {
-            aca::at(&found, &[key])
-                .ok()
-                .flatten()
-                .and_then(Value::as_str)
-        };
-        let guid = |key| identity_guid(&found, &["properties", key]);
-        if !text("id").is_some_and(|id| id.eq_ignore_ascii_case(&identity.resource_id))
-            || !text("type").is_some_and(|kind| kind.eq_ignore_ascii_case(IDENTITY_TYPE))
-            || !guid("clientId").is_some_and(|id| id.eq_ignore_ascii_case(&identity.client_id))
-            || !guid("principalId").is_some_and(|id| !id.eq_ignore_ascii_case(&subject.object))
-            || !guid("tenantId").is_some_and(|id| id.eq_ignore_ascii_case(&subject.directory))
-        {
+        let mapping =
+            ManagementSubject::mapped(&found, identity).ok_or_else(association_unproven)?;
+        if mapping.object == subject.object || mapping.directory != subject.directory {
             return Err(association_unproven());
         }
         Ok(subject)
@@ -2142,7 +2159,9 @@ impl super::seed::custody::delivery::Transport for KeyDelivery<'_> {
 }
 
 #[cfg(all(test, target_os = "linux"))]
-pub(super) use tests::{ReaderAttempt, record_reader_attempt, record_writer_inventory};
+pub(super) use tests::{
+    ReaderAttempt, record_reader_attempt, record_reader_fleet, record_writer_inventory,
+};
 
 #[cfg(test)]
 mod tests {
@@ -6335,6 +6354,10 @@ mod tests {
     }
 
     fn jwt_with(claims: Value) -> Step {
+        jwt_until(claims, 99_999_999_999)
+    }
+
+    fn jwt_until(claims: Value, expires: u64) -> Step {
         use base64::Engine;
         let payload =
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string().as_bytes());
@@ -6342,7 +6365,7 @@ mod tests {
             TOKEN,
             ok(
                 json!({"access_token": format!("eyJhbGciOiJub25lIn0.{payload}.sig"),
-                "expires_on": "99999999999"}),
+                "expires_on": expires.to_string()}),
             ),
         )
     }
@@ -6384,6 +6407,155 @@ mod tests {
             "tags": {},
             "properties": {"clientId": MI_CLIENT, "principalId": MI_PRINCIPAL, "tenantId": DIRECTORY}
         })
+    }
+
+    fn observer_config() -> aca::evidence::providers::Observer {
+        aca::evidence::providers::Observer {
+            identity: mi(),
+            resource_group: SCOPE.split_once("/providers/").unwrap().0.into(),
+            staleness_bound: Duration::from_secs(10),
+        }
+    }
+
+    fn observer_token(principal: &str) -> Step {
+        let mut step = jwt_with(json!({"oid":principal, "tid":DIRECTORY, "appid":MI_CLIENT}));
+        step.line = format!("{TOKEN}&client_id={MI_CLIENT}");
+        step
+    }
+
+    fn observer_reads(base: &str) -> observer::Reads {
+        observer::Reads::for_test(&observer_config(), &aca::evidence::tests::binding(), base)
+            .unwrap()
+    }
+
+    #[test]
+    fn observer_reads_require_the_bound_identity_and_stay_inside_its_group() {
+        use aca::evidence::providers::ArmGet;
+        let (listener, base) = bind();
+        let app_id = aca::evidence::tests::binding().app().to_owned();
+        let fake = serve(
+            listener,
+            vec![
+                observer_token(MI_PRINCIPAL),
+                on(mi_line(), ok(mi_found())),
+                on(line("GET", &app_id), ok(json!({"id":app_id}))),
+            ],
+        );
+        let reads = observer_reads(&base);
+        let url = format!("{BASE}{app_id}?api-version={API_VERSION}");
+        let get = |url: &str| reads.get(&Url::parse(url).unwrap());
+        assert!(get(&url).is_err());
+        let subject = reads.identity().unwrap();
+        assert_eq!(subject.principal, MI_PRINCIPAL);
+        assert_eq!(subject.directory_tenant, DIRECTORY);
+        assert_eq!(subject.identity, mi());
+        assert!(reads.attested_remaining_lease_for_test().is_none());
+        for other in [
+            url.replace("rg-1/", "rg-10/"),
+            url.replace("contoso-reader?", "reader-b?"),
+            url.replace("contoso-reader?", "contoso-reader/listSecrets?"),
+            url.replace(
+                "contoso-reader?",
+                "contoso-reader/revisions/reader-b--v1/replicas?",
+            ),
+            url.replace(API_VERSION, "2022-04-01"),
+            format!("{url}&api-version={API_VERSION}"),
+            format!("{url}&$filter=other"),
+            url.replace(BASE, "https://other.invalid"),
+            url.replace(BASE, "http://management.azure.com"),
+            url.replace(BASE, "https://other@management.azure.com"),
+            format!("{url}#fragment"),
+        ] {
+            assert!(get(&other).is_err());
+        }
+        assert_eq!(get(&url).unwrap().0, 200);
+        let seen = fake.finish();
+        assert!(seen[0].header("authorization").is_none());
+        for request in &seen[1..] {
+            assert!(
+                request
+                    .header("authorization")
+                    .unwrap()
+                    .starts_with("Bearer ")
+            );
+            assert!(request.header("x-identity-header").is_none());
+            assert!(request.body.is_empty());
+        }
+    }
+
+    #[test]
+    fn observer_requires_unambiguous_token_client_and_corroborated_directory() {
+        use aca::evidence::providers::ArmGet;
+        for claims in [
+            json!({"oid":MI_PRINCIPAL, "tid":DIRECTORY}),
+            json!({"oid":MI_PRINCIPAL, "tid":DIRECTORY, "appid":CLIENT_ID}),
+            json!({"oid":MI_PRINCIPAL, "tid":DIRECTORY, "appid":MI_CLIENT, "azp":CLIENT_ID}),
+            json!({"oid":MI_PRINCIPAL, "tid":DIRECTORY, "appid":MI_CLIENT, "AppId":CLIENT_ID}),
+        ] {
+            let (listener, base) = bind();
+            let mut token = jwt_with(claims);
+            token.line = format!("{TOKEN}&client_id={MI_CLIENT}");
+            let fake = serve(listener, vec![token]);
+            let reads = observer_reads(&base);
+            assert_eq!(
+                reads.identity().unwrap_err().code,
+                "reader_evidence_unproven"
+            );
+            fake.finish();
+        }
+        let (listener, base) = bind();
+        let mut mapping = mi_found();
+        mapping["properties"]["tenantId"] = json!(CLIENT_ID);
+        let fake = serve(
+            listener,
+            vec![observer_token(MI_PRINCIPAL), on(mi_line(), ok(mapping))],
+        );
+        let reads = observer_reads(&base);
+        assert_eq!(
+            reads.identity().unwrap_err().code,
+            "reader_evidence_unproven"
+        );
+        fake.finish();
+    }
+
+    #[test]
+    fn a_different_observer_mapping_or_refreshed_principal_prevents_inventory_reads() {
+        use aca::evidence::providers::ArmGet;
+        for drift in [false, true] {
+            let (listener, base) = bind();
+            let token = if drift {
+                let expiry = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs()
+                    + 120;
+                let mut step = jwt_until(
+                    json!({"oid":MI_PRINCIPAL, "tid":DIRECTORY, "appid":MI_CLIENT}),
+                    expiry,
+                );
+                step.line = format!("{TOKEN}&client_id={MI_CLIENT}");
+                step
+            } else {
+                observer_token(PRINCIPAL)
+            };
+            let mut script = vec![token, on(mi_line(), ok(mi_found()))];
+            if drift {
+                script.push(observer_token(PRINCIPAL));
+            }
+            let fake = serve(listener, script);
+            let reads = observer_reads(&base);
+            assert_eq!(reads.identity().is_ok(), drift);
+            let url = Url::parse(&format!(
+                "{BASE}{}?api-version={API_VERSION}",
+                aca::evidence::tests::binding().app()
+            ))
+            .unwrap();
+            assert_eq!(
+                reads.get(&url).unwrap_err().code,
+                "reader_evidence_unproven"
+            );
+            fake.finish();
+        }
     }
 
     /// Every identity read that does not prove `mi()` mapped to a distinct
@@ -6947,7 +7119,96 @@ mod tests {
         Refused,
         Withdraw(Box<dyn FnOnce() + Send>),
         Create(ReaderTokens),
-        Resume,
+        Resume { eligible: bool },
+    }
+
+    /// Separate observer endpoint. Only this offline fixture records a
+    /// synthetic lease; the transport itself cannot return leased evidence.
+    #[cfg(target_os = "linux")]
+    pub(in crate::server::tenant_provisioning) fn record_reader_fleet(
+        request: &aca::evidence::Request,
+        desired: &Value,
+        deployed: &Value,
+        replica: &str,
+    ) -> Result<aca::evidence::Read<aca::evidence::PlatformFleet>, ApiError> {
+        use super::super::reader_inputs::Identity;
+        use aca::evidence::{FleetReadSource, providers::ArmFleet, tests::recorded};
+        const OBSERVER: &str = "eeeeeeee-1111-2222-3333-ffffffffffff";
+        let observer = observer_config();
+        let group = &observer.resource_group;
+        let binding = &request.binding;
+        let id = binding.app();
+        let reader = binding.identity();
+        let revision = format!("{}--local", id.rsplit('/').next().unwrap());
+        let replicas = format!("{id}/revisions/{revision}/replicas");
+        let mut mapping = mi_found();
+        mapping["properties"]["principalId"] = json!(OBSERVER);
+        let mut app = deployed.clone();
+        assert!(!aca::secret_drift(Some(desired), &app));
+        app["id"] = json!(id);
+        app["etag"] = json!("\"installed-v1\"");
+        app["identity"]["userAssignedIdentities"][&reader.resource_id] =
+            json!({"clientId":reader.client_id, "principalId":MI_PRINCIPAL});
+        let role = "/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.Authorization/roleDefinitions/acdd72a7-3385-48ef-bd42-f606fba81ae7";
+        let (listener, base) = bind();
+        let fake = serve(
+            listener,
+            vec![
+                observer_token(OBSERVER),
+                on(mi_line(), ok(mapping)),
+                on(
+                    format!(
+                        "GET {group}/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01&$filter=principalId%20eq%20%27{OBSERVER}%27"
+                    ),
+                    ok(json!({"value":[{"properties":{
+                        "scope":group, "roleDefinitionId":role, "principalType":"ServicePrincipal", "principalId":OBSERVER
+                    }}]})),
+                ),
+                on(line("GET", id), ok(app.clone())),
+                on(
+                    format!("GET {}?api-version=2023-01-31", reader.resource_id),
+                    ok(json!({
+                        "id":reader.resource_id, "type":"Microsoft.ManagedIdentity/userAssignedIdentities",
+                        "properties":{"clientId":reader.client_id, "principalId":MI_PRINCIPAL, "tenantId":DIRECTORY}
+                    })),
+                ),
+                on(
+                    line("GET", &format!("{id}/revisions")),
+                    ok(json!({"value":[{
+                        "id":format!("{id}/revisions/{revision}"), "type":"Microsoft.App/containerApps/revisions", "name":revision,
+                        "properties":{"active":true, "replicas":1, "template":app["properties"]["template"]}
+                    }]})),
+                ),
+                on(
+                    line("GET", &replicas),
+                    ok(json!({"value":[{
+                        "name":replica, "id":format!("{replicas}/{replica}")
+                    }]})),
+                ),
+            ],
+        );
+        let reads = observer::Reads::for_test(&observer, binding, &base).unwrap();
+        let source = ArmFleet {
+            actuators: vec![Identity {
+                resource_id: format!(
+                    "{group}/providers/Microsoft.ManagedIdentity/userAssignedIdentities/actuator"
+                ),
+                client_id: PRINCIPAL.into(),
+            }],
+            arm: &reads,
+            observer,
+            desired: desired.clone(),
+        };
+        assert_eq!(
+            source.read_fleet(request).err().unwrap().code,
+            "reader_evidence_unproven"
+        );
+        let result = source.inspect(binding);
+        fake.finish();
+        let (fleet, version) = result?;
+        let mut read = recorded(request, fleet);
+        read.version = version;
+        Ok(read)
     }
 
     #[cfg(target_os = "linux")]
@@ -6997,7 +7258,8 @@ mod tests {
         // the settled create must not send the credentials a second time.
         let mut steps = vec![jwt_token()];
         let create = matches!(attempt, ReaderAttempt::Create(_));
-        let resume = matches!(attempt, ReaderAttempt::Resume);
+        let resume = matches!(attempt, ReaderAttempt::Resume { .. });
+        let eligible = matches!(attempt, ReaderAttempt::Resume { eligible: true });
         let mut source: ReaderTokens =
             Arc::new(|_| panic!("unexpected reader credential acquisition"));
         if !resume {
@@ -7041,15 +7303,10 @@ mod tests {
                 get_app(),
             ]);
         } else if resume {
-            steps.extend([
-                get_env(),
-                get_env(),
-                get_app(),
-                get_app(),
-                revisions(),
-                get_env(),
-                get_app(),
-            ]);
+            steps.extend([get_env(), get_env(), get_app()]);
+            if eligible {
+                steps.extend([get_app(), revisions(), get_env(), get_app()]);
+            }
         }
         let fake = serve(listener, steps);
         run(&|bound, requested| {

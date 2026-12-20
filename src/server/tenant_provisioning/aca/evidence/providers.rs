@@ -1,6 +1,6 @@
-//! OD-002 read-only ARM evidence providers (option A item 1). Offline only:
-//! [`ArmGet`] has no production implementation and nothing here is wired
-//! into a production path, so every live collector still refuses.
+//! OD-002 read-only ARM evidence providers (option A item 1). A managed
+//! identity transport can read the inventory but cannot attest its freshness.
+//! Nothing here authorizes live publication.
 //!
 //! The observer is a dedicated user-assigned identity, separate from the
 //! reader, every writer and every actuator, holding exactly one role
@@ -18,7 +18,9 @@
 //! observable here.
 
 use super::*;
-use crate::server::tenant_provisioning::{NonFenceEvidence, aca, digest, resource_id};
+use crate::server::tenant_provisioning::{
+    NonFenceEvidence, aca, arm::ManagementSubject, digest, resource_id,
+};
 use crate::server::unique_json::UniqueJson;
 use reqwest::Url;
 use serde_json::Value;
@@ -31,8 +33,7 @@ const MAX_PAGES: usize = 20;
 /// The built-in Reader role definition name, the same GUID in every tenant.
 const READER_ROLE: &str = "acdd72a7-3385-48ef-bd42-f606fba81ae7";
 
-/// A GET-only ARM transport authenticated as the observer. There is no
-/// mutating method, and no production implementation in this slice.
+/// A GET-only ARM transport authenticated as the observer.
 pub(in crate::server::tenant_provisioning) trait ArmGet {
     /// The authenticated subject the transport's credential resolves to.
     fn identity(&self) -> Result<Subject, ApiError>;
@@ -56,6 +57,73 @@ pub(in crate::server::tenant_provisioning) struct Observer {
     pub(in crate::server::tenant_provisioning) staleness_bound: Duration,
 }
 
+impl Observer {
+    pub(in crate::server::tenant_provisioning) fn covers(&self, binding: &Binding) -> bool {
+        let covered = |id| aca::isolation::in_group(&self.resource_group, id);
+        self.identity.valid()
+            && !self.identity.nil_client()
+            && !self.staleness_bound.is_zero()
+            && resource_group(&self.resource_group)
+            && covered(&self.identity.resource_id)
+            && matches!(
+                resource_id::parse(&binding.app),
+                Some((resource_id::Type::ContainerApp, _))
+            )
+            && covered(&binding.app)
+            && binding.identity.valid()
+            && !binding.identity.nil_client()
+            && covered(&binding.identity.resource_id)
+            && !self.identity.shares(&binding.identity)
+    }
+
+    /// Constrain even direct transport calls to the bound inventory. Only
+    /// lists can carry a continuation token; never change a filter or API.
+    pub(in crate::server::tenant_provisioning) fn allows(
+        &self,
+        binding: &Binding,
+        principal: &str,
+        url: &Url,
+    ) -> bool {
+        if url.origin().ascii_serialization() != BASE
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.fragment().is_some()
+        {
+            return false;
+        }
+        let path = url.path();
+        let app = &binding.app;
+        if path.eq_ignore_ascii_case(app) {
+            return url.query() == Some(&format!("api-version={ACA_API}"));
+        }
+        if path.eq_ignore_ascii_case(&binding.identity.resource_id) {
+            return url.query() == Some(&format!("api-version={IDENTITY_API}"));
+        }
+        if !list_query(url, false) {
+            return false;
+        }
+        let Some(roles) = role_assignments(&self.resource_group, principal) else {
+            return false;
+        };
+        if path.eq_ignore_ascii_case(roles.path()) {
+            return pinned(url) == pinned(&roles);
+        }
+        let lower = path.to_ascii_lowercase();
+        let revisions = format!("{}/revisions", app.to_ascii_lowercase());
+        let replicas = lower
+            .strip_prefix(&revisions)
+            .and_then(|tail| tail.strip_prefix('/'))
+            .and_then(|tail| tail.strip_suffix("/replicas"))
+            .is_some_and(|revision| {
+                safe_name(revision)
+                    && revision.split_once("--").is_some_and(|(name, suffix)| {
+                        !suffix.is_empty() && app.ends_with(&format!("/{name}"))
+                    })
+            });
+        (lower == revisions || replicas) && pinned(url) == [("api-version".into(), ACA_API.into())]
+    }
+}
+
 /// The observer's authenticated subject when it is separate from the reader,
 /// every writer and every declared actuator, and its only visible role
 /// assignment is an unconditioned, undelegated built-in Reader on exactly
@@ -67,13 +135,10 @@ pub(in crate::server::tenant_provisioning) fn check_grant(
     binding: &Binding,
     actuators: &[Identity],
 ) -> Result<Subject, ApiError> {
-    let separate = |other: &Identity| !observer.identity.shares(other);
-    if !observer.identity.valid()
-        || !resource_group(&observer.resource_group)
-        || observer.staleness_bound.is_zero()
+    let separate =
+        |other: &Identity| other.valid() && !other.nil_client() && !observer.identity.shares(other);
+    if !observer.covers(binding)
         || actuators.is_empty()
-        || !actuators.iter().all(Identity::valid)
-        || !separate(&binding.identity)
         || !binding.archive.writer_identities.iter().all(separate)
         || !actuators.iter().all(separate)
     {
@@ -154,13 +219,15 @@ fn reader_grant(item: &Value, group: &str, principal: &str) -> bool {
     let reader = format!(
         "/subscriptions/{subscription}/providers/Microsoft.Authorization/roleDefinitions/{READER_ROLE}"
     );
-    let field = |name: &str| item.get("properties").and_then(|p| p.get(name));
-    let text = |name: &str| field(name).and_then(Value::as_str);
-    let absent = |name: &str| field(name).is_none_or(Value::is_null);
+    let field = |name: &str| aca::at(item, &["properties", name]);
+    let text = |name: &str| field(name).ok().flatten().and_then(Value::as_str);
+    let absent = |name: &str| matches!(field(name), Ok(None | Some(Value::Null)));
     text("roleDefinitionId").is_some_and(|role| role.eq_ignore_ascii_case(&reader))
         && text("scope").is_some_and(|scope| scope.eq_ignore_ascii_case(group))
         && text("principalId") == Some(principal)
+        && text("principalType") == Some("ServicePrincipal")
         && absent("condition")
+        && absent("conditionVersion")
         && absent("delegatedManagedIdentityResourceId")
 }
 
@@ -184,12 +251,12 @@ fn list(arm: &dyn ArmGet, first: Url) -> Result<Vec<Value>, ApiError> {
             return Err(unproven());
         }
         let UniqueJson(page) = serde_json::from_slice(&body).map_err(|_| unproven())?;
-        let value = page
-            .get("value")
+        let value = aca::at(&page, &["value"])
+            .map_err(|_| unproven())?
             .and_then(Value::as_array)
             .ok_or_else(unproven)?;
         items.extend(value.iter().cloned());
-        next = match page.get("nextLink") {
+        next = match aca::at(&page, &["nextLink"]).map_err(|_| unproven())? {
             None | Some(Value::Null) => None,
             Some(Value::String(link)) if link.is_empty() => None,
             Some(Value::String(link)) => {
@@ -213,7 +280,30 @@ fn continuation(link: &str, path: &str, expected: &[(String, String)]) -> Option
         && url.username().is_empty()
         && url.password().is_none()
         && url.fragment().is_none();
-    (under && url.path().eq_ignore_ascii_case(path) && pinned(&url) == expected).then_some(url)
+    (under
+        && url.path().eq_ignore_ascii_case(path)
+        && list_query(&url, true)
+        && pinned(&url) == expected)
+        .then_some(url)
+}
+
+/// Accept one opaque cursor across both spellings. An alias must not
+/// select a different page from the one the observer validated.
+fn list_query(url: &Url, require_cursor: bool) -> bool {
+    let mut cursor = false;
+    for (key, value) in url.query_pairs() {
+        if key.eq_ignore_ascii_case("api-version") || key.eq_ignore_ascii_case("$filter") {
+            continue;
+        }
+        if cursor
+            || value.trim().is_empty()
+            || !(key.eq_ignore_ascii_case("$skiptoken") || key.eq_ignore_ascii_case("skiptoken"))
+        {
+            return false;
+        }
+        cursor = true;
+    }
+    cursor || !require_cursor
 }
 
 /// The `api-version` and `$filter` parameters, keys lowercased, sorted.
@@ -266,8 +356,7 @@ impl FleetReadSource for ArmFleet<'_> {
         let attested_lease = self.arm.attested_remaining_lease_for_test();
         let attested_lease = attested_lease.ok_or_else(unproven)?;
         let binding = &request.binding;
-        check_grant(&self.observer, self.arm, binding, &self.actuators)?;
-        let (value, version) = self.inventory(binding)?;
+        let (value, version) = self.inspect(binding)?;
         let bound = self
             .observer
             .staleness_bound
@@ -291,7 +380,13 @@ impl FleetReadSource for ArmFleet<'_> {
 }
 
 impl ArmFleet<'_> {
-    fn inventory(&self, binding: &Binding) -> Result<(PlatformFleet, String), ApiError> {
+    /// Diagnostic inventory only. Neither this nor a successful GET yields
+    /// the leased receipt required by `collect_fleet`.
+    pub(in crate::server::tenant_provisioning) fn inspect(
+        &self,
+        binding: &Binding,
+    ) -> Result<(PlatformFleet, String), ApiError> {
+        let observer = check_grant(&self.observer, self.arm, binding, &self.actuators)?;
         let desired = &self.desired;
         let delivery = aca::reader_delivery(desired)
             .ok()
@@ -317,6 +412,11 @@ impl ArmFleet<'_> {
         }
         let version = app_version(&app).ok_or_else(unproven)?;
         let subject = self.reader(binding, &app)?;
+        if subject.directory_tenant != observer.directory_tenant
+            || subject.principal == observer.principal
+        {
+            return Err(unproven());
+        }
         let revisions = self.revisions(&binding.app, name, desired, &app)?;
         let mut replicas = Vec::new();
         let mut names = BTreeSet::new();
@@ -352,41 +452,33 @@ impl ArmFleet<'_> {
     /// own read agrees with the app's echo.
     fn reader(&self, binding: &Binding, app: &Value) -> Result<Subject, ApiError> {
         let want = &binding.identity;
-        let assigned = app
-            .get("identity")
-            .and_then(|i| i.get("userAssignedIdentities"))
+        let assigned = aca::at(app, &["identity", "userAssignedIdentities"])
+            .map_err(|_| unproven())?
             .and_then(Value::as_object)
             .ok_or_else(unproven)?;
         let mut entries = assigned.iter();
         let (Some((id, echo)), None) = (entries.next(), entries.next()) else {
             return Err(unproven());
         };
-        let text =
-            |value: &Value, key: &str| value.get(key).and_then(Value::as_str).map(str::to_owned);
-        let echoed = text(echo, "principalId").filter(|p| guid(p));
+        let text = |key| aca::at(echo, &[key]).ok().flatten().and_then(Value::as_str);
+        let echoed = text("principalId")
+            .filter(|p| guid(p))
+            .ok_or_else(unproven)?;
         if !id.eq_ignore_ascii_case(&want.resource_id)
-            || text(echo, "clientId").as_deref() != Some(want.client_id.as_str())
-            || echoed.is_none()
+            || text("clientId") != Some(want.client_id.as_str())
         {
             return Err(unproven());
         }
         let found = object(self.arm, &want.resource_id, IDENTITY_API)?;
-        let properties = found.get("properties").ok_or_else(unproven)?;
-        let tenant = text(properties, "tenantId").filter(|t| guid(t));
-        let principal = text(properties, "principalId");
-        match tenant {
-            Some(tenant)
-                if principal == echoed
-                    && text(properties, "clientId").as_deref() == Some(want.client_id.as_str()) =>
-            {
-                Ok(Subject {
-                    identity: want.clone(),
-                    directory_tenant: tenant,
-                    principal: principal.ok_or_else(unproven)?,
-                })
-            }
-            _ => Err(unproven()),
+        let mapping = ManagementSubject::mapped(&found, want).ok_or_else(unproven)?;
+        if mapping.object != echoed {
+            return Err(unproven());
         }
+        Ok(Subject {
+            identity: want.clone(),
+            directory_tenant: mapping.directory,
+            principal: mapping.object,
+        })
     }
 
     /// Every listed revision of `app`, mirroring the ARM adapter's revision
@@ -422,11 +514,11 @@ impl ArmFleet<'_> {
         let mut seen = BTreeSet::new();
         let mut replicas = Vec::new();
         for item in list(self.arm, url)? {
-            let name = item
-                .get("name")
+            let name = aca::at(&item, &["name"])
+                .map_err(|_| unproven())?
                 .and_then(Value::as_str)
                 .ok_or_else(unproven)?;
-            let id_ok = match item.get("id") {
+            let id_ok = match aca::at(&item, &["id"]).map_err(|_| unproven())? {
                 Some(Value::String(id)) => id.eq_ignore_ascii_case(&format!("{path}/{name}")),
                 _ => false,
             };
@@ -451,7 +543,10 @@ fn object(arm: &dyn ArmGet, id: &str, api: &str) -> Result<Value, ApiError> {
         return Err(unproven());
     }
     let UniqueJson(found) = serde_json::from_slice(&body).map_err(|_| unproven())?;
-    let echoed = found.get("id").and_then(Value::as_str);
+    let echoed = aca::at(&found, &["id"])
+        .ok()
+        .flatten()
+        .and_then(Value::as_str);
     if !found.is_object() || !echoed.is_some_and(|echoed| echoed.eq_ignore_ascii_case(id)) {
         return Err(unproven());
     }
@@ -461,13 +556,13 @@ fn object(arm: &dyn ArmGet, id: &str, api: &str) -> Result<Value, ApiError> {
 /// A present `etag` must be a nonblank string; only an absent `etag` allows
 /// the RFC 3339 `systemData.lastModifiedAt` fallback. Neither proves freshness.
 fn app_version(app: &Value) -> Option<String> {
-    match app.get("etag") {
+    match aca::at(app, &["etag"]).ok()? {
         Some(value) => value
             .as_str()
             .filter(|s| !s.trim().is_empty())
             .map(str::to_owned),
-        None => app
-            .pointer("/systemData/lastModifiedAt")?
+        None => aca::at(app, &["systemData", "lastModifiedAt"])
+            .ok()??
             .as_str()
             .filter(|s| rfc3339(s))
             .map(str::to_owned),
@@ -551,7 +646,7 @@ fn revision(
     desired: &Value,
     found: &Value,
 ) -> Option<(Revision, u64)> {
-    let name = item.get("name")?.as_str()?;
+    let name = aca::at(item, &["name"]).ok()??.as_str()?;
     let own = name.len() > prefix.len()
         && name
             .get(..prefix.len())
@@ -559,19 +654,21 @@ fn revision(
     if !own || !safe_name(name) {
         return None;
     }
-    match item.get("id") {
+    match aca::at(item, &["id"]).ok()? {
         Some(Value::String(listed))
             if listed.eq_ignore_ascii_case(&format!("{id}/revisions/{name}")) => {}
         _ => return None,
     }
-    match item.get("type") {
+    match aca::at(item, &["type"]).ok()? {
         Some(Value::String(listed)) if listed.eq_ignore_ascii_case(REVISION_TYPE) => {}
         _ => return None,
     }
-    let properties = item.get("properties")?;
-    let flagged = properties.get("active")?.as_bool()?;
-    let replicas = properties.get("replicas")?.as_u64()?;
-    let template = properties.get("template").filter(|t| t.is_object())?;
+    let properties = aca::at(item, &["properties"]).ok()??;
+    let flagged = aca::at(properties, &["active"]).ok()??.as_bool()?;
+    let replicas = aca::at(properties, &["replicas"]).ok()??.as_u64()?;
+    let template = aca::at(properties, &["template"])
+        .ok()?
+        .filter(|t| t.is_object())?;
     let mut shadow = found.clone();
     shadow
         .as_object_mut()?
@@ -765,6 +862,8 @@ mod tests {
             |s: &mut Subject| s.identity.resource_id = ACTUATOR.into(),
             |s: &mut Subject| s.principal = PRINCIPAL.to_ascii_uppercase(),
             |s: &mut Subject| s.directory_tenant = "not-a-tenant".into(),
+            |s: &mut Subject| s.directory_tenant = SUB.into(),
+            |s: &mut Subject| s.principal = SUB.into(),
         ] {
             let mut recorded = reader_only();
             change(recorded.subject.as_mut().unwrap());
@@ -846,6 +945,28 @@ mod tests {
     const APP_ID: &str = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-1/providers/Microsoft.App/containerApps/contoso-observer";
 
     #[test]
+    fn the_observers_grant_must_cover_the_bound_app_and_both_identities() {
+        let reads = reader_only();
+        for edit in [
+            |b: &mut Binding| b.app = b.app.replace("/rg-1/", "/rg-10/"),
+            |b: &mut Binding| {
+                b.identity.resource_id = b.identity.resource_id.replace("/rg-1/", "/rg-10/");
+            },
+            |b: &mut Binding| b.identity.client_id = SUB.into(),
+        ] {
+            let mut other = binding();
+            edit(&mut other);
+            refused(check_grant(&observer(), &reads, &other, &actuators()));
+        }
+        let mut other = observer();
+        other.identity.resource_id = OBSERVER.replace("/rg-1/", "/rg-10/");
+        let mut foreign = reader_only();
+        foreign.subject.as_mut().unwrap().identity = other.identity.clone();
+        refused(check_grant(&other, &foreign, &binding(), &actuators()));
+        assert!(reads.seen.borrow().is_empty() && foreign.seen.borrow().is_empty());
+    }
+
+    #[test]
     fn any_grant_other_than_a_sole_unconditioned_group_reader_refuses() {
         let mut conditioned = grant(GROUP, READER_ROLE);
         conditioned["properties"]["condition"] = json!("@Resource[x] == 'y'");
@@ -855,6 +976,10 @@ mod tests {
         other_principal["properties"]["principalId"] = json!(subject().principal);
         let mut untyped = grant(GROUP, READER_ROLE);
         untyped["properties"]["scope"] = json!(7);
+        let mut ambiguous = grant(GROUP, READER_ROLE);
+        ambiguous["properties"]["Condition"] = json!("unexpected");
+        let mut user = grant(GROUP, READER_ROLE);
+        user["properties"]["principalType"] = json!("User");
         let resource = format!("{GROUP}/providers/Microsoft.App/containerApps/contoso-reader");
         for items in [
             vec![],
@@ -874,10 +999,25 @@ mod tests {
             vec![delegated],
             vec![other_principal],
             vec![untyped],
+            vec![ambiguous],
+            vec![user],
             vec![json!({ "id": "x" })],
         ] {
             refused(check(&arm(vec![(first(), 200, page(items, None))])));
         }
+    }
+
+    #[test]
+    fn a_differently_cased_continuation_cannot_truncate_observer_access() {
+        let body = json!({
+            "value": [grant(GROUP, READER_ROLE)],
+            "NextLink": link("&$skiptoken=page-2")
+        });
+        refused(check(&arm(vec![(
+            first(),
+            200,
+            serde_json::to_vec(&body).unwrap(),
+        )])));
     }
 
     #[test]
@@ -930,6 +1070,11 @@ mod tests {
             json!(other_filter),
             json!(link("&api-version=2018-01-01-preview")),
             json!(link("&$filter=atScope()")),
+            json!(link("&$skiptoken=a&skipToken=b")),
+            json!(link("&$skiptoken=a&%24skiptoken=b")),
+            json!(link("&$skiptoken=")),
+            json!(link("&$top=1")),
+            json!(link("")),
             json!(link("").replace(AUTHZ_API, "2015-07-01")),
         ];
         for next in links {
@@ -1038,6 +1183,7 @@ mod tests {
                 app,
                 identity: json!({
                     "id": reader.identity.resource_id,
+                    "type": "Microsoft.ManagedIdentity/userAssignedIdentities",
                     "properties": {
                         "tenantId": reader.directory_tenant,
                         "principalId": reader.principal,
@@ -1375,6 +1521,28 @@ mod tests {
         });
         refuses("blank version", |i| i.app["etag"] = json!(" "));
         refuses("identity elsewhere", |i| i.identity["id"] = json!(other));
+        refuses("ambiguous app id", |i| i.app["Id"] = json!(other));
+        refuses("ambiguous revision count", |i| {
+            i.revisions[0]["properties"]["Replicas"] = json!(2)
+        });
+        refuses("ambiguous replica", |i| {
+            i.replicas[0]["Name"] = json!("different")
+        });
+        refuses("ambiguous principal", |i| {
+            i.app["identity"]["userAssignedIdentities"][&subject().identity.resource_id]["PrincipalId"] =
+                json!(OTHER_GUID);
+        });
+        refuses("wrong identity type", |i| {
+            i.identity["type"] = json!("Microsoft.App/containerApps")
+        });
+        refuses("ambiguous directory", |i| {
+            i.identity["properties"]["TenantId"] = json!(OTHER_GUID)
+        });
+        refuses("observer principal on reader", |i| {
+            i.identity["properties"]["principalId"] = json!(PRINCIPAL);
+            i.app["identity"]["userAssignedIdentities"][reader.as_str()]["principalId"] =
+                json!(PRINCIPAL);
+        });
         refuses("tenant malformed", |i| {
             i.identity["properties"]["tenantId"] = json!("contoso")
         });
@@ -1467,7 +1635,7 @@ mod tests {
         let mut tenant = Inventory::new();
         tenant.identity["properties"]["tenantId"] = json!(OTHER_GUID);
         let reads = tenant.arm();
-        assert!(read(&reads).is_ok());
+        unproven_read(read(&reads));
         assert_eq!(
             collect(&reads).err().unwrap().code,
             "reader_evidence_unproven"

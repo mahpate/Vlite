@@ -567,9 +567,13 @@ pub(in super::super) fn prove(
 /// Whether `id` lies in the isolated resource group (ASCII
 /// case-insensitively, at a segment boundary).
 pub(in super::super) fn contains(isolated: &Isolated, id: &str) -> bool {
+    in_group(&isolated.resource_group, id)
+}
+
+pub(in super::super) fn in_group(group: &str, id: &str) -> bool {
     let lower = id.to_ascii_lowercase();
     lower
-        .strip_prefix(&isolated.resource_group.to_ascii_lowercase())
+        .strip_prefix(&group.to_ascii_lowercase())
         .is_some_and(|rest| rest.starts_with("/providers/"))
 }
 

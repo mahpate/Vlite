@@ -116,7 +116,7 @@ pub(in crate::server::tenant_provisioning) fn access() -> EffectiveAccess {
     }
 }
 
-pub(super) fn binding() -> Binding {
+pub(in crate::server::tenant_provisioning) fn binding() -> Binding {
     Binding {
         tenant: "t1".into(),
         operation: "1".repeat(32),
@@ -318,6 +318,8 @@ fn effective_rights_are_closed_world_and_exactly_scoped() {
         |r| r.subject.identity.resource_id.push_str("-other"),
         |r| r.subject.principal.clear(),
         |r| r.subject.directory_tenant.clear(),
+        |r| r.subject.principal = "00000000-0000-0000-0000-000000000000".into(),
+        |r| r.subject.directory_tenant = "00000000-0000-0000-0000-000000000000".into(),
         |r| {
             r.permissions.pop();
         },

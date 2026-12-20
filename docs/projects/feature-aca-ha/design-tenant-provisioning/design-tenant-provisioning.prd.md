@@ -7644,3 +7644,28 @@ must also corroborate a reported zero count with a complete empty replica
 list for each inactive revision. Missing or contradictory lists refuse.
 These checks do not supply live observer leases, prove effective permissions
 or authorize customer traffic.
+
+**ITEM-012 / OD-002: identity-bound reader inventory (partial).**
+The earlier offline-only `ArmGet` now also has a managed identity transport
+for diagnostic reads. It selects the declared observer client, corroborates
+the management subject against the identity resource and refuses subject
+changes on credential refresh. Both identities and the bound reader app
+must be in the declared group. The reader and observer must have distinct
+principals in the same directory. Reads are limited to the pinned management
+APIs, observer role filter and bound app inventory. Ambiguous fields, nil
+identifiers and conditional or delegated observer grants refuse.
+
+The installed encrypted lifecycle exercises `Evidence::collect` with a
+separate loopback observer, a test recording of the exact Blob rights and
+synthetic leases. The app inventory comes from the value-free form of the
+reader create request. The serving observation uses the installed reader's
+response to a signed request, the Azurite authority and the isolated pin.
+A different listed replica prevents publication and completion. A fresh
+matching observation completes the operation on the test copy without
+another app PUT or credential acquisition. The original reservation remains
+Pending and the copy retains writer-only routing.
+
+The direct role listing is not an effective-access inventory. The transport
+does not issue a freshness lease and the production worker has no independent
+serving or permissions source. Production publication and activation remain
+blocked. No Azure deployment or qualification is implied.

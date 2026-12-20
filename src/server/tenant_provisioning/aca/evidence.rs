@@ -5,9 +5,8 @@
 //! access/inventory and a remaining read lease. A lease must come from that
 //! authority, never a locally invented timestamp or clock qualification. Desired
 //! bodies, role names, templates and tenant/replica self-reports cannot implement
-//! these contracts. There are deliberately no production implementations; the
-//! read-only ARM adapters in `providers` are offline, mocked, never a fence and
-//! not production-enabled (OD-002).
+//! these contracts. The managed identity transport can inspect ARM, but has
+//! no attested lease. No live provider can authorize publication (OD-002).
 //!
 //! Local monotonic lease aging only narrows validity; it does not qualify OD-005
 //! or cover a pause between the final check and a remote publication commit.
@@ -380,7 +379,7 @@ pub(super) struct FleetProof {
     observed_at: Option<Duration>,
 }
 
-fn unproven() -> ApiError {
+pub(in crate::server::tenant_provisioning) fn unproven() -> ApiError {
     conflict(
         "reader_evidence_unproven",
         "independent reader evidence is missing, incomplete, expired or bound elsewhere",
@@ -388,14 +387,9 @@ fn unproven() -> ApiError {
 }
 
 fn guid(value: &str) -> bool {
-    value.len() == 36
-        && value.bytes().enumerate().all(|(i, b)| {
-            if [8, 13, 18, 23].contains(&i) {
-                b == b'-'
-            } else {
-                b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
-            }
-        })
+    reader_inputs::guid(value)
+        && !value.bytes().any(|b| b.is_ascii_uppercase())
+        && value != "00000000-0000-0000-0000-000000000000"
 }
 
 fn same_identity(a: &Identity, b: &Identity) -> bool {
@@ -451,7 +445,7 @@ fn expected_permissions(binding: &Binding) -> BTreeSet<Permission> {
 #[cfg(test)]
 pub(in crate::server::tenant_provisioning) mod tests;
 
-mod providers;
+pub(in crate::server::tenant_provisioning) mod providers;
 
 /// Only an authenticated effective-permission read can mint a usable scope.
 pub(in crate::server::tenant_provisioning) fn collect_scope(
@@ -465,6 +459,8 @@ pub(in crate::server::tenant_provisioning) fn collect_scope(
     let access = read.value;
     let rights: BTreeSet<_> = access.permissions.iter().cloned().collect();
     if access.target_generation != binding.target_generation
+        || !binding.identity.valid()
+        || binding.identity.nil_client()
         || !same_identity(&access.subject.identity, &binding.identity)
         || !guid(&access.subject.directory_tenant)
         || !guid(&access.subject.principal)

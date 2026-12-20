@@ -1030,6 +1030,22 @@ but production cannot prove reader pin scope or observe the whole fleet.
 Keep routing `writer_only`. A successful submission is not deployment or
 permission to serve traffic. Use the manual procedure above.
 
+The controller has a read-only ARM inventory adapter, not a live approval
+source. It requests a separate managed identity, checks its directory and
+principal against ARM, and checks for a single visible, unconditional Reader
+assignment on the resource group. It reads only the approved reader app,
+its identity, revisions and replicas, plus the observer's own identity and
+filtered role assignments. A different principal on token refresh, an
+ambiguous response or an incomplete inventory stops the check.
+
+These reads cannot establish the reader's effective Blob permissions or how
+current the platform's replica list is. A successful GET, an ETag or a
+configured timeout does not authorize publication. The installed test uses
+scripted ARM responses, permissions and freshness leases with a real encrypted
+reader and local Blob emulator. A replica mismatch leaves the endpoint
+unpublished; a matching observation can complete the same operation without
+creating the app again. Only the test copy of the route changes.
+
 For an encrypted writer, `New-VLiteHaTenantReaderProfile` in
 `tenant-reader-profile.ps1` renders the profile and scaling rule offline.
 Use the authenticated principal and a fresh lowercase v4 request UUID in
