@@ -7,6 +7,7 @@ use crate::server::tenant_provisioning::{
     ready_create, validator_bound,
 };
 use crate::server::{ReaderApply, ReaderApplyConfig};
+use std::cell::Cell;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::MetadataExt;
 use std::process::{Command, Stdio};
@@ -405,18 +406,8 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
     let revisions = [(true, 1, &app["properties"]["template"])];
     let mut moved = mapping.clone();
     moved["properties"]["nfsAzureFile"]["shareName"] = json!("/tenantsmb/other");
-    assert!(
-        arm::record_writer_inventory(
-            op,
-            &provenance,
-            &served.fqdn,
-            &app,
-            &revisions,
-            Some(&moved),
-        )
-        .is_err()
-    );
-    let prove_writer = |clock: Option<&projection::ClockProof>| {
+    let inventory_calls = Cell::new(0);
+    let prove_writer = |storage: &Value, clock: Option<&projection::ClockProof>| {
         ready_create(
             &d.ops,
             &authority,
@@ -439,15 +430,16 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
             },
             |id, fqdn| {
                 assert_eq!(id, app_id);
-                arm::record_writer_inventory(
+                let result = arm::record_writer_inventory(
                     op,
                     &provenance,
                     fqdn,
                     &app,
                     &revisions,
-                    Some(&mapping),
-                )
-                .map_err(|_| aca::unknown())
+                    Some(storage),
+                );
+                inventory_calls.set(inventory_calls.get() + 1);
+                result.map_err(|_| aca::unknown())
             },
             |head| Ok(sets.open_archive_ha_at(head)?.head.manifest_sha256),
             clock,
@@ -462,9 +454,37 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
                 ))
             },
         )
-        .unwrap()
     };
-    let (causal, route) = prove_writer(None);
+    let guard_name = format!("{}{}", authority.prefix(), guard::OBJECT);
+    let guard_before = authority.objects().get(&guard_name, 64 * 1024).unwrap();
+    let journal_before = d.ops.journal(op).unwrap();
+    let (_, control_etag) = d.objects.read().unwrap();
+    let refusal = prove_writer(&moved, None).unwrap_err();
+    assert_eq!(
+        (refusal.status, refusal.code, refusal.message.as_str()),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "cloud_outcome_unknown",
+            "the cloud action's outcome is unknown; resume the operation to reconcile it",
+        )
+    );
+    assert_eq!(inventory_calls.get(), 1);
+    let (state, etag) = d.objects.read().unwrap();
+    assert_eq!(etag, control_etag);
+    assert!(pending_create(&state, &intent));
+    assert!(d.ops.terminal(op).unwrap().is_none());
+    assert_eq!(d.ops.journal(op).unwrap(), journal_before);
+    let guard_after = authority.objects().get(&guard_name, 64 * 1024).unwrap();
+    assert_eq!(guard_after.etag, guard_before.etag);
+    assert_eq!(guard_after.bytes, guard_before.bytes);
+    assert_eq!(guards.check_transfer(), Err(guard::Refusal::Reserved));
+    // Readiness publishes a Pending validation admission before inventory.
+    let published = store.get(&format!("{prefix}{object}"), 64 * 1024).unwrap();
+    let pending: projection::Projection = serde_json::from_slice(&published.bytes).unwrap();
+    assert_eq!(pending.pending_operation(), Some(op.as_str()));
+    assert_eq!(pending.source_generation(), state.generation());
+
+    let (causal, route) = prove_writer(&mapping, None).unwrap();
     assert!(causal.authenticated && !causal.clocked);
     assert_eq!(
         activate_create(
@@ -503,7 +523,8 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
             .join(format!("tenant-reader-token-{tenant}.key"))
             .exists()
     );
-    let (proof, clocked_route) = prove_writer(Some(&projection::ClockProof::for_test(50)));
+    let (proof, clocked_route) =
+        prove_writer(&mapping, Some(&projection::ClockProof::for_test(50))).unwrap();
     assert_eq!(route, clocked_route);
     assert_eq!(
         route.writer,
@@ -520,7 +541,6 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
     for name in memory.names() {
         fork.set_raw(&name, &memory.raw(&name).unwrap());
     }
-    let guard_name = format!("{}{}", authority.prefix(), guard::OBJECT);
     let original_guard = authority.objects().get(&guard_name, 64 * 1024).unwrap();
     fork.set_raw(&guard_name, &original_guard.bytes);
     let copied_guards = Guards::new(fork.clone(), authority.prefix());
