@@ -505,6 +505,14 @@ impl ArmClient {
         url
     }
 
+    /// Only read an origin against the same approved profile as the probe.
+    pub(super) fn probe_origin(&self, app: &str, owner: &str, digest: &str) -> Option<String> {
+        if digest::config_digest(self.body(app)?) != digest {
+            return None;
+        }
+        self.reader_origin(app, owner)
+    }
+
     /// The profile body of `id`, matched ASCII case-insensitively.
     fn body(&self, id: &str) -> Option<&Value> {
         self.bodies.get(&id.to_ascii_lowercase())
@@ -2160,7 +2168,8 @@ impl super::seed::custody::delivery::Transport for KeyDelivery<'_> {
 
 #[cfg(all(test, target_os = "linux"))]
 pub(super) use tests::{
-    ReaderAttempt, record_reader_attempt, record_reader_fleet, record_writer_inventory,
+    ReaderAttempt, record_reader_attempt, record_reader_fleet, record_reader_origins,
+    record_writer_inventory,
 };
 
 #[cfg(test)]
@@ -6742,7 +6751,8 @@ mod tests {
             )
             .with_bound_creates(BOUND_OP)
             .unwrap();
-            let origin = arm.reader_origin(&id, OWNER);
+            assert_eq!(arm.probe_origin(&id, OWNER, &"0".repeat(64)), None);
+            let origin = arm.probe_origin(&id, OWNER, &digest::config_digest(&body));
             assert_eq!(fake.finish().len(), 3);
             origin
         };
@@ -7211,20 +7221,14 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    pub(in crate::server::tenant_provisioning) fn record_reader_attempt(
-        operation: &str,
-        resolved: &super::super::reader_inputs::Resolved,
-        attempt: ReaderAttempt,
-        run: impl FnOnce(&super::super::worker::Adapter<'_>),
-    ) -> Option<Value> {
-        let (listener, base) = bind();
+    fn reader_inventory(resolved: &super::super::reader_inputs::Resolved) -> (Value, Value) {
         let id = &resolved.reader.resource;
         let env = &resolved.environment_id;
         let bodies = resolved.profile.bodies();
         let mut environment = bodies[env].clone();
         environment["id"] = json!(env);
         environment["properties"]["provisioningState"] = json!("Succeeded");
-        let name = aca::bound_app_name(operation, "reader").unwrap();
+        let name = id.rsplit('/').next().unwrap();
         let owner = format!("{}:{}", aca::OWNER_TAG, resolved.tenant_id);
         let mut app: Value = serde_json::from_slice(&tagged(&bodies[id], &owner).unwrap()).unwrap();
         app["id"] = json!(id);
@@ -7242,6 +7246,69 @@ mod tests {
                 .map(|name| json!({"name": name}))
                 .collect(),
         );
+        (environment, app)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::server::tenant_provisioning) fn record_reader_origins<T>(
+        resolved: &super::super::reader_inputs::Resolved,
+        checks: usize,
+        moved: bool,
+        mut before_last: Option<Box<dyn FnOnce() + Send>>,
+        run: impl FnOnce(&ArmClient) -> T,
+    ) -> T {
+        let (environment, mut app) = reader_inventory(resolved);
+        let mut steps = Vec::new();
+        for index in 0..checks {
+            if index == 0 {
+                steps.push(jwt_token());
+            }
+            steps.push(on(
+                line("GET", &resolved.environment_id),
+                ok(environment.clone()),
+            ));
+            if moved && index + 1 == checks {
+                app["properties"]["configuration"]["ingress"]["external"] = json!(true);
+            }
+            let mut read = on(line("GET", &resolved.reader.resource), ok(app.clone()));
+            if index + 1 == checks {
+                read.before_reply = before_last.take();
+            }
+            steps.push(read);
+        }
+        let (listener, base) = bind();
+        let fake = serve(listener, steps);
+        let client = ArmClient::reader_at(
+            &base,
+            resolved.profile.bodies().clone(),
+            IdentitySource::Platform {
+                endpoint: format!("{base}/msi/token"),
+                header: "hdr-secret".into(),
+            },
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        let result = run(&client);
+        fake.finish();
+        result
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::server::tenant_provisioning) fn record_reader_attempt(
+        operation: &str,
+        resolved: &super::super::reader_inputs::Resolved,
+        attempt: ReaderAttempt,
+        run: impl FnOnce(&super::super::worker::Adapter<'_>),
+    ) -> Option<Value> {
+        let (listener, base) = bind();
+        let id = &resolved.reader.resource;
+        let env = &resolved.environment_id;
+        let bodies = resolved.profile.bodies();
+        let (environment, app) = reader_inventory(resolved);
+        let name = aca::bound_app_name(operation, "reader").unwrap();
+        assert_eq!(app["name"], name);
         let get_env = || on(line("GET", env), ok(environment.clone()));
         let get_app = || on(line("GET", id), ok(app.clone()));
         let resume = matches!(attempt, ReaderAttempt::Resume { .. });

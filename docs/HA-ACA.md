@@ -1074,7 +1074,17 @@ on the same unexpired, clock-qualified projection. Even a renewal during
 the read requires a fresh attempt. Losing the operation claim, delivery
 acknowledgement or control object version invalidates the sweep.
 
-The installed test uses two encrypted in-process readers and an activated
+Before each Active GET, the controller checks the approved reader app
+and its environment in ARM. Only the matching internal ACA hostname may
+receive the signed request. The controller rechecks the reservation after
+those reads and checks the origin again after the sweep. It verifies TLS
+without a proxy, redirect or automatic retry. Each GET has at most ten
+seconds, shortened by the remaining credential and freshness budgets.
+Only a non-cacheable HTTP 200 with a complete format-5 collections listing
+of at most 64 KiB counts. Larger listings block this diagnostic.
+
+The installed test uses one loopback HTTPS origin with a private test CA,
+two encrypted in-process readers and an activated
 copy of the controller state with a **test-only clock proof**. Wrong
 inventory or replies from only one reader leave the endpoint unpublished.
 Reaching both in a new sweep completes the same operation without another

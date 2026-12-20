@@ -453,6 +453,7 @@ fn expected_permissions(binding: &Binding) -> BTreeSet<Permission> {
 #[cfg(test)]
 pub(in crate::server::tenant_provisioning) mod tests;
 
+pub(in crate::server::tenant_provisioning) mod https;
 mod probe;
 pub(in crate::server::tenant_provisioning) mod providers;
 
@@ -506,16 +507,11 @@ pub(in crate::server::tenant_provisioning) fn collect_fleet(
     let observed_at = Some(started);
     let fleet = platform.read_fleet(&request)?;
     let fleet_lease = fleet.check(&request, started)?;
-    let started = monotonic().ok_or_else(unproven)?;
-    let state = serving.read_serving(&request, &fleet.value)?;
-    let state_lease = state.check(&request, started)?;
-    let (fleet, state) = (fleet.value, state.value);
+    let fleet = fleet.value;
     let mut revisions = BTreeSet::new();
     let active: Vec<_> = fleet.revisions.iter().filter(|r| r.active).collect();
     if fleet.target_generation != binding.target_generation
-        || state.target_generation != binding.target_generation
         || !same_subject(&fleet.subject, &scope.subject)
-        || !state.archive.matches(&binding.archive)
         || !fleet.app.eq_ignore_ascii_case(&binding.app)
         || fleet.config_digest != binding.config_digest
         || fleet.delivery_generation != binding.delivery_generation
@@ -525,30 +521,41 @@ pub(in crate::server::tenant_provisioning) fn collect_fleet(
             .all(|r| !r.name.is_empty() && revisions.insert(&r.name))
         || active.len() != 1
         || active[0].config_digest != binding.config_digest
-        || state.authority.validate().is_err()
-        || state.authority.phase != authority::Phase::Serving
-        || state.authority.lineage != format!("{:016x}", binding.lineage)
-        || Some(state.authority.epoch) != binding.epoch
     {
         return Err(unproven());
     }
     let revision = &active[0].name;
     let inventory: BTreeSet<_> = fleet.replicas.iter().cloned().collect();
+    let names: BTreeSet<_> = fleet.replicas.iter().map(|(name, _)| name).collect();
+    if inventory.is_empty()
+        || inventory.len() != fleet.replicas.len()
+        || names.len() != fleet.replicas.len()
+        || inventory
+            .iter()
+            .any(|(name, rev)| name.is_empty() || rev != revision)
+    {
+        return Err(unproven());
+    }
+    scope.lease.check()?;
+    fleet_lease.check()?;
+    let started = monotonic().ok_or_else(unproven)?;
+    let state = serving.read_serving(&request, &fleet)?;
+    let state_lease = state.check(&request, started)?;
+    let state = state.value;
     let observed: BTreeSet<_> = state
         .replicas
         .iter()
         .map(|r| (r.replica.clone(), r.revision.clone()))
         .collect();
-    let names: BTreeSet<_> = fleet.replicas.iter().map(|(name, _)| name).collect();
     let head = state.authority.head.as_ref().ok_or_else(unproven)?;
-    if inventory.is_empty()
-        || inventory.len() != fleet.replicas.len()
-        || names.len() != fleet.replicas.len()
+    if state.target_generation != binding.target_generation
+        || !state.archive.matches(&binding.archive)
+        || state.authority.validate().is_err()
+        || state.authority.phase != authority::Phase::Serving
+        || state.authority.lineage != format!("{:016x}", binding.lineage)
+        || Some(state.authority.epoch) != binding.epoch
         || observed.len() != state.replicas.len()
         || inventory != observed
-        || inventory
-            .iter()
-            .any(|(name, rev)| name.is_empty() || rev != revision)
         || state.replicas.iter().any(|r| {
             !r.app.eq_ignore_ascii_case(&binding.app)
                 || r.set_id != head.set_id

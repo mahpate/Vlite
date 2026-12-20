@@ -340,10 +340,14 @@ Assert-TestRustBlock 'src/server.rs' @('pub fn new(value: &str) -> Result<Self, 
 # The shared helper (gRPC's per-call pipeline) checks the envelope before any bearer token; HTTP's observe takes its own
 # trust arm first, keeping the admitting witness, and reaches the helper only without gateway trust.
 Assert-TestRustBlock 'src/server.rs' @('fn authenticate(service: &Service, headers: &HeaderMap) -> Result<Option<admin::Role>, ApiError> {',
-    'if let Some(trust) = &service.trust {', 'return trust', '.authenticate(headers, service.lineage)', '.map(|(role, _)| role);', '}',
+    'if let Some(trust) = &service.trust {', 'return trust', '.authenticate(headers, service.lineage, None)', '.map(|(role, _)| role);', '}',
     'let value = bearer(headers);')
+Assert-TestRustBlock 'src/server.rs' @('let challenge = if service.reader.is_some()', '&& request.method() == Method::GET',
+    '&& request_path == "/v1/collections"', '&& request.uri().query().is_none()', '{',
+    'reader_staleness::single(request.headers(), reader_staleness::CHALLENGE)',
+    '.filter(|value| cloud_backup::is_sha256(value))', '} else {', 'None', '};')
 Assert-TestRustBlock 'src/server.rs' @('None => match &service.trust {', 'Some(trust) => (', 'trust',
-    '.authenticate(request.headers(), service.lineage)', '.map(|(role, admitted)| {', 'witness = admitted;', 'role', '}),', 'None,', '),',
+    '.authenticate(request.headers(), service.lineage, challenge)', '.map(|(role, admitted)| {', 'witness = admitted;', 'role', '}),', 'None,', '),',
     'None => (authenticate(&service, request.headers()), None),', '},')
 Assert-TestRustBlock 'src/server/grpc.rs' @('Ok(_permit) => match authenticate(&service, &headers) {')
 $missing = New-TestSecrets $clean; $missing.Remove('writer-image-capacity-g7')

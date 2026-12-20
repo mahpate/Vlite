@@ -5,6 +5,7 @@ use crate::server::cloud_backup::{AuthMode, Target, azure};
 use crate::server::tenant_provisioning::aca::evidence::{
     self, Access, ArchiveScope, Binding, EffectiveAccess, Permission, PlatformFleet, Request,
     ServingState, Subject,
+    https::{Transport, fixture::Site},
     tests::{FleetReads, Permissions, ServingReads, recorded},
 };
 use crate::server::tenant_provisioning::{
@@ -711,6 +712,7 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
         use crate::server::{
             GatewayTrust, GatewayTrustConfig, ServeMode, Service, reader_staleness,
         };
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use tower::ServiceExt;
         let mut profile: Value = serde_json::from_str(secret(1)).unwrap();
         let file = scratch.path().join("trust.json");
@@ -761,7 +763,7 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
             .enable_all()
             .build()
             .unwrap();
-        let read = move |index: usize, path: &str, challenges: &[&str], signed: &str| {
+        let read = |index: usize, path: &str, challenges: &[&str], signed: &str| {
             let mut request = axum::http::Request::builder()
                 .uri(path)
                 .header(crate::server::principal_envelope::HEADER, signed);
@@ -824,13 +826,26 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
         ] {
             assert_eq!(read(0, "/v1/collections", &[&raw], &refused).status(), 401);
         }
-        let get = move |index: usize, challenge: &str, signed: &str| {
-            let reply = read(index, "/v1/collections", &[challenge], signed);
-            assert_eq!(reply.status(), 200);
-            assert!(reply.headers().contains_key(reader_staleness::OBSERVATION));
-            assert_eq!(reply.headers()["cache-control"], "no-store");
-            Ok((reply.status(), reply.headers().clone()))
+        drop(runtime);
+        // One TLS origin; only the ingress fixture chooses which of the two
+        // encrypted readers answers. The controller sees no selection hint.
+        let observations = Arc::new(AtomicUsize::new(0));
+        let second_at = Arc::new(AtomicUsize::new(1));
+        let ingress = {
+            let calls = observations.clone();
+            let switch = second_at.clone();
+            axum::Router::new().fallback(move |request: axum::extract::Request| {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                let reader = routers[usize::from(n >= switch.load(Ordering::SeqCst))].clone();
+                async move { reader.oneshot(request).await.unwrap() }
+            })
         };
+        let host = resolved
+            .endpoint
+            .strip_prefix("https://")
+            .unwrap()
+            .to_owned();
+        let site = Site::start(&host, ingress);
         // Each race uses a private copy. Changing the source after the
         // last good reply is just as disqualifying as losing the claim.
         let fleet = arm::record_reader_fleet(
@@ -841,24 +856,34 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
         )
         .unwrap()
         .value;
-        for (race, expected_calls) in [
-            ("route", 0),
-            ("cancelled", 0),
-            ("cancel", 1),
-            ("rewrite", 2),
-            ("takeover", 2),
-            ("delivery", 2),
+        for (race, checks, expected_calls) in [
+            ("route", 0, 0),
+            ("cancelled", 0, 0),
+            ("origin", 1, 0),
+            ("during-origin", 1, 0),
+            ("during-takeover", 1, 0),
+            ("during-delivery", 1, 0),
+            ("second-origin", 2, 1),
+            ("cancel", 2, 1),
+            ("late-origin", 3, 2),
+            ("rewrite", 3, 2),
+            ("takeover", 3, 2),
+            ("delivery", 3, 2),
         ] {
             let copy = Arc::new(Memory::default());
             for name in fork.names() {
                 copy.set_raw(&name, &fork.raw(&name).unwrap());
             }
             let isolated = Deployments::new(copy.clone(), CONTROL, PREFIX);
-            let cancel = || {
-                isolated
-                    .objects
+            let objects = isolated.objects.clone();
+            let ops = isolated.ops.clone();
+            let tenant_id = tenant.clone();
+            let reader_id = reader_op.clone();
+            let create_id = op.clone();
+            let cancel = move || {
+                objects
                     .update(wall_ms(), |s| {
-                        s.request_cancel(tenant, reader_op, wall_ms())
+                        s.request_cancel(&tenant_id, &reader_id, wall_ms())
                     })
                     .unwrap();
             };
@@ -870,40 +895,47 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
             } else if race == "cancelled" {
                 cancel();
             }
-            let mut calls = 0;
-            let result = Request::new(&binding).unwrap().probe_active(
-                &fleet,
-                &sets,
-                &isolated.ops,
-                &isolated.objects,
-                &signer,
-                |challenge, signed| {
-                    let reply = get(calls, challenge, signed)?;
-                    calls += 1;
-                    match (race, calls) {
-                        ("cancel", 1) => cancel(),
-                        ("rewrite", 2) => copy.set_raw(CONTROL, &copy.raw(CONTROL).unwrap()),
-                        ("delivery", 2) => {
-                            copy.remove(&isolated.ops.name(op, "delivery.json"));
-                            assert!(isolated.ops.delivered(op).is_err());
-                        }
-                        ("takeover", 2) => {
-                            use crate::server::tenant_provisioning::ActuatorStopped;
-                            let current = isolated.ops.journal(reader_op).unwrap();
-                            let stopped =
-                                ActuatorStopped::proven_for_test("installed-reader", current.fence);
-                            isolated
-                                .ops
-                                .claim(reader_op, "next-reader", Some(&stopped))
-                                .unwrap();
-                        }
-                        _ => {}
-                    }
-                    Ok(reply)
+            let takeover_id = reader_op.clone();
+            let change = move || match race {
+                "during-origin" | "cancel" => cancel(),
+                "rewrite" => copy.set_raw(CONTROL, &copy.raw(CONTROL).unwrap()),
+                "delivery" | "during-delivery" => {
+                    copy.remove(&ops.name(&create_id, "delivery.json"));
+                    assert!(ops.delivered(&create_id).is_err());
+                }
+                "takeover" | "during-takeover" => {
+                    use crate::server::tenant_provisioning::ActuatorStopped;
+                    let current = ops.journal(&takeover_id).unwrap();
+                    let stopped =
+                        ActuatorStopped::proven_for_test("installed-reader", current.fence);
+                    ops.claim(&takeover_id, "next-reader", Some(&stopped))
+                        .unwrap();
+                }
+                _ => {}
+            };
+            observations.store(0, Ordering::SeqCst);
+            let result = arm::record_reader_origins(
+                &resolved,
+                checks,
+                matches!(race, "origin" | "second-origin" | "late-origin"),
+                Some(Box::new(change)),
+                |arm| {
+                    Request::new(&binding).unwrap().probe_active(
+                        &fleet,
+                        &sets,
+                        &isolated.ops,
+                        &isolated.objects,
+                        &signer,
+                        &Transport::loopback(arm, &site, &host),
+                    )
                 },
             );
             assert!(result.is_err(), "{race}");
-            assert_eq!(calls, expected_calls, "{race}");
+            assert_eq!(
+                observations.load(Ordering::SeqCst),
+                expected_calls,
+                "{race}"
+            );
             assert!(isolated.ops.terminal(reader_op).unwrap().is_none());
             assert_eq!(
                 isolated.objects.read().unwrap().0.record_for(tenant),
@@ -911,8 +943,9 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
             );
         }
         let listed = Rc::new(Cell::new("reader-other"));
-        let repeat = Rc::new(Cell::new(true));
-        let observations = Rc::new(Cell::new(0));
+        let origin_checks = Rc::new(Cell::new(1));
+        observations.store(0, Ordering::SeqCst);
+        second_at.store(usize::MAX, Ordering::SeqCst);
         let arm_inventory = {
             let inventory = listed.clone();
             let desired = desired.clone();
@@ -931,26 +964,20 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
             let objects = installed.objects.clone();
             let signer = signer.clone();
             let sets = sets.clone();
-            let repeat_first = repeat.clone();
-            let observed = observations.clone();
+            let resolved = resolved.clone();
+            let checks = origin_checks.clone();
             ServingReads(move |request: &Request, fleet: &PlatformFleet| {
-                let mut attempts = 0;
-                let (authority, replicas) = request.probe_active(
-                    fleet,
-                    &sets,
-                    &ops,
-                    &objects,
-                    &signer,
-                    |challenge, signed| {
-                        attempts += 1;
-                        observed.set(observed.get() + 1);
-                        get(
-                            usize::from(attempts > 2 && !repeat_first.get()),
-                            challenge,
-                            signed,
+                let (authority, replicas) =
+                    arm::record_reader_origins(&resolved, checks.get(), false, None, |arm| {
+                        request.probe_active(
+                            fleet,
+                            &sets,
+                            &ops,
+                            &objects,
+                            &signer,
+                            &Transport::loopback(arm, &site, &host),
                         )
-                    },
-                )?;
+                    })?;
                 Ok(recorded(
                     request,
                     ServingState {
@@ -1005,14 +1032,16 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
             );
         };
         resume(false);
-        assert_eq!(observations.get(), 1);
+        assert_eq!(observations.load(Ordering::SeqCst), 1);
         listed.set("reader-local");
+        origin_checks.set(2 * 6);
         resume(false);
-        let after_repeats = observations.get();
+        let after_repeats = observations.load(Ordering::SeqCst);
         assert_eq!(after_repeats, 1 + 2 * 6);
-        repeat.set(false);
+        origin_checks.set(4);
+        second_at.store(after_repeats + 2, Ordering::SeqCst);
         resume(true);
-        assert_eq!(observations.get(), after_repeats + 3);
+        assert_eq!(observations.load(Ordering::SeqCst), after_repeats + 3);
         assert_succeeded(&installed, &reader_intent, &active_route);
         drop(evidence);
         trust.stop();

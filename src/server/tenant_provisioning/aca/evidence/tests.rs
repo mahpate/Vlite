@@ -142,7 +142,7 @@ pub(in crate::server::tenant_provisioning) fn binding() -> Binding {
         control_object: "control/contoso.json".into(),
         identity: subject().identity,
         app: APP.into(),
-        endpoint: "https://reader.internal.blue-1.westus2.azurecontainerapps.io".into(),
+        endpoint: "https://contoso-reader.internal.blue-1.westus2.azurecontainerapps.io".into(),
         config_digest: "3".repeat(64),
         delivery_generation: 1,
         staleness_bound_ms: 1_000,
@@ -432,6 +432,34 @@ fn fleet_requires_exact_complete_independent_inventory() {
                     r,
                     serving(APP, "rev-7")
                 ))),
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn an_expired_scope_or_mismatched_platform_never_starts_a_signed_read() {
+    for expire in [true, false] {
+        set_clock_for_test(Some(0));
+        let scope = scope();
+        let source = FleetReads(|r: &Request| {
+            let mut value = platform();
+            if expire {
+                advance_clock_for_test(60_000);
+            } else {
+                value.config_digest = "4".repeat(64);
+            }
+            let mut read = recorded(r, value);
+            read.remaining_lease = Duration::from_secs(120);
+            Ok(read)
+        });
+        assert!(
+            collect_fleet(
+                &scope,
+                APP,
+                &source,
+                &ServingReads(|_: &Request, _: &PlatformFleet| panic!("unexpected signed read")),
             )
             .is_err()
         );

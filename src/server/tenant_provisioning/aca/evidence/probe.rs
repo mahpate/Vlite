@@ -4,6 +4,41 @@ use crate::server::{cloud_backup, reader_apply, reader_staleness as stamp};
 use axum::http::{HeaderMap, StatusCode};
 use cloud_backup::ReaderPin;
 
+fn remaining(
+    started: Duration,
+    bound_ms: u64,
+    issued: u64,
+    expires: u64,
+    wall: u64,
+) -> Result<Duration, ApiError> {
+    if !(issued..expires).contains(&wall) {
+        return Err(unproven());
+    }
+    let elapsed = monotonic()
+        .and_then(|t| t.checked_sub(started))
+        .ok_or_else(unproven)?;
+    let left = Duration::from_millis(bound_ms)
+        .checked_sub(elapsed)
+        .ok_or_else(unproven)?;
+    Ok(left.min(Duration::from_millis(expires - wall)))
+}
+
+#[test]
+fn origin_discovery_spends_both_the_credential_and_freshness_budgets() {
+    let budget = |wall| remaining(Duration::from_millis(200), 1000, 4000, 6000, wall);
+    set_clock_for_test(Some(1100));
+    assert_eq!(budget(4900).unwrap(), Duration::from_millis(100));
+    assert_eq!(budget(5999).unwrap(), Duration::from_millis(1));
+    assert!(budget(6000).is_err());
+    assert!(budget(3999).is_err());
+    set_clock_for_test(Some(1200));
+    assert_eq!(budget(5000).unwrap(), Duration::ZERO);
+    for finish in [Some(1201), Some(199), None] {
+        set_clock_for_test(finish);
+        assert!(budget(5000).is_err());
+    }
+}
+
 impl Request {
     pub(super) fn challenge(&self) -> String {
         cloud_backup::sha_hex(self.nonce())
@@ -21,7 +56,8 @@ impl Request {
     }
 
     /// Inspect an installed reader while its writer-only route is reserved
-    /// for this change. The transport must independently verify the origin.
+    /// for this change. Only the ARM-confirmed HTTPS transport receives the
+    /// diagnostic envelope; a caller cannot redirect it through a callback.
     pub(in crate::server::tenant_provisioning) fn probe_active(
         &self,
         fleet: &PlatformFleet,
@@ -29,7 +65,7 @@ impl Request {
         ops: &Operations,
         objects: &Objects,
         signer: &ValidatorSigner,
-        mut get: impl FnMut(&str, &str) -> Result<(StatusCode, HeaderMap), ApiError>,
+        transport: &https::Transport<'_>,
     ) -> Result<(authority::Record, Vec<ReplicaStatus>), ApiError> {
         let started = monotonic().ok_or_else(unproven)?;
         let b = &self.binding;
@@ -96,12 +132,16 @@ impl Request {
             }
             let current_etag = objects.read()?.1;
             ops.holds(&b.operation, &fence)?;
-            if current_etag != etag
-                || !(now..expires).contains(&crate::server::serve_mode::unix_ms())
-            {
+            if current_etag != etag {
                 return Err(unproven());
             }
-            Ok(())
+            remaining(
+                started,
+                b.staleness_bound_ms,
+                now,
+                expires,
+                crate::server::serve_mode::unix_ms(),
+            )
         };
         current()?;
         let token = signer
@@ -110,8 +150,9 @@ impl Request {
             .map_err(|_| unproven())?;
         let result = self.sweep(fleet, sets, &expected, || {
             current()?;
-            get(&raw, &token)
+            transport.get(b, &raw, &token, current)
         })?;
+        transport.origin(b)?;
         if installed_reader_anchor(ops, objects, &intent, raw_plan)? != anchor
             || plan(&ops.journal(&b.operation)?) != Some(raw_plan)
         {

@@ -7718,3 +7718,17 @@ without recreating the app or acquiring startup credentials again. The
 separate Pending Docker probes receive no credit. This is a local exercise
 with a test clock, scripted ARM, rights and leases, not OD-002 or OD-005
 qualification. Production remains closed.
+
+**EPIC-005 ITEM-012 / OD-002: verified reader HTTPS (partial).**
+`aca/evidence/https.rs` replaces the Active probe's arbitrary GET callback.
+The bound ARM profile digest, tenant owner, creator, environment and app
+readback must confirm the approved internal origin before each request
+and again after coverage. Recheck the reservation, acknowledgement,
+fence and time budget after origin discovery. Require verified TLS, no
+proxy, redirects or automatic retries, and a bounded uncached format-5
+listing. Reject invalid platform inventory before starting serving reads.
+`installer_process.rs` now exercises both encrypted slots behind one
+loopback TLS listener. A change to public ingress before dispatch or after
+the last response, and cancellation during discovery, all refuse. The
+simulated management, permissions, selection, clock and leases do not
+prove Azure reachability, effective rights, freshness or safe activation.
