@@ -493,6 +493,7 @@ pub(super) fn writer_secret_with_custody(
 ) -> Result<Value, ApiError> {
     let (loaded, profile, mut view) = linked_writer(ops, deployment)?;
     if profile.seed_key_version().is_some() {
+        seed::storage::verify(ops, &profile, &loaded.intent)?;
         view["writer_key"] = custody()?
             .original(ops, &loaded, &profile, None)?
             .writer_binding();

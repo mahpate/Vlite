@@ -854,7 +854,7 @@ impl Operations {
         contents: &[Vec<u8>],
         now: u64,
     ) -> Result<Accepted, ApiError> {
-        self.accept_with_custody(principal, key, payload, contents, now, || Ok(()))
+        self.accept_with_custody(principal, key, payload, contents, now, |_| Ok(()))
     }
 
     fn accept_with_custody(
@@ -864,7 +864,7 @@ impl Operations {
         payload: &Payload,
         contents: &[Vec<u8>],
         now: u64,
-        require_custody: impl FnOnce() -> Result<(), ApiError>,
+        require_custody: impl FnOnce(Option<&aca::Profile>) -> Result<(), ApiError>,
     ) -> Result<Accepted, ApiError> {
         if !text(principal) || !text(key) || key.len() > 256 {
             return Err(invalid("principal and idempotency key are required"));
@@ -909,7 +909,7 @@ impl Operations {
             if let Payload::Create { writer_profile, .. } = payload
                 && aca::encrypted_retry(supplied[writer_profile])?
             {
-                require_custody()?;
+                require_custody(None)?;
             }
             // A retry or restart completes (or exactly re-reads) the binding.
             archive_target::bind(self, &intent)?;
@@ -934,7 +934,7 @@ impl Operations {
             archive_target::check_submission(payload, supplied[writer_profile].as_slice())?;
             archive_target::check_link(self, payload, &operation_id)?;
             if profile.seed_key_version().is_some() {
-                require_custody()?;
+                require_custody(Some(&profile))?;
             }
         }
         for (digest, content) in &supplied {
@@ -2954,6 +2954,7 @@ fn ready_create(
     };
     let writer = read_writer(writer_app_id, &served.fqdn)?
         .ok_or_else(|| conflict("writer_absent", "the writer app does not exist"))?;
+    seed::storage::verify(ops, &profile, intent)?;
     // The signed probe may have reached a revision replaced since the initial app GET.
     if encrypted
         && (writer.mounts

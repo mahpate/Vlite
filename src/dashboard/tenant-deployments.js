@@ -80,6 +80,7 @@
     operation_state_invalid: "A stored operation record is damaged. Nothing changed; check the server log.",
     operation_input_unavailable: "A profile file stored with this operation is missing or damaged. Do not edit operation records by hand; check the server log.",
     seed_key_custody_unproven: "The server cannot verify the original writer key. Check the operation and contact the administrator. Do not generate a replacement key.",
+    writer_storage_conflict: "The writer needs its own storage mapping and file share. The request may already be recorded. Select Load operations and have the administrator check both reservations. Do not reuse or delete the share.",
     seed_key_provenance_unproven: "The writer delivery does not match the recorded seed and key. Do not submit a new Create. Give the operation ID to the administrator.",
     seed_artifact_unverified: "The stored seed could not be verified. Keep the existing files and ask the administrator to check the operation.",
     seed_handoff_unconfigured: "The server has no valid seed publication location. Check the operation before retrying the same request.",

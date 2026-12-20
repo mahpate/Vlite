@@ -1522,6 +1522,23 @@ that child from ARM and compares its server, share and access mode with the
 accepted profile. An unreadable or changed mapping blocks the operation.
 This does not prove which share is mounted, exclusive access or durability.
 
+Give each generated writer its own storage child and Azure Files share.
+Within one protected operations prefix the controller reserves both the
+case-insensitive child ARM ID and the canonical `account/share` for that
+create. Changing the child name or switching between SMB and NFS does not
+make the same share available to another tenant. These are declarations,
+not a physical mount lock. Keep the installer's on-disk claim and the live
+mapping checks. Azure Files still fails production storage qualification.
+
+On `writer_storage_conflict`, load the operations before retrying. A known
+conflict stops a new request before recording it, but concurrent requests
+or uncertain writes can leave an intent, original private key or partial
+reservation. Retry only the identical request with its original key.
+Before the first journal entry, that retry can finish an incomplete pair.
+Once the pair has a receipt or the operation has a journal, missing records
+block progress. Do not remove claims, reuse a cancelled tenant's share or
+adopt an older installation without reconciling its ownership.
+
 1. Place `tenant-gateway-public.json` in the locked `VLITE_ADMIN_DIR`: a
    private, single-link regular file of at most 64 KiB with exactly one
    gateway public key. The administrator adds the tenant validator public

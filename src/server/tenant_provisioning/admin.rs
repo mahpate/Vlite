@@ -215,6 +215,7 @@ impl Deployments {
             return Err(seed::custody::delivery::provenance_unproven());
         }
         profile.require_bound_creates(op)?;
+        seed::storage::verify(&self.ops, &profile, intent)?;
         let fence = seed_fence(&self.ops, op)?;
         let acknowledged = self.ops.delivered(op)?;
         let pending = seed::custody::delivery::pending_validator(self, intent)?;
@@ -717,8 +718,15 @@ fn accept(
         &payload,
         &contents,
         now,
-        || {
+        |new_profile| {
             custody = Some(deployments.custody()?);
+            if let Some(profile) = new_profile {
+                seed::storage::available(
+                    &deployments.ops,
+                    profile,
+                    &Operations::operation_id(actor, &submission.idempotency_key),
+                )?;
+            }
             Ok(())
         },
     )?;
@@ -726,6 +734,7 @@ fn accept(
         let loaded = deployments.ops.load(&accepted.intent.operation_id)?;
         let profile = aca::Profile::resolve(&loaded)?;
         directory.original(&deployments.ops, &loaded, &profile, Some(&accepted))?;
+        seed::storage::bind(&deployments.ops, &profile, &loaded.intent)?;
     }
     Ok(accepted)
 }
@@ -3221,6 +3230,7 @@ fn seed_writer(
     let handoff = deployments.handoff()?;
     // Refuse an unconfigured destination before the claim changes anything.
     super::seed::configured_destination(&profile)?;
+    seed::storage::verify(&deployments.ops, &profile, intent)?;
     // Cancellation may have won while this submission waited for the seed lock.
     if deployments.ops.terminal(&intent.operation_id)?.is_some()
         || !pending_create(&deployments.objects.read()?.0, intent)

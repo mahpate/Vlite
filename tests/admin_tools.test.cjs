@@ -1775,6 +1775,8 @@ async function tenantDeploymentWriteTests() {
   assert.doesNotMatch(DEPLOY_HINTS.invalid_input, /^The request is recorded/);
   assert.match(DEPLOY_HINTS.invalid_input, /may already have recorded[\s\S]*fails the same way/);
   assert.match(DEPLOY_HINTS.tenant_id_conflict, /stays recorded \(Load operations lists it\)/);
+  assert.match(DEPLOY_HINTS.writer_storage_conflict, /storage mapping and file share.*may already be recorded/);
+  assert.ok(!DEPLOY_SETTLED.has("writer_storage_conflict"));
   // transfer.rs cli_only(): the cancel route refuses a transfer before recording anything; the hint names the CLI verbs.
   assert.match(DEPLOY_HINTS.transfer_cli_only, /only from the command line[\s\S]*coordination store[\s\S]*Nothing was recorded[\s\S]*tenant-deployment work or cancel[\s\S]*--operation[\s\S]*--authority-target-file/);
   assert.match(DEPLOY_HINTS.tenants_commit_indeterminate, /refresh the Tenants list[\s\S]*same request key/);

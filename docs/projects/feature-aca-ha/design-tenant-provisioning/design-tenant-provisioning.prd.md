@@ -7599,3 +7599,16 @@ The regression uses scripted ARM and an installed encrypted writer. A
 matching mapping is not proof of a physical mount, exclusive use, crash
 durability or protection against later changes. Azure Files qualification
 remains closed.
+
+**ITEM-010 / SEC-002: dedicated installer storage reservations (partial).**
+In one protected operation store prefix, reserve the canonical Azure Files
+account/share and case-insensitive environment storage ID using create-only
+records bound to operation, request digest and allocated tenant. Persist
+the original key before binding; receipt the pair before reporting success.
+An exact retry may finish a partial admission, not replace missing claims
+after the receipt or journal exists. Check ownership around seed publication,
+before new credential delivery and during signed readiness. An uncertain
+delivery still reconciles by GET only. This prevents conflicting declarations
+within that prefix, not independent controllers using other prefixes, a
+changed physical mount, simultaneous writers or loss of acknowledged data.
+It does not qualify Azure Files or enable customer traffic.

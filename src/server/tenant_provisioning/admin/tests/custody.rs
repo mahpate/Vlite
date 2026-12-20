@@ -22,7 +22,7 @@ fn request_for(actor: &str, key: &str, edit: impl FnOnce(&mut Value)) -> Value {
     seed_tests::create::launch(&mut profile);
     profile["resources"].as_array_mut().unwrap().push(json!({
         "id": STORAGE, "ownership": "verified", "body": {"properties": {
-            "azureFile": {"shareName": "tenant-data", "accessMode": "ReadWrite"}
+            "azureFile": {"accountName": "account", "shareName": "tenant-data", "accessMode": "ReadWrite"}
         }}
     }));
     edit(&mut profile);
@@ -845,6 +845,184 @@ mod linux {
         ));
     }
 
+    fn installer_share(p: &mut Value, child: &str, account: &str, share: &str, nfs: bool) {
+        let volume = &mut p["resources"][0]["body"]["properties"]["template"]["volumes"][0];
+        volume["storageName"] = json!(child);
+        volume["storageType"] = json!(if nfs { "NfsAzureFile" } else { "AzureFile" });
+        let storage = &mut p["resources"][1];
+        storage["id"] = json!(format!("{}/{}", STORAGE.rsplit_once('/').unwrap().0, child));
+        storage["body"]["properties"] = if nfs {
+            json!({"nfsAzureFile": {
+                "server": format!("{account}.file.core.windows.net"),
+                "shareName": format!("/{account}/{share}"), "accessMode":"ReadWrite"
+            }})
+        } else {
+            json!({"azureFile": {"accountName":account, "shareName":share, "accessMode":"ReadWrite"}})
+        };
+    }
+
+    #[test]
+    fn installer_storage_is_exclusive_across_tenant_names_and_mapping_aliases() {
+        let dir = seed_tests::private_dir();
+        let memory = Arc::new(Memory::default());
+        let d = open(&memory, dir.path());
+        let submit = |key: &str, child: &str, account: &str, share: &str, nfs| {
+            let mut input = request_for(CLI_ACTOR, key, |p| {
+                bound_installer(p, &Operations::operation_id(CLI_ACTOR, key));
+                installer_share(p, child, account, share, nfs);
+            });
+            input["request"]["name"] = json!(key);
+            input["request"]["archive_target"]["prefix"] = json!(format!("tenants/{key}/"));
+            input["request"]["archive_target"]["control_projection"]["prefix"] =
+                json!(format!("tenants/{key}/control/"));
+            accept(
+                &d,
+                CLI_ACTOR,
+                Kind::Create,
+                None,
+                serde_json::from_value(input).unwrap(),
+                NOW,
+            )
+        };
+        let first = || submit("contoso", "tenant-a", "files", "vectors", true);
+        let original = first().unwrap().intent;
+        let before = memory.names();
+        for (key, child, share, nfs) in [
+            ("alias", "tenant-b", "vectors", true),
+            ("protocol", "tenant-b", "vectors", false),
+            ("remapped", "TENANT-A", "unrelated", true),
+        ] {
+            let err = submit(key, child, "files", share, nfs).unwrap_err();
+            assert_eq!(
+                (err.status, err.code),
+                (StatusCode::CONFLICT, "writer_storage_conflict")
+            );
+            assert_eq!(memory.names(), before);
+            assert!(!key_path(dir.path(), key).exists());
+        }
+        assert_eq!(first().unwrap().intent, original);
+        let other = submit("fabrikam", "tenant-b", "files", "vectors-b", true).unwrap();
+        assert_ne!(original.tenant_id, other.intent.tenant_id);
+        submit("adatum", "tenant-c", "otherfiles", "vectors", false).unwrap();
+    }
+
+    #[test]
+    fn installer_storage_refuses_ambiguous_or_incomplete_smb_before_persistence() {
+        let dir = seed_tests::private_dir();
+        let memory = Arc::new(Memory::default());
+        let d = open(&memory, dir.path());
+        let op = Operations::operation_id(CLI_ACTOR, "contoso");
+        for (field, value) in [
+            ("accountName", Value::Null),
+            ("AccountName", json!("other")),
+            ("shareName", json!("a--b")),
+            ("shareName", json!("Tenant-data")),
+            ("accessMode", json!("ReadOnly")),
+        ] {
+            let input = request_with("contoso", |p| {
+                bound_installer(p, &op);
+                p["resources"][1]["body"]["properties"]["azureFile"][field] = value;
+            });
+            let error = accept(&d, CLI_ACTOR, Kind::Create, None, input, NOW).unwrap_err();
+            assert_eq!(error.code, "operation_request_invalid");
+            assert!(memory.names().is_empty());
+            assert!(!key_path(dir.path(), "contoso").exists());
+        }
+    }
+
+    #[test]
+    fn installer_storage_race_has_one_owner_even_if_both_checks_pass() {
+        use crate::server::cloud_backup::fake::Op;
+        let dir = seed_tests::private_dir();
+        let memory = Arc::new(Memory::default());
+        let d = Arc::new(open(&memory, dir.path()));
+        let submit = |d: &Deployments, key: &str| {
+            let input = request_with(key, |p| {
+                bound_installer(p, &Operations::operation_id(CLI_ACTOR, key));
+                installer_share(p, key, "account", "same-share", false);
+            });
+            accept(d, CLI_ACTOR, Kind::Create, None, input, NOW)
+        };
+        let other = d.clone();
+        memory.hook(Op::Put, "/writer-storage/shares/", move || {
+            submit(&other, "winner").unwrap();
+        });
+        assert_eq!(
+            submit(&d, "loser").unwrap_err().code,
+            "writer_storage_conflict"
+        );
+        let winner = submit(&d, "winner").unwrap();
+        assert!(winner.duplicate);
+        assert_eq!(
+            view(&d, "winner").unwrap()["tenant_id"],
+            winner.intent.tenant_id
+        );
+        assert_eq!(
+            view(&d, "loser").unwrap_err().code,
+            "writer_storage_conflict"
+        );
+        assert_eq!(
+            submit(&d, "loser").unwrap_err().code,
+            "writer_storage_conflict"
+        );
+        assert_eq!(
+            seed_writer(&d, None, CLI_ACTOR, "loser", None)
+                .unwrap_err()
+                .code,
+            "writer_storage_conflict"
+        );
+        assert!(!dir.path().join("tenant-seeds").exists());
+    }
+
+    #[test]
+    fn installer_storage_loss_while_publishing_never_confirms_the_seed() {
+        use crate::server::cloud_backup::fake::Op;
+        let dir = seed_tests::private_dir();
+        let memory = Arc::new(Memory::default());
+        let d = open(&memory, dir.path());
+        let op = Operations::operation_id(CLI_ACTOR, "contoso");
+        reserved_with(&d, "contoso", |p| bound_installer(p, &op));
+        let store = memory.clone();
+        let receipt = d.ops.name(&op, "writer-storage.json");
+        memory.hook(Op::Put, "/manifest.json", move || store.remove(&receipt));
+        let publish = || seed_writer(&d, None, CLI_ACTOR, "contoso", None);
+        assert_eq!(publish().unwrap_err().code, "seed_handoff_indeterminate");
+        assert!(seed::published(&d.ops, d.handoff().unwrap(), &op).is_ok());
+        assert_eq!(publish().unwrap_err().code, "writer_storage_conflict");
+    }
+
+    #[test]
+    fn installer_storage_reconciles_lost_writes_under_the_original_key() {
+        use crate::server::cloud_backup::fake::{Fault, Op};
+        let dir = seed_tests::private_dir();
+        let memory = Arc::new(Memory::default());
+        let d = open(&memory, dir.path());
+        let op = Operations::operation_id(CLI_ACTOR, "contoso");
+        let submit = || {
+            let input = request_with("contoso", |p| bound_installer(p, &op));
+            accept(&d, CLI_ACTOR, Kind::Create, None, input, NOW)
+        };
+        memory.fault(Op::Put, "/writer-storage/shares/", Fault::After, 0, 1);
+        memory.fault(Op::Put, "/writer-storage/mappings/", Fault::Before, 0, 1);
+        assert_eq!(submit().unwrap_err().code, "operation_indeterminate");
+        let original = fs::read(key_path(dir.path(), "contoso")).unwrap();
+        assert_eq!(
+            view(&d, "contoso").unwrap_err().code,
+            "writer_storage_conflict"
+        );
+        assert!(submit().unwrap().duplicate);
+        assert_eq!(view(&d, "contoso").unwrap()["operation_id"], op);
+        assert_eq!(fs::read(key_path(dir.path(), "contoso")).unwrap(), original);
+        let mapping = memory
+            .names()
+            .into_iter()
+            .find(|n| n.contains("/writer-storage/mappings/"))
+            .unwrap();
+        memory.remove(&mapping);
+        assert_eq!(submit().unwrap_err().code, "writer_storage_conflict");
+        assert!(memory.raw(&mapping).is_none());
+    }
+
     #[test]
     fn paired_create_returns_only_the_installer_public_bundle_under_seed_custody() {
         let dir = seed_tests::private_dir();
@@ -961,7 +1139,10 @@ mod linux {
                 .with_tenant_deployments(disabled.clone()),
         );
         let off = Operations::operation_id("admin_token", "disabled");
-        let mut other = request_for("admin_token", "disabled", |p| bound_installer(p, &off));
+        let mut other = request_for("admin_token", "disabled", |p| {
+            bound_installer(p, &off);
+            installer_share(p, "disabled", "account", "disabled", false);
+        });
         other["request"]["name"] = json!("disabled");
         let (status, body) = runtime.block_on(served.call("POST", path, Some(other)));
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
@@ -2594,6 +2775,76 @@ mod linux {
         }
 
         #[test]
+        fn installer_storage_loss_after_seeding_blocks_delivery_and_cannot_be_repaired_by_create() {
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let intent = stage_installer(&d);
+            let op = &intent.operation_id;
+            let before = d.ops.journal(op).unwrap();
+            let claims: Vec<_> = memory
+                .names()
+                .into_iter()
+                .filter(|n| n.contains("/writer-storage/") || n.ends_with("/writer-storage.json"))
+                .collect();
+            assert_eq!(claims.len(), 3);
+            let arm = arm([]);
+            for name in claims {
+                let bytes = memory.raw(&name).unwrap();
+                let mut foreign: Value = serde_json::from_slice(&bytes).unwrap();
+                foreign["operation_id"] = json!("b".repeat(32));
+                for change in [Some(foreign.to_string()), Some("{}".into()), None] {
+                    match &change {
+                        Some(value) => memory.set_raw(&name, value.as_bytes()),
+                        None => memory.remove(&name),
+                    }
+                    assert_eq!(run(&d, &arm).unwrap_err().code, "writer_storage_conflict");
+                    let input =
+                        request_with("contoso", |p| seed_tests::create::installer_for(p, op));
+                    let err = accept(&d, CLI_ACTOR, Kind::Create, None, input, NOW).unwrap_err();
+                    assert_eq!(err.code, "writer_storage_conflict");
+                    assert_eq!(memory.raw(&name), change.map(String::into_bytes));
+                }
+                memory.set_raw(&name, &bytes);
+            }
+            assert!(methods(&arm).is_empty());
+            assert!(arm.associated.borrow().is_empty());
+            assert_eq!(d.ops.journal(op).unwrap(), before);
+            assert!(d.ops.get(&d.ops.name(op, DELIVERY)).unwrap().is_none());
+        }
+
+        #[test]
+        fn installer_storage_lost_during_delivery_intent_never_sends_or_retries_the_put() {
+            use crate::server::cloud_backup::fake::Op;
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let intent = stage_installer(&d);
+            let share = memory
+                .names()
+                .into_iter()
+                .find(|n| n.contains("/writer-storage/shares/"))
+                .unwrap();
+            let store = memory.clone();
+            memory.hook(Op::Put, DELIVERY, move || store.remove(&share));
+            let first = arm([status(404), status(201)]);
+            assert_eq!(run(&d, &first).unwrap_err().code, "writer_storage_conflict");
+            assert_eq!(methods(&first), ["GET"]);
+            assert!(
+                d.ops
+                    .get(&d.ops.name(&intent.operation_id, DELIVERY))
+                    .unwrap()
+                    .is_some()
+            );
+            let retry = arm([status(404)]);
+            assert_eq!(
+                run(&d, &retry).unwrap_err().code,
+                "writer_key_delivery_unconfirmed"
+            );
+            assert_eq!(methods(&retry), ["GET"]);
+        }
+
+        #[test]
         fn installer_needs_its_published_validator_before_dispatch() {
             let dir = seed_tests::private_dir();
             let memory = Arc::new(Memory::default());
@@ -2821,7 +3072,11 @@ mod linux {
             for index in 0..=PENDING_BATCH {
                 let key = format!("tenant-{index}");
                 let op = Operations::operation_id(CLI_ACTOR, &key);
-                let intent = reserved_with(&d, &key, |p| bound_installer(p, &op)).intent;
+                let intent = reserved_with(&d, &key, |p| {
+                    bound_installer(p, &op);
+                    installer_share(p, &key, "account", &key, false);
+                })
+                .intent;
                 seed_reserved_installer(&d, None, CLI_ACTOR, &intent).unwrap();
                 issue_validator(&d, &intent);
                 let delivery = d.ops.delivery(&op).unwrap().unwrap();

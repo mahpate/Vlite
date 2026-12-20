@@ -691,37 +691,8 @@ impl Profile {
             return Err(invalid_nfs());
         }
         let storage_body = &self.bodies[&storage.resource];
-        let nfs = at(storage_body, &["properties", "nfsAzureFile"])?.ok_or_else(invalid_nfs)?;
-        let server = at(nfs, &["server"])?
-            .and_then(Value::as_str)
-            .ok_or_else(invalid_nfs)?;
-        let share = at(nfs, &["shareName"])?
-            .and_then(Value::as_str)
-            .ok_or_else(invalid_nfs)?;
-        let account = server
-            .strip_suffix(".file.core.windows.net")
-            .filter(|s| {
-                (3..=24).contains(&s.len())
-                    && s.bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-            })
-            .ok_or_else(invalid_nfs)?;
-        let path = share;
-        let share = path
-            .strip_prefix(&format!("/{account}/"))
-            .ok_or_else(invalid_nfs)?;
-        let valid_share = (3..=63).contains(&share.len())
-            && share
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-            && !share.starts_with('-')
-            && !share.ends_with('-')
-            && !share.contains("--");
-        if !valid_share
-            || *storage_body
-                != serde_json::json!({"properties":{"nfsAzureFile":{
-                    "server":server, "shareName":path, "accessMode":"ReadWrite"
-                }}})
+        if at(storage_body, &["properties", "nfsAzureFile"])?.is_none()
+            || seed::storage::file_share(storage_body).is_none()
             || self.bodies.iter().any(|(id, body)| {
                 id != &writer.resource && id != &storage.resource && mentions_nfs(body)
             })

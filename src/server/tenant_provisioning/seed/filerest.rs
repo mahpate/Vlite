@@ -60,7 +60,6 @@ fn share(loaded: &Loaded) -> Result<(Destination, String), ApiError> {
     let property = |s: &str| storage.pointer(s).and_then(Value::as_str);
     let account = property("/properties/azureFile/accountName").ok_or_else(unbound)?;
     let share = property("/properties/azureFile/shareName").ok_or_else(unbound)?;
-    let valid = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
     if !unambiguous(app)
         || !unambiguous(storage)
         || !profile
@@ -68,13 +67,7 @@ fn share(loaded: &Loaded) -> Result<(Destination, String), ApiError> {
             .iter()
             .any(|r| r.resource == dest.writer && r.ownership == aca::Ownership::Owned)
         || property("/properties/azureFile/accessMode") != Some("ReadWrite")
-        || !(3..=24).contains(&account.len())
-        || !account.bytes().all(valid)
-        || !(3..=63).contains(&share.len())
-        || !share.bytes().all(|b| valid(b) || b == b'-')
-        || share.starts_with('-')
-        || share.ends_with('-')
-        || share.contains("--")
+        || !storage::valid_share(account, share)
     {
         return Err(unbound());
     }

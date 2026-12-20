@@ -444,6 +444,7 @@ pub(in crate::server::tenant_provisioning) fn deliver(
         return Err(install_unproven());
     }
     let bootstrap = if install.is_some() && ops.get(&key)?.is_none() {
+        seed::storage::verify(ops, &profile, intent)?;
         // A cancelled reservation must not acquire a new uncertain step.
         // An existing intent still needs read-only reconciliation.
         let pending = pending_validator(deployments, intent)?;
@@ -460,6 +461,7 @@ pub(in crate::server::tenant_provisioning) fn deliver(
         // A management read can outlive the reservation. Rendering files
         // commits reader trust, so check before it as well as before authorize.
         let check = || {
+            seed::storage::verify(ops, &profile, intent)?;
             let (_, snapshot) = candidate_seed(ops, deployments.objects(), intent)?;
             check_validator(ops, &snapshot, intent, &pending)?;
             ops.holds(&intent.operation_id, fence)
@@ -562,6 +564,7 @@ pub(in crate::server::tenant_provisioning) fn deliver(
         return Err(target());
     }
     let recheck = |pending: &projection::Pending| {
+        seed::storage::verify(ops, &profile, intent)?;
         let (recorded, snapshot) = candidate_seed(ops, deployments.objects(), intent)?;
         if recorded != staged.receipt.seed() {
             return Err(mismatch());
@@ -681,6 +684,7 @@ pub(in crate::server::tenant_provisioning) fn reader_trust(
     let body = profile
         .installer_body(&intent.operation_id)
         .ok_or_else(launch)?;
+    seed::storage::verify(ops, &profile, intent)?;
     let bound = bound_installer(ops, &loaded, &profile, body)?;
     let files = deployments.custody()?.writer_files(ops, &bound)?;
     let bundle = files
@@ -1025,6 +1029,7 @@ pub(in crate::server::tenant_provisioning) fn provenance(
         return Ok(None);
     }
     let intent = &loaded.intent;
+    seed::storage::verify(ops, &profile, intent)?;
     let raw = ops
         .get(&ops.name(operation_id, INTENT))?
         .ok_or_else(provenance_unproven)?

@@ -58,6 +58,7 @@ pub(super) mod install;
 pub(in crate::server) mod no_readers_authorization;
 #[cfg(target_os = "linux")]
 mod sealed;
+pub(super) mod storage;
 
 pub(super) const RECEIPT_SCHEMA: &str = "vlite.tenant-seed-receipt/1";
 /// Separates configuration digests from content digests.
@@ -709,7 +710,10 @@ pub(super) fn seed_writer(
     dir: &Path,
     source: &dyn SeedKeySource,
 ) -> Result<HandoffManifest, ApiError> {
-    let destination = configured_destination(&aca::Profile::resolve(&ops.load(operation_id)?)?)?;
+    let loaded = ops.load(operation_id)?;
+    let profile = aca::Profile::resolve(&loaded)?;
+    let destination = configured_destination(&profile)?;
+    storage::verify(ops, &profile, &loaded.intent)?;
     seed_create_from(ops, objects, operation_id, fence, dir, source)?;
     publish_create_from(
         ops,
@@ -756,7 +760,9 @@ fn publish(
     destination: &Destination,
 ) -> Result<HandoffManifest, ApiError> {
     let loaded = ops.load(operation_id)?;
+    let profile = aca::Profile::resolve(&loaded)?;
     let admitted = || {
+        storage::verify(ops, &profile, &loaded.intent)?;
         let journal = ops.journal(operation_id)?;
         if journal.closed {
             return Err(ended());
@@ -766,7 +772,7 @@ fn publish(
     };
     let recorded = admitted()?;
     let config = SeedConfig::from_loaded(&loaded)?;
-    let destination = configured(&loaded, destination)?;
+    let destination = configured(&profile, destination)?;
     let resolved;
     let key = match key {
         KeyFrom::Supplied(key) => key,
@@ -789,6 +795,7 @@ fn publish(
         return Err(unverified());
     }
     // The exact verified bytes are staged; `dir` is not read again.
+    storage::verify(ops, &profile, &loaded.intent)?;
     let manifest = handoff.stage(operation_id, &config, receipt.clone(), bytes, &destination)?;
     match admitted() {
         Ok(seed) if seed == recorded && manifest.receipt == receipt => Ok(manifest),
@@ -1007,7 +1014,7 @@ pub(super) fn download_create_from(
     };
     let recorded = admitted()?;
     let config = SeedConfig::from_loaded(&loaded)?;
-    let destination = configured(&loaded, destination)?;
+    let destination = configured(&aca::Profile::resolve(&loaded)?, destination)?;
     // The complete binding is checked before the source is asked, and
     // again on the manifest read the download consumes, before any local
     // file is created: the store is not qualified immutable.
@@ -1041,9 +1048,8 @@ pub(super) fn download_create_from(
 /// For a generated installer, the writer's data mount must also resolve
 /// unambiguously to that storage. This checks configuration only, not the
 /// platform's actual binding or the writer's isolated mount (OD-002).
-fn configured(loaded: &Loaded, requested: &Destination) -> Result<Destination, ApiError> {
-    let profile = aca::Profile::resolve(loaded)?;
-    let destination = configured_destination(&profile)?;
+fn configured(profile: &aca::Profile, requested: &Destination) -> Result<Destination, ApiError> {
+    let destination = configured_destination(profile)?;
     if !requested.writer.eq_ignore_ascii_case(&destination.writer)
         || !requested.storage.eq_ignore_ascii_case(&destination.storage)
     {
