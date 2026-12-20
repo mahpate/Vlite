@@ -163,6 +163,10 @@ fn invalid(message: &'static str) -> ApiError {
     )
 }
 
+/// Fresh submissions only: a stored intent or approval naming one still
+/// loads, replays and recovers unchanged.
+const NIL_CLIENT_ID: &str = "a workload managed identity client ID must not be the all-zero GUID";
+
 impl Payload {
     pub(super) fn kind(&self) -> Kind {
         match self {
@@ -918,6 +922,17 @@ impl Operations {
                 duplicate: true,
                 created_here: false,
             });
+        }
+        if let Payload::Create {
+            archive_target: Some(target),
+            ..
+        } = payload
+            && target
+                .writer_identities
+                .iter()
+                .any(reader_inputs::Identity::nil_client)
+        {
+            return Err(invalid(NIL_CLIENT_ID));
         }
         if let Payload::Create {
             writer_profile,

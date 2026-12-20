@@ -1613,7 +1613,11 @@ writer's image, environment, location, storage targets and writer identity
 declarations. The reader needs its own identity, private HTTPS origin and
 a **different** saved lowercase v4 UUID. Both identity client IDs must be
 nonzero lowercase GUIDs. The helper rejects an all-zero placeholder before
-contacting the controller. Supply the independently verified
+contacting the controller. Native submission also rejects a zero writer
+client ID before retaining a new create, and `approve-readers` rejects a
+zero reader client ID before recording a new approval. Existing records
+can still be read and replayed; replay does not qualify a live identity.
+Supply the independently verified
 one-key operator public bundle as a dictionary, not the signing key.
 
 For a private Azure Container Registry (ACR), set

@@ -324,6 +324,13 @@ impl Identity {
         user_assigned(&self.resource_id) && lower_guid(&self.client_id)
     }
 
+    /// The all-zero client ID: GUID-shaped but never a real managed
+    /// identity. Refused only on fresh submissions; [`Identity::valid`]
+    /// still admits it so historical records load and replay unchanged.
+    pub(super) fn nil_client(&self) -> bool {
+        self.client_id == "00000000-0000-0000-0000-000000000000"
+    }
+
     /// The same identity by either name.
     pub(super) fn shares(&self, other: &Identity) -> bool {
         self.resource_id.eq_ignore_ascii_case(&other.resource_id)
