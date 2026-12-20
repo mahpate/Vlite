@@ -40,6 +40,7 @@ pub(in crate::server::tenant_provisioning) struct Binding {
     control_object: String,
     identity: Identity,
     app: String,
+    endpoint: String,
     config_digest: String,
     delivery_generation: u64,
     staleness_bound_ms: u64,
@@ -159,6 +160,7 @@ impl Binding {
             control_object: resolved.control_object.clone(),
             identity: resolved.identity.clone(),
             app: resolved.reader.resource.clone(),
+            endpoint: resolved.endpoint.clone(),
             config_digest: resolved.reader.config_digest.clone(),
             delivery_generation: resolved.delivery.generation,
             staleness_bound_ms: resolved.staleness_bound_ms,
@@ -202,7 +204,7 @@ impl Request {
         &self.nonce
     }
 
-    fn new(binding: &Binding) -> Result<Self, ApiError> {
+    pub(in crate::server::tenant_provisioning) fn new(binding: &Binding) -> Result<Self, ApiError> {
         let mut nonce = [0; 32];
         getrandom::fill(&mut nonce).map_err(|_| unavailable())?;
         Ok(Self {

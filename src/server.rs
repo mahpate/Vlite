@@ -1408,7 +1408,7 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 fn authenticate(service: &Service, headers: &HeaderMap) -> Result<Option<admin::Role>, ApiError> {
     if let Some(trust) = &service.trust {
         return trust
-            .authenticate(headers, service.lineage)
+            .authenticate(headers, service.lineage, None)
             .map(|(role, _)| role);
     }
     let value = bearer(headers);
@@ -1787,8 +1787,17 @@ async fn observe(
     // A gateway-trusted backend answers `/ready` to its platform probe
     // without credentials (it holds no bearer token a probe could carry).
     let public = public || (service.trust.is_some() && request.uri().path() == "/ready");
-    // design-tenant-provisioning ITEM-006: the causal pending witness that
-    // admitted a gateway-signed request, rechecked once it is answered.
+    let challenge = if service.reader.is_some()
+        && request.method() == Method::GET
+        && request_path == "/v1/collections"
+        && request.uri().query().is_none()
+    {
+        reader_staleness::single(request.headers(), reader_staleness::CHALLENGE)
+            .filter(|value| cloud_backup::is_sha256(value))
+    } else {
+        None
+    };
+    // Recheck the original admission or diagnostic witness at completion.
     let mut witness = None;
     // A session cookie is used only when no Authorization header is present.
     let (authentication, principal) = match users::resolve(
@@ -1802,7 +1811,7 @@ async fn observe(
         None => match &service.trust {
             Some(trust) => (
                 trust
-                    .authenticate(request.headers(), service.lineage)
+                    .authenticate(request.headers(), service.lineage, challenge)
                     .map(|(role, admitted)| {
                         witness = admitted;
                         role
@@ -1813,17 +1822,11 @@ async fn observe(
         },
     };
     let role = authentication.as_ref().ok().cloned().flatten();
-    let reader_challenge = if witness.as_ref().is_some_and(|w| w.pending())
-        && service.reader.is_some()
-        && request.method() == Method::GET
-        && request_path == "/v1/collections"
-        && request.uri().query().is_none()
-    {
-        reader_staleness::single(request.headers(), reader_staleness::CHALLENGE)
-            .filter(|value| cloud_backup::is_sha256(value))
-            .map(str::to_owned)
-    } else {
-        None
+    let reader_challenge = match (challenge, &witness, &role) {
+        (Some(raw), Some(admission), Some(admin::Role::Scoped(grant))) => {
+            admission.probe_challenge(raw, grant)
+        }
+        _ => None,
     };
     request
         .extensions_mut()
@@ -1964,11 +1967,8 @@ async fn observe(
         )
         .await;
     }
-    // design-tenant-provisioning ITEM-006 (PRD 3.4): a signed read's (or
-    // `/ready`'s) result is sent only while the causal pending witness that
-    // admitted it (that `/ready` echoes) still holds; a renewal during the
-    // handler never extends it. A refusal replaces the response, as the
-    // reader bound below does.
+    // Neither Pending admission nor an Active diagnostic can borrow a
+    // renewal's budget while the handler runs.
     let echoed = response
         .extensions_mut()
         .remove::<tenant_provisioning::projection::Witness>();

@@ -144,6 +144,29 @@ fn clock_unavailable() -> ApiError {
     )
 }
 
+pub(super) fn source_digest(snapshot: &Snapshot) -> String {
+    sha256_hex(&serde_json::to_vec(snapshot).expect("a snapshot always serializes"))
+}
+
+/// A Pending response to the same nonce cannot stand in for this Active view.
+pub(super) fn active_challenge(
+    challenge: &str,
+    generation: u64,
+    source: &str,
+    route: &Route,
+    validator: &str,
+) -> String {
+    let fields = (
+        "vlite.active-reader-probe/1",
+        challenge,
+        generation,
+        source,
+        control_state::route_digest(route),
+        validator,
+    );
+    sha256_hex(&serde_json::to_vec(&fields).expect("probe fields always serialize"))
+}
+
 impl Projection {
     fn valid(&self, tenant: &str, s_ctl_ms: u64) -> bool {
         self.schema == SCHEMA
@@ -419,8 +442,7 @@ impl Publisher {
         let read_start = wall();
         let (snapshot, source_etag) = self.source.read()?;
         let (record, admission) = derive(&snapshot, tenant, pending)?;
-        let source_digest =
-            sha256_hex(&serde_json::to_vec(&snapshot).expect("a snapshot always serializes"));
+        let source_digest = source_digest(&snapshot);
         if !matches!(publication, Publication::Explicit)
             && match &current {
                 None => matches!(publication, Publication::Renewal),
@@ -899,6 +921,38 @@ impl Reader {
         Ok((projection, witness))
     }
 
+    /// Only an already authenticated tenant validator can request private
+    /// evidence on a clock-qualified, dedicated writer-only projection.
+    pub(in crate::server) fn active_probe(
+        self: &Arc<Self>,
+        projection: &Arc<Projection>,
+        grant: &Grant,
+        kid: &str,
+        generation: u64,
+    ) -> Option<Witness> {
+        let Admission::Active { route } = projection.admission.as_ref()? else {
+            return None;
+        };
+        (self.clock.is_some()
+            && projection.source_generation == generation
+            && kid == ValidatorSigner::kid_for(&projection.tenant_id)
+            && projection.admit_grant(grant).is_ok()
+            && grant.api_credential
+            && grant.tenant_id.as_deref() == Some(&projection.tenant_id)
+            && grant.lineage == route.lineage
+            && grant.allows(Op::Read)
+            && grant.allows_only(READ_ONLY)
+            && route.kind == control_state::Kind::Dedicated
+            && route.authority_mode.is_none()
+            && route.epoch.is_some_and(|epoch| epoch > 0)
+            && route.read_routing == control_state::ReadRouting::WriterOnly
+            && route.reader.is_none())
+        .then(|| Witness {
+            reader: self.clone(),
+            projection: projection.clone(),
+        })
+    }
+
     /// Causal mode: whether a response decided with `projection` (from
     /// `witnessed`) may be sent now. Only while the current witness still
     /// admits (`current`) and `projection` is it, or one it only renews, and
@@ -909,6 +963,13 @@ impl Reader {
         projection: &Arc<Projection>,
         now: impl FnOnce() -> Option<(u64, u64)>,
     ) -> Result<(), ApiError> {
+        if self.clock.is_some() {
+            // Active diagnostics must finish on the very same unexpired
+            // witness. Even a renewal is a reason to retry the sweep.
+            return Arc::ptr_eq(&self.current_with(now)?, projection)
+                .then_some(())
+                .ok_or_else(stale);
+        }
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let (_, mono) = now().ok_or_else(clock_unavailable)?;
         state.monotonic(mono)?;
@@ -931,7 +992,7 @@ impl Reader {
     }
 }
 
-/// A causal pending witness that admitted a request (`Reader::witnessed`),
+/// A causal Pending admission or a clocked Active validator observation,
 /// rechecked once its response is complete.
 #[derive(Clone)]
 pub(in crate::server) struct Witness {
@@ -940,8 +1001,17 @@ pub(in crate::server) struct Witness {
 }
 
 impl Witness {
-    pub(in crate::server) fn pending(&self) -> bool {
-        self.projection.pending_operation().is_some()
+    pub(in crate::server) fn probe_challenge(&self, raw: &str, grant: &Grant) -> Option<String> {
+        match self.projection.admission.as_ref()? {
+            Admission::Pending { .. } => Some(raw.to_owned()),
+            Admission::Active { route } => Some(active_challenge(
+                raw,
+                self.projection.source_generation,
+                &self.projection.source_digest,
+                route,
+                &grant.id,
+            )),
+        }
     }
 
     /// Whether the response decided with this witness may still be sent.
@@ -2338,5 +2408,405 @@ pub(in crate::server) mod tests {
         assert_eq!(code(reader.current_at(1_000, 0)), "projection_unavailable");
         reader.poll_at(1_000, 0).unwrap();
         assert!(reader.current_at(1_000, 0).is_ok());
+    }
+
+    /// ITEM-012 / OD-002: T routed only to its dedicated writer at epoch 1,
+    /// with no reader endpoint published: the one route shape on which an
+    /// installed reader may be diagnosed while Active.
+    fn writer_only_world() -> Arc<Memory> {
+        let (credentials, _) = credentials::tests::issued(&[("aaaaaaaaaaaa", Some(T))], 0x1234);
+        let tenants = tenants::Store::for_test(vec![tenants::Tenant::for_test(T, None)]);
+        let route = Route {
+            audience: "backend-t".into(),
+            reader: None,
+            ..Route::dedicated_for_test(T, 1)
+        };
+        let snapshot = Snapshot::import(&credentials, Some(&tenants))
+            .unwrap()
+            .with_directory(vec![route]);
+        let memory = Arc::new(Memory::default());
+        Objects::new(memory.clone(), SOURCE)
+            .create(snapshot, 1)
+            .unwrap();
+        memory
+    }
+
+    /// A clocked reader of T's Active witness, published from a source read
+    /// at wall 1_000 and first read at wall 1_200 (monotonic 0): it expires
+    /// here at monotonic 9_300 (11_000 - 1_200 - 500) or at wall 10_500.
+    fn accepted_active(memory: &Arc<Memory>) -> (Arc<Reader>, Arc<Projection>) {
+        publisher(memory).publish(T, None, || 1_000).unwrap();
+        let reader = Arc::new(reader(memory));
+        assert_eq!(reader.poll_at(1_200, 0).unwrap(), 1);
+        let projection = reader.current_at(1_200, 0).unwrap();
+        (reader, projection)
+    }
+
+    /// The tenant validator's read-only probe of `accepted_active`'s witness.
+    fn validator_probe(memory: &Arc<Memory>) -> Witness {
+        let (reader, projection) = accepted_active(memory);
+        reader
+            .active_probe(
+                &projection,
+                &grant(VALIDATOR, &[Op::Read]),
+                &ValidatorSigner::kid_for(T),
+                1,
+            )
+            .unwrap()
+    }
+
+    /// A clocked confirmation at (`wall`, `mono`) ms. `Witness::confirm_at`
+    /// fixes the wall clock at 0, which only a causal reader ignores.
+    fn confirm_clocked(witness: &Witness, wall: u64, mono: u64) -> Result<(), ApiError> {
+        witness
+            .reader
+            .confirm_with(&witness.projection, || Some((wall, mono)))
+    }
+
+    /// ITEM-012 / OD-002: on a clocked reader an Active witness authorizes a
+    /// diagnostic probe only for an envelope signed with T's validator key
+    /// at the witness's exact source generation, carrying a read-capable,
+    /// read-only API credential of T at the route's lineage. Neither a
+    /// refusal nor an authorization changes an ordinary decision.
+    #[test]
+    fn an_active_probe_needs_the_validator_key_generation_and_a_read_only_credential() {
+        let memory = writer_only_world();
+        let (reader, projection) = accepted_active(&memory);
+        let kid = ValidatorSigner::kid_for(T);
+        let probe = |grant: &Grant, kid: &str, generation: u64| {
+            reader.active_probe(&projection, grant, kid, generation)
+        };
+        for ops in [&[Op::Read][..], READ_ONLY] {
+            let witness = probe(&grant(VALIDATOR, ops), &kid, 1).unwrap();
+            assert!(Arc::ptr_eq(&witness.reader, &reader));
+            assert!(Arc::ptr_eq(&witness.projection, &projection));
+        }
+        let validator = grant(VALIDATOR, &[Op::Read]);
+        for other in [
+            ValidatorSigner::kid_for(OTHER),
+            format!("validator-{}", T.to_uppercase()),
+            format!("{kid}0"),
+            "validator-".to_owned(),
+            String::new(),
+        ] {
+            assert!(probe(&validator, &other, 1).is_none(), "kid {other:?}");
+        }
+        for generation in [0, 2, u64::MAX] {
+            assert!(
+                probe(&validator, &kid, generation).is_none(),
+                "generation {generation}"
+            );
+        }
+        let altered = |change: fn(&mut Grant)| {
+            let mut grant = grant(VALIDATOR, &[Op::Read]);
+            change(&mut grant);
+            grant
+        };
+        let mut refused = vec![
+            ("session".to_owned(), altered(|g| g.api_credential = false)),
+            ("untenanted".to_owned(), altered(|g| g.tenant_id = None)),
+            (
+                "other tenant".to_owned(),
+                altered(|g| g.tenant_id = Some(OTHER.into())),
+            ),
+            ("other lineage".to_owned(), altered(|g| g.lineage = 0x5678)),
+        ];
+        for ops in [
+            &[Op::Search, Op::GraphRead][..],
+            &[],
+            &[Op::Read, Op::Write],
+            &[Op::Read, Op::Collections],
+            &[Op::Read, Op::Diagnostics],
+            &[Op::Read, Op::Backup],
+        ] {
+            refused.push((format!("{ops:?}"), grant(VALIDATOR, ops)));
+        }
+        for (case, grant) in &refused {
+            assert!(probe(grant, &kid, 1).is_none(), "{case}");
+        }
+        // Only on a reader with a clock proof.
+        let unclocked = Arc::new(causal(&memory));
+        assert!(
+            unclocked
+                .active_probe(&projection, &validator, &kid, 1)
+                .is_none()
+        );
+        // Ordinary decisions are unchanged: the same accepted witness, and
+        // T's other credentials keep the usual Active rules.
+        assert!(Arc::ptr_eq(
+            &reader.current_at(1_300, 100).unwrap(),
+            &projection
+        ));
+        assert!(
+            projection
+                .admit_grant(&grant("aaaaaaaaaaaa", &[Op::Read, Op::Write]))
+                .is_ok()
+        );
+    }
+
+    /// ITEM-012 / OD-002: only an Active dedicated route at a positive epoch,
+    /// without an authority mode, routed writer-only with no reader endpoint
+    /// published, at the credential's lineage, admits the probe. A Pending
+    /// or withdrawn admission never does, on a clocked reader either.
+    #[test]
+    fn an_active_probe_needs_a_dedicated_writer_only_route_without_a_reader() {
+        let memory = writer_only_world();
+        let (decided, projection) = accepted_active(&memory);
+        let (kid, validator) = (ValidatorSigner::kid_for(T), grant(VALIDATOR, &[Op::Read]));
+        let routed = |change: fn(&mut Route)| {
+            let mut altered = Projection::clone(&projection);
+            let Some(Admission::Active { route }) = altered.admission.as_mut() else {
+                unreachable!("an Active projection");
+            };
+            change(route);
+            Arc::new(altered)
+        };
+        assert!(
+            decided
+                .active_probe(&routed(|_| {}), &validator, &kid, 1)
+                .is_some()
+        );
+        for (case, changed) in [
+            (
+                "reader endpoint",
+                routed(|r| r.reader = Some("https://reader-t.internal".into())),
+            ),
+            (
+                "reader routing",
+                routed(|r| r.read_routing = control_state::ReadRouting::Readers),
+            ),
+            (
+                "shared pool",
+                routed(|r| r.kind = control_state::Kind::SharedPool),
+            ),
+            (
+                "authority mode",
+                routed(|r| r.authority_mode = Some(control_state::AuthorityMode::Off)),
+            ),
+            ("no epoch", routed(|r| r.epoch = None)),
+            ("epoch zero", routed(|r| r.epoch = Some(0))),
+            ("other lineage", routed(|r| r.lineage = 0x5678)),
+        ] {
+            assert!(
+                decided
+                    .active_probe(&changed, &validator, &kid, 1)
+                    .is_none(),
+                "{case}"
+            );
+        }
+        let mut withdrawn = Projection::clone(&projection);
+        withdrawn.admission = None;
+        assert!(
+            decided
+                .active_probe(&Arc::new(withdrawn), &validator, &kid, 1)
+                .is_none()
+        );
+        // An ordinary routed tenant publishing its reader endpoint.
+        let memory = world(true, 0x1234);
+        let (published, projection) = accepted_active(&memory);
+        assert!(
+            published
+                .active_probe(&projection, &validator, &kid, 1)
+                .is_none()
+        );
+        // A Pending admission read by a clocked reader.
+        let memory = world(false, 0x1234);
+        publisher(&memory)
+            .publish(T, Some(&pending("backend-t", 0x1234)), || 1_000)
+            .unwrap();
+        let clocked = Arc::new(reader(&memory));
+        assert_eq!(clocked.poll_at(1_200, 0).unwrap(), 2);
+        let admitted = clocked.current_at(1_200, 0).unwrap();
+        assert_eq!(admitted.pending_operation(), Some(OP));
+        assert!(
+            clocked
+                .active_probe(&admitted, &validator, &kid, 2)
+                .is_none()
+        );
+    }
+
+    /// ITEM-012 / OD-002: the Active answer binds the authorized view (the
+    /// source generation and digest, the route and the authenticated
+    /// validator) exactly as the control worker derives it from its own
+    /// source read, so a Pending answer to the same nonce, still the raw
+    /// nonce, can never stand in for it.
+    #[test]
+    fn an_active_challenge_binds_the_source_route_and_validator() {
+        let memory = writer_only_world();
+        let witness = validator_probe(&memory);
+        let validator = grant(VALIDATOR, &[Op::Read]);
+        let raw = "c".repeat(64);
+        let (snapshot, _) = Objects::new(memory.clone(), SOURCE).read().unwrap();
+        let (digest, route) = (source_digest(&snapshot), snapshot.record_for(T).unwrap());
+        assert_eq!(snapshot.generation(), 1);
+        let expected = active_challenge(&raw, 1, &digest, route, VALIDATOR);
+        assert!(is_hex(&expected, 64) && expected != raw);
+        assert_eq!(
+            witness.probe_challenge(&raw, &validator).as_deref(),
+            Some(expected.as_str())
+        );
+        let moved = Route {
+            epoch: Some(2),
+            ..route.clone()
+        };
+        for other in [
+            active_challenge(&"d".repeat(64), 1, &digest, route, VALIDATOR),
+            active_challenge(&raw, 2, &digest, route, VALIDATOR),
+            active_challenge(&raw, 1, &"e".repeat(64), route, VALIDATOR),
+            active_challenge(&raw, 1, &digest, &moved, VALIDATOR),
+            active_challenge(&raw, 1, &digest, route, "aaaaaaaaaaaa"),
+        ] {
+            assert_ne!(other, expected);
+        }
+        assert_ne!(
+            witness.probe_challenge(&raw, &grant("aaaaaaaaaaaa", &[Op::Read])),
+            Some(expected)
+        );
+        // A causal Pending witness answers the raw nonce, as before.
+        let memory = world(false, 0x1234);
+        publisher(&memory)
+            .publish(T, Some(&pending("backend-t", 0x1234)), || 1_000)
+            .unwrap();
+        let decided = Arc::new(causal(&memory));
+        assert_eq!(decided.poll_at(0, 100).unwrap(), 2);
+        let pending = Witness {
+            reader: decided.clone(),
+            projection: decided.current_at(0, 100).unwrap(),
+        };
+        assert_eq!(pending.probe_challenge(&raw, &validator), Some(raw.clone()));
+    }
+
+    /// ITEM-012 / OD-002: an Active diagnostic response is confirmed only
+    /// before its witness's own expiry here, monotonic or wall, whichever is
+    /// first; a healthy reread of the same revision keeps but never extends
+    /// it, and a wall correction within the allowance does not revive it.
+    #[test]
+    fn an_active_probe_confirms_only_before_its_witness_expires() {
+        // Monotonic expiry, with the wall clock lagging by the uncertainty.
+        let witness = validator_probe(&writer_only_world());
+        assert!(confirm_clocked(&witness, 1_300, 100).is_ok());
+        assert_eq!(witness.reader.poll_at(5_200, 4_000).unwrap(), 1);
+        assert!(confirm_clocked(&witness, 10_499, 9_299).is_ok());
+        assert_eq!(
+            code(confirm_clocked(&witness, 10_000, 9_300)),
+            "projection_stale"
+        );
+        assert_eq!(
+            code(witness.reader.current_at(10_100, 9_400)),
+            "projection_stale"
+        );
+        // Wall expiry alone, with monotonic budget left, and it sticks.
+        let witness = validator_probe(&writer_only_world());
+        assert!(confirm_clocked(&witness, 10_499, 4_999).is_ok());
+        assert_eq!(
+            code(confirm_clocked(&witness, 10_500, 5_000)),
+            "projection_stale"
+        );
+        assert_eq!(
+            code(confirm_clocked(&witness, 10_499, 5_001)),
+            "projection_stale"
+        );
+    }
+
+    /// ITEM-012 / OD-002: an unreadable clock refuses a confirmation and
+    /// changes nothing; a wall clock behind the monotonic one by more than
+    /// the proven uncertainty refuses it and every later decision until a
+    /// restart.
+    #[test]
+    fn an_active_probe_confirmation_needs_a_readable_unregressed_clock() {
+        let witness = validator_probe(&writer_only_world());
+        assert_eq!(
+            code(witness.reader.confirm_with(&witness.projection, || None)),
+            "projection_clock_unavailable"
+        );
+        assert!(confirm_clocked(&witness, 1_300, 100).is_ok());
+        // Behind by exactly the uncertainty: still confirmed.
+        assert!(confirm_clocked(&witness, 1_700, 1_000).is_ok());
+        for (wall, mono) in [(1_900, 1_501), (5_000, 3_000)] {
+            assert_eq!(
+                code(confirm_clocked(&witness, wall, mono)),
+                "projection_clock_regressed"
+            );
+        }
+        assert_eq!(
+            code(witness.reader.current_at(5_000, 3_000)),
+            "projection_clock_regressed"
+        );
+        assert_eq!(
+            code(witness.reader.poll_at(5_000, 3_000)),
+            "projection_clock_regressed"
+        );
+    }
+
+    /// ITEM-012 / OD-002: unlike a causal Pending witness, an Active one is
+    /// never carried across a renewal. A newer accepted witness, the next
+    /// revision of the same source read or a new source generation, refuses
+    /// the response (stale), and the probe is retried on it at its exact
+    /// generation. A projection the reader never accepted never confirms,
+    /// and a refused replay or alteration replaces nothing.
+    #[test]
+    fn an_active_probe_confirms_only_on_its_unreplaced_witness() {
+        let memory = writer_only_world();
+        let (decided, projection) = accepted_active(&memory);
+        let (kid, validator) = (ValidatorSigner::kid_for(T), grant(VALIDATOR, &[Op::Read]));
+        let probe = |projection: &Arc<Projection>, generation| {
+            decided
+                .active_probe(projection, &validator, &kid, generation)
+                .unwrap()
+        };
+        let first = probe(&projection, 1);
+        let copy = probe(&Arc::new(Projection::clone(&projection)), 1);
+        assert_eq!(code(confirm_clocked(&copy, 1_300, 100)), "projection_stale");
+        assert!(confirm_clocked(&first, 1_300, 100).is_ok());
+        let replay = memory.raw(NAME).unwrap();
+        let mut altered: Value = serde_json::from_slice(&replay).unwrap();
+        altered["deadline_unix_ms"] = json!(1_000 + S_CTL - 1);
+        memory.set_raw(NAME, &serde_json::to_vec(&altered).unwrap());
+        assert_eq!(code(decided.poll_at(1_300, 100)), "projection_regressed");
+        assert!(confirm_clocked(&first, 1_300, 100).is_ok());
+        memory.set_raw(NAME, &replay);
+        // A renewal: the next revision of the same source read.
+        publisher(&memory).publish(T, None, || 2_000).unwrap();
+        let renewal = memory.raw(NAME).unwrap();
+        assert_eq!(decided.poll_at(2_200, 1_000).unwrap(), 1);
+        let renewed = decided.current_at(2_200, 1_000).unwrap();
+        assert_eq!(
+            (renewed.witness_revision, renewed.source_generation),
+            (2, 1)
+        );
+        assert_eq!(renewed.source_digest, projection.source_digest);
+        assert_eq!(
+            code(confirm_clocked(&first, 2_200, 1_000)),
+            "projection_stale"
+        );
+        let second = probe(&renewed, 1);
+        assert!(confirm_clocked(&second, 2_300, 1_100).is_ok());
+        // The first revision replayed: refused, and it confirms nothing.
+        memory.set_raw(NAME, &replay);
+        assert_eq!(code(decided.poll_at(2_300, 1_100)), "projection_regressed");
+        assert_eq!(
+            code(confirm_clocked(&first, 2_300, 1_100)),
+            "projection_stale"
+        );
+        assert!(confirm_clocked(&second, 2_300, 1_100).is_ok());
+        memory.set_raw(NAME, &renewal);
+        // A new source generation: retried only at that exact generation.
+        Objects::new(memory.clone(), SOURCE)
+            .update(2, |c| Ok(c.clone()))
+            .unwrap();
+        publisher(&memory).publish(T, None, || 3_000).unwrap();
+        assert_eq!(decided.poll_at(3_200, 2_000).unwrap(), 2);
+        let replaced = decided.current_at(3_200, 2_000).unwrap();
+        assert_eq!(
+            code(confirm_clocked(&second, 3_200, 2_000)),
+            "projection_stale"
+        );
+        assert!(
+            decided
+                .active_probe(&replaced, &validator, &kid, 1)
+                .is_none()
+        );
+        let third = probe(&replaced, 2);
+        assert!(confirm_clocked(&third, 3_300, 2_100).is_ok());
     }
 }

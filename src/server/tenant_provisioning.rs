@@ -2320,6 +2320,22 @@ impl ValidatorSigner {
     pub(super) fn kid_for(tenant: &str) -> String {
         format!("validator-{tenant}")
     }
+
+    fn claims(
+        &self,
+        grant: &credentials::Grant,
+        audience: &str,
+        generation: u64,
+        now: u64,
+    ) -> crate::server::principal_envelope::Claims {
+        crate::server::principal_envelope::Claims {
+            aud: audience.to_owned(),
+            iat: now,
+            exp: now.saturating_add(self.lifetime_ms),
+            generation,
+            principal: credentials::Principal::of(grant),
+        }
+    }
 }
 
 fn validator_signer_unproven() -> ApiError {
@@ -2554,14 +2570,10 @@ impl Served {
         now: u64,
         path: &str,
     ) -> Result<(reqwest::Url, String), String> {
-        let claims = crate::server::principal_envelope::Claims {
-            aud: audience.to_owned(),
-            iat: now,
-            exp: now.saturating_add(validation.lifetime_ms),
-            generation: self.minimum.max(published),
-            principal: credentials::Principal::of(grant),
-        };
-        let token = validation.signer.sign(&claims).map_err(String::from)?;
+        let token = validation
+            .signer
+            .sign(&validation.claims(grant, audience, self.minimum.max(published), now))
+            .map_err(String::from)?;
         let url = reqwest::Url::parse(&format!("https://{}{path}", self.fqdn))
             .map_err(|_| "fqdn_invalid".to_owned())?;
         Ok((url, token))

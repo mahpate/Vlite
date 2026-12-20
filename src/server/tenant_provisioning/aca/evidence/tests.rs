@@ -142,6 +142,7 @@ pub(in crate::server::tenant_provisioning) fn binding() -> Binding {
         control_object: "control/contoso.json".into(),
         identity: subject().identity,
         app: APP.into(),
+        endpoint: "https://reader.internal.blue-1.westus2.azurecontainerapps.io".into(),
         config_digest: "3".repeat(64),
         delivery_generation: 1,
         staleness_bound_ms: 1_000,
@@ -486,7 +487,14 @@ fn a_probe_matches_only_the_answering_replica_and_its_current_pin() {
     let pins = [retired, other, current.clone()];
     let check =
         |req: &Request, inventory: &PlatformFleet, pins: &[ReaderPin], headers: &HeaderMap| {
-            req.check_probe(inventory, &record, pins, StatusCode::OK, headers)
+            req.check_probe(
+                inventory,
+                &record,
+                pins,
+                StatusCode::OK,
+                headers,
+                &req.challenge(),
+            )
         };
     assert_eq!(
         check(&request, &fleet, &pins, &headers).unwrap(),
@@ -508,7 +516,14 @@ fn a_probe_matches_only_the_answering_replica_and_its_current_pin() {
     assert!(check(&request, &fleet, &[moved], &headers).is_err());
     assert!(
         request
-            .check_probe(&fleet, &record, &pins, StatusCode::NOT_MODIFIED, &headers)
+            .check_probe(
+                &fleet,
+                &record,
+                &pins,
+                StatusCode::NOT_MODIFIED,
+                &headers,
+                &request.challenge()
+            )
             .is_err()
     );
     for key in [

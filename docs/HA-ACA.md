@@ -1061,13 +1061,27 @@ their ETags, must match before and after the sweep. Missing, unreadable,
 malformed or extra pins block the check. Do not delete a pin to make the
 counts match. Resolve abandoned pins only with stopped-replica proof.
 
-The installed test uses two encrypted readers with separate local copies
-and a Blob emulator. Wrong inventory or replies from only one reader leave
-the endpoint unpublished. A fresh sweep reaching both completes the same
-operation without another app create. The signed reads use a Pending
-reservation, while only an isolated test copy has an activated writer.
-ARM, permissions, leases and backend selection are simulated. This does not
-qualify ACA load balancing or demonstrate validation on a live Active route.
+After writer activation, Pending answers cannot qualify a reader change.
+This sweep covers adding or restoring an endpoint with running readers,
+not removal or scaling to zero.
+The controller checks the reserved `set_readers` plan against the original
+writer and the approved endpoint. It signs a separate `vlp1` request with
+the tenant validator key. The signature binds the challenge to the control
+generation, snapshot digest, writer-only route and acknowledged read-only
+credential. An ordinary gateway or readiness envelope still authorizes
+only ordinary reads on that route. The reader must finish the diagnostic
+on the same unexpired, clock-qualified projection. Even a renewal during
+the read requires a fresh attempt. Losing the operation claim, delivery
+acknowledgement or control object version invalidates the sweep.
+
+The installed test uses two encrypted in-process readers and an activated
+copy of the controller state with a **test-only clock proof**. Wrong
+inventory or replies from only one reader leave the endpoint unpublished.
+Reaching both in a new sweep completes the same operation without another
+app create. The route remains `writer_only`. Two separate non-root Docker
+readers exercise the original Pending reservation for diagnostics only.
+ARM, permissions, leases and backend selection are simulated. These checks
+do not establish live ACA routing, load balancing or clock qualification.
 
 For an encrypted writer, `New-VLiteHaTenantReaderProfile` in
 `tenant-reader-profile.ps1` renders the profile and scaling rule offline.

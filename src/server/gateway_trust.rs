@@ -420,12 +420,13 @@ impl Trust {
     /// envelope's scoped grant when this backend serves its tenant.
     /// `lineage` is this backend's database lineage. Under a projection's
     /// pending admission only the operation's read-only validator is served,
-    /// and a causal decision also returns the witness that admitted it, for
-    /// `observe` to recheck when the response is complete.
+    /// and a causal decision or signed Active probe also returns its
+    /// admission witness for `observe` to recheck at response completion.
     pub(super) fn authenticate(
         &self,
         headers: &HeaderMap,
         lineage: Option<u64>,
+        reader_probe: Option<&str>,
     ) -> Result<(Option<admin::Role>, Option<Witness>), ApiError> {
         let mut values = headers.get_all(principal_envelope::HEADER).iter();
         let Some(value) = values.next() else {
@@ -457,12 +458,25 @@ impl Trust {
                 (grant, None)
             }
             View::Projection(reader) => {
-                let (projection, witness) = reader.witnessed()?;
+                let (projection, mut witness) = reader.witnessed()?;
                 let grant = self
                     .verifier
-                    .verify_with(token, now, |tenant| {
-                        projection.serves(tenant, &self.audience, lineage)
-                    })
+                    .verify_with_probe(
+                        token,
+                        now,
+                        |tenant| projection.serves(tenant, &self.audience, lineage),
+                        |grant, kid, generation, signed| {
+                            let Some(raw) = reader_probe else {
+                                return false;
+                            };
+                            witness = reader.active_probe(&projection, grant, kid, generation);
+                            witness
+                                .as_ref()
+                                .and_then(|w| w.probe_challenge(raw, grant))
+                                .as_deref()
+                                == Some(signed)
+                        },
+                    )
                     .map_err(Refusal::error)?;
                 projection.admit_grant(&grant)?;
                 (grant, witness)

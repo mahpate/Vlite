@@ -9,13 +9,127 @@ impl Request {
         cloud_backup::sha_hex(self.nonce())
     }
 
-    /// One bounded sweep. A duplicate reply cannot cover a missing replica;
-    /// retry the whole observation with a new nonce rather than mixing sweeps.
+    /// Pending diagnostics only, never an observation of a routed tenant.
     pub(in crate::server::tenant_provisioning) fn probe_fleet(
         &self,
         fleet: &PlatformFleet,
         sets: &Sets,
         mut get: impl FnMut(&str) -> Result<(StatusCode, HeaderMap), ApiError>,
+    ) -> Result<(authority::Record, Vec<ReplicaStatus>), ApiError> {
+        let challenge = self.challenge();
+        self.sweep(fleet, sets, &challenge, || get(&challenge))
+    }
+
+    /// Inspect an installed reader while its writer-only route is reserved
+    /// for this change. The transport must independently verify the origin.
+    pub(in crate::server::tenant_provisioning) fn probe_active(
+        &self,
+        fleet: &PlatformFleet,
+        sets: &Sets,
+        ops: &Operations,
+        objects: &Objects,
+        signer: &ValidatorSigner,
+        mut get: impl FnMut(&str, &str) -> Result<(StatusCode, HeaderMap), ApiError>,
+    ) -> Result<(authority::Record, Vec<ReplicaStatus>), ApiError> {
+        let started = monotonic().ok_or_else(unproven)?;
+        let b = &self.binding;
+        let (snapshot, etag) = objects.read()?;
+        let intent = ops.load(&b.operation)?.intent;
+        let fence = Fence {
+            attempt: b.attempt.clone(),
+            epoch: b.fence,
+        };
+        b.check(&intent, &fence)?;
+        ops.holds(&b.operation, &fence)?;
+        let route = snapshot.record_for(&b.tenant).ok_or_else(unproven)?;
+        b.route(route)?;
+        let journal = ops.journal(&b.operation)?;
+        let raw_plan = plan(&journal).ok_or_else(unproven)?;
+        let change = ReaderPlan::parse(raw_plan).ok_or_else(unproven)?;
+        let target = Route {
+            reader: Some(b.endpoint.clone()),
+            ..route.clone()
+        };
+        if etag.trim().is_empty()
+            || signer.signer.metadata().active_kid != ValidatorSigner::kid_for(&b.tenant)
+            || !writer_only(route, &intent, b.lineage, b.epoch.ok_or_else(unproven)?)
+            || change.endpoint.as_ref() != Some(&b.endpoint)
+            || change.target != control_state::route_digest(&target)
+            || !control_state::reader_withdrawn(route, &change.planned, &b.endpoint)
+            || (change.readers().next().is_none()
+                && change.planned != control_state::route_digest(route))
+            || !matches!(holds(&snapshot, &intent), Some(Slot::Reserved {
+                kind: Kind::SetReaders, request_digest, cancellation_requested: false,
+                receipt: None, expected_route: Some(held), ..
+            }) if request_digest == &b.request_digest && held == &change.planned)
+            || Binding::for_reader(ops, objects, &intent, &b.attempt, None)? != *b
+        {
+            return Err(unproven());
+        }
+        let anchor = installed_reader_anchor(ops, objects, &intent, raw_plan)?;
+        let create = ops.load(&b.create_operation)?.intent;
+        let delivery = ops.delivered(&b.create_operation)?;
+        let now = crate::server::serve_mode::unix_ms();
+        let grant = validator_bound(
+            ops,
+            &snapshot,
+            &create,
+            &delivery.credential_id,
+            b.lineage,
+            now,
+        )?;
+        seed::custody::delivery::check_installer_grant(&snapshot, &create, &grant)?;
+        let generation = snapshot.generation();
+        let raw = self.challenge();
+        let expected = projection::active_challenge(
+            &raw,
+            generation,
+            &projection::source_digest(&snapshot),
+            route,
+            &grant.id,
+        );
+        let claims = signer.claims(&grant, &route.audience, generation, now);
+        let expires = grant.expires.min(claims.exp);
+        let current = || {
+            if ops.delivered(&b.create_operation)? != delivery {
+                return Err(unproven());
+            }
+            let current_etag = objects.read()?.1;
+            ops.holds(&b.operation, &fence)?;
+            if current_etag != etag
+                || !(now..expires).contains(&crate::server::serve_mode::unix_ms())
+            {
+                return Err(unproven());
+            }
+            Ok(())
+        };
+        current()?;
+        let token = signer
+            .signer
+            .sign_reader_probe(&claims, &expected)
+            .map_err(|_| unproven())?;
+        let result = self.sweep(fleet, sets, &expected, || {
+            current()?;
+            get(&raw, &token)
+        })?;
+        if installed_reader_anchor(ops, objects, &intent, raw_plan)? != anchor
+            || plan(&ops.journal(&b.operation)?) != Some(raw_plan)
+        {
+            return Err(unproven());
+        }
+        current()?;
+        within_bounds(&result.1, Some(started))?;
+        Ok(result)
+    }
+
+    /// One bounded sweep. A duplicate reply cannot cover a missing replica;
+    /// retry the whole observation with a new nonce rather than mixing sweeps.
+    fn sweep(
+        &self,
+        fleet: &PlatformFleet,
+        sets: &Sets,
+        expected: &str,
+        mut get: impl FnMut() -> Result<(StatusCode, HeaderMap), ApiError>,
     ) -> Result<(authority::Record, Vec<ReplicaStatus>), ApiError> {
         let started = monotonic().ok_or_else(unproven)?;
         let count = fleet.replicas.len();
@@ -40,14 +154,13 @@ impl Request {
         if pins.len() != count {
             return Err(unproven());
         }
-        let challenge = self.challenge();
         let mut responders = BTreeSet::new();
         let mut replicas = Vec::with_capacity(count);
         // An ingress may repeat a backend. Bound the work without assuming
         // a distribution or letting a duplicate renew the first observation.
         for _ in 0..count * 6 {
-            let (status, headers) = get(&challenge)?;
-            let replica = self.check_probe(fleet, record, &pins, status, &headers)?;
+            let (status, headers) = get()?;
+            let replica = self.check_probe(fleet, record, &pins, status, &headers, expected)?;
             if responders.insert(replica.replica.clone()) {
                 replicas.push(replica);
             }
@@ -75,6 +188,7 @@ impl Request {
         pins: &[ReaderPin],
         status: StatusCode,
         headers: &HeaderMap,
+        challenge: &str,
     ) -> Result<ReplicaStatus, ApiError> {
         let binding = &self.binding;
         let head = record.head.as_ref().ok_or_else(unproven)?;
@@ -102,7 +216,6 @@ impl Request {
         {
             return Err(unproven());
         }
-        let challenge = self.challenge();
         let answer = text(stamp::OBSERVATION)?;
         let mut matched = None;
         for (replica, revision) in &fleet.replicas {
@@ -119,7 +232,7 @@ impl Request {
                     continue;
                 }
                 let expected = stamp::probe_digest(
-                    &challenge,
+                    challenge,
                     revision,
                     replica,
                     reader_apply::PinnedSet::new(set, &pin.id),

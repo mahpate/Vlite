@@ -28,6 +28,9 @@ use std::sync::atomic::AtomicU64;
 /// The request header a gateway sets and a trusted backend reads.
 pub(super) const HEADER: &str = "x-vlite-principal";
 const VERSION: &str = "vle1";
+// Only the projected reader's diagnostic GET accepts this signed
+// (claims, Active challenge) pair. It is not an ordinary bearer grant.
+const READER_PROBE: &str = "vlp1";
 const KEY_BUNDLE_SCHEMA_VERSION: u32 = 1;
 /// Bound on the header value before any decoding.
 const MAX_TOKEN_BYTES: usize = 64 * 1024;
@@ -223,9 +226,25 @@ impl Signer {
     }
 
     pub(super) fn sign(&self, claims: &Claims) -> Result<String, &'static str> {
-        let json = serde_json::to_vec(claims).map_err(|_| "claims are not serializable")?;
+        self.sign_payload(VERSION, claims)
+    }
+
+    pub(super) fn sign_reader_probe(
+        &self,
+        claims: &Claims,
+        challenge: &str,
+    ) -> Result<String, &'static str> {
+        self.sign_payload(READER_PROBE, &(claims, challenge))
+    }
+
+    fn sign_payload(
+        &self,
+        version: &str,
+        payload: &impl Serialize,
+    ) -> Result<String, &'static str> {
+        let json = serde_json::to_vec(payload).map_err(|_| "claims are not serializable")?;
         let signed = format!(
-            "{VERSION}.{}.{}",
+            "{version}.{}.{}",
             self.kid,
             BASE64_URL_SAFE_NO_PAD.encode(json)
         );
@@ -400,17 +419,36 @@ impl Verifier {
         now: u64,
         tenant_ok: impl FnOnce(Option<&str>) -> bool,
     ) -> Result<Arc<credentials::Grant>, Refusal> {
+        self.verify_with_probe(token, now, tenant_ok, |_, _, _, _| false)
+    }
+
+    /// Check a diagnostic's signed context before it can raise the generation
+    /// floor. Ordinary envelopes never invoke the diagnostic callback.
+    pub(super) fn verify_with_probe(
+        &self,
+        token: &str,
+        now: u64,
+        tenant_ok: impl FnOnce(Option<&str>) -> bool,
+        probe_ok: impl FnOnce(&credentials::Grant, &str, u64, &str) -> bool,
+    ) -> Result<Arc<credentials::Grant>, Refusal> {
         if token.len() > MAX_TOKEN_BYTES {
             return Err(Refusal::Malformed);
         }
         let mut parts = token.split('.');
-        let (Some(VERSION), Some(kid), Some(payload), Some(signature), None) = (
+        let (
+            Some(version @ (VERSION | READER_PROBE)),
+            Some(kid),
+            Some(payload),
+            Some(signature),
+            None,
+        ) = (
             parts.next(),
             parts.next(),
             parts.next(),
             parts.next(),
             parts.next(),
-        ) else {
+        )
+        else {
             return Err(Refusal::Malformed);
         };
         let key = self
@@ -422,15 +460,23 @@ impl Verifier {
         let signature = BASE64_URL_SAFE_NO_PAD
             .decode(signature)
             .map_err(|_| Refusal::Malformed)?;
-        let signed = &token[..VERSION.len() + kid.len() + payload.len() + 2];
+        let signed = &token[..version.len() + kid.len() + payload.len() + 2];
         UnparsedPublicKey::new(&ED25519, key)
             .verify(signed.as_bytes(), &signature)
             .map_err(|_| Refusal::Signature)?;
-        let claims: Claims = BASE64_URL_SAFE_NO_PAD
+        let json = BASE64_URL_SAFE_NO_PAD
             .decode(payload)
-            .ok()
-            .and_then(|json| serde_json::from_slice(&json).ok())
-            .ok_or(Refusal::Malformed)?;
+            .map_err(|_| Refusal::Malformed)?;
+        let (claims, probe) = if version == READER_PROBE {
+            let (claims, challenge): (Claims, String) =
+                serde_json::from_slice(&json).map_err(|_| Refusal::Malformed)?;
+            (claims, Some(challenge))
+        } else {
+            (
+                serde_json::from_slice(&json).map_err(|_| Refusal::Malformed)?,
+                None,
+            )
+        };
         let policy = &self.policy;
         if claims.aud != policy.audience {
             return Err(Refusal::Audience);
@@ -454,6 +500,11 @@ impl Verifier {
             return Err(Refusal::Stale);
         }
         let grant = claims.principal.grant().ok_or(Refusal::Principal)?;
+        if let Some(challenge) = probe
+            && !probe_ok(&grant, kid, claims.generation, &challenge)
+        {
+            return Err(Refusal::Principal);
+        }
         self.raise_minimum(claims.generation);
         Ok(Arc::new(grant))
     }
@@ -549,6 +600,48 @@ pub(super) mod tests {
         );
         let refused = verifier.verify_with(&token, NOW, |_| false).err();
         assert_eq!(refused, Some(Refusal::Tenant));
+    }
+
+    #[test]
+    fn a_reader_probe_cannot_authorize_an_ordinary_request_or_raise_its_floor_on_refusal() {
+        let key = signer("k1", 7);
+        let verifier = verifier(&[&key]);
+        let challenge = "a".repeat(64);
+        let claims = claims(5, NOW, NOW + 30_000);
+        let token = key.sign_reader_probe(&claims, &challenge).unwrap();
+        assert_eq!(verifier.verify(&token, NOW).err(), Some(Refusal::Principal));
+        let check = |token: &str, expected: &str| {
+            verifier.verify_with_probe(
+                token,
+                NOW,
+                |_| true,
+                |grant, kid, generation, signed| {
+                    grant.id == "abcdefghijkl"
+                        && kid == "k1"
+                        && generation == 5
+                        && signed == expected
+                },
+            )
+        };
+        assert_eq!(check(&token, "different").err(), Some(Refusal::Principal));
+        assert_eq!(verifier.minimum(), 1);
+        assert_eq!(
+            check(&token.replacen(READER_PROBE, VERSION, 1), &challenge).err(),
+            Some(Refusal::Signature)
+        );
+        assert!(check(&token, &challenge).is_ok());
+        assert_eq!(verifier.minimum(), 5);
+        let ordinary = key.sign(&claims).unwrap();
+        assert!(
+            verifier
+                .verify_with_probe(
+                    &ordinary,
+                    NOW,
+                    |_| true,
+                    |_, _, _, _| { panic!("ordinary claims are not a diagnostic") }
+                )
+                .is_ok()
+        );
     }
 
     #[test]

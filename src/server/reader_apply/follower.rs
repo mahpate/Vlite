@@ -330,6 +330,41 @@ impl ReaderApply {
         now: u64,
         clock: Clock,
     ) -> Result<Self, ApiError> {
+        Self::enroll_replica(
+            sets,
+            config,
+            replica,
+            std::env::var("CONTAINER_APP_REVISION").ok(),
+            now,
+            clock,
+        )
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(in crate::server) fn enroll_for_installer(
+        sets: Sets,
+        config: ReaderApplyConfig,
+        replica: &str,
+        revision: &str,
+    ) -> Result<Self, ApiError> {
+        Self::enroll_replica(
+            sets,
+            config,
+            replica,
+            Some(revision.to_owned()),
+            unix_ms(),
+            Clock::system(),
+        )
+    }
+
+    fn enroll_replica(
+        sets: Sets,
+        config: ReaderApplyConfig,
+        replica: &str,
+        revision: Option<String>,
+        now: u64,
+        clock: Clock,
+    ) -> Result<Self, ApiError> {
         if config.enrollment_target.is_some() {
             config
                 .validate(&config.follower_dir.join("reader-a").join("database.vlite"))
@@ -342,8 +377,7 @@ impl ReaderApply {
         }
         let mut progress = Progress::with_clock(clock);
         if config.isolated_pins {
-            progress.serving_replica = std::env::var("CONTAINER_APP_REVISION")
-                .ok()
+            progress.serving_replica = revision
                 .filter(|name| !name.is_empty())
                 .map(|name| (name, replica.to_owned()));
         }
