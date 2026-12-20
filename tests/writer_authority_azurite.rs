@@ -138,6 +138,10 @@ fn operator(verb: &[&str], target: &Path, key: &Path, extra: &[&str]) -> Value {
 }
 
 fn writer_command(database: &Path, target: &Path, key: &Path) -> Command {
+    writer_command_at(database, target, key, "127.0.0.1:0")
+}
+
+fn writer_command_at(database: &Path, target: &Path, key: &Path, bind: &str) -> Command {
     let mut command = command();
     command
         .arg(database)
@@ -148,7 +152,7 @@ fn writer_command(database: &Path, target: &Path, key: &Path) -> Command {
             "--durability",
             "full",
         ])
-        .args(["--bind", "127.0.0.1:0", "--authority-recheck-ms", "500"])
+        .args(["--bind", bind, "--authority-recheck-ms", "500"])
         .arg("--authority-target-file")
         .arg(target)
         .arg("--authority-shared-key-file")
@@ -438,10 +442,10 @@ impl ArchiveWriter {
         let endpoint = std::env::var("VLITE_AZURITE_BLOB_ENDPOINT").expect("Azurite endpoint");
         let key_text =
             std::env::var("VLITE_AZURITE_ACCOUNT_KEY").unwrap_or_else(|_| DEVELOPMENT_KEY.into());
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
+        // Parallel writers can start on the same clock tick.
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce).unwrap();
+        let unique = u128::from_le_bytes(nonce);
         let containers = Containers {
             endpoint: endpoint.trim_end_matches('/').into(),
             key: base64::engine::general_purpose::STANDARD
@@ -1192,6 +1196,65 @@ fn exclusive_startup_claim_and_idle_fenced_shutdown_across_failover() {
     replacement.write(2);
 }
 
+// Acknowledgement evidence is the successful response carrying its epoch.
+fn acknowledged(url: &str, id: u64, payload: &[u8], epoch: u64) {
+    let response = client()
+        .put(format!("{url}/v1/vectors/{id}"))
+        .json(&json!({"vector":[id as f32, 1.0],
+            "payload_base64":base64::engine::general_purpose::STANDARD.encode(payload)}))
+        .send()
+        .unwrap();
+    let (status, header) = (
+        response.status(),
+        response.headers().get("x-vlite-epoch").cloned(),
+    );
+    let body = response.text().unwrap();
+    assert!(status.is_success(), "{status}: {body}");
+    assert_eq!(header.unwrap(), epoch.to_string().as_str(), "{body}");
+}
+
+fn refused_start(mut start: Command) -> String {
+    let mut child = start
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("writer did not refuse startup");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(!output.status.success(), "{stderr}");
+    assert!(output.stdout.is_empty(), "unexpected writer output");
+    assert!(!stderr.contains("\"event\":\"server_start\""), "{stderr}");
+    stderr
+}
+
+fn assert_wrong_key_refusal(start: Command) {
+    let stderr = refused_start(start);
+    let refusal: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
+    assert_eq!(
+        refusal["code"], "writer_authority_base_mismatch",
+        "{stderr}"
+    );
+    assert!(
+        refusal["error"].as_str().is_some_and(|error| error
+            .starts_with("writer_authority_base_mismatch: ")
+            && error.contains("encryption key does not match this database")),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("writer_authority_base_restored"),
+        "{stderr}"
+    );
+}
+
 /// ITEM-035 TEST-007/008/MEAS-003, design-tenant-provisioning ITEM-010: an
 /// encrypted legacy writer is hard-stopped (SIGKILL, reaped) after
 /// acknowledging a commit newer than its archived checkpoint. Without an
@@ -1233,23 +1296,6 @@ fn hard_stopped_encrypted_writer_loses_only_unarchived_commits_and_needs_its_key
             .arg("--encryption-key-file")
             .arg(key);
         command
-    };
-    // Evidence of an acknowledgement is the writer's success response
-    // carrying its epoch, never an inference.
-    let acknowledged = |url: &str, id: u64, payload: &[u8], epoch: u64| {
-        let response = client()
-            .put(format!("{url}/v1/vectors/{id}"))
-            .json(&json!({"vector":[id as f32, 1.0],
-                "payload_base64":base64::engine::general_purpose::STANDARD.encode(payload)}))
-            .send()
-            .unwrap();
-        let (status, header) = (
-            response.status(),
-            response.headers().get("x-vlite-epoch").cloned(),
-        );
-        let body = response.text().unwrap();
-        assert!(status.is_success(), "{status}: {body}");
-        assert_eq!(header.unwrap(), epoch.to_string().as_str(), "{body}");
     };
     let show = || operator(&["authority", "show"], &env.target, &env.key, &[]);
 
@@ -1362,39 +1408,7 @@ fn hard_stopped_encrypted_writer_loses_only_unarchived_commits_and_needs_its_key
             .collect::<std::collections::BTreeSet<_>>()
     };
     let before = listing();
-    let mut child = start(&wrong_file)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while child.try_wait().unwrap().is_none() {
-        if Instant::now() >= deadline {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            panic!("a replacement with the wrong database key did not refuse startup");
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let output = child.wait_with_output().unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "{stderr}");
-    assert!(output.stdout.is_empty(), "{output:?}");
-    let refusal: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
-    assert_eq!(
-        refusal["code"], "writer_authority_base_mismatch",
-        "{stderr}"
-    );
-    assert!(
-        refusal["error"].as_str().is_some_and(|error| error
-            .starts_with("writer_authority_base_mismatch: ")
-            && error.contains("encryption key does not match this database")),
-        "{stderr}"
-    );
-    assert!(
-        !stderr.contains("writer_authority_base_restored"),
-        "{stderr}"
-    );
+    assert_wrong_key_refusal(start(&wrong_file));
     assert_eq!(show(), transferred, "a refused start changed the authority");
     assert_eq!(listing(), before, "a refused start left a candidate");
 
@@ -1448,5 +1462,160 @@ fn hard_stopped_encrypted_writer_loses_only_unarchived_commits_and_needs_its_key
             !file.windows(marker.len()).any(|window| window == marker),
             "the restored file holds plaintext"
         );
+    }
+}
+
+#[test]
+#[ignore = "needs a local Azurite Blob endpoint in VLITE_AZURITE_BLOB_ENDPOINT"]
+fn encrypted_ack_requires_a_published_snapshot_before_binding_the_listener() {
+    let mut bytes = [0; 32];
+    getrandom::fill(&mut bytes).unwrap();
+    let env = ArchiveWriter::with_options(
+        vlite::CreateOptions {
+            encryption: Some(vlite::EncryptionKey::from_bytes(bytes)),
+            ..Default::default()
+        },
+        None,
+    );
+    let file = env.directory.path().join("writer.key");
+    std::fs::write(&file, bytes).unwrap();
+    // The authority is reachable, but the snapshot cannot be uploaded. A
+    // competing listener makes premature binding a distinct refusal.
+    let blobs = &env._containers;
+    assert_eq!(blobs.request(reqwest::Method::DELETE, &blobs.names[0]), 202);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut start = writer_command_at(
+        &env.database,
+        &env.target,
+        &env.key,
+        &listener.local_addr().unwrap().to_string(),
+    );
+    start
+        .arg("--archive-policy-file")
+        .arg(&env.policy)
+        .env("VLITE_CLOUD_BACKUP_SHARED_KEY_FILE", &env.key)
+        .args(["--archive-before-ack", "--encryption-key-file"])
+        .arg(file);
+    let error = refused_start(start);
+    assert!(error.contains("cloud_store_failed"), "{error}");
+    let record = operator(&["authority", "show"], &env.target, &env.key, &[]);
+    assert_eq!(record["writer_present"], true);
+    assert!(record["head"].is_null());
+}
+
+#[test]
+#[ignore = "needs a local Azurite Blob endpoint in VLITE_AZURITE_BLOB_ENDPOINT"]
+fn encrypted_ack_survives_immediate_hard_stop_and_manual_transfer_without_source() {
+    const FIRST: &[u8] = b"ha-ack-epoch-one-plaintext-marker";
+    const SECOND: &[u8] = b"ha-ack-epoch-two-plaintext-marker";
+    let mut bytes = [0; 32];
+    getrandom::fill(&mut bytes).unwrap();
+    let key = vlite::EncryptionKey::from_bytes(bytes);
+    let env = ArchiveWriter::with_options(
+        vlite::CreateOptions {
+            encryption: Some(key.clone()),
+            ..Default::default()
+        },
+        None,
+    );
+    let key_file = env.directory.path().join("writer.key");
+    std::fs::write(&key_file, bytes).unwrap();
+    let start = |key: &Path, grouped: bool| {
+        let mut cmd = env.start_command();
+        cmd.args(["--archive-before-ack", "--encryption-key-file"])
+            .arg(key);
+        if grouped {
+            cmd.arg("--group-commit");
+        }
+        cmd
+    };
+    let show = || operator(&["authority", "show"], &env.target, &env.key, &[]);
+    let mut writer = Server::spawn(start(&key_file, true));
+    let initial = show()["head"]["sequence"].as_u64().unwrap();
+    acknowledged(&writer.url, 1, FIRST, 1);
+    // No polling, sleep, flush or graceful shutdown between success and SIGKILL.
+    writer.child.kill().unwrap();
+    let status = writer.child.wait().unwrap();
+    assert!(!status.success());
+    #[cfg(unix)]
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&status),
+        Some(9)
+    );
+    let head = show()["head"].clone();
+    assert_eq!(head["sequence"], initial + 1);
+    assert_eq!(head["epoch"], 1);
+    let ciphertext = std::fs::read(&env.database).unwrap();
+    assert!(!ciphertext.windows(FIRST.len()).any(|w| w == FIRST));
+    let source = Database::open_read_only_encrypted(&env.database, &key).unwrap();
+    let lineage = source.lineage().unwrap();
+    let sequence = source.read_snapshot().unwrap().sequence();
+    assert_eq!(source.revision(1).unwrap(), Some(sequence));
+    assert_eq!(sequence, initial + 1);
+    drop(source);
+    let observed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+        .to_string();
+    let sequence = sequence.to_string();
+    let observation = [
+        "--observed-sequence",
+        &sequence,
+        "--observed-unix-ms",
+        &observed,
+    ];
+    std::fs::remove_file(&env.database).unwrap();
+
+    let report = operator(&["failover", "report"], &env.target, &env.key, &observation);
+    let report = &report["report"];
+    assert_eq!(report["archived"], head);
+    assert_eq!(report["loss"], json!({"kind": "known", "commits": 0}));
+    let mut execute = observation.to_vec();
+    execute.extend([
+        "--ack-report-id",
+        report["report_id"].as_str().unwrap(),
+        "--expected-epoch",
+        "1",
+        "--expected-revision",
+        report["revision"].as_str().unwrap(),
+        "--old-replicas",
+        "0",
+    ]);
+    let transfer = operator(&["failover", "execute"], &env.target, &env.key, &execute);
+    assert_eq!(transfer["result"]["record"]["base"], head);
+    let transferred = show();
+    assert_eq!(transferred["phase"], "recovering");
+    assert_eq!(transferred["epoch"], 2);
+    assert_eq!(transferred["writer_present"], false);
+    assert_eq!(transferred["base"], head);
+    assert!(transferred["head"].is_null());
+    let wrong_file = env.directory.path().join("wrong.key");
+    bytes[0] ^= 1;
+    std::fs::write(&wrong_file, bytes).unwrap();
+    assert_wrong_key_refusal(start(&wrong_file, false));
+    assert_eq!(show(), transferred);
+    assert!(!env.database.try_exists().unwrap());
+    let mut successor = Server::spawn(start(&key_file, false));
+    assert!(std::fs::read(&env.database).unwrap() == ciphertext);
+    let restored = show();
+    assert_eq!(restored["base"], head);
+    assert_eq!(restored["head"]["epoch"], 2);
+    assert_eq!(restored["head"]["sequence"], initial + 1);
+    let read = client()
+        .get(format!("{}/v1/vectors/1", successor.url))
+        .send()
+        .unwrap();
+    assert_eq!(read.status(), 200);
+    assert_eq!(read.headers()["x-vlite-epoch"], "2");
+    acknowledged(&successor.url, 2, SECOND, 2);
+    successor.child.kill().unwrap();
+    successor.child.wait().unwrap();
+    assert_eq!(show()["head"]["sequence"], initial + 2);
+    let recovered = Database::open_read_only_encrypted(&env.database, &key).unwrap();
+    assert_eq!(recovered.lineage(), Some(lineage));
+    assert_eq!(recovered.read_snapshot().unwrap().sequence(), initial + 2);
+    for (id, payload) in [(1, FIRST), (2, SECOND)] {
+        assert_eq!(recovered.get(id).unwrap().unwrap().payload, payload);
     }
 }

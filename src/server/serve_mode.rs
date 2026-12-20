@@ -106,6 +106,14 @@ impl Service {
     }
 }
 
+pub(super) fn archive_unsupported() -> ApiError {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        "archive_ack_unsupported",
+        "this mutation is not supported with archive-before-ack",
+    )
+}
+
 /// Route-layer admission, applied after authorization: a reader serves only
 /// the requests that authorization already classifies as reads.
 pub(super) fn admit(
@@ -114,6 +122,33 @@ pub(super) fn admit(
     route: &str,
     path: &str,
 ) -> Result<(), ApiError> {
+    // Only synchronous database operations with a Service::run or
+    // run_mutation receipt. No asynchronous imports, jobs or admin changes.
+    if service.archive_before_ack
+        && !super::read_request(method, route, path)
+        && !matches!(
+            route,
+            "/v1/vectors/{id}"
+                | "/v1/vectors/{id}/metadata"
+                | "/v1/batches"
+                | "/v1/collections"
+                | "/v1/collections/{collection}"
+                | "/v1/collections/{collection}/settings"
+                | "/v1/collections/{collection}/vectors/{id}"
+                | "/v1/collections/{collection}/vectors/{id}/metadata"
+                | "/v1/collections/{collection}/vectors/{id}/named"
+                | "/v1/collections/{collection}/vectors/configure"
+                | "/v1/collections/{collection}/batches"
+                | "/v1/collections/{collection}/kv/entry"
+                | "/v1/collections/{collection}/kv/batch"
+                | "/v1/graphs"
+                | "/v1/graphs/{graph}"
+                | "/v1/graphs/{graph}/batch"
+                | "/v1/graphs/{graph}/schema"
+        )
+    {
+        return Err(archive_unsupported());
+    }
     if service.serve.mode != ServeMode::Reader || super::read_request(method, route, path) {
         // `/ready` applies its own failure precedence; status stays diagnostic.
         if !matches!(path, "/ready" | "/v1/admin/serve-status") && service.reader_stale(unix_ms()) {

@@ -7612,3 +7612,24 @@ delivery still reconciles by GET only. This prevents conflicting declarations
 within that prefix, not independent controllers using other prefixes, a
 changed physical mount, simultaneous writers or loss of acknowledged data.
 It does not qualify Azure Files or enable customer traffic.
+
+**ITEM-010: encrypted archive acknowledgement (partial, opt-in).**
+`-ArchiveBeforeAck` adds only the pinned `--archive-before-ack` suffix to
+the encrypted installer's main writer. Existing submissions remain valid.
+The legacy REST writer requires full durability and a private policy, and
+publishes a current-epoch encrypted baseline before binding its listener.
+Reserve the backup runtime before local
+mutation. Confirm the final sequence of a write or durability group against
+the published archive and current authority before replying. Keep reads and
+new write admission closed across unconfirmed publication, and stop on an
+unknown outcome, including interrupted publication. No automatic mutation
+retry or failover.
+
+`tests/writer_authority_azurite.rs` exercises an acknowledged HTTP write,
+immediate process kill, removal of the source database and encrypted recovery
+after manual transfer. The stopped writer's observed sequence gives zero
+lost commits in this case; the scheduled-only control loses one. The local
+installer also starts the generated opt-in writer and its separate reader.
+This is local Blob emulator evidence, not proof of Azure storage
+durability, writer exclusion, response timing across transfer, capacity,
+production activation or automatic provisioning on ACA.

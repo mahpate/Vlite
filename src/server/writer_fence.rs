@@ -125,6 +125,7 @@ struct Gate {
     state: State,
     planned: bool,
     uncertain: bool,
+    archive_pending: bool,
     authority_stop: bool,
     observed_epoch: Option<u64>,
     reason: Option<&'static str>,
@@ -182,6 +183,7 @@ impl WriterFence {
                     state: State::Starting,
                     planned: false,
                     uncertain: false,
+                    archive_pending: false,
                     authority_stop: false,
                     observed_epoch: None,
                     reason: None,
@@ -566,7 +568,9 @@ impl WriterFence {
             return Ok(());
         };
         let gate = inner.gate.lock().unwrap();
-        if matches!(gate.state, State::Fenced | State::Draining | State::Stopped) {
+        if gate.archive_pending
+            || matches!(gate.state, State::Fenced | State::Draining | State::Stopped)
+        {
             return Err(AuthorityError::Unavailable.into());
         }
         match &gate.admission {
@@ -656,7 +660,7 @@ impl WriterFence {
             return Ok(());
         };
         let gate = inner.gate.lock().unwrap();
-        if gate.state != State::Serving || gate.planned {
+        if gate.state != State::Serving || gate.planned || gate.archive_pending {
             return Err(AuthorityError::Unavailable.into());
         }
         match &gate.admission {
@@ -767,6 +771,34 @@ impl WriterFence {
 
     pub(super) fn verify_before_ack(&self) -> Result<(), ApiError> {
         self.verify(true).map_err(|()| gateway::ambiguous_write())
+    }
+
+    /// Set under the database owner lock. Only the final authority read
+    /// matching the verified archive can expose the new frames to readers.
+    pub(super) fn archive_pending(&self) {
+        let inner = self.inner.as_ref().expect("archive requires authority");
+        inner.gate.lock().unwrap().archive_pending = true;
+    }
+
+    pub(super) fn confirm_archive(&self, head: &super::authority::HeadRef) -> Result<(), ApiError> {
+        if self.verify_then(true, |gate, observed| {
+            if observed.record.head.as_ref() != Some(head) {
+                return false;
+            }
+            gate.archive_pending = false;
+            true
+        }) == Ok(true)
+        {
+            Ok(())
+        } else {
+            Err(gateway::ambiguous_write())
+        }
+    }
+
+    pub(super) fn archive_failed(&self) -> ApiError {
+        let inner = self.inner.as_ref().expect("archive requires authority");
+        inner.unavailable(&mut inner.gate.lock().unwrap(), true);
+        gateway::ambiguous_write()
     }
 
     fn verify(&self, after_commit: bool) -> Result<(), ()> {

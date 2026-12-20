@@ -282,12 +282,10 @@ pub fn configured_admin_router(
     configured_with_control(service, options, None)
 }
 
-/// DD-009 review F1 (decision 22c): a disposable writer configures its router
-/// before its data listener binds. The configuration runs off the runtime and
-/// opens the attempt's archive runtime once, through `Runtime::open_attempt`;
-/// only then is `bind` called. A refused configuration, such as retained
-/// backup state (`writer_archive_state_not_fresh`), therefore returns without
-/// any listener bound. A failed `bind` closes the configured service, which
+/// Configure before binding the data listener. Disposable writers (DD-009
+/// decision 22c) must open fresh attempt state via `Runtime::open_attempt`;
+/// archive-before-ack writers must publish their encrypted baseline first.
+/// A failed `bind` closes the configured service, which
 /// stops its scheduler, webhooks and archive runtime and closes the database,
 /// before the error returns. After any `Err` the caller still closes its own
 /// service, as for `configured_admin_router`; a second close changes nothing.
@@ -456,6 +454,16 @@ pub(super) fn configured_service(
         .as_deref()
         .map(super::backup_policy::read_writer_policy)
         .transpose()?;
+    if service.archive_before_ack
+        && (archive_policy.is_none()
+            || service.writer_fence.is_disposable()
+            || options.auto_maintenance_interval.is_some()
+            || options.grpc_enabled)
+    {
+        return Err(std::io::Error::other(
+            "invalid_arguments: --archive-before-ack needs a legacy REST writer with a private archive policy and no automatic index maintenance",
+        ));
+    }
     if archive_policy.is_some() {
         if control.directory.is_some() || service.serve.mode != super::ServeMode::Writer {
             return Err(std::io::Error::other(
@@ -546,6 +554,11 @@ pub(super) fn configured_service(
                 .expect("installed archive runtime");
             runtime.seed_installation(&observed.record.installation_id)?;
             runtime.configure(policy, &handle, now_ms() as u64)?;
+            // A retained runtime may only have the predecessor's publication.
+            // Establish this epoch's encrypted baseline before serving or scheduling.
+            if service.archive_before_ack {
+                runtime.run_now(&handle)?;
+            }
             service.ops.cloud_changed();
             Ok(())
         };

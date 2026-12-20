@@ -837,6 +837,28 @@ pub(super) mod create {
         }
     }
 
+    #[test]
+    fn archive_before_ack_is_an_exact_installer_only_suffix() {
+        let mut document: Value =
+            serde_json::from_slice(&profile(Some(referenced(SECRET)))).unwrap();
+        let args = "/resources/0/body/properties/template/containers/0/args";
+        let append = |profile: &mut Value| {
+            profile
+                .pointer_mut(args)
+                .unwrap()
+                .as_array_mut()
+                .unwrap()
+                .push(json!("--archive-before-ack"));
+        };
+        append(&mut document);
+        assert!(admit(&document).is_err());
+        with_installer(&mut document);
+        append(&mut document);
+        admit(&document).unwrap();
+        append(&mut document);
+        assert!(admit(&document).is_err());
+    }
+
     /// vlite-server starts only with exactly one token source, and key
     /// delivery can send no `VLITE_AUTH_TOKEN` secret: an admitted
     /// installer's main must name exactly the W-AUTH `--token-file`.

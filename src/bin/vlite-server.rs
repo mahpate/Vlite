@@ -26,13 +26,14 @@ vlite-server failover report|execute --target-file <json> [options] (run without
 vlite-server authority init|show|seed-publish --target-file <json> [options] (run without a verb for usage)\n\
 vlite-server writer-image-probe --writer-image-root <dir> (read-only; a database named writer-image-probe needs a ./ prefix)\n\
 vlite-server gateway-measure bootstrap --config <json> | mint --gateway-config <json> --token-file <path> --output <new-private-file> (disposable proposal evidence only; a database named gateway-measure needs a ./ prefix)\n\
-Writer authority: --authority-target-file <json> [--authority-shared-key-file <path>] [--authority-recheck-ms <500..60000>] (default 5000; explicit files only; requires --serve-mode writer, persistent durability and REST without --grpc-bind); [--authority-binding <32 lowercase hex>] (opt-in template binding, legacy writer profile only: the authority's binding must equal it exactly, and an unbound authority needs none); [--archive-policy-file <json>] (enabled backup and archive policy; writer authority only, without VLITE_ADMIN_DIR; private state beside the database); [--writer-profile legacy|disposable-v1 | VLITE_WRITER_PROFILE] [--writer-image-root <dir>] [--writer-image-capacity-file <json>] (disposable-v1 only; it requires both: the capacity file is its measured capacity profile, vlite.writer-image-capacity/1, with no environment variable)";
+Writer authority: --authority-target-file <json> [--authority-shared-key-file <path>] [--authority-recheck-ms <500..60000>] (default 5000; explicit files only; requires --serve-mode writer, persistent durability and REST without --grpc-bind); [--authority-binding <32 lowercase hex>] (opt-in template binding, legacy writer profile only: the authority's binding must equal it exactly, and an unbound authority needs none); [--archive-policy-file <json>] (enabled backup and archive policy; writer authority only, without VLITE_ADMIN_DIR; private state beside the database); [--archive-before-ack] (encrypted legacy writer with --durability full, --archive-policy-file and no automatic index maintenance; only supported database writes, acknowledged after archive publication); [--writer-profile legacy|disposable-v1 | VLITE_WRITER_PROFILE] [--writer-image-root <dir>] [--writer-image-capacity-file <json>] (disposable-v1 only; it requires both: the capacity file is its measured capacity profile, vlite.writer-image-capacity/1, with no environment variable)";
 
 /// Every option the server launch parser `config()` accepts, in parser order.
 /// `vlite-server --help` lists exactly these; `tests/server_cli.rs` checks
 /// the list against the parser. This is capability evidence only: a listed
 /// flag says the binary parses it, not that its behaviour is qualified.
 const SERVER_FLAGS: &[&str] = &[
+    "--archive-before-ack",
     "--authority-target-file",
     "--authority-shared-key-file",
     "--authority-recheck-ms",
@@ -118,6 +119,7 @@ struct Config {
     authority_shared_key_file: Option<PathBuf>,
     authority_recheck: Duration,
     archive_policy_file: Option<PathBuf>,
+    archive_before_ack: bool,
     /// DD-009 S2 `--writer-image-root`: set exactly when the writer profile
     /// is `disposable-v1`, which has no positional database path.
     writer_image_root: Option<PathBuf>,
@@ -343,12 +345,19 @@ fn config() -> Result<Config, Box<dyn Error>> {
     let mut authority_recheck_ms = None;
     let mut authority_binding: Option<String> = None;
     let mut archive_policy_file: Option<PathBuf> = None;
+    let mut archive_before_ack = false;
     let mut writer_profile: Option<WriterProfile> = None;
     let mut writer_image_root: Option<PathBuf> = None;
     let mut writer_image_capacity_file: Option<PathBuf> = None;
     let mut tenant_deployments_file: Option<PathBuf> = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
+            Some("--archive-before-ack") => {
+                if archive_before_ack {
+                    return Err("invalid_arguments: --archive-before-ack was repeated".into());
+                }
+                archive_before_ack = true;
+            }
             Some(
                 name @ ("--authority-target-file"
                 | "--authority-shared-key-file"
@@ -559,6 +568,13 @@ fn config() -> Result<Config, Box<dyn Error>> {
             ServeMode::Reader => "reader",
             ServeMode::Standalone => "standalone",
         })?;
+    }
+    if archive_before_ack
+        && (writer_profile != WriterProfile::Legacy
+            || archive_policy_file.is_none()
+            || mode != Some("full"))
+    {
+        return Err("invalid_arguments: --archive-before-ack requires a legacy writer with --archive-policy-file and --durability full".into());
     }
     if authority_target_file.is_some()
         || authority_shared_key_file.is_some()
@@ -906,6 +922,12 @@ fn config() -> Result<Config, Box<dyn Error>> {
             return Err("VLITE_ADMIN_DIR (backups, credentials, accounts, webhooks, audit log and startup selection) persists state on disk; it cannot be used with --durability none".into());
         }
     }
+    let schedule = schedule()?;
+    if archive_before_ack
+        && (encryption_key.is_none() || schedule.auto_maintenance_interval.is_some())
+    {
+        return Err("invalid_arguments: --archive-before-ack requires encryption and cannot run automatic index maintenance".into());
+    }
     let config = Config {
         providers: providers_file
             .as_deref()
@@ -934,7 +956,7 @@ fn config() -> Result<Config, Box<dyn Error>> {
         read_only_file,
         admin_directory,
         log_buffer_capacity,
-        schedule: schedule()?,
+        schedule,
         accounts: account_settings()?,
         serve_mode,
         gateway_trust,
@@ -944,6 +966,7 @@ fn config() -> Result<Config, Box<dyn Error>> {
         authority_shared_key_file,
         authority_recheck: Duration::from_millis(authority_recheck_ms.unwrap_or(5000)),
         archive_policy_file,
+        archive_before_ack,
         writer_image_root,
         writer_image_capacity_file,
         archive_runtime_directory: None,
@@ -1417,6 +1440,11 @@ async fn run() -> Result<i32, Box<dyn Error>> {
         None => Service::try_new(database)?,
     };
     let service = service.with_providers(std::mem::take(&mut config.providers));
+    let service = if config.archive_before_ack {
+        service.with_archive_before_ack()?
+    } else {
+        service
+    };
     let service = match config.group_commit {
         Some(group) => service.with_group_commit(group)?,
         None => service,
@@ -1448,11 +1476,10 @@ async fn run() -> Result<i32, Box<dyn Error>> {
         }
         None => service,
     };
-    // Review F1 (decision 22c): a disposable writer binds its data listener
-    // only once its router is configured (`configure_then_bind` below), so a
-    // refusal there, such as retained backup state, never binds one.
-    let disposable = config.writer_image_root.is_some();
-    let bound = if disposable {
+    // Neither a refused disposable runtime (decision 22c) nor a failed
+    // mandatory archive baseline may open the data listener.
+    let bind_after_configuration = config.writer_image_root.is_some() || config.archive_before_ack;
+    let bound = if bind_after_configuration {
         None
     } else {
         match bind_data(listener, config.bind).await {
@@ -1499,7 +1526,7 @@ async fn run() -> Result<i32, Box<dyn Error>> {
         Some(managed) => managed
             .serve(service.clone(), active, config.durability)
             .map(|(router, handle)| (router, Some(handle), None)),
-        None if disposable => {
+        None if bind_after_configuration => {
             let bind = config.bind;
             configure_then_bind(
                 service.clone(),
@@ -1540,7 +1567,7 @@ async fn run() -> Result<i32, Box<dyn Error>> {
         .expect("the data listener is bound before or after the router");
     // Both file policies and retained admin policies need the claimed writer's
     // startup baseline. The runtime checks whether archiving is enabled.
-    if authority_writer {
+    if authority_writer && !config.archive_before_ack {
         if config.writer_image_root.is_some() {
             // Decision 22(e): a disposable writer's first baseline publication
             // runs on a detached post-bind worker, so its listener serves
@@ -1855,6 +1882,7 @@ async fn main() -> std::process::ExitCode {
                     | "--authority-recheck-ms"
                     | "--authority-binding"
                     | "--archive-policy-file"
+                    | "--archive-before-ack"
                     | "--writer-profile"
                     | "--writer-image-root"
                     | "--writer-image-capacity-file"

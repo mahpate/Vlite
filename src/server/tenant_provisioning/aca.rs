@@ -928,7 +928,17 @@ impl Profile {
         // shell evaluation and image-default CMD, not just a literal flag scan.
         // A generated installer's writer reads its one startup token from
         // its generated projection (W-AUTH); a key-only launch is unchanged.
-        if at(container, &["args"])? != Some(&seed_launch_args(installer)) {
+        let args = at(container, &["args"])?
+            .and_then(Value::as_array)
+            .ok_or_else(seed_launch_invalid)?;
+        let pinned = seed_launch_args(installer);
+        let launch =
+            if installer && args.last().and_then(Value::as_str) == Some("--archive-before-ack") {
+                &args[..args.len() - 1]
+            } else {
+                args.as_slice()
+            };
+        if Some(launch) != pinned.as_array().map(Vec::as_slice) {
             return Err(seed_launch_invalid());
         }
         let env = match at(container, &["env"])? {

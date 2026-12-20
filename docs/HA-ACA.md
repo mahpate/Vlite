@@ -284,13 +284,51 @@ The exact gateway-trust startup order is:
    `installation-id` from the authority record before configuring the policy;
    an existing different id refuses with
    `writer_authority_installation_mismatch`.
-4. After router construction, startup attempts one initial snapshot on a
+4. By default, after router construction, startup attempts one initial snapshot on a
    blocking worker if the runtime has no published set, even when the regular
    snapshot interval is days. Success/failure is logged to stderr; failure
    does not stop serving, remains visible in cloud-backup status, and is
    retried by scheduling. An existing published set skips this initial run.
    Restarts still require the explicit failover above; the next scheduled
    archive tick publishes a new epoch's base before extending its archive.
+
+**Experimental encrypted writer: archive before acknowledgement.** Add
+`--archive-before-ack` to a legacy authority writer with the policy file,
+an encryption key and explicit `--durability full`. The option is off by
+default. It requires REST, no admin directory and no automatic index
+maintenance. It is not a `disposable-v1` option. Instead of step 4, each
+start must publish a fresh encrypted snapshot for the current epoch and
+policy before binding the data listener, even with retained backup state.
+A failure after claiming authority may leave a claimed writer. Inspect `authority show`
+and follow the manual recovery procedure; do not clear the claim or assume
+that a process which failed startup never claimed it.
+
+The supported mutations are vector writes (including named vectors,
+configuration, metadata and batches), collection creation, deletion and
+settings, key-value entry and batch changes, and graph creation, deletion,
+batch and schema changes. Other mutations, including imports, administrative
+jobs, memory writes and login, are refused with `403 archive_ack_unsupported`.
+Use the mounted credentials or gateway. Reads are not a promise of immediate
+visibility on a separate reader.
+
+The writer checks the current encrypted archive, live header, lineage,
+policy and sequence before changing data. A competing backup or publication
+can return `409 cloud_backup_busy` before the write. After local sync, the
+writer withholds new data reads, writes and readiness while publishing the
+checkpoint. A group shares one publication through its last commit. The
+writer confirms the exact head against authority before returning success.
+This adds Blob operations to write latency. At archive or segment limits,
+or when log history is no longer available, a full snapshot can be required.
+The check relies on durable, immutable archive objects; it does not download
+and replay all prior data for each request.
+
+If a commit or its publication cannot be confirmed, treat
+`502 write_outcome_unknown` or a disconnect as **possibly committed**.
+Do not automatically replay the mutation. The writer stops on uncertain
+publication; reconcile the actual archive head and stopped source before
+manual transfer. Transfer and publication contend on the same authority
+record. This does not retract a response approved before transfer, prove
+exclusive access to an Azure Files mount or qualify ACA failover.
 
 For example, the policy (target fields must match the mounted authority target):
 
@@ -1521,6 +1559,12 @@ installer delivery and again after signed readiness, the controller reads
 that child from ARM and compares its server, share and access mode with the
 accepted profile. An unreadable or changed mapping blocks the operation.
 This does not prove which share is mounted, exclusive access or durability.
+
+For an opt-in rehearsal, pass `-ArchiveBeforeAck` to the installer profile
+generator (or `ArchiveBeforeAck = $true` in the onboarding writer parameters)
+with an image that supports `--archive-before-ack`. Only the main writer
+gets the flag. The selection is part of the submitted profile digest; do
+not change it when replaying a create. It grants no deployment approval.
 
 Give each generated writer its own storage child and Azure Files share.
 Within one protected operations prefix the controller reserves both the

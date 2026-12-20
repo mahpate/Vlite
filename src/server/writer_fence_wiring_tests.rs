@@ -274,6 +274,34 @@ async fn fenced_latch_suppresses_success_without_receipt() {
 }
 
 #[tokio::test]
+async fn encrypted_ack_requires_a_receipt_and_rejects_non_database_mutations() {
+    let (_, fence, _) = setup();
+    let mut service = writer(fence, false);
+    service.archive_before_ack = true;
+    let router = bypass_router(service.clone(), || async { StatusCode::OK });
+    error(
+        &call(&router, "POST", "/v1/batches", "").await,
+        StatusCode::BAD_GATEWAY,
+        "write_outcome_unknown",
+    );
+    async fn unexpected() -> StatusCode {
+        panic!("must not dispatch");
+    }
+    let router = Router::new()
+        .route("/v1/admin/cloud-backup/run", post(unexpected))
+        .route("/v1/auth/login", post(unexpected))
+        .layer(middleware::from_fn_with_state(service.clone(), observe))
+        .with_state(service);
+    for path in ["/v1/admin/cloud-backup/run", "/v1/auth/login"] {
+        error(
+            &call(&router, "POST", path, "").await,
+            StatusCode::FORBIDDEN,
+            "archive_ack_unsupported",
+        );
+    }
+}
+
+#[tokio::test]
 async fn response_barrier_checks_routes_without_receipts() {
     let (memory, fence, gets) = setup();
     let router = bypass_router(writer(fence, false), || async { StatusCode::OK });

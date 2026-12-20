@@ -318,6 +318,10 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
     let before = sets.read_authority().unwrap().unwrap().record;
     assert!(before.writer_id.is_none() && before.head.is_none());
     let main = &template["containers"][0];
+    assert_eq!(
+        main["args"].as_array().unwrap().last().unwrap(),
+        "--archive-before-ack"
+    );
     let mut command = container("create", main, &writer_mounts, value(0));
     command.args([
         "--network=host",

@@ -98,6 +98,12 @@ Assert ($runtime.name -ceq 'vlite-runtime' -and $runtime.storageType -ceq 'Secre
 Assert (-not $owned.body.properties.configuration.Contains('secrets') -and $form.writer -cnotmatch '"value"|"accountKey"|VLITE_AUTH_TOKEN') 'Profile contains extra secret material.'
 Assert (-not $owned.body.properties.configuration.Contains('registries')) 'A registry must not appear by default.'
 
+$synchronous = New-VLiteHaTenantInstallerProfile @params -ArchiveBeforeAck
+$syncProfile = $synchronous.Dashboard.writer | ConvertFrom-Json -AsHashtable
+$syncTemplate = $syncProfile.resources[0].body.properties.template
+Assert ((Json $syncTemplate.containers[0].args) -ceq (Json (($expectedArgv + ' --archive-before-ack') -csplit ' ')) -and
+    (Json $syncTemplate.initContainers) -ceq (Json $template.initContainers)) 'Only the encrypted main writer may opt in to archive-before-ack.'
+
 $hash = Get-FileHash -InputStream ([IO.MemoryStream]::new([Text.Encoding]::UTF8.GetBytes($form.writer)))
 Assert ($plan.Principal -ceq $user -and $plan.OperationId -ceq $operation -and
     $submit.idempotency_key -ceq $key -and $form.archiveRequestId -ceq $key -and

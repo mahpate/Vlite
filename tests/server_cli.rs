@@ -469,6 +469,79 @@ fn fails(path: &Path, args: &[&str]) -> String {
 }
 
 #[test]
+fn archive_before_ack_refuses_incompatible_launches_before_opening_the_target() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("no-create.vlite");
+    let launch = |args: &[&str], encrypted: bool, scheduled: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_vlite-server"));
+        command
+            .arg(&path)
+            .args([
+                "--insecure-local",
+                "--create-if-missing",
+                "2",
+                "--archive-before-ack",
+                "--serve-mode",
+                "writer",
+                "--authority-target-file",
+                "missing-target.json",
+            ])
+            .args(args);
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("VLITE_") {
+                command.env_remove(name);
+            }
+        }
+        if encrypted {
+            command.env("VLITE_ENCRYPTION_KEY_HEX", "ab".repeat(32));
+        }
+        if scheduled {
+            command.env("VLITE_AUTO_MAINTENANCE_INTERVAL_SECS", "60");
+        }
+        let output = command.output().unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains("invalid_arguments: --archive-before-ack"),
+            "{stderr}"
+        );
+        assert!(!path.exists());
+    };
+    let policy = ["--archive-policy-file", "missing-policy.json"];
+    let full = [
+        "--archive-policy-file",
+        "missing-policy.json",
+        "--durability",
+        "full",
+    ];
+    launch(&[], true, false);
+    launch(&["--durability", "full"], true, false);
+    launch(&policy, true, false);
+    for durability in ["periodic", "none"] {
+        launch(
+            &[policy[0], policy[1], "--durability", durability],
+            true,
+            false,
+        );
+    }
+    launch(&full, false, false);
+    launch(&full, true, true);
+    launch(
+        &[
+            full[0],
+            full[1],
+            full[2],
+            full[3],
+            "--writer-profile",
+            "disposable-v1",
+        ],
+        true,
+        false,
+    );
+    launch(&["--archive-before-ack"], true, false);
+}
+
+#[test]
 fn authentication_configuration_fails_closed_before_creating_a_database() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("no-create.vlite");
@@ -2593,6 +2666,7 @@ fn help_alone_prints_usage_and_server_flags_without_opening_or_creating_anything
         "--authority-target-file",
         "--authority-binding",
         "--archive-policy-file",
+        "--archive-before-ack",
         "--reader-apply-file",
         "--writer-profile",
         "--writer-image-root",

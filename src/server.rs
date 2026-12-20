@@ -309,6 +309,7 @@ pub struct Service {
     /// EPIC-002: serve mode and drain flag, shared across generations.
     serve: Arc<serve_mode::State>,
     writer_fence: writer_fence::WriterFence,
+    archive_before_ack: bool,
     /// DD-009 S2: a disposable writer's claimed attempt, through its work
     /// port (slice C2d), whose `attempt()` is the identity its fence was
     /// built with. Its archive runtime opens only on that attempt's fresh
@@ -425,6 +426,7 @@ impl Service {
             metrics_with_memory: false,
             serve: Arc::default(),
             writer_fence: writer_fence::WriterFence::disabled(),
+            archive_before_ack: false,
             writer_attempt: None,
             trust: None,
             reader: None,
@@ -650,6 +652,27 @@ impl Service {
         Ok(self)
     }
 
+    /// CLI startup only. A commit queue must never mix acknowledgement modes.
+    #[doc(hidden)]
+    pub fn with_archive_before_ack(mut self) -> std::io::Result<Self> {
+        if self.encryption_key.is_none()
+            || self.group_commit.is_some()
+            || Arc::strong_count(&self.database) != 1
+            || !self
+                .database
+                .read()
+                .map_err(|_| std::io::Error::other("database owner failed"))?
+                .as_ref()
+                .is_some_and(|db| db.durability() == crate::Durability::Full)
+        {
+            return Err(std::io::Error::other(
+                "configure archive acknowledgement with encryption and full durability before cloning or grouping",
+            ));
+        }
+        self.archive_before_ack = true;
+        Ok(self)
+    }
+
     /// Enable bounded durable coalescing before cloning or publishing the service.
     /// Record puts, deletes and batches retain individual validation and frames.
     pub fn with_group_commit(mut self, config: GroupCommitConfig) -> std::io::Result<Self> {
@@ -814,12 +837,17 @@ impl Service {
         #[cfg(any(test, feature = "ha-fault-barriers"))]
         let site = writer_authority::request_site::current();
         let result = group
-            .submit(bytes, permit, move |db| {
-                fence.verify_before_commit()?;
-                #[cfg(any(test, feature = "ha-fault-barriers"))]
-                let _section = writer_authority::request_site::commit_section(site);
-                guard::within(hidden, || operation(db))
-            })
+            .submit(
+                bytes,
+                permit,
+                backup_policy::ArchiveAck::for_write(self)?,
+                move |db| {
+                    fence.verify_before_commit()?;
+                    #[cfg(any(test, feature = "ha-fault-barriers"))]
+                    let _section = writer_authority::request_site::commit_section(site);
+                    guard::within(hidden, || operation(db))
+                },
+            )
             .await?;
         if self.writer_fence.epoch().is_some() {
             let fence = self.writer_fence.clone();
@@ -847,29 +875,32 @@ impl Service {
         let hidden = guard::current();
         let note = reader_staleness::note_read(self);
         let fence = self.writer_fence.clone();
+        let archive = backup_policy::ArchiveAck::for_write(self)?;
         #[cfg(any(test, feature = "ha-fault-barriers"))]
         let site = writer_authority::request_site::current();
         let result = tokio::task::spawn_blocking(move || {
             // The permit stays with the worker even if the HTTP client disconnects.
             let _permit = permit;
-            let mut owner = database.write().map_err(internal)?;
-            note()?;
-            let db = owner.as_mut().ok_or_else(unavailable)?;
-            fence.verify_before_commit()?;
-            let result = {
-                #[cfg(any(test, feature = "ha-fault-barriers"))]
-                let _section = writer_authority::request_site::commit_section(site);
-                guard::within(hidden, || operation(db))
-            };
-            if result
-                .as_ref()
-                .is_err_and(|error| error.code == "commit_indeterminate")
-            {
-                metrics.commit_failures.fetch_add(1, Ordering::Relaxed);
-            }
-            let value = result?;
-            fence.verify_before_ack()?;
-            Ok::<T, ApiError>(value)
+            backup_policy::with_archive_ack(archive.as_deref(), &database, |db| {
+                note()?;
+                fence.verify_before_commit()?;
+                let result = {
+                    #[cfg(any(test, feature = "ha-fault-barriers"))]
+                    let _section = writer_authority::request_site::commit_section(site);
+                    guard::within(hidden, || operation(db))
+                };
+                if result
+                    .as_ref()
+                    .is_err_and(|error| error.code == "commit_indeterminate")
+                {
+                    metrics.commit_failures.fetch_add(1, Ordering::Relaxed);
+                }
+                let value = result?;
+                if archive.is_none() {
+                    fence.verify_before_ack()?;
+                }
+                Ok::<T, ApiError>(value)
+            })
         })
         .await
         .map_err(internal)??;
@@ -891,17 +922,7 @@ impl Service {
         if !diagnostic {
             self.writer_fence.admit_read()?;
         }
-        let fence = self.writer_fence.clone();
-        self.run_read_then(
-            move |db| {
-                if !diagnostic {
-                    fence.admit_read()?;
-                }
-                operation(db)
-            },
-            Ok,
-        )
-        .await
+        self.run_read_then(operation, Ok).await
     }
 
     /// Capture bounded immutable state under the owner lock, then perform work
@@ -921,10 +942,14 @@ impl Service {
         let database = self.database.clone();
         let hidden = guard::current();
         let note = reader_staleness::note_read(self);
+        let fence = (!writer_fence::diagnostic_read()).then(|| self.writer_fence.clone());
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let prepared = {
                 let owner = database.read().map_err(internal)?;
+                if let Some(fence) = fence {
+                    fence.admit_read()?;
+                }
                 note()?;
                 guard::within(hidden.clone(), || {
                     prepare(owner.as_ref().ok_or_else(unavailable)?)
@@ -1809,6 +1834,9 @@ async fn observe(
     let mut hidden = false;
     let handling = async {
         if public {
+            if service.archive_before_ack && mutation {
+                return serve_mode::archive_unsupported().into_response();
+            }
             if let Some(role) = role.clone() {
                 request.extensions_mut().insert(role);
             }
@@ -1895,7 +1923,10 @@ async fn observe(
         (handling.await, false)
     };
     if enabled && mutation && response.status().is_success() {
-        let checked = if !service.writer_fence.ready() {
+        let checked = if service.archive_before_ack && !receipt {
+            service.writer_fence.archive_pending();
+            Err(service.writer_fence.archive_failed())
+        } else if !service.writer_fence.ready() {
             Err(gateway::ambiguous_write())
         } else if !receipt {
             let fence = service.writer_fence.clone();

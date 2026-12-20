@@ -142,6 +142,7 @@ fn elapsed_ns(started: Instant) -> u64 {
 
 struct Job {
     operation: Work,
+    archive: Option<Box<backup_policy::ArchiveAck>>,
     reply: oneshot::Sender<Result<Output, ApiError>>,
     _worker: OwnedSemaphorePermit,
     _slot: OwnedSemaphorePermit,
@@ -213,6 +214,7 @@ impl Coordinator {
         &self,
         bytes: usize,
         worker: OwnedSemaphorePermit,
+        archive: Option<Box<backup_policy::ArchiveAck>>,
         operation: impl FnOnce(&mut Database) -> Result<T, ApiError> + Send + 'static,
     ) -> Result<T, ApiError> {
         let busy = || {
@@ -242,6 +244,7 @@ impl Coordinator {
             })?;
         let (reply, receive) = oneshot::channel();
         let job = Job {
+            archive,
             operation: Box::new(move |db| operation(db).map(|value| Box::new(value) as Output)),
             reply,
             _worker: worker,
@@ -305,58 +308,71 @@ fn commit(
     database: &Weak<RwLock<Option<Database>>>,
     metrics: &Metrics,
     counters: &Counters,
-    jobs: Vec<Job>,
+    mut jobs: Vec<Job>,
 ) {
     metrics.group_commit_groups.fetch_add(1, Ordering::Relaxed);
     metrics
         .group_commit_requests
         .fetch_add(jobs.len() as u64, Ordering::Relaxed);
     let mut completed = Vec::with_capacity(jobs.len());
+    let archive = jobs[0].archive.take();
+    let mixed = jobs[1..].iter().any(|job| match (&archive, &job.archive) {
+        (Some(first), Some(next)) => !first.same_runtime(next),
+        (None, None) => false,
+        _ => true,
+    });
     let mut pending = Some(jobs);
     let result = (|| {
-        let database = database.upgrade().ok_or_else(unavailable)?;
-        let mut owner = database.write().map_err(internal)?;
-        let db = owner.as_mut().ok_or_else(unavailable)?;
-        let initial_sequence = db.sequence;
-        let mut sync_started = None;
-        let mut sync_requests = 0;
-        let result = db.durable_group(|db| {
-            for job in pending.take().into_iter().flatten() {
-                let Job {
-                    operation,
-                    reply,
-                    _worker,
-                    _slot,
-                    _bytes,
-                    mut admission,
-                } = job;
-                admission.start();
-                let previous = db.sequence;
-                let outcome = operation(db);
-                if db.sequence != previous {
-                    sync_requests += 1;
-                }
-                completed.push((reply, outcome, _worker, _slot, _bytes, admission));
-            }
-            if db.sequence != initial_sequence && !db.poisoned {
-                sync_started = Some(Instant::now());
-            }
-        });
-        if let Some(started) = sync_started {
-            // Measures the shared durability boundary after the final operation,
-            // including health checks and sync bookkeeping, never mutation time.
-            let elapsed = elapsed_ns(started);
-            counters.sync_count.fetch_add(1, Ordering::Relaxed);
-            counters
-                .sync_requests
-                .fetch_add(sync_requests, Ordering::Relaxed);
-            counters.sync_ns.fetch_add(elapsed, Ordering::Relaxed);
-            counters.sync_max_ns.fetch_max(elapsed, Ordering::Relaxed);
-            if result.is_err() {
-                counters.sync_failures.fetch_add(1, Ordering::Relaxed);
-            }
+        if mixed {
+            return Err(internal("mixed archive policies in one durability group"));
         }
-        result.map_err(ApiError::from)
+        let database = database.upgrade().ok_or_else(unavailable)?;
+        backup_policy::with_archive_ack(archive.as_deref(), &database, |db| {
+            let initial_sequence = db.sequence;
+            let mut sync_started = None;
+            let mut sync_requests = 0;
+            let result = db.durable_group(|db| {
+                for job in pending.take().into_iter().flatten() {
+                    let Job {
+                        operation,
+                        archive: _,
+                        reply,
+                        _worker,
+                        _slot,
+                        _bytes,
+                        mut admission,
+                    } = job;
+                    admission.start();
+                    let previous = db.sequence;
+                    let mut outcome = operation(db);
+                    if db.sequence != previous {
+                        sync_requests += 1;
+                        if archive.is_some() && outcome.is_err() {
+                            outcome = Err(gateway::ambiguous_write());
+                        }
+                    }
+                    completed.push((reply, outcome, _worker, _slot, _bytes, admission));
+                }
+                if db.sequence != initial_sequence && !db.poisoned {
+                    sync_started = Some(Instant::now());
+                }
+            });
+            if let Some(started) = sync_started {
+                // Measures the shared durability boundary after the final operation,
+                // including health checks and sync bookkeeping, never mutation time.
+                let elapsed = elapsed_ns(started);
+                counters.sync_count.fetch_add(1, Ordering::Relaxed);
+                counters
+                    .sync_requests
+                    .fetch_add(sync_requests, Ordering::Relaxed);
+                counters.sync_ns.fetch_add(elapsed, Ordering::Relaxed);
+                counters.sync_max_ns.fetch_max(elapsed, Ordering::Relaxed);
+                if result.is_err() {
+                    counters.sync_failures.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            result.map_err(ApiError::from)
+        })
     })();
     if let Some(jobs) = pending {
         for job in jobs {
@@ -364,7 +380,9 @@ fn commit(
                 Err(error) => error.clone(),
                 Ok(()) => internal("durability group skipped queued writes"),
             };
-            if job.reply.send(Err(error)).is_err() {
+            let Job { reply, .. } = job;
+            drop((job._worker, job._slot, job._bytes, job.admission));
+            if reply.send(Err(error)).is_err() {
                 counters
                     .disconnected_replies
                     .fetch_add(1, Ordering::Relaxed);

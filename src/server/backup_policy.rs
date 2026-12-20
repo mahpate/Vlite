@@ -651,7 +651,8 @@ impl Drop for Held<'_> {
 #[derive(Clone)]
 pub(super) struct Handle {
     database: Weak<RwLock<Option<Database>>>,
-    workers: Arc<Semaphore>,
+    // None only while publishing on a mutation worker that holds its permit.
+    workers: Option<Arc<Semaphore>>,
     admin: Weak<admin::AdminState>,
     webhooks: Arc<webhooks::Dispatcher>,
     served: Arc<reserved::Served>,
@@ -665,7 +666,7 @@ impl Handle {
     pub(super) fn new(s: &Service) -> Self {
         Self {
             database: Arc::downgrade(&s.database),
-            workers: s.workers.clone(),
+            workers: Some(s.workers.clone()),
             admin: Arc::downgrade(&s.admin),
             webhooks: s.webhooks.clone(),
             served: s.memory_bindings.clone(),
@@ -674,6 +675,18 @@ impl Handle {
             metrics: s.metrics.clone(),
             writer_fence: s.writer_fence.clone(),
         }
+    }
+
+    fn copy_permit(&self) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, ApiError> {
+        self.workers
+            .as_ref()
+            .map(|workers| {
+                workers
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| busy_queue())
+            })
+            .transpose()
     }
 
     fn refusal(&self) -> Result<(), ApiError> {
@@ -2194,9 +2207,7 @@ impl Runtime {
         // cut, and a change between the two fails this checkpoint.
         let before = recovery_bundle::capture(&admin, &handle.webhooks, now)?;
         let (segment, memory, cut) = {
-            let Ok(_permit) = handle.workers.clone().try_acquire_owned() else {
-                return Err(busy_queue());
-            };
+            let _permit = handle.copy_permit()?;
             let database = handle.database.upgrade().ok_or_else(unavailable)?;
             // Writers and binding reloads take the write lock, so the cut and
             // the binding set read here belong together.
@@ -2494,9 +2505,7 @@ impl Runtime {
         // the two fails the set instead of pairing mismatched states.
         let before = recovery_bundle::capture(&admin, &handle.webhooks, now)?;
         let (staged, memory, cut) = {
-            let Ok(_permit) = handle.workers.clone().try_acquire_owned() else {
-                return Err(busy_queue());
-            };
+            let _permit = handle.copy_permit()?;
             let database = handle.database.upgrade().ok_or_else(unavailable)?;
             let mut owner = database.write().map_err(internal)?;
             let db = owner.as_mut().ok_or_else(unavailable)?;
@@ -3061,6 +3070,156 @@ fn runtime(s: &Service) -> Result<Arc<Runtime>, ApiError> {
             "configure VLITE_ADMIN_DIR to enable cloud backups",
         )
     })
+}
+
+/// One publisher per database, including scheduled snapshots and checkpoints.
+/// Reserve the slot before mutating: contention is a refusal, not an unknown
+/// write. The blocking worker owns the publication even after a disconnect.
+pub(super) struct ArchiveAck {
+    runtime: Arc<Runtime>,
+    handle: Handle,
+}
+
+impl ArchiveAck {
+    pub(super) fn for_write(s: &Service) -> Result<Option<Box<Self>>, ApiError> {
+        if !s.archive_before_ack {
+            return Ok(None);
+        }
+        let mut handle = Handle::new(s);
+        handle.workers = None;
+        Ok(Some(Box::new(Self {
+            runtime: runtime(s)?,
+            handle,
+        })))
+    }
+
+    pub(super) fn same_runtime(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.runtime, &other.runtime)
+    }
+
+    fn head(&self) -> Result<cloud::archive::HaArchive, ApiError> {
+        self.handle.refusal()?;
+        let (sets, policy, installation) = self.runtime.connect()?;
+        if policy.archive_interval_ms().is_none() || self.handle.writer_fence.is_disposable() {
+            return Err(not_configured());
+        }
+        self.handle
+            .check_authority(&policy.target, Some(&installation))?;
+        if sets.owner()?.as_ref() != Some(&installation) {
+            return Err(unavailable());
+        }
+        let (store, claim) = self
+            .handle
+            .writer_fence
+            .authority()
+            .ok_or_else(unavailable)?;
+        let archive = sets
+            .open_archive_ha(store, claim)
+            .map_err(|e| self.handle.ha_error(e))?;
+        let admitted = Admitted {
+            policy,
+            revision: lock(&self.runtime.state)?.status.policy_updated_unix_ms,
+        };
+        if !archive.manifest.manifest.encrypted
+            || archive.manifest.manifest.policy != admitted.capture()?
+        {
+            return Err(unavailable());
+        }
+        Ok(archive)
+    }
+
+    fn publish(&self, sequence: u64, header: &str) -> Result<(), ApiError> {
+        match self.runtime.archive_cycle(&self.handle) {
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.code,
+                    "pitr_archive_full" | "pitr_delta_too_large" | "pitr_history_floor_advanced"
+                ) =>
+            {
+                self.runtime.cycle(&self.handle, false)?;
+            }
+            Err(error) => return Err(error),
+        }
+        let archive = self.head()?;
+        if archive.head.sequence != sequence
+            || archive.manifest.manifest.database.header_sha256.as_deref() != Some(header)
+        {
+            return Err(unavailable());
+        }
+        self.handle.writer_fence.confirm_archive(&archive.head)
+    }
+}
+
+/// A group publishes its final sequence once, after its shared sync succeeds.
+/// All earlier successful jobs are in that same contiguous prefix.
+pub(super) fn with_archive_ack<T>(
+    ack: Option<&ArchiveAck>,
+    database: &RwLock<Option<Database>>,
+    write: impl FnOnce(&mut Database) -> Result<T, ApiError>,
+) -> Result<T, ApiError> {
+    let Some(ack) = ack else {
+        let mut owner = database.write().map_err(internal)?;
+        return write(owner.as_mut().ok_or_else(unavailable)?);
+    };
+    let _active = ack.runtime.enter()?;
+    let _busy = ack.runtime.try_busy()?;
+    let archive = ack.head()?;
+    ack.runtime.authorized(&ack.handle)?;
+    let key = ack.handle.key().ok_or_else(unavailable)?;
+    let mut owner = database.write().map_err(internal)?;
+    let db = owner.as_mut().ok_or_else(unavailable)?;
+    let header = {
+        let _scan = db.lock_log_scan().map_err(internal)?;
+        let log =
+            crate::format::read_log_header(&mut &db.file, Some(key)).map_err(|_| unavailable())?;
+        cloud::sha_hex(&log.raw)
+    };
+    if archive.head.sequence != db.sequence
+        || archive.manifest.manifest.database.header_sha256.as_ref() != Some(&header)
+        || archive.manifest.manifest.source_lineage != lineage_hex(db.lineage())
+    {
+        return Err(unavailable());
+    }
+    let result = write(db);
+    let sequence = db.sequence;
+    let fence = &ack.handle.writer_fence;
+    if db.poisoned
+        || result
+            .as_ref()
+            .is_err_and(|e| e.code == "commit_indeterminate")
+    {
+        fence.archive_pending();
+        return Err(fence.archive_failed());
+    }
+    if sequence == archive.head.sequence {
+        drop(owner);
+        let value = result?;
+        fence
+            .confirm_archive(&archive.head)
+            .map_err(|_| fence.archive_failed())?;
+        return Ok(value);
+    }
+    fence.archive_pending();
+    drop(owner);
+    if result.is_err() {
+        return Err(fence.archive_failed());
+    }
+    // The local commit is durable. Even an unwinding publisher must stop
+    // the writer and wake all group waiters with an ambiguous outcome.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ack.publish(sequence, &header)
+    }))
+    .unwrap_or_else(|_| Err(internal("archive publication interrupted")))
+    .map_err(|error| {
+        logs::stderr_quiet(
+            "error",
+            "cloud_backup",
+            json!({"event":"writer_archive_ack_failed","code":error.code}).to_string(),
+        );
+        fence.archive_failed()
+    })?;
+    result
 }
 
 fn set_id(id: &str) -> Result<(), ApiError> {
@@ -5542,6 +5701,359 @@ pub(super) mod tests {
         assert_eq!(restored.get(6).unwrap().unwrap().payload, ENCRYPTED_MARKER);
         restored.close().unwrap();
         assert!(Database::open_read_only(&fetched.database).is_err());
+    }
+
+    fn synchronous_writer(grouped: bool) -> (Env, authority::AuthorityStore) {
+        let key = crate::EncryptionKey::from_bytes([7; 32]);
+        let (mut env, store) = encrypted_ha(&key, archiving());
+        env.service
+            .database
+            .write()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .set_durability(crate::Durability::Full)
+            .unwrap();
+        assert!(env.service.admin.cloud.set(env.runtime.clone()).is_ok());
+        env.service = env.service.with_archive_before_ack().unwrap();
+        env.service.workers = Arc::new(Semaphore::new(1));
+        if grouped {
+            env.service = env.service.with_group_commit(Default::default()).unwrap();
+        }
+        (env, store)
+    }
+
+    #[tokio::test]
+    async fn encrypted_ack_requires_a_current_keyed_baseline_before_mutating() {
+        let (mut env, _) = synchronous_writer(false);
+        let write = |db: &mut Database| Ok(db.put(5, &[1., 2., 3.], b"a5")?);
+        assert!(env.service.run(write).await.is_err());
+        env.runtime.run_now(&Handle::new(&env.service)).unwrap();
+        env.service.encryption_key = Some(crate::EncryptionKey::from_bytes([8; 32]));
+        assert!(env.service.run(write).await.is_err());
+        assert!(
+            env.service
+                .database
+                .read()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .get(5)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn encrypted_ack_covers_the_last_frame_with_one_worker_and_no_owner_lock_during_upload() {
+        for grouped in [false, true] {
+            let (env, store) = synchronous_writer(grouped);
+            env.runtime.run_now(&Handle::new(&env.service)).unwrap();
+            let baseline = store.read().unwrap().record.head.unwrap();
+            let database = env.service.database.clone();
+            let fence = env.service.writer_fence.clone();
+            env.meta
+                .hook(Op::Put, "vlite/prod/authority.json", move || {
+                    assert!(database.try_write().is_ok());
+                    assert!(fence.admit_read().is_err());
+                    assert!(fence.admit_mutation().is_err());
+                });
+            let sequence = env
+                .service
+                .run_mutation(256, |db| {
+                    db.put(5, &[1., 2., 3.], b"a5")?;
+                    db.put(6, &[1., 2., 3.], b"a6")?;
+                    Ok(db.sequence)
+                })
+                .await
+                .unwrap();
+            assert_eq!(sequence, baseline.sequence + 2);
+            let observed = store.read().unwrap();
+            let head = observed.record.head.as_ref().unwrap();
+            assert_eq!(head.sequence, sequence);
+            assert!(head.index_sha256.is_some());
+            assert!(env.service.writer_fence.admit_read().is_ok());
+            let transfer = store
+                .prepare_transfer(&observed, observed.record.epoch, &observed.record.revision)
+                .unwrap();
+            assert_eq!(transfer.record.base.as_ref(), Some(head));
+        }
+    }
+
+    #[tokio::test]
+    async fn encrypted_ack_refuses_a_busy_runtime_or_changed_policy_before_commit() {
+        let (env, store) = synchronous_writer(false);
+        let handle = Handle::new(&env.service);
+        env.runtime.run_now(&handle).unwrap();
+        let baseline = store.read().unwrap().record.head.unwrap();
+        let busy = env.runtime.try_busy().unwrap();
+        let unexpected =
+            |_: &mut Database| -> Result<(), ApiError> { panic!("unexpected mutation") };
+        assert_eq!(code(env.service.run(unexpected).await), "cloud_backup_busy");
+        drop(busy);
+        env.runtime
+            .configure(archiving(), &handle, BASE + 1)
+            .unwrap();
+        assert!(env.service.run(unexpected).await.is_err());
+        assert_eq!(store.read().unwrap().record.head.unwrap(), baseline);
+        env.runtime.run_now(&handle).unwrap();
+        env.service
+            .run(|db| Ok(db.put(5, &[1., 2., 3.], b"a5")?))
+            .await
+            .unwrap();
+        let head = store.read().unwrap().record.head.unwrap();
+        assert_eq!(head.sequence, baseline.sequence + 1);
+        let digest = head.index_sha256.as_ref().unwrap();
+        let index = env
+            .data
+            .names()
+            .into_iter()
+            .find(|n| n.ends_with(digest))
+            .unwrap();
+        env.data.remove(&index);
+        assert!(env.service.run(unexpected).await.is_err());
+        assert_eq!(store.read().unwrap().record.head.unwrap(), head);
+    }
+
+    #[tokio::test]
+    async fn encrypted_ack_does_not_reclaim_a_missing_or_reassigned_prefix() {
+        let (env, store) = synchronous_writer(false);
+        env.runtime.run_now(&Handle::new(&env.service)).unwrap();
+        let baseline = store.read().unwrap().record.head.unwrap();
+        let owner = "vlite/prod/owner.json";
+        let mut other: Value = serde_json::from_slice(&env.meta.raw(owner).unwrap()).unwrap();
+        other["installation_id"] = json!("fedcba9876543210");
+        env.meta.remove(owner);
+        for replacement in [None, Some(serde_json::to_vec(&other).unwrap())] {
+            if let Some(bytes) = &replacement {
+                env.meta.set_raw(owner, bytes);
+            }
+            assert!(
+                env.service
+                    .run(|db| Ok(db.put(5, &[1., 2., 3.], b"a5")?))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(env.meta.raw(owner), replacement);
+            assert_eq!(store.read().unwrap().record.head.as_ref(), Some(&baseline));
+            assert_eq!(
+                env.service.run_read(|db| Ok(db.sequence)).await.unwrap(),
+                baseline.sequence
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn encrypted_ack_stops_if_the_publication_worker_unwinds() {
+        for grouped in [false, true] {
+            let (env, store) = synchronous_writer(grouped);
+            env.runtime.run_now(&Handle::new(&env.service)).unwrap();
+            let baseline = store.read().unwrap().record.head;
+            env.meta.hook(Op::Put, "vlite/prod/authority.json", || {
+                panic!("interrupted publication")
+            });
+            let result = env
+                .service
+                .run_mutation(256, |db| Ok(db.put(5, &[1., 2., 3.], b"a5")?))
+                .await;
+            assert_eq!(code(result), "write_outcome_unknown");
+            assert!(*env.service.writer_stop_signal().unwrap().borrow());
+            assert!(env.service.writer_fence.admit_read().is_err());
+            assert!(env.service.writer_fence.admit_mutation().is_err());
+            assert_eq!(store.read().unwrap().record.head, baseline);
+        }
+    }
+
+    #[tokio::test]
+    async fn encrypted_ack_publishes_one_group_even_if_a_caller_disconnects_during_upload() {
+        let (mut env, store) = synchronous_writer(false);
+        env.service.workers = Arc::new(Semaphore::new(3));
+        env.service = env
+            .service
+            .with_group_commit(GroupCommitConfig {
+                max_requests: 2,
+                max_delay: Duration::from_millis(100),
+                ..Default::default()
+            })
+            .unwrap();
+        env.runtime.run_now(&Handle::new(&env.service)).unwrap();
+        let baseline = store.read().unwrap().record.head.unwrap();
+        let (entered, held) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        env.meta
+            .hook(Op::Put, "vlite/prod/authority.json", move || {
+                entered.send(()).unwrap();
+                released.recv_timeout(Duration::from_secs(10)).unwrap();
+            });
+        let put = |id| {
+            let service = env.service.clone();
+            tokio::spawn(async move {
+                service
+                    .run_mutation(256, move |db| Ok(db.put(id, &[1., 2., 3.], b"data")?))
+                    .await
+            })
+        };
+        let first = put(5);
+        let second = put(6);
+        tokio::time::timeout(Duration::from_secs(10), held)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!first.is_finished() && !second.is_finished());
+        assert_eq!(store.read().unwrap().record.head.unwrap(), baseline);
+        assert!(
+            env.service
+                .run_read_then(|db| Ok(db.sequence), Ok)
+                .await
+                .is_err()
+        );
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        release.send(()).unwrap();
+        second.await.unwrap().unwrap();
+        let head = store.read().unwrap().record.head.unwrap();
+        assert_eq!(head.sequence, baseline.sequence + 2);
+        assert_eq!(
+            env.runtime.view().unwrap()["status"]["archive"]["checkpoints"],
+            1
+        );
+        assert_eq!(
+            env.service
+                .run_read_then(|db| Ok(db.sequence), Ok)
+                .await
+                .unwrap(),
+            head.sequence
+        );
+    }
+
+    #[tokio::test]
+    async fn encrypted_ack_handles_applied_and_unconfirmed_head_cas_and_transfer() {
+        const AUTHORITY: &str = "vlite/prod/authority.json";
+        for (applied, confirmed) in [(true, true), (true, false), (false, false)] {
+            let (env, store) = synchronous_writer(false);
+            env.runtime.run_now(&Handle::new(&env.service)).unwrap();
+            let observed = store.read().unwrap();
+            let baseline = observed.record.head.clone().unwrap();
+            if applied {
+                env.meta.fault(Op::Put, AUTHORITY, Fault::After, 0, 1);
+                if !confirmed {
+                    let meta = env.meta.clone();
+                    env.meta.hook(Op::Put, AUTHORITY, move || {
+                        meta.fault(Op::Get, AUTHORITY, Fault::Before, 0, 1);
+                    });
+                }
+            } else {
+                let other = authority::AuthorityStore::new(env.meta.clone(), "vlite/prod/".into());
+                env.meta.hook(Op::Put, AUTHORITY, move || {
+                    other
+                        .prepare_transfer(
+                            &observed,
+                            observed.record.epoch,
+                            &observed.record.revision,
+                        )
+                        .unwrap();
+                });
+            }
+            let result = env
+                .service
+                .run(|db| Ok(db.put(5, &[1., 2., 3.], b"a5")?))
+                .await;
+            if confirmed {
+                result.unwrap();
+                assert!(env.service.writer_fence.admit_read().is_ok());
+            } else {
+                assert_eq!(code(result), "write_outcome_unknown");
+                assert!(*env.service.writer_stop_signal().unwrap().borrow());
+                assert!(env.service.writer_fence.admit_read().is_err());
+            }
+            let record = store.read().unwrap().record;
+            if applied {
+                assert_eq!(record.head.unwrap().sequence, baseline.sequence + 1);
+            } else {
+                assert_eq!(record.base, Some(baseline));
+                assert!(record.head.is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn encrypted_ack_rolls_a_full_archive_into_a_confirmed_snapshot() {
+        let (env, store) = synchronous_writer(false);
+        env.runtime.run_now(&Handle::new(&env.service)).unwrap();
+        let baseline = store.read().unwrap().record.head.unwrap();
+        let max = cloud::archive::MAX_CHECKPOINTS as u64;
+        for id in 1..=max + 1 {
+            env.service
+                .run(move |db| Ok(db.put(5, &[1., 2., 3.], &id.to_le_bytes())?))
+                .await
+                .unwrap();
+            let head = store.read().unwrap().record.head.unwrap();
+            assert_eq!(head.sequence, baseline.sequence + id);
+            if head.set_id != baseline.set_id {
+                // A metadata-size bound may also force an earlier rollover.
+                assert!(head.index_sha256.is_none());
+                assert!(env.service.writer_fence.admit_read().is_ok());
+                return;
+            }
+            assert!(head.index_sha256.is_some());
+        }
+        panic!("archive exceeded the checkpoint limit without a fresh baseline");
+    }
+
+    #[tokio::test]
+    async fn encrypted_ack_never_publishes_a_failed_group_sync() {
+        let (env, store) = synchronous_writer(true);
+        env.runtime.run_now(&Handle::new(&env.service)).unwrap();
+        let baseline = store.read().unwrap().record.head.unwrap();
+        env.service
+            .database
+            .write()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .fail_next_group_sync = true;
+        let result = env
+            .service
+            .run_mutation(256, |db| Ok(db.put(5, &[1., 2., 3.], b"a5")?))
+            .await;
+        assert_eq!(code(result), "write_outcome_unknown");
+        assert_eq!(store.read().unwrap().record.head.unwrap(), baseline);
+        assert!(*env.service.writer_stop_signal().unwrap().borrow());
+    }
+
+    #[tokio::test]
+    async fn encrypted_ack_latches_unconfirmed_publication_and_never_retries_mutations() {
+        for grouped in [false, true] {
+            let (env, store) = synchronous_writer(grouped);
+            env.runtime.run_now(&Handle::new(&env.service)).unwrap();
+            let baseline = store.read().unwrap().record.head.unwrap();
+            env.meta
+                .fault(Op::Put, "vlite/prod/authority.json", Fault::Before, 0, 1);
+            let result = env
+                .service
+                .run_mutation(256, |db| Ok(db.put(5, &[1., 2., 3.], b"a5")?))
+                .await;
+            assert_eq!(code(result), "write_outcome_unknown");
+            assert_eq!(store.read().unwrap().record.head.unwrap(), baseline);
+            assert!(env.service.writer_fence.admit_mutation().is_err());
+            assert!(env.service.writer_fence.admit_read().is_err());
+            assert!(
+                env.service
+                    .run(|db| Ok(db.put(6, &[1., 2., 3.], b"a6")?))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                env.service
+                    .database
+                    .read()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .sequence,
+                baseline.sequence + 1
+            );
+        }
     }
 
     #[test]

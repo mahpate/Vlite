@@ -3584,7 +3584,7 @@ mod linux {
                         $params.Principal = $principal
                         foreach ($storage in 'AzureFile', 'NfsAzureFile') {
                             $params.WriterStorageType = $storage
-                            $pull = if ($storage -eq 'NfsAzureFile') { @{ ImageRegistryServer = 'example.azurecr.io' } } else { @{} }
+                            $pull = if ($storage -eq 'NfsAzureFile') { @{ ImageRegistryServer = 'example.azurecr.io'; ArchiveBeforeAck = $true } } else { @{} }
                             New-VLiteHaTenantInstallerProfile @params @pull | ConvertTo-Json -Depth 32 -Compress
                         }
                     }

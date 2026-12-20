@@ -57,6 +57,7 @@ function New-VLiteHaTenantInstallerProfile {
         [Parameter(Mandatory)][ValidatePattern('(?-i)\Alinux/amd64\z')][string]$ImagePlatform,
         [Parameter(Mandatory)][ValidatePattern('(?-i)\A[a-z0-9][a-z0-9./:_-]*@sha256:[0-9a-f]{64}\z')][string]$Image,
         [AllowEmptyString()][string]$ImageRegistryServer,
+        [switch]$ArchiveBeforeAck,
         [Parameter(Mandatory)][ValidatePattern('(?-i)\A[a-z0-9]+\z')][string]$Location,
         [Parameter(Mandatory)][string]$EnvironmentId,
         [Parameter(Mandatory)][string]$StorageId,
@@ -208,6 +209,9 @@ function New-VLiteHaTenantInstallerProfile {
                 )
             }
         }
+    }
+    if ($ArchiveBeforeAck) {
+        $writer.properties.template.containers[0].args += '--archive-before-ack'
     }
     if ($PSBoundParameters.ContainsKey('ImageRegistryServer')) {
         Add-VLiteHaImageRegistry @{ ImageRegistryServer = $ImageRegistryServer } $writer.properties.configuration $WriterIdentityId
