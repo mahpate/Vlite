@@ -5545,6 +5545,107 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn encrypted_ha_checkpoint_publication_orders_manual_transfer() {
+        use super::super::authority::AuthorityError;
+
+        const AUTHORITY: &str = "vlite/prod/authority.json";
+        let key = crate::EncryptionKey::from_bytes([7; 32]);
+        for checkpoint_wins in [true, false] {
+            let (env, store) = encrypted_ha(&key, archiving());
+            let h = Handle::new(&env.service);
+            env.runtime.run_now(&h).unwrap();
+            let observed = store.read().unwrap();
+            let baseline = observed.record.head.as_ref().unwrap();
+            let sequence = baseline.sequence + 1;
+            put(&env, 5..=5);
+
+            let transferred = if checkpoint_wins {
+                // Publish after the operator's read, just before its transfer CAS.
+                let runtime = env.runtime.clone();
+                env.meta.hook(Op::Put, AUTHORITY, move || {
+                    let report = runtime.archive_now(&h).unwrap();
+                    assert_eq!(report["checkpoint"]["sequence"], sequence);
+                });
+                assert!(matches!(
+                    store.prepare_transfer(
+                        &observed,
+                        observed.record.epoch,
+                        &observed.record.revision
+                    ),
+                    Err(AuthorityError::Lost)
+                ));
+                let fresh = store.read().unwrap();
+                let head = fresh.record.head.as_ref().unwrap();
+                assert_eq!(head.sequence, sequence);
+                assert!(head.index_sha256.is_some());
+                let transferred = store
+                    .prepare_transfer(&fresh, fresh.record.epoch, &fresh.record.revision)
+                    .unwrap();
+                assert_eq!(transferred.record.base.as_ref(), Some(head));
+                transferred
+            } else {
+                // Transfer after the checkpoint uploads, just before its head CAS.
+                let transfer = super::super::authority::AuthorityStore::new(
+                    env.meta.clone(),
+                    "vlite/prod/".into(),
+                );
+                let stale = observed.clone();
+                env.meta.hook(Op::Put, AUTHORITY, move || {
+                    transfer
+                        .prepare_transfer(&stale, stale.record.epoch, &stale.record.revision)
+                        .unwrap();
+                });
+                assert_eq!(
+                    code(env.runtime.archive_now(&h)),
+                    "writer_authority_unavailable"
+                );
+                let transferred = store.read().unwrap();
+                assert_eq!(transferred.record.base.as_ref(), Some(baseline));
+                transferred
+            };
+            assert_eq!(transferred.record.epoch, observed.record.epoch + 1);
+            assert!(transferred.record.head.is_none());
+
+            drop(env.service.database.write().unwrap().take().unwrap());
+            std::fs::remove_file(env.root.join("live.vlite")).unwrap();
+            let sets = Sets::new(
+                env.meta.clone(),
+                env.data.clone(),
+                false,
+                "vlite/prod/".into(),
+            );
+            let base = transferred.record.base.as_ref().unwrap();
+            let pin = sets
+                .pin(&base.set_id, "takeover", cloud::PinKind::Operation, now())
+                .unwrap();
+            let work = tempfile::tempdir_in(&env.root).unwrap();
+            let fetched = sets
+                .fetch_with_key(
+                    &base.set_id,
+                    &pin.id,
+                    work.path(),
+                    cloud::MAX_DATABASE_BYTES,
+                    Some(&key),
+                )
+                .unwrap();
+            let replayed = sets
+                .restore_ha_head_with_key(&fetched, work.path(), base, Some(&key))
+                .unwrap();
+            assert_eq!(
+                replayed.map(|result| result.checkpoint.sequence),
+                checkpoint_wins.then_some(sequence)
+            );
+            let restored = Database::open_read_only_encrypted(&fetched.database, &key).unwrap();
+            let record = restored.get(5).unwrap();
+            assert_eq!(
+                record.as_ref().map(|record| record.payload.as_slice()),
+                checkpoint_wins.then_some(&b"a5"[..])
+            );
+            restored.close().unwrap();
+        }
+    }
+
+    #[test]
     fn encrypted_ha_writer_refuses_restore_and_a_mismatched_key() {
         let key = crate::EncryptionKey::from_bytes([7; 32]);
         let (env, store) = encrypted_ha(&key, archiving());
