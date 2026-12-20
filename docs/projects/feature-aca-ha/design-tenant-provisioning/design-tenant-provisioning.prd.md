@@ -2375,7 +2375,7 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   2. Before any read, the declared reader app body (`desired`) must yield a reader delivery and match the binding's `config_digest` and `delivery_generation`.
   3. One GET of the bound app (`api-version=2026-07-01`). Its observed digest must equal the binding's. Storage, identity or secret drift against `desired` refuses.
   4. The app's single user-assigned identity must be the bound reader identity and echo its `clientId` and a GUID `principalId`. One GET of that identity resource must agree on `principalId` and `clientId` and give a GUID `tenantId`, which becomes the subject's directory tenant.
-  5. List every revision. Then list the replicas of every active revision only; inactive revisions are listed but never read for replicas.
+  5. List every revision. List its replicas even for an inactive revision reporting zero; require the complete list to agree with the reported count (ITEM-012 follow-up).
   6. The lease is `min(observer bound, binding staleness bound) - elapsed`. An exhausted lease refuses.
 - **Nothing is filled from `desired`.** Each field comes from the read. A missing, malformed, foreign or duplicate field refuses `reader_evidence_unproven`. This covers:
   - non-200 or oversized bodies, duplicate JSON keys and a mismatched echoed `id`;
@@ -2391,7 +2391,7 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   Revision `active` and replica counts are eventually consistent platform state. They are observations only and never prove that a replica stopped (`replica_stop_unproven` still refuses).
 - **Tests (5 new).**
   - `the_reader_fleet_is_read_from_arm_and_collected`
-  - `inactive_revisions_are_listed_but_not_read_for_replicas`
+  - `inactive_revisions_need_a_complete_empty_replica_list` (updated in ITEM-012)
   - `any_unproven_inventory_field_refuses` (23 cases)
   - `an_unbound_or_unreadable_fleet_read_refuses`
   - `a_fleet_disagreeing_with_scope_or_serving_refuses_collection`
@@ -7633,3 +7633,14 @@ installer also starts the generated opt-in writer and its separate reader.
 This is local Blob emulator evidence, not proof of Azure storage
 durability, writer exclusion, response timing across transfer, capacity,
 production activation or automatic provisioning on ACA.
+
+**ITEM-012: reader checkpoint and inventory corroboration (partial).**
+The offline collector and the lifecycle publication check require every
+replica's applied sequence to equal the observed serving head's sequence.
+An archive set ID alone did not detect a checkpoint advancing within the
+same set. The installed reader fixture takes the sequence from the response
+to a signed read, separately from the set ID on its pin. The ARM observer
+must also corroborate a reported zero count with a complete empty replica
+list for each inactive revision. Missing or contradictory lists refuse.
+These checks do not supply live observer leases, prove effective permissions
+or authorize customer traffic.

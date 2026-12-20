@@ -877,6 +877,7 @@ pub(super) mod tests {
                 app: app.into(),
                 revision: revision.into(),
                 set_id: HEAD.into(),
+                applied_sequence: 1,
                 lineage,
                 binding_generation,
                 epoch: 1,

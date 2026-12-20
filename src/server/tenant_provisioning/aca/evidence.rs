@@ -547,6 +547,7 @@ pub(in crate::server::tenant_provisioning) fn collect_fleet(
         || state.replicas.iter().any(|r| {
             !r.app.eq_ignore_ascii_case(&binding.app)
                 || r.set_id != head.set_id
+                || r.applied_sequence != head.sequence
                 || r.lineage != binding.lineage
                 || r.binding_generation != binding.binding_generation
                 || Some(r.epoch) != binding.epoch

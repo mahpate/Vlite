@@ -1079,8 +1079,11 @@ an update without a proven fence.
   (otherwise `reader_base_transition`), the tenant's reader app is owned and
   runs the desired configuration in one active revision
   (`reader_revision_unproven`), and every replica runs in that app and
-  revision, follows the same set, lineage, binding and epoch, is not failed,
-  and is fresh within its bound (`replica_ineligible`). Eligibility is proven
+  revision, matches the head's set and applied sequence, has the same lineage,
+  binding and epoch, is not failed, and is fresh within its bound
+  (`replica_ineligible`). A pin alone cannot show that the replica applied a
+  later checkpoint in the same set. The observer also checks the replica list
+  of every inactive revision, even if ARM reports zero. Eligibility is proven
   again from a current observation on every attempt before an endpoint is
   published, so a retry never publishes on an earlier attempt's proof. Only
   a publication that already committed is recovered from its receipt without

@@ -238,7 +238,7 @@ const REVISION_TYPE: &str = "Microsoft.App/containerApps/revisions";
 
 /// The reader app's platform inventory read by the observer (option A item
 /// 1b): the app, its reader identity's directory mapping, every listed
-/// revision and every replica of each active revision. A bounded-staleness
+/// revision and its replicas, including claimed empty lists. A bounded-staleness
 /// observation, never a fence and never filled from `desired`: a field the
 /// read does not show exactly refuses `reader_evidence_unproven`. The current
 /// transport cannot attest source freshness, so non-test fleet reads refuse.
@@ -320,7 +320,7 @@ impl ArmFleet<'_> {
         let revisions = self.revisions(&binding.app, name, desired, &app)?;
         let mut replicas = Vec::new();
         let mut names = BTreeSet::new();
-        for (revision, count) in revisions.iter().filter(|(r, _)| r.active) {
+        for (revision, count) in &revisions {
             let listed = self.replicas(&binding.app, &revision.name)?;
             if u64::try_from(listed.len()).ok() != Some(*count) {
                 return Err(unproven());
@@ -1145,16 +1145,23 @@ mod tests {
     }
 
     #[test]
-    fn inactive_revisions_are_listed_but_not_read_for_replicas() {
+    fn inactive_revisions_need_a_complete_empty_replica_list() {
         let mut inventory = Inventory::new();
         inventory
             .revisions
             .push(revision_item("contoso-reader--rev0", false, 0));
-        let reads = inventory.arm();
+        let mut reads = inventory.arm();
+        unproven_read(read(&reads));
+        let path = format!("{APP}/revisions/contoso-reader--rev0/replicas");
+        let url = key(&format!("{BASE}{path}?api-version={ACA_API}"));
+        let lingering = json!({"id":format!("{path}/old-0"), "name":"old-0"});
+        reads.pages.push((url, 200, page(vec![lingering], None)));
+        unproven_read(read(&reads));
+        reads.pages.last_mut().unwrap().2 = page(vec![], None);
         let fleet = read(&reads).unwrap();
         assert_eq!(fleet.value.revisions.len(), 2);
         assert_eq!(fleet.value.replicas.len(), 1);
-        assert!(reads.seen.borrow().iter().all(|url| !url.contains("rev0")));
+        assert_eq!(collect(&reads).unwrap().replicas.len(), 1);
     }
 
     #[track_caller]
@@ -1491,6 +1498,7 @@ mod tests {
 
         let mut idle = Inventory::new();
         idle.revisions[0] = revision_item(REVISION, false, 0);
+        idle.replicas.clear();
         let reads = idle.arm();
         assert!(read(&reads).unwrap().value.replicas.is_empty());
         assert_eq!(

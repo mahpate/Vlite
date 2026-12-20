@@ -209,6 +209,7 @@ pub(in crate::server::tenant_provisioning) fn serving(app: &str, revision: &str)
             app: app.into(),
             revision: revision.into(),
             set_id: HEAD.into(),
+            applied_sequence: 1,
             lineage: 0x1234,
             binding_generation: 3,
             epoch: 1,
@@ -428,6 +429,37 @@ fn fleet_requires_exact_complete_independent_inventory() {
 }
 
 #[test]
+fn every_reader_must_match_the_observed_checkpoint_even_when_the_set_is_unchanged() {
+    let scope = scope();
+    let fleet = FleetReads(|r: &Request| {
+        let mut fleet = platform();
+        fleet.replicas.push(("replica-1".into(), "rev-7".into()));
+        Ok(recorded(r, fleet))
+    });
+    for (sequence, second) in [(0, 0), (2, 1), (2, 2), (2, 3)] {
+        let reads = ServingReads(|r: &Request| {
+            let mut state = serving(APP, "rev-7");
+            let head = state.authority.head.as_mut().unwrap();
+            head.sequence = sequence;
+            head.index_sha256 = (sequence > 0).then(|| "e".repeat(64));
+            state.replicas[0].applied_sequence = sequence;
+            state.replicas.push(ReplicaStatus {
+                replica: "replica-1".into(),
+                applied_sequence: second,
+                ..state.replicas[0].clone()
+            });
+            Ok(recorded(r, state))
+        });
+        let result = collect_fleet(&scope, APP, &fleet, &reads);
+        if sequence == second {
+            assert_eq!(result.unwrap().replicas.len(), 2);
+        } else {
+            assert_eq!(result.err().unwrap().code, "reader_evidence_unproven");
+        }
+    }
+}
+
+#[test]
 fn serving_evidence_cannot_be_a_different_head_replica_or_generation() {
     let edits: Vec<fn(&mut ServingState)> = vec![
         |r| r.archive.account.push_str("other"),
@@ -439,12 +471,18 @@ fn serving_evidence_cannot_be_a_different_head_replica_or_generation() {
         |r| r.authority.lineage = "0000000000005678".into(),
         |r| r.authority.epoch += 1,
         |r| r.authority.head = None,
+        |r| {
+            let head = r.authority.head.as_mut().unwrap();
+            head.index_sha256 = Some("e".repeat(64));
+            head.sequence += 1;
+        },
         |r| r.replicas.clear(),
         |r| r.replicas.push(r.replicas[0].clone()),
         |r| r.replicas[0].replica = "other".into(),
         |r| r.replicas[0].app.push_str("-other"),
         |r| r.replicas[0].revision = "old".into(),
         |r| r.replicas[0].set_id = "20260101T000001Z-0123456789abcdef".into(),
+        |r| r.replicas[0].applied_sequence += 1,
         |r| r.replicas[0].lineage += 1,
         |r| r.replicas[0].binding_generation += 1,
         |r| r.replicas[0].epoch += 1,

@@ -2394,6 +2394,8 @@ pub(super) struct ReplicaStatus {
     pub(super) revision: String,
     /// The verified set the replica serves.
     pub(super) set_id: String,
+    /// Checkpoints advance the applied sequence without replacing the set.
+    pub(super) applied_sequence: u64,
     pub(super) lineage: u64,
     pub(super) binding_generation: u64,
     pub(super) epoch: u64,
@@ -4500,6 +4502,7 @@ impl Driver<'_> {
             !r.app.eq_ignore_ascii_case(&desired.resource)
                 || r.revision != revision
                 || r.set_id != head.set_id
+                || r.applied_sequence != head.sequence
                 || r.lineage != route.lineage
                 || r.binding_generation != route.binding_generation
                 || Some(r.epoch) != route.epoch

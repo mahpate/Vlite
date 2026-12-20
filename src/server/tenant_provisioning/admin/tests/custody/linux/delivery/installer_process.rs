@@ -837,7 +837,8 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
                 .parse::<u64>()
                 .unwrap()
         };
-        assert_eq!(stamp("x-vlite-applied-sequence"), expected_head.sequence);
+        let applied_sequence = stamp("x-vlite-applied-sequence");
+        assert_eq!(applied_sequence, expected_head.sequence);
         assert_eq!(reply.headers()["x-vlite-lineage"], record.lineage);
         let pins = sets.reader_pins()?;
         let [(set_id, pin)] = pins.as_slice() else {
@@ -853,6 +854,7 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
             app: app.clone(),
             revision: revision_name.clone(),
             set_id: set_id.clone(),
+            applied_sequence,
             lineage: u64::from_str_radix(&record.lineage, 16).unwrap(),
             binding_generation: stamp("x-vlite-binding-generation"),
             epoch: stamp("x-vlite-epoch"),

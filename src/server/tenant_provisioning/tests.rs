@@ -5903,6 +5903,7 @@ mod epic_004 {
                 app: READER.into(),
                 revision: "r0".into(),
                 set_id: HEAD.into(),
+                applied_sequence: 1,
                 lineage: 0x1234,
                 binding_generation: 3,
                 epoch: 1,
@@ -6636,6 +6637,10 @@ mod epic_004 {
             let mut recovering = authority(HEAD, 1);
             recovering.phase = Phase::Recovering;
             recovering.head = None;
+            let mut advanced = authority(HEAD, 1);
+            let head = advanced.head.as_mut().unwrap();
+            head.index_sha256 = Some("e".repeat(64));
+            head.sequence += 1;
             let cases = [
                 (
                     FleetObservation::for_test(recovering, vec![replica("replica-0")]),
@@ -6647,6 +6652,12 @@ mod epic_004 {
                 ),
                 // A replica still on a frozen base / replaced head.
                 (with(&|r| r.set_id = BASE.into()), "replica_ineligible"),
+                // A checkpoint can advance without replacing the set.
+                (
+                    FleetObservation::for_test(advanced, vec![replica("replica-0")]),
+                    "replica_ineligible",
+                ),
+                (with(&|r| r.applied_sequence += 1), "replica_ineligible"),
                 (with(&|r| r.lineage = 0x99), "replica_ineligible"),
                 (with(&|r| r.binding_generation = 4), "replica_ineligible"),
                 (with(&|r| r.epoch = 2), "replica_ineligible"),
