@@ -746,6 +746,9 @@ pub(super) fn approve_readers(
         &approval.reader_profile,
         &approval.scaling_rule,
     );
+    if approval.identity.nil_client() && ops.get(&name)?.is_none() {
+        return Err(invalid(NIL_CLIENT_ID));
+    }
     let new = ops.create(&name, &bytes)?;
     if !new {
         let (stored, _) = ops.get(&name)?.ok_or_else(indeterminate)?;
@@ -1843,6 +1846,129 @@ pub(super) mod tests {
         assert_eq!(
             for_reader(&ops, &readers).err().unwrap().code,
             "archive_target_mismatch"
+        );
+    }
+
+    const NIL_CLIENT: &str = "00000000-0000-0000-0000-000000000000";
+
+    fn nil_writer_target() -> ArchiveTarget {
+        let mut t = target(1);
+        t.writer_identities[0].client_id = NIL_CLIENT.into();
+        t
+    }
+
+    #[test]
+    fn a_fresh_create_naming_a_nil_writer_client_id_is_refused_before_anything_is_retained() {
+        let memory = Arc::new(Memory::default());
+        let ops = Operations::new(memory.clone(), PREFIX);
+        let mut second = target(1);
+        second.writer_identities.push(Identity {
+            resource_id: WRITER_MI.replace("contoso-writer", "contoso-writer-2"),
+            client_id: NIL_CLIENT.into(),
+        });
+        for t in [nil_writer_target(), second] {
+            let error = accept(&ops, &profile_bytes(Some(WRITER_MI)), Some(t)).unwrap_err();
+            assert_eq!(
+                (error.status, error.code),
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "operation_request_invalid"
+                )
+            );
+            assert!(memory.list("").unwrap().is_empty());
+        }
+        // Only the all-zero client ID is refused; the subscription GUID in
+        // the identity's resource ID keeps its grammar.
+        let mut near = target(1);
+        near.writer_identities[0].client_id = "00000000-0000-0000-0000-000000000001".into();
+        accept(&ops, &profile_bytes(Some(WRITER_MI)), Some(near)).unwrap();
+    }
+
+    #[test]
+    fn a_historical_create_naming_a_nil_writer_client_id_still_replays_exactly() {
+        let memory = Arc::new(Memory::default());
+        let ops = Operations::new(memory.clone(), PREFIX);
+        let profile = profile_bytes(Some(WRITER_MI));
+        let payload = payload(&profile, Some(nil_writer_target()));
+        let operation_id = Operations::operation_id("admin", "onboard-contoso");
+        let digest = |bytes: &[u8]| hex(&Sha256::digest(bytes));
+        let stored = Intent {
+            schema: super::super::SCHEMA.to_owned(),
+            operation_id: operation_id.clone(),
+            principal: "admin".into(),
+            idempotency_key_digest: digest(b"onboard-contoso"),
+            request_digest: digest(&serde_json::to_vec(&payload).unwrap()),
+            tenant_id: "0123456789abcdef0123456789abcdef".into(),
+            payload,
+            contents: {
+                let mut c = vec![digest(&profile), digest(INIT)];
+                c.sort();
+                c
+            },
+            created_unix_ms: 1_600_000_000_000,
+        };
+        for content in [&profile[..], INIT] {
+            assert!(
+                ops.create(&ops.content_name(&digest(content)), content)
+                    .unwrap()
+            );
+        }
+        let name = ops.name(&operation_id, "intent.json");
+        assert!(
+            ops.create(&name, &serde_json::to_vec(&stored).unwrap())
+                .unwrap()
+        );
+
+        let replay = accept(&ops, &profile, Some(nil_writer_target())).unwrap();
+        assert_eq!(replay, stored);
+        let loaded = ops.load(&operation_id).unwrap();
+        assert_eq!(loaded.intent, stored);
+        let parsed = aca::Profile::parse(&profile).unwrap();
+        let archive = writer(&ops, &loaded, &parsed).unwrap();
+        assert_eq!(archive.writer_identities[0].client_id, NIL_CLIENT);
+    }
+
+    #[test]
+    fn a_fresh_reader_approval_naming_a_nil_client_id_is_refused_and_a_historical_one_replays() {
+        let (memory, ops, intent, _) = bound();
+        let mut request = approval_request(&intent);
+        request.approval.identity.client_id = NIL_CLIENT.into();
+        let error = approve_readers(&ops, &request).unwrap_err();
+        assert_eq!(
+            (error.status, error.code),
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "operation_request_invalid"
+            )
+        );
+        assert!(
+            memory
+                .list(&format!("{PREFIX}/reader-approvals/"))
+                .unwrap()
+                .is_empty()
+        );
+
+        // A record bound before the refusal existed replays exactly.
+        let record = ApprovalRecord {
+            schema: APPROVAL_SCHEMA.to_owned(),
+            deployment_id: DEPLOYMENT.into(),
+            generation: 1,
+            create_operation_id: intent.operation_id.clone(),
+            create_request_digest: intent.request_digest.clone(),
+            approval: request.approval.clone(),
+        };
+        let name = approval_object(&ops, &intent);
+        assert!(
+            ops.create(&name, &serde_json::to_vec(&record).unwrap())
+                .unwrap()
+        );
+        let (view, new) = approve_readers(&ops, &request).unwrap();
+        assert!(!new);
+        assert_eq!(view["duplicate"], true);
+        let readers = readers_intent(&intent, &request.approval);
+        assert_eq!(
+            for_reader(&ops, &readers).unwrap().approval,
+            Some(request.approval)
         );
     }
 }
