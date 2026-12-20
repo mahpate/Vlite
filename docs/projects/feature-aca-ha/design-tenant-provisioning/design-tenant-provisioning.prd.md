@@ -7669,3 +7669,29 @@ The direct role listing is not an effective-access inventory. The transport
 does not issue a freshness lease and the production worker has no independent
 serving or permissions source. Production publication and activation remain
 blocked. No Azure deployment or qualification is implied.
+
+**ITEM-012 / OD-002: correlate installed reader responses (partial).**
+An isolated reader can answer an explicit challenge during a signed,
+causally admitted Pending `GET /v1/collections`. The no-store response
+binds the first protected read to its installed set and exact pin, ACA
+revision and replica, bound and freshness headers. A replacement changes
+the position even at equal epoch and sequence. A request that reads across
+the swap refuses. If the local clock regresses during installation, the
+replacement stays stale through recovery holds until a new confirmation.
+
+Each sweep uses a fresh nonce, independent inventory and versioned reads of
+the serving authority and current-set pins. Unreadable or surplus pins,
+changed ETags even for identical bytes, expired confirmations and missing
+responders refuse. The request cap is six times the listed population, not
+a distribution guarantee. Duplicates neither cover another replica nor
+renew the original answer. No pin recovery or lease is inferred.
+
+The Docker/Azurite rehearsal uses two independently mounted encrypted
+readers. Incorrect inventory and repeatedly reaching just one reader both
+block completion; reaching both after a repeat succeeds without a second
+PUT or credential acquisition. Withdrawal stops both from answering.
+Selection is deterministic, not ACA ingress. The test still separates
+Pending validator admission from the activated writer-only control copy.
+The correlation digest is not authentication. Trusted origin and storage
+binding, effective rights, live observation leases and Active freshness
+(OD-005) remain prerequisites for production.

@@ -940,6 +940,10 @@ pub(in crate::server) struct Witness {
 }
 
 impl Witness {
+    pub(in crate::server) fn pending(&self) -> bool {
+        self.projection.pending_operation().is_some()
+    }
+
     /// Whether the response decided with this witness may still be sent.
     pub(in crate::server) fn confirm(&self) -> Result<(), ApiError> {
         self.reader

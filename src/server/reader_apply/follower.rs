@@ -11,7 +11,7 @@ use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::json;
 
-use super::{ApiError, Clock, Database, Progress, Service, log_stderr};
+use super::{ApiError, Clock, Database, PinnedSet, Progress, Service, log_stderr};
 use crate::server::{
     authority::{MaintenanceState, Observed, Phase, SealedCut},
     cloud_backup::{
@@ -340,7 +340,14 @@ impl ReaderApply {
                     )
                 })?;
         }
-        let progress = Arc::new(Progress::with_clock(clock));
+        let mut progress = Progress::with_clock(clock);
+        if config.isolated_pins {
+            progress.serving_replica = std::env::var("CONTAINER_APP_REVISION")
+                .ok()
+                .filter(|name| !name.is_empty())
+                .map(|name| (name, replica.to_owned()));
+        }
+        let progress = Arc::new(progress);
         // Anchored before the authoritative read: every read, fetch, apply
         // and copy below consumes the staleness bound.
         let anchor = progress.sample().ok_or_else(clock_invalid)?;
@@ -571,9 +578,10 @@ impl ReaderApply {
         let recovering = authority.as_ref().is_some_and(|observed| {
             observed.record.phase == crate::server::authority::Phase::Recovering
         });
+        let pinned = PinnedSet::new(&chosen.set_id, &pin.id);
         if recovering {
-            progress.record_unconfirmed(sequence, epoch);
-        } else if !progress.publish(sequence, epoch, anchor, now) {
+            progress.record_unconfirmed(sequence, epoch, pinned);
+        } else if !progress.publish_generation(sequence, epoch, anchor, now, Some(pinned)) {
             clean_slots(&dirs);
             release(&sets, isolated, &chosen.set_id, &pin.id, now);
             return Err(clock_invalid());
@@ -964,13 +972,19 @@ impl Follower {
                     "authority moved during rollover preparation",
                 ));
             }
+            let pinned = Some(PinnedSet::new(&head.set_id, &pin.id));
             service
                 .swap_reader_generation_with(next, || {
-                    if !self
-                        .progress
-                        .publish(sequence, Some(head.epoch), anchor, now)
-                    {
-                        self.progress.hold(sequence, Some(head.epoch));
+                    if !self.progress.publish_generation(
+                        sequence,
+                        Some(head.epoch),
+                        anchor,
+                        now,
+                        pinned,
+                    ) {
+                        // The previous generation's anchor cannot confirm this pin.
+                        self.progress
+                            .set_position(sequence, Some(head.epoch), true, pinned);
                         log_clock_invalid();
                     }
                 })
@@ -1305,7 +1319,7 @@ impl Follower {
             let strict = self.config.enrollment_target.is_some();
             service
                 .swap_reader_generation_with(next, || {
-                    self.progress.set_position(sequence, epoch, strict);
+                    self.progress.set_position(sequence, epoch, strict, None);
                 })
                 .map_err(|e| error("reader_apply_swap_failed", e.to_string()))?;
             state.served = standby;

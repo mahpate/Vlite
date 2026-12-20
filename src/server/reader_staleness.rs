@@ -6,15 +6,82 @@ use std::{
 };
 
 use axum::{
-    http::{HeaderValue, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode},
     response::Response,
 };
 use serde_json::{Value, json};
 
 use super::{
-    ApiError, ServeMode, Service,
-    reader_apply::{Freshness, Observation},
+    ApiError, ServeMode, Service, cloud_backup,
+    reader_apply::{Freshness, Observation, PinnedSet, Progress},
 };
+
+pub(super) const CHALLENGE: &str = "x-vlite-reader-challenge";
+pub(super) const OBSERVATION: &str = "x-vlite-reader-observation";
+
+pub(super) fn single<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(value)
+}
+
+/// Correlate a private probe with an independently observed replica and
+/// pin, without returning deployment identifiers. This is not a signature.
+pub(super) fn probe_digest(
+    challenge: &str,
+    revision: &str,
+    replica: &str,
+    pinned: PinnedSet,
+    bound_ms: u64,
+    headers: &HeaderMap,
+) -> Option<String> {
+    if !cloud_backup::is_sha256(challenge) || bound_ms == 0 {
+        return None;
+    }
+    let fields = (
+        "vlite.reader-observation/1",
+        challenge,
+        revision,
+        replica,
+        pinned,
+        bound_ms,
+        single(headers, "x-vlite-lineage")?,
+        single(headers, "x-vlite-binding-generation")?,
+        single(headers, "x-vlite-epoch")?,
+        single(headers, "x-vlite-applied-sequence")?,
+        single(headers, "x-vlite-applied-age-ms")?,
+    );
+    Some(cloud_backup::sha_hex(&serde_json::to_vec(&fields).ok()?))
+}
+
+pub(super) fn answer_probe(
+    progress: &Progress,
+    observed: Observation,
+    challenge: &str,
+    response: &mut Response,
+) {
+    if response.status() == StatusCode::OK
+        && progress.failure().is_none()
+        && let Some((revision, replica)) = &progress.serving_replica
+        && let Some(pinned) = observed.pinned
+        && let Some(digest) = probe_digest(
+            challenge,
+            revision,
+            replica,
+            pinned,
+            progress.bound(),
+            response.headers(),
+        )
+    {
+        response.headers_mut().insert(
+            OBSERVATION,
+            HeaderValue::from_str(&digest).expect("hex observation"),
+        );
+        response
+            .headers_mut()
+            .insert("cache-control", HeaderValue::from_static("no-store"));
+    }
+}
 
 tokio::task_local! {
     static READ: Arc<OnceLock<Option<Observation>>>;

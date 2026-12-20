@@ -1040,11 +1040,34 @@ ambiguous response or an incomplete inventory stops the check.
 
 These reads cannot establish the reader's effective Blob permissions or how
 current the platform's replica list is. A successful GET, an ETag or a
-configured timeout does not authorize publication. The installed test uses
-scripted ARM responses, permissions and freshness leases with a real encrypted
-reader and local Blob emulator. A replica mismatch leaves the endpoint
-unpublished; a matching observation can complete the same operation without
-creating the app again. Only the test copy of the route changes.
+configured timeout does not authorize publication.
+
+For diagnostics during Pending validation, send a signed validator request
+to `GET /v1/collections` without a query, with one `x-vlite-reader-challenge`
+(64 lowercase hex characters, fresh per sweep). A successful protected read
+on a healthy isolated reader returns a non-cacheable
+`x-vlite-reader-observation`. It correlates the challenge, ACA revision and
+replica, installed archive set and pin, approved freshness bound and ordinary
+lineage, binding, epoch, sequence and age headers. The digest does not expose
+the deployment names. It is **not a signature**: the validator envelope
+authenticates the request, not the reply. The transport must authenticate
+the intended backend.
+
+The check needs a distinct answer for every independently listed replica.
+It allows up to six requests per listed replica in total; repeated replies
+never add coverage or refresh an earlier answer. Elapsed time counts against
+freshness. The serving authority and all current-set pin objects, including
+their ETags, must match before and after the sweep. Missing, unreadable,
+malformed or extra pins block the check. Do not delete a pin to make the
+counts match. Resolve abandoned pins only with stopped-replica proof.
+
+The installed test uses two encrypted readers with separate local copies
+and a Blob emulator. Wrong inventory or replies from only one reader leave
+the endpoint unpublished. A fresh sweep reaching both completes the same
+operation without another app create. The signed reads use a Pending
+reservation, while only an isolated test copy has an activated writer.
+ARM, permissions, leases and backend selection are simulated. This does not
+qualify ACA load balancing or demonstrate validation on a live Active route.
 
 For an encrypted writer, `New-VLiteHaTenantReaderProfile` in
 `tenant-reader-profile.ps1` renders the profile and scaling rule offline.

@@ -1609,7 +1609,7 @@ pub(super) mod tests {
                     },
                 ))
             })),
-            Box::new(ServingReads(move |r: &Request| {
+            Box::new(ServingReads(move |r: &Request, _: &PlatformFleet| {
                 let revision = active(&state_arm, &state_app).unwrap();
                 let mut state = serving(&state_app, &revision);
                 state.replicas[0].bound_ms = 30_000;

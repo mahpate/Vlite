@@ -1813,6 +1813,18 @@ async fn observe(
         },
     };
     let role = authentication.as_ref().ok().cloned().flatten();
+    let reader_challenge = if witness.as_ref().is_some_and(|w| w.pending())
+        && service.reader.is_some()
+        && request.method() == Method::GET
+        && request_path == "/v1/collections"
+        && request.uri().query().is_none()
+    {
+        reader_staleness::single(request.headers(), reader_staleness::CHALLENGE)
+            .filter(|value| cloud_backup::is_sha256(value))
+            .map(str::to_owned)
+    } else {
+        None
+    };
     request
         .extensions_mut()
         .insert(RequestId(request_id.clone()));
@@ -1980,8 +1992,8 @@ async fn observe(
     {
         // A request is stamped with the observation its first protected
         // read was made under: the generation it read (GATE-004).
-        let freshness =
-            progress.freshness(read.and_then(|point| point.observed()).unwrap_or(observed));
+        let read_at = read.and_then(|point| point.observed());
+        let freshness = progress.freshness(read_at.unwrap_or(observed));
         let bounded = request_path == "/ready"
             || (!public && !mutation && request_path != "/v1/admin/serve-status");
         if bounded
@@ -1996,6 +2008,9 @@ async fn observe(
         }
         if role.is_some() {
             reader_staleness::headers(&service, freshness, &mut response);
+            if let (Some(challenge), Some(Some(point))) = (reader_challenge, read_at) {
+                reader_staleness::answer_probe(progress, point, &challenge, &mut response);
+            }
         }
     }
     if response.status() == StatusCode::UNAUTHORIZED {

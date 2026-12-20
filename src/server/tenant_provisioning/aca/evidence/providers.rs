@@ -1270,7 +1270,7 @@ mod tests {
             &scope,
             APP,
             &fleet(reads),
-            &ServingReads(|r: &Request| Ok(recorded(r, serving(APP, REVISION)))),
+            &ServingReads(|r: &Request, _: &PlatformFleet| Ok(recorded(r, serving(APP, REVISION)))),
         )
     }
 

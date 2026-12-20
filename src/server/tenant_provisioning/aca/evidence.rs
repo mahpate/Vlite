@@ -362,7 +362,13 @@ pub(in crate::server::tenant_provisioning) struct ServingState {
 pub(in crate::server::tenant_provisioning) trait ServingReadSource:
     sealed::Source
 {
-    fn read_serving(&self, request: &Request) -> Result<Read<ServingState>, ApiError>;
+    /// Inventory names are candidates for matching a probe, not evidence
+    /// that any of them actually answered.
+    fn read_serving(
+        &self,
+        request: &Request,
+        fleet: &PlatformFleet,
+    ) -> Result<Read<ServingState>, ApiError>;
 }
 
 pub(super) struct ScopeProof {
@@ -445,6 +451,7 @@ fn expected_permissions(binding: &Binding) -> BTreeSet<Permission> {
 #[cfg(test)]
 pub(in crate::server::tenant_provisioning) mod tests;
 
+mod probe;
 pub(in crate::server::tenant_provisioning) mod providers;
 
 /// Only an authenticated effective-permission read can mint a usable scope.
@@ -498,7 +505,7 @@ pub(in crate::server::tenant_provisioning) fn collect_fleet(
     let fleet = platform.read_fleet(&request)?;
     let fleet_lease = fleet.check(&request, started)?;
     let started = monotonic().ok_or_else(unproven)?;
-    let state = serving.read_serving(&request)?;
+    let state = serving.read_serving(&request, &fleet.value)?;
     let state_lease = state.check(&request, started)?;
     let (fleet, state) = (fleet.value, state.value);
     let mut revisions = BTreeSet::new();

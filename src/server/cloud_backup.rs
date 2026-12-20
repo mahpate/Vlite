@@ -555,6 +555,13 @@ pub(super) struct Pin {
     pub kind: PinKind,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ReaderPin {
+    pub set_id: String,
+    pub pin: Pin,
+    pub etag: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct DrillResult {
@@ -2225,6 +2232,43 @@ impl Sets {
             }
         }
         Ok(pins)
+    }
+
+    /// Unlike the maintenance listing, evidence must refuse unreadable,
+    /// disappearing or ambiguous objects. Retain versions across a probe.
+    pub(super) fn reader_pin_snapshot(&self, id: &str) -> Result<Vec<ReaderPin>, ApiError> {
+        if !valid_set_id(id) {
+            return Err(corrupt("invalid reader pin set"));
+        }
+        let mut names = self.reader_pin_names(id)?;
+        names.sort_unstable();
+        if names.len() > MAX_PINS || names.windows(2).any(|w| w[0] == w[1]) {
+            return Err(corrupt("ambiguous reader pin inventory"));
+        }
+        let prefix = format!("{}{id}/", self.reader_pin_root());
+        names
+            .into_iter()
+            .map(|name| {
+                let expected = name
+                    .strip_prefix(&prefix)
+                    .and_then(|tail| tail.strip_suffix(".json"))
+                    .filter(|pin| valid_pin_id(pin))
+                    .ok_or_else(|| corrupt("unexpected reader pin path"))?;
+                let blob = self.meta.get(&name, META_MAX)?;
+                let pin: Pin = decode(&name, &blob.bytes)?;
+                if pin.id != expected
+                    || pin.kind != PinKind::Operation
+                    || blob.etag.trim().is_empty()
+                {
+                    return Err(corrupt("invalid reader pin evidence"));
+                }
+                Ok(ReaderPin {
+                    set_id: id.into(),
+                    pin,
+                    etag: blob.etag,
+                })
+            })
+            .collect()
     }
 
     /// Whether `pin_id` is a reader pin object of the set.
@@ -5222,6 +5266,25 @@ mod tests {
             reader.fetch(id, &pin.id, dir.path()).err().unwrap().code,
             "cloud_set_unavailable"
         );
+    }
+
+    #[test]
+    fn reader_probe_snapshot_requires_every_listed_pin_and_its_version() {
+        let env = setup();
+        let id = publish(&env, BASE);
+        let pin = env.sets.pin_reader(&id, "reader-apply:r1", BASE).unwrap();
+        let key = env.sets.reader_pin_key(&id, &pin.id);
+        let first = env.sets.reader_pin_snapshot(&id).unwrap();
+        assert_eq!(first[0].pin, pin);
+        env.meta.set_raw(&key, &encode(&pin).unwrap());
+        assert_ne!(env.sets.reader_pin_snapshot(&id).unwrap(), first);
+        env.meta.set_raw(&key, b"{");
+        assert!(env.sets.reader_pins().unwrap().is_empty());
+        assert!(env.sets.reader_pin_snapshot(&id).is_err());
+        let mut other = pin;
+        other.id = "pin-0000000000000000".into();
+        env.meta.set_raw(&key, &encode(&other).unwrap());
+        assert!(env.sets.reader_pin_snapshot(&id).is_err());
     }
 
     #[test]

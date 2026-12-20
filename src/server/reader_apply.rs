@@ -72,6 +72,25 @@ impl Clock {
     }
 }
 
+/// Fixed-size identity for the exact pin acquired with an installed set.
+/// Retired pins can have the same owner, even on the same set after restart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub(super) struct PinnedSet([u8; 32]);
+
+impl PinnedSet {
+    pub(super) fn new(set: &str, pin: &str) -> Self {
+        use sha2::{Digest, Sha256};
+        Self(
+            Sha256::new()
+                .chain_update(set)
+                .chain_update([0])
+                .chain_update(pin)
+                .finalize()
+                .into(),
+        )
+    }
+}
+
 /// One coherent local confirmation: the served generation was at
 /// `sequence` (stamped with `epoch`) as of `anchor`, a local monotonic
 /// instant sampled before the authoritative read that confirmed it.
@@ -79,6 +98,8 @@ impl Clock {
 pub(super) struct Observation {
     sequence: u64,
     epoch: Option<u64>,
+    /// Identifies the installed archive even across equal-sequence rollovers.
+    pub(super) pinned: Option<PinnedSet>,
     /// `None` while what is served was never confirmed current.
     anchor: Option<Duration>,
     /// Keep the previous anchor as a clock floor, not an admission grant,
@@ -90,8 +111,8 @@ pub(super) struct Observation {
 }
 
 impl Observation {
-    pub(super) fn position(self) -> (u64, Option<u64>) {
-        (self.sequence, self.epoch)
+    pub(super) fn position(self) -> (u64, Option<u64>, Option<PinnedSet>) {
+        (self.sequence, self.epoch, self.pinned)
     }
 }
 
@@ -111,6 +132,8 @@ pub(super) struct Freshness {
 /// Apply progress shared by every clone and generation of one reader.
 pub(super) struct Progress {
     clock: Clock,
+    /// ACA revision and the exact owner used for isolated reader pins.
+    pub(super) serving_replica: Option<(String, String)>,
     /// Set once when applying stops for good; only a restart re-enrolls.
     failed: Mutex<Option<String>>,
     /// The last published confirmation; replaced as a whole so sequence,
@@ -130,6 +153,7 @@ impl Progress {
     pub(super) fn with_clock(clock: Clock) -> Self {
         Self {
             clock,
+            serving_replica: None,
             failed: Mutex::default(),
             observed: Mutex::default(),
             bound_ms: AtomicU64::default(),
@@ -195,6 +219,19 @@ impl Progress {
         anchor: Duration,
         wall_unix_ms: u64,
     ) -> bool {
+        self.publish_generation(sequence, epoch, anchor, wall_unix_ms, None)
+    }
+
+    /// Supply a new set only on enrollment or replacement. Confirmations
+    /// and incremental checkpoints retain their installed set.
+    fn publish_generation(
+        &self,
+        sequence: u64,
+        epoch: Option<u64>,
+        anchor: Duration,
+        wall_unix_ms: u64,
+        replacement: Option<PinnedSet>,
+    ) -> bool {
         let mut observed = self.observed.lock().unwrap_or_else(PoisonError::into_inner);
         if self.clock.now().is_none_or(|now| anchor > now)
             || observed.is_some_and(|previous| previous.anchor > Some(anchor))
@@ -204,6 +241,7 @@ impl Progress {
         *observed = Some(Observation {
             sequence,
             epoch,
+            pinned: replacement.or_else(|| observed.and_then(|previous| previous.pinned)),
             anchor: Some(anchor),
             pending_recheck: false,
             wall_unix_ms,
@@ -216,10 +254,11 @@ impl Progress {
     /// stamp are kept, but the age stays unknown until a later step
     /// publishes a confirmation. Call only on a progress with nothing
     /// recorded yet.
-    pub(super) fn record_unconfirmed(&self, sequence: u64, epoch: Option<u64>) {
+    fn record_unconfirmed(&self, sequence: u64, epoch: Option<u64>, pinned: PinnedSet) {
         *self.observed.lock().unwrap_or_else(PoisonError::into_inner) = Some(Observation {
             sequence,
             epoch,
+            pinned: Some(pinned),
             anchor: None,
             pending_recheck: false,
             wall_unix_ms: 0,
@@ -229,16 +268,24 @@ impl Progress {
     /// Records a newly served `sequence` and `epoch` that do not confirm
     /// freshness (a recovering authority): the earlier anchor is kept.
     pub(super) fn hold(&self, sequence: u64, epoch: Option<u64>) -> bool {
-        self.set_position(sequence, epoch, false)
+        self.set_position(sequence, epoch, false, None)
     }
 
-    fn set_position(&self, sequence: u64, epoch: Option<u64>, pending_recheck: bool) -> bool {
+    fn set_position(
+        &self,
+        sequence: u64,
+        epoch: Option<u64>,
+        pending_recheck: bool,
+        replacement: Option<PinnedSet>,
+    ) -> bool {
         let mut observed = self.observed.lock().unwrap_or_else(PoisonError::into_inner);
         match observed.as_mut() {
             Some(observation) => {
                 observation.sequence = sequence;
                 observation.epoch = epoch;
-                observation.pending_recheck = pending_recheck;
+                observation.pinned = replacement.or(observation.pinned);
+                // Only a successful confirmation can clear a pending check.
+                observation.pending_recheck |= pending_recheck;
                 true
             }
             None => false,
@@ -419,7 +466,7 @@ pub(in crate::server) mod tests {
     use tower::ServiceExt;
 
     use super::enrollment::tests::setup_strict_ha;
-    use super::{Progress, ReaderApply, ReaderApplyConfig, follower::Step};
+    use super::{PinnedSet, Progress, ReaderApply, ReaderApplyConfig, follower::Step};
     use crate::server::{
         cloud_backup::{
             self as cloud, PinKind, Record, SetState,
@@ -3031,24 +3078,43 @@ pub(in crate::server) mod tests {
         manifest
     }
 
-    #[test]
-    fn reader_apply_rollover_success_and_equal_sequence() {
+    #[tokio::test]
+    async fn reader_apply_rollover_success_and_equal_sequence() {
         use crate::server::cloud_recovery::tests::checkpoint_ha;
         for advance in [false, true] {
             let (env, authority, claim) = setup_strict_ha();
             let apply = strict_attempt(&env, strict_config(&env)).unwrap();
             let service = reader(&slot(&env, "reader-a")).with_reader_apply(&apply);
             let old = std::fs::read(slot(&env, "reader-a")).unwrap();
+            let predecessor = apply.progress().observation().unwrap();
+            let (set, pin) = env.sets.reader_pins().unwrap().pop().unwrap();
+            let old_pin = PinnedSet::new(&set, &pin.id);
+            assert_eq!(predecessor.pinned, Some(old_pin));
             let manifest = publish_rollover(&env, &authority, &claim);
             if advance {
                 checkpoint_ha(&env, &authority, &claim, 5..=6);
             }
-            assert_eq!(apply.step(&service, 3_000), Step::Swapped);
+            let point = crate::server::reader_staleness::ReadPoint::default();
+            point
+                .scope(async {
+                    service.run_read(|_| Ok(())).await.unwrap();
+                    assert_eq!(apply.step(&service, 3_000), Step::Swapped);
+                    let error = service.run_read(|_| Ok(())).await.unwrap_err();
+                    assert_eq!(error.code, "reader_stale");
+                })
+                .await;
             assert_eq!(std::fs::read(slot(&env, "reader-a")).unwrap(), old);
             assert_eq!(apply.progress().applied().0, if advance { 6 } else { 4 });
             let pins = env.sets.reader_pins().unwrap();
             assert_eq!(pins.len(), 1);
             assert_eq!(pins[0].0, manifest.manifest.set_id);
+            let installed = apply.progress().observation().unwrap();
+            assert_ne!(installed.position(), predecessor.position());
+            assert_eq!(
+                installed.pinned,
+                Some(PinnedSet::new(&pins[0].0, &pins[0].1.id))
+            );
+            assert_eq!(predecessor.pinned, Some(old_pin));
             assert!(apply.progress().failure().is_none());
             checkpoint_ha(
                 &env,
@@ -3057,6 +3123,10 @@ pub(in crate::server) mod tests {
                 if advance { 7..=8 } else { 5..=8 },
             );
             assert_eq!(apply.step(&service, 4_000), Step::Swapped);
+            assert_eq!(
+                apply.progress().observation().unwrap().pinned,
+                installed.pinned
+            );
             assert!(
                 service
                     .database
@@ -3069,6 +3139,30 @@ pub(in crate::server) mod tests {
                     .is_some()
             );
         }
+    }
+
+    #[test]
+    fn rollover_cannot_reuse_the_predecessor_confirmation_after_clock_regression() {
+        let (env, authority, claim) = setup_strict_ha();
+        let apply = strict_attempt(&env, strict_config(&env)).unwrap();
+        let service = reader(&slot(&env, "reader-a")).with_reader_apply(&apply);
+        let progress = apply.progress();
+        let old = progress.observation().unwrap();
+        publish_rollover(&env, &authority, &claim);
+        progress.set_clock_ms(2_000);
+        let clock = progress.clone();
+        env.data
+            .hook(Op::Get, "manifest.json", move || clock.set_clock_ms(1_500));
+        assert_eq!(apply.step(&service, 2_000), Step::Swapped);
+        let installed = progress.observation().unwrap();
+        assert_ne!(installed.pinned, old.pinned);
+        assert!(progress.freshness(Some(installed)).stale);
+        assert!(progress.hold(installed.sequence, installed.epoch));
+        assert!(progress.freshness(progress.observation()).stale);
+        progress.set_clock_ms(3_000);
+        assert_eq!(apply.step(&service, 3_000), Step::Confirmed);
+        assert!(!progress.freshness(progress.observation()).stale);
+        assert_eq!(progress.observation().unwrap().pinned, installed.pinned);
     }
 
     #[test]

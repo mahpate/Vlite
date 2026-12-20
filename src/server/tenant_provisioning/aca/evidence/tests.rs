@@ -48,11 +48,15 @@ impl<F: Fn(&Request) -> Result<Read<PlatformFleet>, ApiError>> FleetReadSource f
 
 pub(in crate::server::tenant_provisioning) struct ServingReads<F>(pub F);
 impl<F> sealed::Source for ServingReads<F> {}
-impl<F: Fn(&Request) -> Result<Read<ServingState>, ApiError>> ServingReadSource
+impl<F: Fn(&Request, &PlatformFleet) -> Result<Read<ServingState>, ApiError>> ServingReadSource
     for ServingReads<F>
 {
-    fn read_serving(&self, request: &Request) -> Result<Read<ServingState>, ApiError> {
-        (self.0)(request)
+    fn read_serving(
+        &self,
+        request: &Request,
+        fleet: &PlatformFleet,
+    ) -> Result<Read<ServingState>, ApiError> {
+        (self.0)(request, fleet)
     }
 }
 
@@ -225,7 +229,7 @@ fn observe(scope: &PinScope) -> Result<FleetObservation, ApiError> {
         scope,
         APP,
         &FleetReads(|r: &Request| Ok(recorded(r, platform()))),
-        &ServingReads(|r: &Request| Ok(recorded(r, serving(APP, "rev-7")))),
+        &ServingReads(|r: &Request, _: &PlatformFleet| Ok(recorded(r, serving(APP, "rev-7")))),
     )
 }
 
@@ -423,10 +427,187 @@ fn fleet_requires_exact_complete_independent_inventory() {
                 &scope,
                 APP,
                 &platform,
-                &ServingReads(|r: &Request| Ok(recorded(r, serving(APP, "rev-7")))),
+                &ServingReads(|r: &Request, _: &PlatformFleet| Ok(recorded(
+                    r,
+                    serving(APP, "rev-7")
+                ))),
             )
             .is_err()
         );
+    }
+}
+
+#[test]
+fn a_probe_matches_only_the_answering_replica_and_its_current_pin() {
+    use crate::server::cloud_backup::ReaderPin;
+    use crate::server::{reader_apply, reader_staleness as stamp};
+    use axum::http::{HeaderMap, StatusCode};
+
+    let request = Request::new(&binding()).unwrap();
+    let mut fleet = platform();
+    fleet
+        .replicas
+        .insert(0, ("replica-1".into(), "rev-7".into()));
+    let state = serving(APP, "rev-7");
+    let record = state.authority;
+    let pin = |id: &str, name| ReaderPin {
+        set_id: HEAD.to_owned(),
+        etag: "version".into(),
+        pin: Pin {
+            id: id.into(),
+            reason: reader_apply::pin_reason(name),
+            created_unix_ms: 1000,
+            kind: PinKind::Operation,
+        },
+    };
+    let current = pin("pin-0000000000000001", "replica-0");
+    let retired = pin("pin-0000000000000002", "replica-0");
+    let other = pin("pin-0000000000000003", "replica-1");
+    let mut headers = HeaderMap::new();
+    for (key, value) in [
+        ("x-vlite-lineage", "0000000000001234"),
+        ("x-vlite-applied-sequence", "1"),
+        ("x-vlite-epoch", "1"),
+        ("x-vlite-binding-generation", "3"),
+        ("x-vlite-applied-age-ms", "100"),
+    ] {
+        headers.insert(key, value.parse().unwrap());
+    }
+    let answer = stamp::probe_digest(
+        &request.challenge(),
+        "rev-7",
+        "replica-0",
+        reader_apply::PinnedSet::new(HEAD, &current.pin.id),
+        1000,
+        &headers,
+    )
+    .unwrap();
+    headers.insert(stamp::OBSERVATION, answer.parse().unwrap());
+    let pins = [retired, other, current.clone()];
+    let check =
+        |req: &Request, inventory: &PlatformFleet, pins: &[ReaderPin], headers: &HeaderMap| {
+            req.check_probe(inventory, &record, pins, StatusCode::OK, headers)
+        };
+    assert_eq!(
+        check(&request, &fleet, &pins, &headers).unwrap(),
+        state.replicas[0]
+    );
+    assert!(check(&Request::new(&binding()).unwrap(), &fleet, &pins, &headers).is_err());
+    assert!(check(&request, &fleet, &pins[..2], &headers).is_err());
+    assert!(
+        check(
+            &request,
+            &fleet,
+            &[current.clone(), current.clone()],
+            &headers
+        )
+        .is_err()
+    );
+    let mut moved = current;
+    moved.set_id = "20260101T000001Z-0123456789abcdef".into();
+    assert!(check(&request, &fleet, &[moved], &headers).is_err());
+    assert!(
+        request
+            .check_probe(&fleet, &record, &pins, StatusCode::NOT_MODIFIED, &headers)
+            .is_err()
+    );
+    for key in [
+        stamp::OBSERVATION,
+        "x-vlite-applied-age-ms",
+        "x-vlite-applied-sequence",
+        "x-vlite-epoch",
+        "x-vlite-lineage",
+        "x-vlite-binding-generation",
+    ] {
+        let mut edited = headers.clone();
+        edited.remove(key);
+        assert!(check(&request, &fleet, &pins, &edited).is_err(), "{key}");
+        edited.insert(key, headers[key].clone());
+        edited.append(key, headers[key].clone());
+        assert!(check(&request, &fleet, &pins, &edited).is_err(), "{key}");
+        edited.insert(key, "0".parse().unwrap());
+        assert!(check(&request, &fleet, &pins, &edited).is_err(), "{key}");
+    }
+    for age in ["0100", "+100", "1001", "18446744073709551616"] {
+        let mut edited = headers.clone();
+        edited.insert("x-vlite-applied-age-ms", age.parse().unwrap());
+        let digest = stamp::probe_digest(
+            &request.challenge(),
+            "rev-7",
+            "replica-0",
+            reader_apply::PinnedSet::new(HEAD, &pins[2].pin.id),
+            1000,
+            &edited,
+        )
+        .unwrap();
+        edited.insert(stamp::OBSERVATION, digest.parse().unwrap());
+        assert!(check(&request, &fleet, &pins, &edited).is_err(), "{age}");
+    }
+    let mut changed = request.clone();
+    changed.binding.staleness_bound_ms += 1;
+    assert!(check(&changed, &fleet, &pins, &headers).is_err());
+    fleet.replicas[1].1 = "rev-8".into();
+    assert!(check(&request, &fleet, &pins, &headers).is_err());
+}
+
+#[test]
+fn probe_sweep_rejects_rewritten_pins_and_authority_even_with_identical_bytes() {
+    use crate::server::{cloud_backup::fake::Memory, reader_apply, reader_staleness as stamp};
+    use axum::http::{HeaderMap, StatusCode};
+    let binding = binding();
+    let prefix = &binding.archive.prefix;
+    let store = std::sync::Arc::new(Memory::default());
+    let sets = Sets::new(store.clone(), store.clone(), true, prefix.clone());
+    let record = serving(APP, "rev-7").authority;
+    let authority_key = format!("{prefix}authority.json");
+    store.set_raw(&authority_key, &serde_json::to_vec(&record).unwrap());
+    let pin = Pin {
+        id: "pin-0000000000000001".into(),
+        reason: reader_apply::pin_reason("replica-0"),
+        created_unix_ms: 1000,
+        kind: PinKind::Operation,
+    };
+    let pin_key = format!("{prefix}reader-pins/{HEAD}/{}.json", pin.id);
+    store.set_raw(&pin_key, &serde_json::to_vec(&pin).unwrap());
+    for (rewrite, delay, expect_success) in [
+        (None, 900, true),
+        (Some(&pin_key), 0, false),
+        (Some(&authority_key), 0, false),
+        (None, 901, false),
+    ] {
+        set_clock_for_test(Some(0));
+        let request = Request::new(&binding).unwrap();
+        let mut called = false;
+        let result = request.probe_fleet(&platform(), &sets, |challenge| {
+            called = true;
+            let mut headers = HeaderMap::new();
+            for (name, value) in [
+                ("x-vlite-lineage", "0000000000001234"),
+                ("x-vlite-applied-sequence", "1"),
+                ("x-vlite-epoch", "1"),
+                ("x-vlite-binding-generation", "3"),
+                ("x-vlite-applied-age-ms", "100"),
+            ] {
+                headers.insert(name, value.parse().unwrap());
+            }
+            let answer = stamp::probe_digest(
+                challenge,
+                "rev-7",
+                "replica-0",
+                reader_apply::PinnedSet::new(HEAD, &pin.id),
+                1000,
+                &headers,
+            )
+            .unwrap();
+            headers.insert(stamp::OBSERVATION, answer.parse().unwrap());
+            if let Some(key) = rewrite {
+                store.set_raw(key, &store.raw(key).unwrap());
+            }
+            advance_clock_for_test(delay);
+            Ok((StatusCode::OK, headers))
+        });
+        assert!(called);
+        assert_eq!(result.is_ok(), expect_success, "{rewrite:?}, {delay}");
     }
 }
 
@@ -439,7 +620,7 @@ fn every_reader_must_match_the_observed_checkpoint_even_when_the_set_is_unchange
         Ok(recorded(r, fleet))
     });
     for (sequence, second) in [(0, 0), (2, 1), (2, 2), (2, 3)] {
-        let reads = ServingReads(|r: &Request| {
+        let reads = ServingReads(|r: &Request, _: &PlatformFleet| {
             let mut state = serving(APP, "rev-7");
             let head = state.authority.head.as_mut().unwrap();
             head.sequence = sequence;
@@ -496,7 +677,7 @@ fn serving_evidence_cannot_be_a_different_head_replica_or_generation() {
     ];
     let scope = scope();
     for edit in edits {
-        let serving_source = ServingReads(|r: &Request| {
+        let serving_source = ServingReads(|r: &Request, _: &PlatformFleet| {
             let mut value = serving(APP, "rev-7");
             edit(&mut value);
             Ok(recorded(r, value))
@@ -527,14 +708,17 @@ fn fleet_reads_reject_partial_stale_unavailable_and_replay_then_recover() {
                 &scope,
                 APP,
                 &fleet,
-                &ServingReads(|r: &Request| Ok(recorded(r, serving(APP, "rev-7")))),
+                &ServingReads(|r: &Request, _: &PlatformFleet| Ok(recorded(
+                    r,
+                    serving(APP, "rev-7")
+                ))),
             )
             .is_err()
         );
     }
     let old = Request::new(&binding()).unwrap();
     for replay in [false, true] {
-        let state = ServingReads(|r: &Request| {
+        let state = ServingReads(|r: &Request, _: &PlatformFleet| {
             let mut read = recorded(r, serving(APP, "rev-7"));
             if replay {
                 read.request = old.clone();
@@ -558,7 +742,7 @@ fn fleet_reads_reject_partial_stale_unavailable_and_replay_then_recover() {
             &scope,
             APP,
             &FleetReads(|_: &Request| Err(unavailable())),
-            &ServingReads(|r: &Request| Ok(recorded(r, serving(APP, "rev-7")))),
+            &ServingReads(|r: &Request, _: &PlatformFleet| Ok(recorded(r, serving(APP, "rev-7")))),
         )
         .is_err()
     );
@@ -629,7 +813,7 @@ fn proofs_are_bound_not_substitutable_and_observations_are_single_use() {
             &scope,
             &format!("{APP}-other"),
             &FleetReads(|_: &Request| panic!("wrong target must not read")),
-            &ServingReads(|_: &Request| panic!("wrong target must not read"))
+            &ServingReads(|_: &Request, _: &PlatformFleet| panic!("wrong target must not read"))
         )
         .is_err()
     );
@@ -677,7 +861,7 @@ fn platform_and_serving_leases_expire_at_the_exact_boundary() {
                     }
                     Ok(read)
                 }),
-                &ServingReads(|r: &Request| {
+                &ServingReads(|r: &Request, _: &PlatformFleet| {
                     advance_clock_for_test(2);
                     let mut read = recorded(r, serving(APP, "rev-7"));
                     if !platform_first {

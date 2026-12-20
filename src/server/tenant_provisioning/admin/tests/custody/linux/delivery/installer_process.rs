@@ -3,8 +3,8 @@ use super::*;
 use crate::server::authority::AuthorityStore;
 use crate::server::cloud_backup::{AuthMode, Target, azure};
 use crate::server::tenant_provisioning::aca::evidence::{
-    self, Access, ArchiveScope, Binding, EffectiveAccess, Permission, Request, ServingState,
-    Subject,
+    self, Access, ArchiveScope, Binding, EffectiveAccess, Permission, PlatformFleet, Request,
+    ServingState, Subject,
     tests::{FleetReads, Permissions, ServingReads, recorded},
 };
 use crate::server::tenant_provisioning::{
@@ -716,34 +716,46 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
         reader_template["volumes"][1]["secrets"][0]["secretRef"],
         delivered[5]["name"]
     );
-    let mounts = [
-        ("vlite-config", runtime.path()),
-        ("vlite-token", startup.path()),
-        ("vlite-data", replica.path()),
-    ];
-    for (_, path) in mounts {
-        prepare_mount(path);
-    }
-    let mut cmd = container("create", role, &mounts, secret(6));
-    for var in role["env"].as_array().unwrap() {
-        if let Some(text) = var["value"].as_str() {
-            let name = var["name"].as_str().unwrap();
-            assert!(name.starts_with("VLITE_HA_PROJECTION_"));
-            cmd.args(["--env", name]).env(name, text);
+    prepare_mount(runtime.path());
+    prepare_mount(startup.path());
+    let revision_name = format!(
+        "{}--local",
+        aca::bound_app_name(reader_op, "reader").unwrap()
+    );
+    let reader_command = |name: &str, data: &Path| {
+        prepare_mount(data);
+        let mounts = [
+            ("vlite-config", runtime.path()),
+            ("vlite-token", startup.path()),
+            ("vlite-data", data),
+        ];
+        let mut cmd = container("create", role, &mounts, secret(6));
+        for var in role["env"].as_array().unwrap() {
+            if let Some(text) = var["value"].as_str() {
+                let name = var["name"].as_str().unwrap();
+                assert!(name.starts_with("VLITE_HA_PROJECTION_"));
+                cmd.args(["--env", name]).env(name, text);
+            }
         }
-    }
-    cmd.args([
-        "--network=host",
-        "--env",
-        "CONTAINER_APP_REPLICA_NAME=reader-local",
-        &image,
-    ]);
-    for arg in role["args"].as_array().unwrap() {
-        cmd.arg(match arg.as_str().unwrap() {
-            "0.0.0.0:8080" => "127.0.0.1:0",
-            other => other,
-        });
-    }
+        cmd.args([
+            "--network=host",
+            "--env",
+            &format!("CONTAINER_APP_REPLICA_NAME={name}"),
+            "--env",
+            &format!("CONTAINER_APP_REVISION={revision_name}"),
+            &image,
+        ]);
+        for arg in role["args"].as_array().unwrap() {
+            cmd.arg(match arg.as_str().unwrap() {
+                "0.0.0.0:8080" => "127.0.0.1:0",
+                other => other,
+            });
+        }
+        cmd
+    };
+    let mut cmd = reader_command("reader-local", replica.path());
+    let second_data = seed_tests::private_dir();
+    let mut second = Container::create(&mut reader_command("reader-second", second_data.path()));
     let mut server = Container::create(&mut cmd);
     server.expect_unproven();
     assert!(!replica.path().join("reader-a").exists());
@@ -789,6 +801,7 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
         std::io::ErrorKind::AlreadyExists
     );
     let reader_base = server.start();
+    let second_base = second.start();
     let reader_ready = || client.get(format!("{reader_base}/ready")).send().unwrap();
     let status: Value =
         serde_json::from_slice(&reader_ready().error_for_status().unwrap().bytes().unwrap())
@@ -824,78 +837,87 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
             .send()
             .unwrap()
     };
-    // The signed read reports position, not set ID. Check the installed pin
-    // separately and compare the serving process to the loopback ARM inventory.
+    use crate::server::reader_staleness::{CHALLENGE, OBSERVATION};
+    assert!(!listing().headers().contains_key(OBSERVATION));
+    let anonymous = client
+        .get(format!("{reader_base}/v1/collections"))
+        .header(CHALLENGE, "a".repeat(64))
+        .send()
+        .unwrap();
+    assert!(!anonymous.status().is_success());
+    assert!(!anonymous.headers().contains_key(OBSERVATION));
+    for (path, challenges) in [
+        ("/ready", vec!["a".repeat(64)]),
+        ("/v1/collections?probe=true", vec!["a".repeat(64)]),
+        ("/v1/collections", vec!["bad".into()]),
+        ("/v1/collections", vec!["A".repeat(64)]),
+        ("/v1/collections", vec!["a".repeat(64), "a".repeat(64)]),
+    ] {
+        let mut get = client
+            .get(format!("{reader_base}{path}"))
+            .header(crate::server::principal_envelope::HEADER, &envelope);
+        for value in challenges {
+            get = get.header(CHALLENGE, value);
+        }
+        let reply = get.send().unwrap();
+        assert_eq!(reply.status(), 200);
+        assert!(!reply.headers().contains_key(OBSERVATION));
+    }
     let read = client.clone();
     let reader_url = format!("{reader_base}/v1/collections");
+    let second_url = format!("{second_base}/v1/collections");
     let signed = envelope.clone();
     let app = resolved.reader.resource.clone();
-    let bound_ms = resolved.staleness_bound_ms;
-    let revision_name = format!(
-        "{}--local",
-        aca::bound_app_name(reader_op, "reader").unwrap()
-    );
     let expected_head = head.clone();
     let observations = std::rc::Rc::new(Cell::new(0));
     let observed = observations.clone();
-    let serving = ServingReads(move |request: &Request| {
-        assert_eq!(request.binding.app(), app);
-        let record = authority.read()?.record;
-        assert_eq!(record.head.as_ref(), Some(&expected_head));
-        let reply = read
-            .get(&reader_url)
-            .header(crate::server::principal_envelope::HEADER, &signed)
-            .send()
-            .unwrap();
-        assert_eq!(reply.status(), 200);
-        let stamp = |name: &str| {
-            reply.headers()[name]
-                .to_str()
-                .unwrap()
-                .parse::<u64>()
-                .unwrap()
-        };
-        let applied_sequence = stamp("x-vlite-applied-sequence");
-        assert_eq!(applied_sequence, expected_head.sequence);
-        assert_eq!(reply.headers()["x-vlite-lineage"], record.lineage);
-        let pins = sets.reader_pins()?;
-        let [(set_id, pin)] = pins.as_slice() else {
-            panic!("expected the installed reader's isolated pin");
-        };
-        assert_eq!(
-            pin.reason,
-            crate::server::reader_apply::pin_reason("reader-local")
-        );
-        assert_eq!(set_id, &expected_head.set_id);
-        let replica = aca::ReplicaStatus {
-            replica: "reader-local".into(),
-            app: app.clone(),
-            revision: revision_name.clone(),
-            set_id: set_id.clone(),
-            applied_sequence,
-            lineage: u64::from_str_radix(&record.lineage, 16).unwrap(),
-            binding_generation: stamp("x-vlite-binding-generation"),
-            epoch: stamp("x-vlite-epoch"),
-            age_ms: stamp("x-vlite-applied-age-ms"),
-            bound_ms,
-            failed: false,
-        };
-        observed.set(observed.get() + 1);
-        Ok(recorded(
-            request,
-            ServingState {
-                archive: ArchiveScope {
-                    account: "tenantarchive".into(),
-                    container: "archive".into(),
-                    coordination_container: Some("coordination".into()),
-                    prefix: "tenants/contoso/".into(),
+    let repeat = std::rc::Rc::new(Cell::new(true));
+    let repeat_first = repeat.clone();
+    let serving =
+        ServingReads(move |request: &Request, fleet: &PlatformFleet| {
+            assert_eq!(request.binding.app(), app);
+            let mut attempts = 0;
+            let (record, replicas) = request.probe_fleet(fleet, &sets, |challenge| {
+                attempts += 1;
+                let url = if attempts <= 2 || repeat_first.get() {
+                    &reader_url
+                } else {
+                    &second_url
+                };
+                let reply = read
+                    .get(url)
+                    .header(crate::server::principal_envelope::HEADER, &signed)
+                    .header(CHALLENGE, challenge)
+                    .send()
+                    .unwrap();
+                assert_eq!(reply.status(), 200);
+                assert!(reply.headers().contains_key(OBSERVATION));
+                assert_eq!(reply.headers()["cache-control"], "no-store");
+                observed.set(observed.get() + 1);
+                Ok((reply.status(), reply.headers().clone()))
+            })?;
+            assert_eq!(record.head.as_ref(), Some(&expected_head));
+            assert_eq!(replicas.len(), 2);
+            assert_eq!(replicas[0].replica, "reader-local");
+            assert_eq!(replicas[1].replica, "reader-second");
+            assert!(replicas.iter().all(
+                |r| r.revision == revision_name && r.applied_sequence == expected_head.sequence
+            ));
+            Ok(recorded(
+                request,
+                ServingState {
+                    archive: ArchiveScope {
+                        account: "tenantarchive".into(),
+                        container: "archive".into(),
+                        coordination_container: Some("coordination".into()),
+                        prefix: "tenants/contoso/".into(),
+                    },
+                    target_generation: 1,
+                    authority: record,
+                    replicas,
                 },
-                target_generation: 1,
-                authority: record,
-                replicas: vec![replica],
-            },
-        ))
-    });
+            ))
+        });
     let binding = reader_binding(&installed, &reader_intent);
     let desired = resolved.profile.bodies()[binding.app()].clone();
     let mut applied = reader.clone();
@@ -913,7 +935,12 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
         &binding,
         &Permissions(reader_permissions),
         Box::new(FleetReads(move |request: &Request| {
-            arm::record_reader_fleet(request, &desired, &applied, inventory.get())
+            arm::record_reader_fleet(
+                request,
+                &desired,
+                &applied,
+                &["reader-second", inventory.get()],
+            )
         })),
         Box::new(serving),
         None,
@@ -951,8 +978,18 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
         matches!(super::slot(&installed, reader_op), Slot::Reserved { operation_id, .. } if operation_id == *reader_op)
     );
     listed.set("reader-local");
+    // Even matching inventory and pins cannot substitute for a second responder.
+    resume(false);
+    let after_repeats = observations.get();
+    assert!(after_repeats > 2);
+    assert!(installed.ops.terminal(reader_op).unwrap().is_none());
+    assert_eq!(
+        installed.objects.read().unwrap().0.record_for(tenant),
+        Some(&route)
+    );
+    repeat.set(false);
     resume(true);
-    assert_eq!(observations.get(), 2);
+    assert_eq!(observations.get(), after_repeats + 3);
     let route = Route {
         reader: Some(resolved.endpoint),
         ..route
@@ -961,11 +998,12 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
     assert!(pending_create(&d.objects.read().unwrap().0, &intent));
     assert_eq!(d.ops.journal(reader_op).unwrap(), unclaimed);
     assert_eq!(guards.check_transfer(), Err(guard::Refusal::Reserved));
-    let slot = replica.path().join("reader-a/database.vlite");
-    let opened = crate::Database::open_read_only_encrypted(&slot, &actual).unwrap();
-    assert_eq!(opened.lineage(), Some(lineage));
-    assert_eq!(opened.sequence, head.sequence);
-    drop(opened);
+    for data in [replica.path(), second_data.path()] {
+        let slot = data.join("reader-a/database.vlite");
+        let opened = crate::Database::open_read_only_encrypted(&slot, &actual).unwrap();
+        assert_eq!(opened.lineage(), Some(lineage));
+        assert_eq!(opened.sequence, head.sequence);
+    }
     let started = Instant::now();
     let duration = Duration::from_millis(2 * trust["s_ctl_ms"].as_u64().unwrap());
     loop {
@@ -1007,6 +1045,16 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
     assert_eq!(methods(&transport), ["GET", "PUT"]);
     assert_eq!(methods(&readback), ["GET"]);
     assert_eq!(listing().status(), 503);
+    for backend in [&reader_base, &second_base] {
+        let reply = client
+            .get(format!("{backend}/v1/collections"))
+            .header(crate::server::principal_envelope::HEADER, &envelope)
+            .header(CHALLENGE, "a".repeat(64))
+            .send()
+            .unwrap();
+        assert_eq!(reply.status(), 503);
+        assert!(!reply.headers().contains_key(OBSERVATION));
+    }
     assert!(
         server
             .attached
@@ -1017,6 +1065,7 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
             .is_none()
     );
     assert!(d.objects.read().unwrap().0.record_for(tenant).is_none());
+    drop(second);
     drop(server);
     // The delivery fixture's active route must not admit even a restart
     // with a previously enrolled slot without a qualified clock.

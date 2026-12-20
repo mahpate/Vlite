@@ -7129,7 +7129,7 @@ mod tests {
         request: &aca::evidence::Request,
         desired: &Value,
         deployed: &Value,
-        replica: &str,
+        names: &[&str],
     ) -> Result<aca::evidence::Read<aca::evidence::PlatformFleet>, ApiError> {
         use super::super::reader_inputs::Identity;
         use aca::evidence::{FleetReadSource, providers::ArmFleet, tests::recorded};
@@ -7141,6 +7141,10 @@ mod tests {
         let reader = binding.identity();
         let revision = format!("{}--local", id.rsplit('/').next().unwrap());
         let replicas = format!("{id}/revisions/{revision}/replicas");
+        let listed: Vec<_> = names
+            .iter()
+            .map(|name| json!({"name":name, "id":format!("{replicas}/{name}")}))
+            .collect();
         let mut mapping = mi_found();
         mapping["properties"]["principalId"] = json!(OBSERVER);
         let mut app = deployed.clone();
@@ -7176,15 +7180,10 @@ mod tests {
                     line("GET", &format!("{id}/revisions")),
                     ok(json!({"value":[{
                         "id":format!("{id}/revisions/{revision}"), "type":"Microsoft.App/containerApps/revisions", "name":revision,
-                        "properties":{"active":true, "replicas":1, "template":app["properties"]["template"]}
+                        "properties":{"active":true, "replicas":listed.len(), "template":app["properties"]["template"]}
                     }]})),
                 ),
-                on(
-                    line("GET", &replicas),
-                    ok(json!({"value":[{
-                        "name":replica, "id":format!("{replicas}/{replica}")
-                    }]})),
-                ),
+                on(line("GET", &replicas), ok(json!({"value":listed}))),
             ],
         );
         let reads = observer::Reads::for_test(&observer, binding, &base).unwrap();
@@ -7245,12 +7244,14 @@ mod tests {
         );
         let get_env = || on(line("GET", env), ok(environment.clone()));
         let get_app = || on(line("GET", id), ok(app.clone()));
+        let resume = matches!(attempt, ReaderAttempt::Resume { .. });
+        let count = if resume { 2 } else { 1 };
         let revisions = || {
             on(
                 line("GET", &format!("{id}/revisions")),
                 ok(json!({"value": [{
                     "name": format!("{name}--local"),
-                    "properties": {"active": true, "replicas": 1, "template": app["properties"]["template"]}
+                    "properties": {"active": true, "replicas": count, "template": app["properties"]["template"]}
                 }]})),
             )
         };
@@ -7258,7 +7259,6 @@ mod tests {
         // the settled create must not send the credentials a second time.
         let mut steps = vec![jwt_token()];
         let create = matches!(attempt, ReaderAttempt::Create(_));
-        let resume = matches!(attempt, ReaderAttempt::Resume { .. });
         let eligible = matches!(attempt, ReaderAttempt::Resume { eligible: true });
         let mut source: ReaderTokens =
             Arc::new(|_| panic!("unexpected reader credential acquisition"));
