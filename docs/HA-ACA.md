@@ -209,6 +209,12 @@ checkpoint replay and again before handing off the encrypted database for
 installation. This last check also covers a baseline with no checkpoints.
 The original key authenticates the baseline and checkpoints. A failed
 restore quarantines the attempt and retains its capacity reservation.
+In the internal encrypted writer rehearsal, a claim alone does not open
+readiness, reads or writes. A confirmed first snapshot opens them. When
+the unarchived write budget is exhausted, a failed upload leaves writes
+blocked. A confirmed snapshot restores the budget, but a later acknowledged
+write is absent from a restore of that snapshot. This is asynchronous
+archiving with test capacity, not the archive-before-ack guarantee.
 This does not enable encrypted `disposable-v1` startup. The capacity profile,
 `authority seed-publish` CLI and no-readers approval path remain keyless.
 

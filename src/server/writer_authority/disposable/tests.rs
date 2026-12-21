@@ -4039,6 +4039,144 @@ mod flow {
 
     const VECTOR: &str = r#"{"vector":[1.0,0.5,-1.0]}"#;
 
+    // Fixture capacity exercises the runtime, not production admission.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn encrypted_attempt_claims_and_refills_its_write_budget_only_from_confirmed_heads() {
+        use crate::server::{
+            admin::AdminState, backup_policy::Handle, writer_authority::restore_base,
+        };
+        let key = crate::EncryptionKey::from_bytes([7; 32]);
+        let fixture = Fixture::encrypted_base(&key, true);
+        let mut authority = fixture.authority(BUDGET);
+        authority.set_encryption_key(Some(key.clone()));
+        let root = fixture.root.clone();
+        let capacity = fixture.capacity.clone();
+        let supplied = key.clone();
+        let (mut service, database, backup_state) = tokio::task::spawn_blocking(move || {
+            measurable_restores();
+            let capacity = CapacityFile::load(&capacity).unwrap();
+            let root = image::validate_root(&root).unwrap();
+            capacity.check_platform(&root).unwrap();
+            let volume = Volume::open(&root, &capacity).unwrap();
+            let observed = authority.store.read().unwrap();
+            check_profile(&observed.record, DISPOSABLE).unwrap();
+            assert!(observed.record.writer_id.is_none());
+            assert_eq!(
+                observed.record.phase,
+                crate::server::authority::Phase::Recovering
+            );
+            let base = observed.record.base.clone().unwrap();
+            assert_eq!(
+                (base.epoch, observed.record.epoch, base.sequence),
+                (1, 2, 2)
+            );
+            let (image, _) = authority
+                .restore_attempt(root, volume, observed, base)
+                .unwrap();
+            authority.image = Some(image);
+            let (database, backup_state) = authority.image_paths().unwrap();
+            let db = crate::Database::open_encrypted(&database, &supplied).unwrap();
+            let service = Service::try_new_with_encryption_key(db, supplied)
+                .unwrap()
+                .with_serve_mode(ServeMode::Writer)
+                .unwrap()
+                .with_writer_authority(authority)
+                .unwrap();
+            (service, database, backup_state)
+        })
+        .await
+        .unwrap();
+        assert_eq!(fixture.puts(), 1);
+        assert_eq!(
+            fixture.env.meta.raw(CLAIM).unwrap(),
+            std::fs::read(database.parent().unwrap().join("receipt.json")).unwrap()
+        );
+        assert!(fixture.record().head.is_none());
+        let runtime = archive_runtime(&fixture, &service, &database, &backup_state);
+        let state = AdminState::default();
+        state.cloud.set(runtime.clone()).ok().unwrap();
+        service.admin = Arc::new(state);
+        service.ops.configure_cloud(runtime, Handle::new(&service));
+        let router = crate::server::configured_routes(service.clone());
+        for (method, path, body) in [
+            ("GET", "/ready", ""),
+            ("GET", "/v1/vectors/2", ""),
+            ("PUT", "/v1/vectors/3", VECTOR),
+        ] {
+            let (status, _, reply) = call(&router, method, path, body).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(reply["error"]["code"], "writer_archive_not_ready");
+        }
+        service.spawn_initial_archive_base().await.unwrap();
+        let initial = fixture.record();
+        let first = initial.head.as_ref().expect("encrypted first head");
+        assert_eq!((first.epoch, first.sequence), (2, 2));
+        let sets = &fixture.env.sets;
+        assert_eq!(
+            sets.installed_manifest(&initial).unwrap(),
+            first.manifest_sha256
+        );
+        assert_eq!(call(&router, "GET", "/ready", "").await.0, StatusCode::OK);
+        for id in 3..=10 {
+            let (status, _, reply) =
+                call(&router, "PUT", &format!("/v1/vectors/{id}"), VECTOR).await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+        }
+        let (status, _, reply) = call(&router, "PUT", "/v1/vectors/11", VECTOR).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(reply["error"]["code"], "writer_unarchived_budget_exceeded");
+        assert_eq!(fixture.record().head.as_ref(), Some(first));
+        fixture
+            .env
+            .data
+            .fault(Op::Put, "/objects/", Fault::Refuse, 0, 1);
+        let (status, _, reply) = call(&router, "POST", "/v1/admin/cloud-backup/run", "").await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
+        assert_eq!(reply["error"]["code"], "cloud_store_failed");
+        assert_eq!(fixture.record().head.as_ref(), Some(first));
+        let (status, _, reply) = call(&router, "PUT", "/v1/vectors/11", VECTOR).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(reply["error"]["code"], "writer_unarchived_budget_exceeded");
+        assert_eq!(sequence(&service), 10);
+        let (status, _, reply) = call(&router, "POST", "/v1/admin/cloud-backup/run", "").await;
+        assert_eq!(status, StatusCode::CREATED, "{reply}");
+        let confirmed = fixture.record();
+        let head = confirmed.head.as_ref().unwrap();
+        assert_eq!((head.epoch, head.sequence), (2, 10));
+        assert_eq!(
+            sets.installed_manifest(&confirmed).unwrap(),
+            head.manifest_sha256
+        );
+        assert_eq!(
+            call(&router, "PUT", "/v1/vectors/11", VECTOR).await.0,
+            StatusCode::NO_CONTENT
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _) = restore_base(
+            sets,
+            &confirmed,
+            head,
+            dir.path(),
+            "image restore",
+            crate::server::cloud_backup::MAX_DATABASE_BYTES,
+            Some(&key),
+        )
+        .unwrap();
+        assert!(crate::Database::open_read_only(&path).is_err());
+        let wrong = crate::EncryptionKey::from_bytes([8; 32]);
+        assert!(crate::Database::open_read_only_encrypted(&path, &wrong).is_err());
+        let db = crate::Database::open_read_only_encrypted(&path, &key).unwrap();
+        assert_eq!(db.sequence, head.sequence);
+        assert_eq!(db.get(1).unwrap().unwrap().payload, b"one");
+        assert_eq!(db.get(2).unwrap().unwrap().payload, b"two");
+        for id in 3..=10 {
+            assert!(db.get(id).unwrap().is_some());
+        }
+        assert!(db.get(11).unwrap().is_none());
+        assert_eq!(fixture.ledger()["reservations"], json!([]));
+        assert_eq!(fixture.env.pins(), 0);
+    }
+
     /// One request through `router`: its status, headers and JSON body.
     async fn call(
         router: &axum::Router,
