@@ -30,6 +30,9 @@ pub(in crate::server) mod closure;
 pub(in crate::server) mod enrollment;
 mod follower;
 pub(in crate::server) mod no_readers;
+/// Names [`ReaderApply::step`]'s outcome for the connected installer test.
+#[cfg(all(test, target_os = "linux"))]
+pub(in crate::server) use follower::Step;
 pub(in crate::server) use follower::pin_reason;
 #[allow(unused_imports)] // Named API for sibling handoff producers.
 pub use follower::{EnrollmentHead, EnrollmentTarget};

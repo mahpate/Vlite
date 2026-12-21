@@ -1990,14 +1990,21 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   using the worker's borrowed coordination store and a fresh route binding
   generation. The authority and receipt versions must match the worker's
   observation. This does not replace proof of a settled writer installation.
-- **Connected Linux rehearsal:** the same REST tenant's original key opens
-  the transferred image with fixture capacity. Its metered writer claims E2,
-  refuses service until the first baseline, archives a PUT before success
-  and restores it independently. After writer shutdown the rehearsal submits
-  the generated reader request via REST, checks refusal without approval,
-  stores approval separately and resolves the projected configuration.
-  Two strict followers verify the actual claim and first-head receipts and
-  serve the write on independent encrypted copies with distinct pins.
+- **Connected Linux rehearsal:** after configuration review, the same REST
+  tenant's original key opens the transferred image with fixture capacity.
+  Its metered writer claims E2 and refuses service until server configuration
+  publishes the first baseline using the reviewed policy. It archives a PUT
+  before success. While that writer, its archive runtime and router stay live, the
+  rehearsal submits the generated reader request via REST, checks refusal
+  without approval, stores approval separately and resolves the projected
+  configuration. Two strict followers verify the actual claim and
+  first-head receipts and serve sequence 1 on independent encrypted copies
+  with distinct pins. A second synchronous PUT of a changed value is then
+  confirmed in the authority head before it is acknowledged. Each follower
+  advances only by its own reader step, on its own pin, to sequence 2 with
+  the changed value, the same epoch 2 and lineage. Dropping them releases
+  their pins. After writer shutdown the updated ciphertext is restored
+  independently, only with the key, and the capacity ledger is empty.
   No directory entry is published. This does not
   exercise managed identity, network routing or platform storage on ACA.
 - **Boundary:** transfer stops with the original reservation held and the

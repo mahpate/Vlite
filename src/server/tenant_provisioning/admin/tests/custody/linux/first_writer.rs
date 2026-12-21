@@ -730,7 +730,7 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
     let transferred = execute(&input);
     assert_eq!(transferred["bootstrap"]["epoch"], 2);
     assert_eq!(transferred, execute(&input));
-    let d = reopen();
+    let d = Arc::new(reopen());
     let mut readers = input.clone();
     readers["step"]["kind"] = json!("reader_plan");
     readers["step"]["reader"] = json!({
@@ -764,8 +764,22 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
         transferred["bootstrap"]["receipt"]
     );
     assert_eq!(writer["bootstrap"]["plan"]["deployable"], false);
+    let mut review = launch.clone();
+    review["step"]["kind"] = json!("approve_writer");
+    review["step"]["approval"] = writer["bootstrap"]["approval_draft"].clone();
+    let approved = plan(&review).unwrap();
+    assert_eq!(
+        approved["bootstrap"]["stage"],
+        "writer_configuration_approved"
+    );
+    assert_eq!(approved["bootstrap"]["deployable"], false);
+    assert_eq!(plan(&review).unwrap(), approved);
     let policy: crate::server::backup_policy::Policy =
         serde_json::from_value(input["policy"].clone()).unwrap();
+    assert_eq!(
+        writer["bootstrap"]["plan"]["projection_sha256"]["archive-policy.json"],
+        sha256_hex(&serde_json::to_vec(&policy).unwrap())
+    );
     let sets = connect(&policy.target).unwrap();
     let before = sets.read_authority().unwrap().unwrap().record;
     assert_eq!(before.scope_id, *tenant);
@@ -801,116 +815,149 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
     assert_eq!(guard.operation_id, *op);
     assert_eq!(guard.state, guard::State::WriteEnabled);
     let target = policy.target.clone();
-    crate::server::writer_authority::exercise_transferred_writer(sets, policy, key.clone());
     let reopened = connect(&target).unwrap();
-    let serving = reopened.read_authority().unwrap().unwrap();
-    assert_eq!(serving.record.epoch, 2);
-    assert_eq!(serving.record.base, before.base);
-    assert_eq!(serving.record.head.as_ref().unwrap().sequence, 1);
-    assert!(plan(&launch).is_err(), "no second launch after a claim");
-    assert!(serving.record.writer_id.is_some());
-    assert!(
-        bootstrap_writer::execute(&d, None, op, input.to_string().as_bytes(), connect).is_err()
+    let mut advanced = None;
+    // The REST reader submission, its approval and both strict followers
+    // run while the transferred writer, its archive runtime and router live.
+    crate::server::writer_authority::exercise_transferred_writer(
+        sets,
+        policy,
+        key.clone(),
+        |put| {
+            let serving = reopened.read_authority().unwrap().unwrap();
+            assert_eq!(serving.record.epoch, 2);
+            assert_eq!(serving.record.base, before.base);
+            assert_eq!(serving.record.head.as_ref().unwrap().sequence, 1);
+            assert!(plan(&launch).is_err(), "no second launch after a claim");
+            assert!(plan(&review).is_err(), "no stale review after a claim");
+            assert!(serving.record.writer_id.is_some());
+            assert!(
+                bootstrap_writer::execute(&d, None, op, input.to_string().as_bytes(), connect)
+                    .is_err()
+            );
+            assert_eq!(reopened.read_authority().unwrap().unwrap(), serving);
+            assert_eq!(guards.current().unwrap().as_ref(), Some(&guard));
+            assert_eq!(d.ops.journal(op).unwrap(), journal);
+            assert_eq!(
+                d.ops.delivered(op).unwrap().credential_id,
+                input["validator"]
+            );
+            assert_eq!(d.objects.read().unwrap().1, control_version);
+            assert!(!seed::custody::delivery::recorded(&d.ops, op).unwrap());
+            assert!(d.ops.terminal(op).unwrap().is_none());
+            let planned = plan(&readers).unwrap();
+            fs::rename(&signer, &retained).unwrap();
+            assert_eq!(
+                plan(&readers).unwrap_err().code,
+                "validator_signer_custody_unproven"
+            );
+            assert!(!signer.exists());
+            fs::rename(&retained, &signer).unwrap();
+            assert_eq!(planned, plan(&readers).unwrap());
+            let prepared = &planned["bootstrap"];
+            assert_eq!(prepared["stage"], "reader_plan");
+            let reader_op = prepared["reader_operation_id"].as_str().unwrap();
+            assert!(d.ops.read_intent(reader_op).unwrap().is_none());
+            assert!(
+                !dir.path()
+                    .join(format!("tenant-reader-token-{tenant}.key"))
+                    .exists()
+            );
+            assert_eq!(d.ops.journal(op).unwrap(), journal);
+            let mut wrong = readers.clone();
+            wrong["step"]["reader"]["identity"]["client_id"] = json!(target.client_id);
+            assert!(plan(&wrong).is_err());
+            let mut stale = readers.clone();
+            stale["step"]["acknowledgement"]["expected_epoch"] = json!("2");
+            assert!(plan(&stale).is_err());
+            rest.app = crate::server::configured_routes(
+                rest.service.clone().with_tenant_deployments(d.clone()),
+            );
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let (status, accepted) = rt.block_on(rest.call(
+                "POST",
+                &format!("/v1/admin/tenant-deployments/{tenant}/readers"),
+                Some(prepared["submission"].clone()),
+            ));
+            assert_eq!(status, StatusCode::ACCEPTED);
+            assert_eq!(accepted["operation"]["operation_id"], reader_op);
+            assert_eq!(plan(&readers).unwrap(), planned);
+            let mut changed = readers.clone();
+            changed["step"]["reader"]["max_replicas"] = json!(2);
+            assert_eq!(
+                plan(&changed).unwrap_err().code,
+                "operation_request_conflict"
+            );
+            let loaded = d.ops.load(reader_op).unwrap();
+            let dispatch = || {
+                let stored = archive_target::for_reader(&d.ops, &loaded.intent)?;
+                let class = reader_inputs::classify(&d.objects.read()?.0, tenant);
+                reader_inputs::dispatch(class, &loaded, &stored, Some(&reopened), Some(0))
+            };
+            assert_eq!(
+                dispatch().err().unwrap().code,
+                "reader_approval_unavailable"
+            );
+            let draft = serde_json::from_value(prepared["approval_draft"].clone()).unwrap();
+            assert!(archive_target::approve_readers(&d.ops, &draft).unwrap().1);
+            let (resolved, verified) = dispatch().unwrap();
+            assert_eq!((resolved.min_replicas, resolved.max_replicas), (1, 3));
+            assert!(resolved.key_secret_ref.is_some());
+            assert_eq!(
+                resolved.endpoint,
+                format!(
+                    "https://{}.internal.blue-1.westus2.azurecontainerapps.io",
+                    aca::bound_app_name(reader_op, "reader").unwrap()
+                )
+            );
+            assert_eq!(verified.unwrap().target().source_revision, before.revision);
+            assert!(d.ops.journal(reader_op).unwrap().steps.is_empty());
+            strict_followers(&reopened, &resolved, before.clone(), &key, put);
+            // Only the confirmed head moved: one more write in the same set.
+            let next = reopened.read_authority().unwrap().unwrap().record;
+            let (first, head) = (
+                serving.record.head.as_ref().unwrap(),
+                next.head.as_ref().unwrap(),
+            );
+            assert_eq!((head.epoch, head.sequence), (2, 2));
+            assert_eq!(
+                (&head.set_id, &head.manifest_sha256),
+                (&first.set_id, &first.manifest_sha256)
+            );
+            let mut expected = serving.record.clone();
+            expected.head = next.head.clone();
+            expected.revision.clone_from(&next.revision);
+            assert_eq!(next, expected);
+            assert_eq!(guards.current().unwrap().as_ref(), Some(&guard));
+            assert_eq!(d.objects.read().unwrap().1, control_version);
+            advanced = Some(next);
+        },
     );
-    assert_eq!(reopened.read_authority().unwrap().unwrap(), serving);
+    // After shutdown the claim, its last confirmed head and the guard stay.
+    let advanced = advanced.expect("the live readers ran");
+    assert_eq!(reopened.read_authority().unwrap().unwrap().record, advanced);
     assert_eq!(guards.current().unwrap(), Some(guard));
     assert_eq!(d.ops.journal(op).unwrap(), journal);
-    assert_eq!(
-        d.ops.delivered(op).unwrap().credential_id,
-        input["validator"]
-    );
-    assert_eq!(d.objects.read().unwrap().1, control_version);
-    assert!(!seed::custody::delivery::recorded(&d.ops, op).unwrap());
-    assert!(d.ops.terminal(op).unwrap().is_none());
-    let planned = plan(&readers).unwrap();
-    fs::rename(&signer, &retained).unwrap();
-    assert_eq!(
-        plan(&readers).unwrap_err().code,
-        "validator_signer_custody_unproven"
-    );
-    assert!(!signer.exists());
-    fs::rename(retained, signer).unwrap();
-    assert_eq!(planned, plan(&readers).unwrap());
-    let prepared = &planned["bootstrap"];
-    assert_eq!(prepared["stage"], "reader_plan");
-    let reader_op = prepared["reader_operation_id"].as_str().unwrap();
-    assert!(d.ops.read_intent(reader_op).unwrap().is_none());
-    assert!(
-        !dir.path()
-            .join(format!("tenant-reader-token-{tenant}.key"))
-            .exists()
-    );
-    assert_eq!(d.ops.journal(op).unwrap(), journal);
-    let mut wrong = readers.clone();
-    wrong["step"]["reader"]["identity"]["client_id"] = json!(target.client_id);
-    assert!(plan(&wrong).is_err());
-    let mut stale = readers.clone();
-    stale["step"]["acknowledgement"]["expected_epoch"] = json!("2");
-    assert!(plan(&stale).is_err());
-    let routed = Arc::new(d);
-    rest.app = crate::server::configured_routes(
-        rest.service.clone().with_tenant_deployments(routed.clone()),
-    );
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let (status, accepted) = rt.block_on(rest.call(
-        "POST",
-        &format!("/v1/admin/tenant-deployments/{tenant}/readers"),
-        Some(prepared["submission"].clone()),
-    ));
-    assert_eq!(status, StatusCode::ACCEPTED);
-    assert_eq!(accepted["operation"]["operation_id"], reader_op);
-    let d = &*routed;
-    let replan = |value: &Value| {
-        bootstrap_writer::execute(d, None, op, value.to_string().as_bytes(), connect)
-    };
-    assert_eq!(replan(&readers).unwrap(), planned);
-    let mut changed = readers.clone();
-    changed["step"]["reader"]["max_replicas"] = json!(2);
-    assert_eq!(
-        replan(&changed).unwrap_err().code,
-        "operation_request_conflict"
-    );
-    let loaded = d.ops.load(reader_op).unwrap();
-    let dispatch = || {
-        let stored = archive_target::for_reader(&d.ops, &loaded.intent)?;
-        let class = reader_inputs::classify(&d.objects.read()?.0, tenant);
-        reader_inputs::dispatch(class, &loaded, &stored, Some(&reopened), Some(0))
-    };
-    assert_eq!(
-        dispatch().err().unwrap().code,
-        "reader_approval_unavailable"
-    );
-    let draft = serde_json::from_value(prepared["approval_draft"].clone()).unwrap();
-    assert!(archive_target::approve_readers(&d.ops, &draft).unwrap().1);
-    let (resolved, verified) = dispatch().unwrap();
-    assert_eq!((resolved.min_replicas, resolved.max_replicas), (1, 3));
-    assert!(resolved.key_secret_ref.is_some());
-    assert_eq!(
-        resolved.endpoint,
-        format!(
-            "https://{}.internal.blue-1.westus2.azurecontainerapps.io",
-            aca::bound_app_name(reader_op, "reader").unwrap()
-        )
-    );
-    assert_eq!(verified.unwrap().target().source_revision, before.revision);
-    assert!(d.ops.journal(reader_op).unwrap().steps.is_empty());
-    strict_followers(&reopened, &resolved, before, &key);
-    assert_eq!(reopened.read_authority().unwrap().unwrap(), serving);
     assert_eq!(d.objects.read().unwrap().1, control_version);
 }
 
+/// Two strict followers enrolled from `resolved` while the writer is live:
+/// each serves the first write, then follows `put`'s changed second write by
+/// its own [`ReaderApply::step`] on its own pin, and releases that pin.
 fn strict_followers(
     sets: &Sets,
     resolved: &reader_inputs::Resolved,
     transferred: crate::server::authority::Record,
     key: &crate::EncryptionKey,
+    put: &mut dyn FnMut(f32) -> u64,
 ) {
     use crate::server::{
         ReaderApply, ReaderApplyConfig, ServeMode, Service,
-        reader_apply::{self, enrollment},
+        reader_apply::{self, Step, enrollment},
+        serve_mode::unix_ms,
     };
     use tower::ServiceExt;
     let scratch = seed_tests::private_dir();
@@ -977,37 +1024,68 @@ fn strict_followers(
             .with_serve_mode(ServeMode::Reader)
             .unwrap()
             .with_reader_apply(&apply);
-        (apply, crate::server::router(service))
+        let app = crate::server::router(service.clone());
+        (apply, service, app)
     });
-    let live = pins();
+    let held = || {
+        let mut held: Vec<_> = pins()
+            .into_iter()
+            .map(|pin| (pin.pin.id, pin.pin.reason))
+            .collect();
+        held.sort();
+        held
+    };
+    let live = held();
     assert_eq!(live.len(), 2);
-    assert_ne!(live[0].pin.id, live[1].pin.id);
+    assert_ne!(live[0].0, live[1].0);
     for name in names {
         assert!(
             live.iter()
-                .any(|pin| pin.pin.reason == reader_apply::pin_reason(name))
+                .any(|(_, reason)| *reason == reader_apply::pin_reason(name))
         );
     }
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
-    for (_, app) in &readers {
+    let read = |app: &axum::Router| {
         let request = axum::http::Request::get("/v1/vectors/42")
             .body(axum::body::Body::empty())
             .unwrap();
         let reply = rt.block_on(app.clone().oneshot(request)).unwrap();
         assert_eq!(reply.status(), StatusCode::OK);
         assert_eq!(reply.headers()["x-vlite-epoch"], "2");
-        assert_eq!(reply.headers()["x-vlite-applied-sequence"], "1");
         assert_eq!(reply.headers()["x-vlite-lineage"], anchor.lineage);
+        let sequence = reply.headers()["x-vlite-applied-sequence"]
+            .to_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
         let bytes = rt
             .block_on(axum::body::to_bytes(reply.into_body(), 4096))
             .unwrap();
-        assert_eq!(
-            serde_json::from_slice::<Value>(&bytes).unwrap()["vector"],
-            json!([0.5, 0.5, 0.5])
-        );
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        (sequence, body["vector"].clone())
+    };
+    let first = (1, json!([0.5, 0.5, 0.5]));
+    let second = (2, json!([0.25, 0.25, 0.25]));
+    for (_, _, app) in &readers {
+        assert_eq!(read(app), first);
     }
+    // A changed write through the live writer while both are enrolled: each
+    // follower advances only by its own step, on its own pin.
+    assert_eq!(put(0.25), 2);
+    let [(one, one_service, one_app), (two, two_service, two_app)] = &readers;
+    assert_eq!(one.step(one_service, unix_ms()), Step::Swapped);
+    assert_eq!(read(one_app), second);
+    assert_eq!(read(two_app), first, "not until its own step");
+    assert_eq!(two.step(two_service, unix_ms()), Step::Swapped);
+    for (apply, service, app) in &readers {
+        assert_eq!(apply.step(service, unix_ms()), Step::Confirmed);
+        assert_eq!(read(app), second);
+    }
+    assert_eq!(held(), live);
     verified.reverify(sets).unwrap();
+    drop(readers);
+    assert!(pins().is_empty());
 }

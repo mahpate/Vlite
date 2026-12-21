@@ -4472,24 +4472,29 @@ mod flow {
     /// the private `restore_attempt`, claims it into a metered keyed Service
     /// with archive-before-ack, and checks the latch until this attempt's
     /// first E2 baseline. One PUT of vector 42 through the router must be
-    /// archived before it is acknowledged. The confirmed archive is then
-    /// recovered independently with `key`. `policy` is the exact managed
-    /// writer policy. Its target names the original managed identity, so
-    /// it is never connected: every store is `sets`. Leaves the authority
-    /// claimed at E2 with that confirmed write and nothing transferred.
-    /// Synchronous and called outside any tokio runtime: `sets` may block,
-    /// so stores run on this thread or in `spawn_blocking`. The image root
-    /// uses this module's fixture capacity.
+    /// archived before it is acknowledged. `live` then runs on this thread
+    /// while that writer, its archive runtime and router are still up. Its
+    /// `put` sends one more synchronous PUT of vector 42 with every
+    /// component set to the given value. That PUT must be acknowledged only
+    /// once the authority head confirms it, and `put` returns the new
+    /// sequence. After shutdown the confirmed archive is recovered
+    /// independently with `key` and must hold the last value written.
+    /// `policy` is the exact managed writer policy. Its target names the
+    /// original managed identity, so it is never connected: every store is
+    /// `sets`. Leaves the authority claimed at E2 with those confirmed
+    /// writes and nothing transferred. Synchronous and called outside any
+    /// tokio runtime, and so is `put`: `sets` may block, so stores run on
+    /// this thread or in `spawn_blocking`. The image root uses this
+    /// module's fixture capacity.
     #[cfg(all(test, target_os = "linux"))]
     pub(in crate::server) fn exercise_transferred_writer(
         sets: crate::server::cloud_backup::Sets,
         policy: crate::server::backup_policy::Policy,
         key: crate::EncryptionKey,
+        live: impl FnOnce(&mut dyn FnMut(f32) -> u64),
     ) {
         use crate::server::{
-            admin::AdminState,
-            backup_policy::{Handle, Runtime},
-            ops::Schedule,
+            admin::configured_service,
             tenant_provisioning::guard::{Guards, State as GuardState},
             writer_authority::restore_base,
         };
@@ -4557,7 +4562,7 @@ mod flow {
         assert_eq!(db.sequence, base.sequence);
         let dimensions = db.dimensions();
         // The one claim, and the meter it installs.
-        let mut service = Service::try_new_with_encryption_key(db, key.clone())
+        let service = Service::try_new_with_encryption_key(db, key.clone())
             .unwrap()
             .with_archive_before_ack()
             .unwrap()
@@ -4571,12 +4576,6 @@ mod flow {
             !service.writer_fence.ready(),
             "latched until the first baseline"
         );
-        let work = service
-            .writer_attempt
-            .as_ref()
-            .expect("a claimed attempt")
-            .work
-            .clone();
         let claimed = store.read().unwrap().record;
         let writer = claimed.writer_id.clone().expect("the claim");
         assert_eq!(claimed.epoch, 2);
@@ -4589,34 +4588,6 @@ mod flow {
             std::fs::read(database.parent().unwrap().join("receipt.json")).unwrap()
         );
 
-        // The archive runtime `admin::configured_service` installs, on the
-        // attempt's own backup-state; its connector ignores the managed
-        // target and answers the supplied stores.
-        service
-            .ops
-            .configure(None, Some(database.clone()), None, &Schedule::default())
-            .unwrap();
-        let supplied = sets.clone();
-        let runtime = Runtime::open_attempt_with(
-            backup_state,
-            work.attempt(),
-            Box::new(move |_: &Target| Ok(supplied.clone())),
-        )
-        .unwrap()
-        .with_attempt_work(work);
-        runtime.seed_installation(&claimed.installation_id).unwrap();
-        runtime
-            .configure(policy, &Handle::new(&service), now())
-            .unwrap();
-        let runtime = Arc::new(runtime);
-        let state = AdminState::default();
-        state.cloud.set(runtime.clone()).ok().unwrap();
-        service.admin = Arc::new(state);
-        service
-            .ops
-            .configure_cloud(runtime.clone(), Handle::new(&service));
-        let router = crate::server::configured_routes(service.clone());
-
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -4624,8 +4595,9 @@ mod flow {
             .unwrap();
         let path = "/v1/vectors/42";
         let body = json!({"vector": vec![0.5_f32; dimensions]}).to_string();
-        // The initial latch, until the first baseline.
+        // Probe the latch without publishing a router or installing an archive runtime.
         rt.block_on(async {
+            let router = crate::server::routes(service.clone());
             for (method, path, body) in [
                 ("GET", "/ready", ""),
                 ("GET", path, ""),
@@ -4635,8 +4607,18 @@ mod flow {
                 assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{method} {path}");
                 assert_eq!(reply["error"]["code"], "writer_archive_not_ready");
             }
-            service.spawn_initial_archive_base().await.unwrap();
         });
+        let policy_file = config.path().join("archive-policy.json");
+        std::fs::write(&policy_file, serde_json::to_vec(&policy).unwrap()).unwrap();
+        let options = crate::server::ServerOptions {
+            database_path: Some(database),
+            archive_policy_file: Some(policy_file),
+            archive_runtime_directory: Some(backup_state),
+            ..Default::default()
+        };
+        options.validate().unwrap();
+        let (service, router) = configured_service(service, options, None).unwrap();
+        assert!(service.writer_fence.ready());
         let initial = store.read().unwrap().record;
         let first = initial.head.clone().expect("the first E2 baseline");
         assert_eq!((first.epoch, first.sequence), (2, base.sequence));
@@ -4655,17 +4637,32 @@ mod flow {
         assert_eq!(ready, StatusCode::OK);
         assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
         assert_eq!(sequence(&service), first.sequence + 1);
-        // Torn down here, off the async workers: blocking stores may close.
-        service.ops.shutdown();
-        assert!(runtime.shutdown(Duration::from_secs(30)));
-        drop((router, service, runtime));
+
+        // Still live: each further write is confirmed before it is acked.
+        let mut written = 0.5_f32;
+        let mut expected = first.sequence + 1;
+        live(&mut |value| {
+            let body = json!({"vector": vec![value; dimensions]}).to_string();
+            let (status, _, reply) = rt.block_on(call(&router, "PUT", path, &body));
+            assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+            expected += 1;
+            assert_eq!(sequence(&service), expected);
+            let head = store.read().unwrap().record.head.expect("a confirmed head");
+            assert_eq!((head.epoch, head.sequence), (2, expected));
+            assert_eq!(head.set_id, first.set_id);
+            written = value;
+            expected
+        });
+        drop(router);
+        rt.block_on(service.close()).unwrap();
+        drop(service);
         drop(rt);
 
         let confirmed = store.read().unwrap().record;
         let head = confirmed.head.as_ref().expect("the confirmed write");
         assert_eq!(
             (confirmed.epoch, head.epoch, head.sequence),
-            (2, 2, first.sequence + 1)
+            (2, 2, expected)
         );
         assert_eq!(head.set_id, first.set_id);
         // No second transfer: still E=2 over the same E1 base and claim.
@@ -4700,8 +4697,10 @@ mod flow {
         assert!(crate::Database::open_read_only(&recovered).is_err());
         let db = crate::Database::open_read_only_encrypted(&recovered, &key).unwrap();
         assert_eq!(db.sequence, head.sequence);
-        let written = db.get(42).unwrap().expect("vector 42");
-        assert_eq!(written.vector.len(), dimensions);
+        assert_eq!(
+            db.get(42).unwrap().expect("vector 42").vector,
+            vec![written; dimensions]
+        );
         let ledger = json_file(&root.join(image::capacity::CAPACITY_DIR).join("ledger.json"));
         assert_eq!(ledger["reservations"], json!([]));
     }
@@ -4709,10 +4708,12 @@ mod flow {
     /// ITEM-010, DD-009 decision 23(c): [`exercise_transferred_writer`] over
     /// the transferred encrypted fixture behind a write-enabled guard. Its
     /// policy names a managed identity this test cannot reach, so the writer
-    /// can only have used the supplied stores.
+    /// can only have used the supplied stores. While it is live, a second
+    /// write of a changed value is confirmed before its acknowledgement, and
+    /// that last value is what recovers.
     #[cfg(target_os = "linux")]
     #[test]
-    fn encrypted_transferred_writer_claims_archives_and_recovers_one_write() {
+    fn encrypted_transferred_writer_claims_archives_and_recovers_its_live_writes() {
         use crate::server::{
             cloud_backup::AuthMode,
             tenant_provisioning::guard::{Guards, State as GuardState},
@@ -4727,15 +4728,24 @@ mod flow {
         policy.target.client_id = Some("01234567-89ab-cdef-0123-456789abcdef".into());
         policy.validate().unwrap();
 
+        let mut live = false;
         crate::server::writer_authority::exercise_transferred_writer(
             fixture.env.sets.clone(),
             policy,
             key,
+            |put| {
+                let claimed = fixture.record();
+                assert!(claimed.writer_id.is_some(), "called while claimed");
+                assert_eq!(claimed.head.as_ref().unwrap().sequence, 3);
+                assert_eq!(put(0.25), 4);
+                live = true;
+            },
         );
+        assert!(live);
 
         let record = fixture.record();
         let head = record.head.as_ref().expect("the confirmed write");
-        assert_eq!((record.epoch, head.epoch, head.sequence), (2, 2, 3));
+        assert_eq!((record.epoch, head.epoch, head.sequence), (2, 2, 4));
         assert!(record.writer_id.is_some());
         assert_eq!(record.base, transferred.base);
         assert_eq!(
