@@ -4484,8 +4484,11 @@ mod flow {
     /// `sets`. Leaves the authority claimed at E2 with those confirmed
     /// writes and nothing transferred. Synchronous and called outside any
     /// tokio runtime, and so is `put`: `sets` may block, so stores run on
-    /// this thread or in `spawn_blocking`. The image root uses this
-    /// module's fixture capacity.
+    /// this thread or in `spawn_blocking`. The image root is measured
+    /// natively under an unqualified, test-only capacity envelope derived
+    /// from `base`'s exact restore plan and the real platform, and its used
+    /// accounting, reservations and journal are checked from the restore to
+    /// shutdown.
     #[cfg(all(test, target_os = "linux"))]
     pub(in crate::server) fn exercise_transferred_writer(
         sets: crate::server::cloud_backup::Sets,
@@ -4529,16 +4532,49 @@ mod flow {
             )
         };
 
-        // Fixture capacity: a measurable image root with ample space.
+        // An unqualified, test-only capacity envelope, not a measured
+        // profile and no approval: the exact restore plan of `base` with
+        // `key`, this binary's real Linux platform and filesystem as the
+        // read-only probe reports it, and that probe line's digest. The
+        // volume is measured natively, nothing injected.
         let images = tempfile::tempdir().unwrap();
         let config = tempfile::tempdir().unwrap();
         let root = images.path().join("writer-images");
-        image::inject_free_bytes(&root, Some(u64::MAX));
-        let capacity_file = capacity_ready(&root, config.path());
+        let capacity_file = {
+            image::validate_root(&root).unwrap();
+            let plan = sets.restore_plan_with_key(&base, Some(&key)).unwrap();
+            let measured =
+                image::probe::command(&["--writer-image-root".into(), root.clone().into()])
+                    .unwrap();
+            assert_eq!(measured["volume"]["measured"], "root");
+            let overhead = 2u64 << 20;
+            let path = config.path().join("capacity.json");
+            let envelope = json!({
+                "schema": "vlite.writer-image-capacity/1",
+                "writer_profile": "disposable-v1",
+                "measurement_profile_id": "unqualified-test-only.item-010-linux-rehearsal",
+                "measurement_sha256": sha_hex(&serde_json::to_vec(&measured).unwrap()),
+                "platform": measured["platform"],
+                "budget_bytes": overhead + 2 * plan.needed(),
+                "overhead_bytes": overhead,
+                "free_reserve_bytes": 0,
+                "restore_envelope": {
+                    "max_database_bytes": plan.database,
+                    "max_bundle_bytes": plan.bundle,
+                    "max_replay_segment_bytes": plan.segments,
+                    "max_restored_bytes": plan.database + plan.segments,
+                    "additional_peak_bytes": plan.needed(),
+                    "additional_peak_inodes": 64
+                }
+            });
+            std::fs::write(&path, serde_json::to_vec(&envelope).unwrap()).unwrap();
+            path
+        };
         let capacity = CapacityFile::load(&capacity_file).unwrap();
         let valid = image::validate_root(&root).unwrap();
         capacity.check_platform(&valid).unwrap();
         let volume = Volume::open(&valid, &capacity).unwrap();
+        let probe = volume.clone();
 
         let mut authority = WriterAuthority {
             store: AuthorityStore::new(objects.clone(), prefix.clone()),
@@ -4555,8 +4591,46 @@ mod flow {
         let (image, _) = authority
             .restore_attempt(valid, volume, observed, base.clone())
             .unwrap();
+        let nonce = image.nonce.hex();
         authority.image = Some(image);
         let (database, backup_state) = authority.image_paths().unwrap();
+        let work = database.parent().unwrap().join("work");
+        let staging = backup_state.join("staging");
+        assert!(staging.starts_with(&root), "staging is on the image volume");
+
+        // Nothing charged or owed: the volume's ledger holds no reservation
+        // and the attempt's journal no reserved spool, open upload ticket or
+        // debt, while the volume's measured use counts the image. Never its
+        // free space: the volume is shared.
+        let revision = std::cell::Cell::new(0);
+        let settled = |when: &str| {
+            let sample = probe.sample().unwrap();
+            assert!(sample.used > 0, "{when}: {sample:?}");
+            assert_eq!(
+                (sample.reserved, sample.reserved_inodes),
+                (0, 0),
+                "{when}: {sample:?}"
+            );
+            assert_eq!(sample.measurement, Some(capacity.measurement()), "{when}");
+            assert!(sample.revision >= revision.get(), "{when}: {sample:?}");
+            revision.set(sample.revision);
+            let state = image::journal::read(&work).unwrap();
+            assert!(
+                state.reserved.is_empty() && state.tickets.is_empty() && state.debt.is_empty(),
+                "{when}: {state:?}"
+            );
+            (sample, state)
+        };
+        let allocated = |path: &Path| {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(path).unwrap().blocks() * 512
+        };
+        // The restore's reservation and its release, then the restored image
+        // counted as used.
+        let (restored, state) = settled("restore");
+        assert!(restored.revision >= 3, "{restored:?}");
+        assert!(restored.used >= allocated(&database), "{restored:?}");
+        assert!(state.materialized.is_empty(), "{state:?}");
         let mut db = crate::Database::open_encrypted(&database, &key).unwrap();
         db.set_durability(crate::Durability::Full).unwrap();
         assert_eq!(db.sequence, base.sequence);
@@ -4587,6 +4661,31 @@ mod flow {
             objects.get(&receipt, 1 << 20).unwrap().bytes,
             std::fs::read(database.parent().unwrap().join("receipt.json")).unwrap()
         );
+        // Its capacity record reads back against its member: this volume,
+        // this capacity file, and the restored image used with nothing
+        // reserved, sampled after the restore's release.
+        let members = image::membership::Membership::open(&*objects, &prefix, 2).unwrap();
+        let (member, _) = members.lookup(&nonce).unwrap();
+        let record = members
+            .capacity(&member)
+            .unwrap()
+            .expect("the capacity record");
+        assert_eq!(
+            (
+                record.nonce.as_str(),
+                record.volume.as_str(),
+                member.volume.as_str()
+            ),
+            (nonce.as_str(), probe.id(), probe.id())
+        );
+        assert_eq!(record.capacity_file_sha256, capacity.file_sha256);
+        assert!(record.sample.used > 0, "{:?}", record.sample);
+        assert_eq!(
+            (record.sample.reserved, record.sample.reserved_inodes),
+            (0, 0)
+        );
+        assert_eq!(record.sample.revision, restored.revision);
+        assert_eq!(record.sample.measurement, Some(capacity.measurement()));
 
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -4611,7 +4710,7 @@ mod flow {
         let policy_file = config.path().join("archive-policy.json");
         std::fs::write(&policy_file, serde_json::to_vec(&policy).unwrap()).unwrap();
         let options = crate::server::ServerOptions {
-            database_path: Some(database),
+            database_path: Some(database.clone()),
             archive_policy_file: Some(policy_file),
             archive_runtime_directory: Some(backup_state),
             ..Default::default()
@@ -4628,6 +4727,11 @@ mod flow {
             first.manifest_sha256
         );
         assert_eq!(initial.writer_id.as_ref(), Some(&writer));
+        // The baseline's spool was reserved, materialized and released, and
+        // its uploads settled.
+        let (baseline, state) = settled("first baseline");
+        assert!(baseline.revision > restored.revision, "{baseline:?}");
+        assert_eq!(state.materialized.len(), 1, "{state:?}");
 
         // Archive before ack: one write, acknowledged once confirmed.
         let (ready, (status, _, reply)) = rt.block_on(async {
@@ -4637,6 +4741,7 @@ mod flow {
         assert_eq!(ready, StatusCode::OK);
         assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
         assert_eq!(sequence(&service), first.sequence + 1);
+        settled("first checkpoint");
 
         // Still live: each further write is confirmed before it is acked.
         let mut written = 0.5_f32;
@@ -4650,6 +4755,7 @@ mod flow {
             let head = store.read().unwrap().record.head.expect("a confirmed head");
             assert_eq!((head.epoch, head.sequence), (2, expected));
             assert_eq!(head.set_id, first.set_id);
+            settled(&format!("checkpoint {expected}"));
             written = value;
             expected
         });
@@ -4657,6 +4763,25 @@ mod flow {
         rt.block_on(service.close()).unwrap();
         drop(service);
         drop(rt);
+        // After shutdown: still nothing charged or owed, and the baseline's
+        // retained spool is materialized in the attempt's real staging with
+        // its set's database bytes, all counted as used.
+        let (closed, state) = settled("shutdown");
+        assert_eq!(state.materialized.len(), 1, "{state:?}");
+        let mut retained = allocated(&database);
+        for (name, &bytes) in &state.materialized {
+            let spool = staging.join(name);
+            assert_eq!(std::fs::metadata(&spool).unwrap().len(), bytes, "{name}");
+            assert_eq!(
+                bytes,
+                sets.restore_plan_with_key(&first, Some(&key))
+                    .unwrap()
+                    .database,
+                "{name}"
+            );
+            retained += allocated(&spool);
+        }
+        assert!(closed.used >= retained, "{closed:?}");
 
         let confirmed = store.read().unwrap().record;
         let head = confirmed.head.as_ref().expect("the confirmed write");

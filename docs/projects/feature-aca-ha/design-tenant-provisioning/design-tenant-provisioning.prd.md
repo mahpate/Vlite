@@ -2024,7 +2024,12 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   generation. The authority and receipt versions must match the worker's
   observation. This does not replace proof of a settled writer installation.
 - **Connected Linux rehearsal:** after configuration review, the same REST
-  tenant's original key opens the transferred image with fixture capacity.
+  tenant's original key opens the transferred image under an unqualified,
+  test-only capacity envelope. That envelope is derived from the base's
+  exact restore plan with the key, the real Linux platform reported by the
+  read-only volume probe, and that probe line's digest. It is not a
+  measured profile and carries no approval. The volume is measured
+  natively, with nothing injected.
   Its metered writer claims E2 and refuses service until server configuration
   publishes the first baseline using the reviewed policy. It archives a PUT
   before success. While that writer, its archive runtime and router stay live, the
@@ -2039,8 +2044,15 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   then poll independently. Without another manual step, both must serve a
   third acknowledged value at sequence 3 on the same pins. During the
   swap, only a `reader_stale` refusal or a consistent sequence/value pair
-  is accepted. Stopping the workers releases their pins. After writer
-  shutdown the updated ciphertext is restored
+  is accepted. Stopping the workers releases their pins. After the
+  restore, the first baseline, each acknowledged checkpoint and shutdown,
+  the volume sample counts measured use and holds no byte or inode
+  reservation. The attempt's journal also holds no reserved spool, open
+  upload ticket or debt. The membership's capacity record reads back the
+  same volume, capacity file, measured use and no reservation. The free
+  space of the shared volume is never asserted. After writer shutdown, the
+  baseline's one retained spool is materialized in the attempt's staging
+  with its set's database bytes. The updated ciphertext is restored
   independently, only with the key, and the capacity ledger is empty.
   No directory entry is published. This does not
   exercise managed identity, network routing or platform storage on ACA.
