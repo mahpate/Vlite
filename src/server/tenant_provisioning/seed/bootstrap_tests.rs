@@ -606,6 +606,139 @@ fn encrypted_replay_never_recreates_missing_authority_or_ownership() {
 }
 
 #[test]
+fn encrypted_seed_never_claims_a_write_enabled_successor_slot() {
+    for during_upload in [false, true] {
+        let (env, seed) = encrypted_seed();
+        let meta = env.meta.clone();
+        let reserve = move || {
+            let guards = Guards::new(meta, PREFIX);
+            let tenant = "a".repeat(32);
+            let operation = "b".repeat(32);
+            guards.hold(&tenant, &operation).unwrap();
+            guards.enable_writes(&tenant, &operation).unwrap();
+        };
+        if during_upload {
+            env.data.hook(Op::Put, "/manifest.json", reserve);
+        } else {
+            reserve();
+        }
+        let result = publish_encrypted(&env.input(), &seed, &ORIGINAL);
+        assert_eq!(result.unwrap_err().code, "lifecycle_reserved");
+        if during_upload {
+            assert!(env.authority.read().unwrap().record.head.is_none());
+        } else {
+            assert!(matches!(env.authority.read(), Err(AuthorityError::Missing)));
+            assert!(env.data.names().is_empty());
+        }
+        assert!(!env.receipt_path().exists());
+    }
+}
+
+/// DD-009 decision 23: each later guard check refuses a hold, and a
+/// write-enabled successor slot, that lands after the first check.
+#[test]
+fn encrypted_seed_rechecks_the_guard_before_creation_claim_and_receipt() {
+    for stage in ["create", "claim", "receipt"] {
+        for (enable, code) in [
+            (false, "lifecycle_write_disabled"),
+            (true, "lifecycle_reserved"),
+        ] {
+            let (env, seed) = encrypted_seed();
+            let publish = || publish_encrypted(&env.input(), &seed, &ORIGINAL);
+            let mut head = None;
+            let (store, op, name) = match stage {
+                "create" => (&env.meta, Op::Get, "seed/owner.json".to_owned()),
+                "claim" => (&env.meta, Op::Put, KEY.to_owned()),
+                _ => {
+                    let receipt = publish().unwrap();
+                    std::fs::remove_file(env.receipt_path()).unwrap();
+                    let manifest = format!("{PREFIX}sets/{}/manifest.json", receipt.head.set_id);
+                    head = Some(receipt.head);
+                    (&env.data, Op::Get, manifest)
+                }
+            };
+            let meta = env.meta.clone();
+            store.hook(op, &name, move || {
+                let guards = Guards::new(meta, PREFIX);
+                let (tenant, operation) = ("a".repeat(32), "b".repeat(32));
+                guards.hold(&tenant, &operation).unwrap();
+                if enable {
+                    guards.enable_writes(&tenant, &operation).unwrap();
+                }
+            });
+            let Err(error) = publish() else {
+                panic!("{stage}: {code}")
+            };
+            assert_eq!(error.code, code, "{stage}");
+            match stage {
+                "create" => assert!(matches!(env.authority.read(), Err(AuthorityError::Missing))),
+                "claim" => assert!(env.authority.read().unwrap().record.writer_id.is_none()),
+                _ => assert_eq!(env.authority.read().unwrap().record.head, head),
+            }
+            if head.is_none() {
+                assert!(env.data.names().is_empty(), "{stage}");
+            }
+            assert!(!env.receipt_path().exists());
+        }
+    }
+}
+
+#[test]
+fn encrypted_seed_observes_the_guard_before_resolving_its_key() {
+    for (enable, code) in [
+        (false, "lifecycle_write_disabled"),
+        (true, "lifecycle_reserved"),
+    ] {
+        let (env, seed) = encrypted_seed();
+        let (tenant, operation) = ("a".repeat(32), "b".repeat(32));
+        env.guards.hold(&tenant, &operation).unwrap();
+        if enable {
+            env.guards.enable_writes(&tenant, &operation).unwrap();
+        }
+        let outage = KeySource("outage", 0);
+        let error = publish_encrypted(&env.input(), &seed, &outage).unwrap_err();
+        assert_eq!(error.code, code);
+        assert!(matches!(env.authority.read(), Err(AuthorityError::Missing)));
+        assert!(env.data.names().is_empty());
+    }
+}
+
+#[test]
+fn encrypted_seed_admits_a_released_guard_and_fails_closed_on_an_unusable_one() {
+    let name = "seed/lifecycle-guard.json";
+    for (case, code) in [
+        ("released", None),
+        ("invalid", Some("lifecycle_guard_invalid")),
+        ("unreadable", Some("lifecycle_guard_unavailable")),
+    ] {
+        let (env, seed) = encrypted_seed();
+        match case {
+            "released" => {
+                let (tenant, operation) = ("a".repeat(32), "b".repeat(32));
+                env.guards.hold(&tenant, &operation).unwrap();
+                env.guards.enable_writes(&tenant, &operation).unwrap();
+                env.guards.release(&tenant, &operation).unwrap();
+            }
+            "invalid" => env.meta.set_raw(name, b"{}"),
+            _ => env.meta.fault(Op::Get, name, Fault::Refuse, 0, 1),
+        }
+        let result = publish_encrypted(&env.input(), &seed, &ORIGINAL);
+        let Some(code) = code else {
+            assert_eq!(result.unwrap().epoch, 1);
+            continue;
+        };
+        let error = result.unwrap_err();
+        assert_eq!(
+            (error.status, error.code),
+            (StatusCode::SERVICE_UNAVAILABLE, code)
+        );
+        assert!(matches!(env.authority.read(), Err(AuthorityError::Missing)));
+        assert!(env.data.names().is_empty());
+        assert!(!env.receipt_path().exists());
+    }
+}
+
+#[test]
 fn encrypted_publication_obeys_the_authority_guard_and_excludes_approved_origins() {
     use super::no_readers_authorization::{
         AbsentSeedApproval, AuthorizationError, Code, approved_publish,

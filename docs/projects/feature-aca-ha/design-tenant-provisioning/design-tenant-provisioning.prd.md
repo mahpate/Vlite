@@ -7852,3 +7852,17 @@ The user-principal profiles stay covered by
 `generated_dashboard_profiles_reach_installer_delivery`. This remains local:
 ARM is scripted and the test clock activates only the copied state.
 Production remains closed, and failover stays manual first.
+
+**ITEM-010 / DD-009 decision 23: encrypted seeds stay out of a successor's
+slot (partial).** A write-enabled lifecycle guard opens the next epoch to
+that operation's own successor, not to a standalone encrypted seed.
+`publish_encrypted` now refuses it with `lifecycle_reserved` before
+resolving the key or writing anything. It rechecks before creating
+authority, before the claim, before each publication step and at receipt
+readback. Each check reads the guard once. A held guard still refuses
+`lifecycle_write_disabled`, an unreadable or invalid one fails closed, and
+a released or absent one is admitted. Keyless and approved-origin
+publication, the legacy writer and the successor's own claim are unchanged.
+Each check is a point read, not atomic with the head CAS. This is local
+fake-store coverage only; Create orchestration is separate, production
+remains closed, and failover stays manual first.

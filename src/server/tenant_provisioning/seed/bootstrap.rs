@@ -98,15 +98,30 @@ fn owner_version(input: &Publish<'_>) -> Result<Option<String>, ApiError> {
     }
 }
 
-fn check_guard(input: &Publish<'_>) -> Result<(), ApiError> {
-    input.guards.check_write_enable().map_err(|refusal| {
-        let status = match refusal {
-            super::super::guard::Refusal::Reserved
-            | super::super::guard::Refusal::WriteDisabled => StatusCode::CONFLICT,
-            _ => StatusCode::SERVICE_UNAVAILABLE,
-        };
-        ApiError::new(status, refusal.code(), refusal.message())
-    })
+/// Keyless publication keeps the writer-claim check: only a held guard
+/// refuses. DD-009 decision 23(a): `enable_writes` opens the next epoch to
+/// the lifecycle operation's own successor, not to a standalone encrypted
+/// seed, so an encrypted seed also refuses a write-enabled guard. One read
+/// per check; released or absent admits, unreadable or invalid refuses.
+fn check_guard(input: &Publish<'_>, encrypted: bool) -> Result<(), ApiError> {
+    use super::super::guard::{Refusal, State};
+    let refusal = if encrypted {
+        match input.guards.current()?.map(|guard| guard.state) {
+            Some(State::Held) => Refusal::WriteDisabled,
+            Some(State::WriteEnabled) => Refusal::Reserved,
+            Some(State::Released) | None => return Ok(()),
+        }
+    } else {
+        match input.guards.check_write_enable() {
+            Ok(()) => return Ok(()),
+            Err(refusal) => refusal,
+        }
+    };
+    let status = match refusal {
+        Refusal::Reserved | Refusal::WriteDisabled => StatusCode::CONFLICT,
+        Refusal::Unavailable | Refusal::Invalid => StatusCode::SERVICE_UNAVAILABLE,
+    };
+    Err(ApiError::new(status, refusal.code(), refusal.message()))
 }
 
 /// Offline only: no seed creation, key generation or no-readers approval.
@@ -128,7 +143,7 @@ pub(in super::super) fn publish_encrypted(
         ..*input
     };
     preflight(input)?;
-    check_guard(input)?;
+    check_guard(input, true)?;
     let owner = owner_version(input)?;
     let key = resolve_key(input.config, source)?.ok_or_else(unverified)?;
     let (retained, bytes) = verified(
@@ -175,7 +190,7 @@ fn publish(
                 super::no_readers_authorization::pristine_history(input)
                     .map_err(super::no_readers_authorization::api)?;
                 preflight(input)?;
-                check_guard(input)?;
+                check_guard(input, true)?;
             }
             match input.authority.create_profiled(
                 input.installation,
@@ -225,7 +240,7 @@ fn publish(
         }
         preflight(input)?;
     }
-    check_guard(input)?;
+    check_guard(input, key.is_some())?;
     let now = admin::now_ms() as u64;
     let (claim, claimed) = input
         .authority
@@ -241,7 +256,7 @@ fn publish(
     let authorize = || {
         if key.is_some() {
             preflight(input)?;
-            check_guard(input)?;
+            check_guard(input, true)?;
             if owner_version(input)?.as_ref() != Some(&owner) {
                 return Err(mismatch());
             }
@@ -453,7 +468,7 @@ fn recover(
                 .map_err(|error| recovery_error(error.into()))?;
         }
         preflight(input)?;
-        check_guard(input)?;
+        check_guard(input, true)?;
     }
     if seed_digest(input, seed)? != receipt_digest
         || owner_version(input)? != Some(owner)
