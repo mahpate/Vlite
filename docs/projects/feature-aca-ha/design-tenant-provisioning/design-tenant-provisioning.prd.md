@@ -1953,6 +1953,13 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   another transfer. Refuse missing custody, stale acknowledgement, competing
   installation and unfenced settlement. `tests/ha_tenant_installer.py` uses
   fresh loopback Azurite control and archive stores across lock reacquisitions.
+- **Connected Linux rehearsal:** the same REST tenant's original key opens
+  the transferred image with fixture capacity. Its metered writer claims E2,
+  refuses service until the first baseline, archives a PUT before success
+  and restores it independently. Two strict followers verify the actual
+  claim and first-head receipts and serve the write on independent encrypted
+  copies with distinct pins. No directory entry is published. This does not
+  exercise managed identity, network routing or platform storage on ACA.
 - **Boundary:** the CLI stops with the original reservation held and the
   unclaimed E2 base. Neither the generated Azure Files launch nor its
   approval authorizes a disposable successor. No public encrypted startup,

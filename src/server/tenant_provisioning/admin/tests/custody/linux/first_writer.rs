@@ -504,6 +504,7 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
 fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
     use crate::server::cloud_backup::azure;
     use delivery::installer_process::local;
+    use seed::SeedKeySource;
     let emulator_key = std::env::var("VLITE_AZURITE_ACCOUNT_KEY").unwrap();
     let connect = |target: &Target| {
         azure::connect_with(
@@ -560,12 +561,160 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
         json!(before.base),
         published["bootstrap"]["report"]["archived"]
     );
-    let state = d.objects.read().unwrap().0;
+    let (state, control_version) = d.objects.read().unwrap();
     assert!(reserved_create(&state, &intent));
     assert_eq!(
         state.writer_profile(tenant),
         Some(WriterProfile::DisposableV1)
     );
-    assert_eq!(d.ops.journal(op).unwrap().steps.len(), 3);
+    let journal = d.ops.journal(op).unwrap();
+    assert_eq!(journal.steps.len(), 3);
+    assert_eq!(before.base.as_ref().unwrap().sequence, 0);
+    let loaded = d.ops.load(op).unwrap();
+    let profile = aca::Profile::resolve(&loaded).unwrap();
+    let key = d
+        .custody()
+        .unwrap()
+        .original(&d.ops, &loaded, &profile, None)
+        .unwrap()
+        .resolve(profile.seed_key_version().unwrap())
+        .unwrap()
+        .unwrap()
+        .key;
+    let (store, prefix) = sets.coordination();
+    let guards = Guards::new(store, &prefix);
+    let guard = guards.current().unwrap().unwrap();
+    assert_eq!(guard.operation_id, *op);
+    assert_eq!(guard.state, guard::State::WriteEnabled);
+    let target = policy.target.clone();
+    crate::server::writer_authority::exercise_transferred_writer(sets, policy, key.clone());
+    let reopened = connect(&target).unwrap();
+    let serving = reopened.read_authority().unwrap().unwrap();
+    assert_eq!(serving.record.epoch, 2);
+    assert_eq!(serving.record.base, before.base);
+    assert_eq!(serving.record.head.as_ref().unwrap().sequence, 1);
+    assert!(serving.record.writer_id.is_some());
+    assert!(
+        bootstrap_writer::execute(&d, None, op, input.to_string().as_bytes(), connect).is_err()
+    );
+    assert_eq!(reopened.read_authority().unwrap().unwrap(), serving);
+    assert_eq!(guards.current().unwrap(), Some(guard));
+    assert_eq!(d.ops.journal(op).unwrap(), journal);
+    assert_eq!(
+        d.ops.delivered(op).unwrap().credential_id,
+        input["validator"]
+    );
+    assert_eq!(d.objects.read().unwrap().1, control_version);
+    assert!(!seed::custody::delivery::recorded(&d.ops, op).unwrap());
     assert!(d.ops.terminal(op).unwrap().is_none());
+    strict_followers(&reopened, target, before, &key);
+    assert_eq!(reopened.read_authority().unwrap().unwrap(), serving);
+    assert_eq!(d.objects.read().unwrap().1, control_version);
+}
+
+fn strict_followers(
+    sets: &Sets,
+    mut target: Target,
+    transferred: crate::server::authority::Record,
+    key: &crate::EncryptionKey,
+) {
+    use crate::server::{
+        ReaderApply, ReaderApplyConfig, ServeMode, Service,
+        reader_apply::{self, enrollment},
+    };
+    use tower::ServiceExt;
+    let scratch = seed_tests::private_dir();
+    target.client_id = Some("bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee".into());
+    let bytes = serde_json::to_vec(&target).unwrap();
+    let verified = enrollment::verify(
+        sets,
+        &target.prefix,
+        &bytes,
+        enrollment::Expect {
+            lifecycle: Some(transferred),
+            route_binding_generation: 0,
+        },
+    )
+    .unwrap();
+    let anchor = verified.target();
+    assert_eq!((anchor.epoch, anchor.selected_head.sequence), (2, 0));
+    let target_file = scratch.path().join("reader-target.json");
+    fs::write(&target_file, bytes).unwrap();
+    let enroll = |name: &str, enrollment_target, encryption_key| {
+        ReaderApply::enroll_for_installer(
+            sets.clone(),
+            ReaderApplyConfig {
+                target_file: target_file.clone(),
+                shared_key_file: None,
+                follower_dir: scratch.path().join(name),
+                capacity_bytes: crate::server::cloud_backup::MAX_DATABASE_BYTES,
+                staleness_bound_ms: 10_000,
+                poll_interval_ms: 100,
+                isolated_pins: true,
+                enrollment_target,
+                encryption_key: Some(encryption_key),
+            },
+            name,
+            "reader--local",
+        )
+    };
+    assert_eq!(
+        enroll("legacy", None, key.clone()).err().unwrap().code,
+        "reader_enrollment_required"
+    );
+    assert!(
+        enroll(
+            "wrong",
+            Some(anchor.clone()),
+            crate::EncryptionKey::from_bytes([7; 32])
+        )
+        .is_err()
+    );
+    assert!(
+        !scratch
+            .path()
+            .join("wrong/reader-a/database.vlite")
+            .exists()
+    );
+    let pins = || sets.reader_pin_snapshot(&anchor.baseline_set_id).unwrap();
+    assert!(pins().is_empty());
+    let names = ["reader-one", "reader-two"];
+    let readers = names.map(|name| {
+        let apply = enroll(name, Some(anchor.clone()), key.clone()).unwrap();
+        let slot = scratch.path().join(name).join("reader-a/database.vlite");
+        assert!(crate::Database::open_read_only(&slot).is_err());
+        let db = crate::Database::open_read_only_encrypted(&slot, key).unwrap();
+        assert_eq!(db.sequence, 1);
+        assert_eq!(db.get(42).unwrap().unwrap().vector, vec![0.5; 3]);
+        let service = Service::try_new_with_encryption_key(db, key.clone())
+            .unwrap()
+            .with_serve_mode(ServeMode::Reader)
+            .unwrap()
+            .with_reader_apply(&apply);
+        (apply, crate::server::router(service))
+    });
+    let live = pins();
+    assert_eq!(live.len(), 2);
+    assert_ne!(live[0].pin.id, live[1].pin.id);
+    for name in names {
+        assert!(
+            live.iter()
+                .any(|pin| pin.pin.reason == reader_apply::pin_reason(name))
+        );
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    for (_, app) in &readers {
+        let request = axum::http::Request::get("/v1/vectors/42")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let reply = rt.block_on(app.clone().oneshot(request)).unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert_eq!(reply.headers()["x-vlite-epoch"], "2");
+        assert_eq!(reply.headers()["x-vlite-applied-sequence"], "1");
+        assert_eq!(reply.headers()["x-vlite-lineage"], anchor.lineage);
+    }
+    verified.reverify(sets).unwrap();
 }
