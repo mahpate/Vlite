@@ -1487,6 +1487,12 @@ or loss of Pending admission invalidates readiness. A consecutive renewal of
 the same admission and source is allowed; a gap in observed revisions requires
 a fresh check. These are separate object reads, not an atomic snapshot.
 
+For Pending validation only, the backend's `/ready` includes the
+`witness_revision` it used for that response. Unlike `generation`, this
+counter advances on renewal even when the control source is unchanged.
+It can show whether a replica has seen a publication; it does not extend
+the response's freshness deadline or authorize activation.
+
 **If publication races another change**, select **Check status** first.
 `projection_source_changed` means the control state changed during
 validation. `projection_conflict` means the projection changed before
@@ -2494,6 +2500,15 @@ archive policy. A missing or changed approval stops planning; this step
 cannot create or repair it. Ordinary checkpoints by the same writer do
 not require another writer review.
 
+Compare `bootstrap.expected_writer_projection` with `secret_projection`
+from the intended writer's authenticated `/ready` response. The expected
+report combines the five reviewed files with `writer-image-capacity.json`
+from the attempt that claimed this transfer, not the newest attempt.
+`seed_successor_capacity_unproven` means its membership, capacity or
+claim-time sample could not be verified. Planning does not contact the
+writer. Even an exact match does not qualify the capacity profile, prove
+replica identity or activate a route.
+
 Each reader must fit the current encrypted baseline plus the log frames
 appended by its checkpoints. Repeated segment headers and digests do not
 count toward `capacity_bytes`. An exact fit leaves no room for growth;
@@ -2501,8 +2516,8 @@ allow headroom for later writes. `reader_capacity_exceeded` means the
 current head already exceeds that limit. This check does not replace the
 reader's own checks for free space during staging and replay.
 
-The result does not
-deploy, issue a token or grant approval. POST `bootstrap.submission` unchanged
+The result does not deploy, issue a token or grant approval.
+POST `bootstrap.submission` unchanged
 to `/v1/admin/tenant-deployments/<tenant-id>/readers` as the original Create
 principal. Review `bootstrap.approval_draft` separately before using
 `approve-readers`. Submission and approval alone do not activate the writer,

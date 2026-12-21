@@ -997,8 +997,15 @@ mod linux {
                 freshness_clock::fake::run(late);
                 response
             });
-            let response =
-                observed(backend.service, "/ready", handler, "GET", "/ready", None).await;
+            let response = observed(
+                backend.service.clone(),
+                "/ready",
+                handler,
+                "GET",
+                "/ready",
+                None,
+            )
+            .await;
             if !served {
                 assert_refused(response, "projection_stale").await;
                 continue;
@@ -1012,6 +1019,13 @@ mod linux {
                 (&body["admission"], &body["operation_id"]),
                 (&json!("pending"), &json!(OP))
             );
+            // The renewal during this response must not relabel the
+            // witness it started with, even at the same source generation.
+            assert_eq!(body["witness_revision"], 1);
+            let (status, renewed) = call(&router(backend.service), "GET", "/ready", &[]).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(renewed["generation"], body["generation"]);
+            assert_eq!(renewed["witness_revision"], 2);
         }
     }
 

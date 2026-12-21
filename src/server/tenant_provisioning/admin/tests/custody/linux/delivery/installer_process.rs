@@ -610,10 +610,15 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
     let reject_authentication = Cell::new(false);
     let origin_calls = Cell::new(0);
     let move_origin_at = Cell::new(None);
+    let revision = || {
+        let blob = store.get(&format!("{prefix}{object}"), 64 * 1024).unwrap();
+        let witness: projection::Projection = serde_json::from_slice(&blob.bytes).unwrap();
+        witness.witness_revision()
+    };
     let prove_writer = |storage: &Value, clock: Option<&projection::ClockProof>| {
         origin_calls.set(0);
         signed_reads.set(0);
-        ready_create(
+        let result = ready_create(
             &d.ops,
             &authority,
             &intent,
@@ -670,7 +675,26 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
             },
             Some(&provenance),
             listing,
-        )
+        );
+        // Let the real poller see each renewal before another independent
+        // case publishes. Skipping a revision invalidates in-flight reads.
+        // Withdrawal refuses before the first origin check and never renews.
+        if origin_calls.get() > 0 {
+            let expected = revision();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let observed: Value =
+                    serde_json::from_slice(&ready().error_for_status().unwrap().bytes().unwrap())
+                        .unwrap();
+                assert_eq!(observed["operation_id"], *op);
+                if observed["witness_revision"] == expected {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "writer missed Pending renewal");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        result
     };
     let guard_name = format!("{}{}", authority.prefix(), guard::OBJECT);
     let guard_before = authority.objects().get(&guard_name, 64 * 1024).unwrap();
@@ -1414,11 +1438,6 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
         })
         .unwrap()
         .source_generation();
-    let revision = || {
-        let blob = store.get(&format!("{prefix}{object}"), 64 * 1024).unwrap();
-        let witness: Value = serde_json::from_slice(&blob.bytes).unwrap();
-        witness["witness_revision"].as_u64().unwrap()
-    };
     let initial = revision();
     let journal = d.ops.journal(op).unwrap();
     let admin = dir.path().to_owned();

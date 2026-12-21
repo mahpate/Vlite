@@ -141,6 +141,17 @@ impl SecretProjection {
         let app_name = text(app_name, ENV_APP_NAME)?;
         let role = text(role, ENV_ROLE)?;
         let generation = text(generation, ENV_GENERATION)?;
+        Self::bind(deployment_id, app_name, &role, &generation, dir).map(Some)
+    }
+
+    /// Checks a binding's grammar and plans its role's files.
+    fn bind(
+        deployment_id: String,
+        app_name: String,
+        role: &str,
+        generation: &str,
+        dir: PathBuf,
+    ) -> Result<Self, String> {
         if !grammar(&deployment_id, 63) {
             return Err(invalid(
                 "deployment ID must match ^[a-z0-9][a-z0-9-]{0,62}$",
@@ -161,14 +172,14 @@ impl SecretProjection {
                 (1..=i32::MAX as u32).contains(value) && value.to_string() == generation
             })
             .ok_or_else(|| invalid("generation must be a canonical positive integer"))?;
-        Ok(Some(Self {
+        Ok(Self {
             deployment_id,
             app_name,
             role,
             generation,
             files,
             dir,
-        }))
+        })
     }
 
     /// Refuses a binding whose role is not the role this process serves.
@@ -266,10 +277,7 @@ impl SecretProjection {
             }
         }
         let mut missing = Vec::new();
-        let mut canonical = format!(
-            "{SCHEMA}\ndeployment_id={}\napp_name={}\nrole={}\ngeneration={}\n",
-            self.deployment_id, self.app_name, self.role, self.generation
-        );
+        let mut digests = Vec::with_capacity(self.files.len());
         for name in self.files {
             let path = self.dir.join(name);
             match std::fs::metadata(&path) {
@@ -283,9 +291,8 @@ impl SecretProjection {
             }
             let mut bytes =
                 gateway_trust::read_bounded(&path, MAX_FILE_BYTES, name).map_err(unavailable)?;
-            let digest = hex(&Sha256::digest(&bytes));
+            digests.push(hex(&Sha256::digest(&bytes)));
             bytes.fill(0);
-            canonical.push_str(&format!("file={name} sha256={digest}\n"));
         }
         if !missing.is_empty() || !unplanned.is_empty() {
             unplanned.sort();
@@ -301,7 +308,20 @@ impl SecretProjection {
                 ),
             ));
         }
-        Ok(json!({
+        Ok(self.witness(&digests))
+    }
+
+    /// The witness of one SHA-256 per planned file (in plan order): the
+    /// canonical text's digest and the binding. Reads nothing.
+    fn witness(&self, digests: &[String]) -> Value {
+        let mut canonical = format!(
+            "{SCHEMA}\ndeployment_id={}\napp_name={}\nrole={}\ngeneration={}\n",
+            self.deployment_id, self.app_name, self.role, self.generation
+        );
+        for (name, digest) in self.files.iter().zip(digests) {
+            canonical.push_str(&format!("file={name} sha256={digest}\n"));
+        }
+        json!({
             "schema": SCHEMA,
             "deployment_id": self.deployment_id,
             "app_name": self.app_name,
@@ -309,7 +329,52 @@ impl SecretProjection {
             "generation": self.generation,
             "files": self.files,
             "projection_sha256": hex(&Sha256::digest(canonical.as_bytes())),
-        }))
+        })
+    }
+
+    /// The witness a disposable-v1 writer's `/ready` reports when its six
+    /// mounted files have these reviewed SHA-256 digests (file name to
+    /// lowercase hex): the controller's expected writer witness. The binding
+    /// is checked as [`Self::from_env`] checks it; `digests` must name
+    /// exactly the writer's capacity-bearing files. Reads no file.
+    pub(in crate::server) fn expected_writer(
+        deployment_id: &str,
+        app_name: &str,
+        generation: u32,
+        digests: &serde_json::Map<String, Value>,
+    ) -> Result<Value, String> {
+        let writer = Self::bind(
+            deployment_id.to_owned(),
+            app_name.to_owned(),
+            "writer",
+            &generation.to_string(),
+            PathBuf::from(MOUNT),
+        )?
+        .plan_writer_image_capacity(true)?;
+        if digests.len() != writer.files.len()
+            || writer.files.iter().any(|name| !digests.contains_key(*name))
+        {
+            return Err(format!(
+                "secret_projection_digests_invalid: name exactly the writer's files [{}]",
+                writer.files.join(",")
+            ));
+        }
+        let digests = writer
+            .files
+            .iter()
+            .map(|name| {
+                digests[*name]
+                    .as_str()
+                    .filter(|digest| super::cloud_backup::is_sha256(digest))
+                    .map(str::to_owned)
+                    .ok_or_else(|| {
+                        format!(
+                            "secret_projection_digests_invalid: {name} must have one lowercase hex SHA-256"
+                        )
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(writer.witness(&digests))
     }
 }
 
@@ -670,5 +735,153 @@ mod tests {
             "{message}"
         );
         assert_no_contents(&body.to_string(), &vector);
+    }
+
+    /// The reviewed per-file digests of a vector's files.
+    fn reviewed(vector: &Value) -> serde_json::Map<String, Value> {
+        vector["files"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(name, contents)| {
+                let digest = hex(&Sha256::digest(contents.as_str().unwrap()));
+                (name.clone(), json!(digest))
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_expected_writer_witness_is_the_mounted_ready_report_for_any_capacity() {
+        let mut vector = disposable_writer();
+        let (dir, projection) = mounted(&vector);
+        let planned = projection.plan_writer_image_capacity(true).unwrap();
+        let (status, body) = ready(backend().with_secret_projection(Some(planned.clone()))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let expected =
+            SecretProjection::expected_writer("test-ha", "test-writer", 7, &reviewed(&vector))
+                .unwrap();
+        assert_eq!(expected, body["secret_projection"]);
+        assert_no_contents(&expected.to_string(), &vector);
+
+        // The claiming member's own capacity profile is the sixth digest.
+        vector["files"]["writer-image-capacity.json"] = json!("test-only-claimant-capacity");
+        std::fs::write(
+            dir.path().join("writer-image-capacity.json"),
+            "test-only-claimant-capacity",
+        )
+        .unwrap();
+        let (status, body) = ready(backend().with_secret_projection(Some(planned))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_ne!(
+            body["secret_projection"]["projection_sha256"],
+            expected["projection_sha256"]
+        );
+        assert_eq!(
+            SecretProjection::expected_writer("test-ha", "test-writer", 7, &reviewed(&vector))
+                .unwrap(),
+            body["secret_projection"]
+        );
+
+        // Every binding field is bound, up to the largest generation.
+        let rebound = SecretProjection::for_test(
+            "other-ha",
+            "other-writer",
+            "writer",
+            "2147483647",
+            dir.path(),
+        )
+        .unwrap()
+        .plan_writer_image_capacity(true)
+        .unwrap();
+        assert_eq!(
+            SecretProjection::expected_writer(
+                "other-ha",
+                "other-writer",
+                2_147_483_647,
+                &reviewed(&vector)
+            )
+            .unwrap(),
+            rebound.report().unwrap()
+        );
+    }
+
+    #[test]
+    fn the_expected_writer_witness_refuses_a_malformed_binding_or_digest_set() {
+        let digests = reviewed(&disposable_writer());
+        let witness = |deployment: &str,
+                       app: &str,
+                       generation: u32,
+                       digests: &serde_json::Map<String, Value>| {
+            SecretProjection::expected_writer(deployment, app, generation, digests)
+        };
+        assert!(witness("test-ha", "test-writer", 7, &digests).is_ok());
+
+        let long_app = "a".repeat(33);
+        for (deployment, app, generation) in [
+            ("", "test-writer", 7),
+            ("Test-ha", "test-writer", 7),
+            ("-ha", "test-writer", 7),
+            ("test\nha", "test-writer", 7),
+            ("test-ha", "", 7),
+            ("test-ha", "test-writer-", 7),
+            ("test-ha", "Test-writer", 7),
+            ("test-ha", long_app.as_str(), 7),
+            ("test-ha", "test-writer", 0),
+            ("test-ha", "test-writer", 2_147_483_648),
+            ("test-ha", "test-writer", u32::MAX),
+        ] {
+            let error = witness(deployment, app, generation, &digests).unwrap_err();
+            assert!(
+                error.starts_with("secret_projection_binding_invalid"),
+                "{deployment:?} {app:?} {generation}: {error}"
+            );
+        }
+
+        let refused = |digests: &serde_json::Map<String, Value>| {
+            let error = witness("test-ha", "test-writer", 7, digests).unwrap_err();
+            assert!(
+                error.starts_with("secret_projection_digests_invalid"),
+                "{error}"
+            );
+            for digest in digests.values().filter_map(Value::as_str) {
+                assert!(digest.is_empty() || !error.contains(digest), "{error}");
+            }
+            error
+        };
+        // Exactly the six names: each one missing, or the five alone.
+        for name in digests.keys() {
+            let mut fewer = digests.clone();
+            fewer.remove(name);
+            refused(&fewer);
+        }
+        refused(&serde_json::Map::new());
+        // No extra name, even a kubelet internal or another role's file.
+        for extra in ["signing-key", "reader.json", "..data", "Trust.json", ""] {
+            let mut more = digests.clone();
+            more.insert(extra.to_owned(), digests["trust.json"].clone());
+            refused(&more);
+        }
+        // One canonical lowercase SHA-256 string for each.
+        let good = digests["trust.json"].as_str().unwrap().to_owned();
+        assert!(good.bytes().any(|byte| byte.is_ascii_lowercase()));
+        for value in [
+            json!(good.to_uppercase()),
+            json!(&good[1..]),
+            json!(format!("{good}0")),
+            json!(format!("sha256:{good}")),
+            json!(format!(" {}", &good[1..])),
+            json!(format!("{}g", &good[1..])),
+            json!(format!("{}\u{e9}", &good[2..])),
+            json!(""),
+            json!([good]),
+            json!({ "sha256": good }),
+            json!(null),
+            json!(7),
+        ] {
+            let mut bad = digests.clone();
+            bad.insert("trust.json".to_owned(), value.clone());
+            let error = refused(&bad);
+            assert!(error.contains("trust.json"), "{value}: {error}");
+        }
     }
 }

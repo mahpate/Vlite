@@ -4472,7 +4472,9 @@ mod flow {
     /// the private `restore_attempt`, claims it into a metered keyed Service
     /// with archive-before-ack, and checks the latch until this attempt's
     /// first E2 baseline. One PUT of vector 42 through the router must be
-    /// archived before it is acknowledged. `live` then runs on this thread
+    /// archived before it is acknowledged. `mount` can add the tenant's
+    /// configuration beside the actual capacity and policy files. `live`
+    /// gets the configured writer's `/ready` body and runs on this thread
     /// while that writer, its archive runtime and router are still up. Its
     /// `put` sends one more synchronous PUT of vector 42 with every
     /// component set to the given value. That PUT must be acknowledged only
@@ -4494,7 +4496,8 @@ mod flow {
         sets: crate::server::cloud_backup::Sets,
         policy: crate::server::backup_policy::Policy,
         key: crate::EncryptionKey,
-        live: impl FnOnce(&mut dyn FnMut(f32) -> u64),
+        mount: impl FnOnce(&Path) -> Option<crate::server::secret_projection::SecretProjection>,
+        live: impl FnOnce(&Value, &mut dyn FnMut(f32) -> u64),
     ) {
         use crate::server::{
             admin::configured_service,
@@ -4548,7 +4551,7 @@ mod flow {
                     .unwrap();
             assert_eq!(measured["volume"]["measured"], "root");
             let overhead = 2u64 << 20;
-            let path = config.path().join("capacity.json");
+            let path = config.path().join("writer-image-capacity.json");
             let envelope = json!({
                 "schema": "vlite.writer-image-capacity/1",
                 "writer_profile": "disposable-v1",
@@ -4709,6 +4712,7 @@ mod flow {
         });
         let policy_file = config.path().join("archive-policy.json");
         std::fs::write(&policy_file, serde_json::to_vec(&policy).unwrap()).unwrap();
+        let service = service.with_secret_projection(mount(config.path()));
         let options = crate::server::ServerOptions {
             database_path: Some(database.clone()),
             archive_policy_file: Some(policy_file),
@@ -4734,8 +4738,8 @@ mod flow {
         assert_eq!(state.materialized.len(), 1, "{state:?}");
 
         // Archive before ack: one write, acknowledged once confirmed.
-        let (ready, (status, _, reply)) = rt.block_on(async {
-            let ready = call(&router, "GET", "/ready", "").await.0;
+        let ((ready, _, witness), (status, _, reply)) = rt.block_on(async {
+            let ready = call(&router, "GET", "/ready", "").await;
             (ready, call(&router, "PUT", path, &body).await)
         });
         assert_eq!(ready, StatusCode::OK);
@@ -4746,7 +4750,7 @@ mod flow {
         // Still live: each further write is confirmed before it is acked.
         let mut written = 0.5_f32;
         let mut expected = first.sequence + 1;
-        live(&mut |value| {
+        live(&witness, &mut |value| {
             let body = json!({"vector": vec![value; dimensions]}).to_string();
             let (status, _, reply) = rt.block_on(call(&router, "PUT", path, &body));
             assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
@@ -4858,7 +4862,9 @@ mod flow {
             fixture.env.sets.clone(),
             policy,
             key,
-            |put| {
+            |_| None,
+            |ready, put| {
+                assert!(ready.get("secret_projection").is_none());
                 let claimed = fixture.record();
                 assert!(claimed.writer_id.is_some(), "called while claimed");
                 assert_eq!(claimed.head.as_ref().unwrap().sequence, 3);

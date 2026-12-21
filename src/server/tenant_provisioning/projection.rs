@@ -193,6 +193,10 @@ impl Projection {
         self.source_generation
     }
 
+    pub(in crate::server) fn witness_revision(&self) -> u64 {
+        self.witness_revision
+    }
+
     /// The operation of a pending validation admission, if this is one.
     pub(in crate::server) fn pending_operation(&self) -> Option<&str> {
         match &self.admission {

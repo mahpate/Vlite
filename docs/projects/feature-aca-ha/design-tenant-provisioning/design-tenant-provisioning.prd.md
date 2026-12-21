@@ -789,7 +789,7 @@ None of the three items is Done. ITEM-006 and ITEM-007 are partial; ITEM-008 is 
     - Backend trust reads either the full feed or the projection (`View::Full` or `View::Projection`) for admission, quota and readiness generation.
     - Pending admission allows only the bound validator credential for the operation's audience and lineage, and only with a read-only grant (`Grant::allows_only` with Read, Search and GraphRead, in `src/server/credentials.rs`). Since 2026-11-26 the admitted grant must also be an API credential (not a `user:` session principal) whose own lineage equals the pending lineage; see the follow-up below. Anything else returns `pending_validation_read_only`, `forbidden_scope` or `envelope_invalid`.
     - A suspended tenant is refused (`tenant_suspended`).
-    - `/ready` reports the source generation and, for Pending validation, echoes `admission: "pending"` and `operation_id`.
+    - `/ready` reports the source generation and, for Pending validation, echoes `admission: "pending"`, `operation_id` and the deciding `witness_revision`. A renewal during the request cannot relabel or extend that response.
   - **Configuration and startup opt-in (follow-up).**
     - `--gateway-trust-file` accepts `control_projection: {store: {target_file, object, shared_key_file?}, tenant}` *instead of* `control_state`. Exactly one is required (both or neither: `gateway_trust_invalid`), so a projection backend has no shared full-feed fallback. Both members refuse unknown fields; the tenant must be 32 lowercase hex and the object a valid relative name. A legacy trust file is unchanged, and the default is off.
     - `GatewayTrust::start` connects the configured coordination store and constructs the real `Reader` without a clock proof (OD-005). It polls before opening the database. Only an accepted Pending projection starts this way; a routed projection refuses `projection_freshness_unproven`.
@@ -2023,6 +2023,11 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   installed log. Check the baseline plus actual checkpoint frame bytes
   against the per-reader ceiling, excluding repeated segment envelopes.
   Same-claim progress preserves the plan while the head still fits.
+  Derive `expected_writer_projection` from the reviewed five configuration
+  digests and the capacity file of the verified claim's linked member.
+  Require its exact transfer observation, tenant context, executable and
+  admissible claim-time sample. This is an expected mount report, not a
+  capacity qualification, a probe or an activation receipt.
   It returns a writer-only reader submission
   and a separate approval draft, not authority to launch. Managed encrypted
   readers must retain the operation-bound key reference and deployment.
@@ -2056,7 +2061,10 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   the volume sample counts measured use and holds no byte or inode
   reservation. The attempt's journal also holds no reserved spool, open
   upload ticket or debt. The membership's capacity record reads back the
-  same volume, capacity file, measured use and no reservation. The free
+  same volume, capacity file, measured use and no reservation. The
+  configured writer's `/ready` report for the six mounted files must equal
+  the expected projection. Removing the capacity record or reporting an
+  over-budget sample blocks planning without repairing the record. The free
   space of the shared volume is never asserted. After writer shutdown, the
   baseline's one retained spool is materialized in the attempt's staging
   with its set's database bytes. The updated ciphertext is restored

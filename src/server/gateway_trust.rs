@@ -512,7 +512,9 @@ impl Trust {
             View::Full(feed) => (feed.current()?.generation(), None, None),
             View::Projection(reader) => {
                 let (projection, witness) = reader.witnessed()?;
-                let pending = projection.pending_operation().map(str::to_owned);
+                let pending = projection
+                    .pending_operation()
+                    .map(|op| (op.to_owned(), projection.witness_revision()));
                 (projection.source_generation(), pending, witness)
             }
         };
@@ -520,9 +522,10 @@ impl Trust {
             "minimum_generation":self.verifier.minimum()});
         // The control worker's readiness proof binds this echo to its own
         // operation and to the generation it published for it.
-        if let Some(operation) = pending {
+        if let Some((operation, revision)) = pending {
             body["admission"] = json!("pending");
             body["operation_id"] = json!(operation);
+            body["witness_revision"] = json!(revision);
         }
         Ok((body, witness))
     }

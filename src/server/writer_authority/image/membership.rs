@@ -520,6 +520,13 @@ impl<'a> Membership<'a> {
     /// decoded strictly and verified against that member, read afresh;
     /// `None` while none was published.
     pub(in crate::server) fn capacity(&self, member: &Member) -> Evidence<Option<ClaimCapacity>> {
+        Ok(self.capacity_with_file(member)?.map(|(record, _)| record))
+    }
+
+    pub(in crate::server) fn capacity_with_file(
+        &self,
+        member: &Member,
+    ) -> Evidence<Option<(ClaimCapacity, CapacityFile)>> {
         let blob = match self
             .store
             .get(&self.capacity_name(&member.nonce), MAX_OBJECT_BYTES)
@@ -529,8 +536,8 @@ impl<'a> Membership<'a> {
             Err(error) => return Err(read_error(error)),
         };
         let record: ClaimCapacity = decode(&blob.bytes)?;
-        valid_capacity(&record, member)?;
-        Ok(Some(record))
+        let file = valid_capacity(&record, member)?;
+        Ok(Some((record, file)))
     }
 
     /// The retiring operation's seal on its retired epoch, after

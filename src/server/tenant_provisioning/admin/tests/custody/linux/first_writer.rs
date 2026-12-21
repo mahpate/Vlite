@@ -1018,9 +1018,13 @@ fn writer_capacity_is_bounded_to_supported_consumption_sizes() {
 #[test]
 #[ignore = "tests/ha_tenant_installer.py supplies isolated loopback Blob containers"]
 fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
-    use crate::server::cloud_backup::azure;
+    use crate::server::{
+        cloud_backup::{Cond, azure},
+        secret_projection::SecretProjection,
+        writer_authority::image::{self, membership::Membership},
+    };
     use delivery::installer_process::local;
-    use seed::SeedKeySource;
+    use seed::{SeedKeySource, custody::runtime};
     let emulator_key = std::env::var("VLITE_AZURITE_ACCOUNT_KEY").unwrap();
     let connect = |target: &Target| {
         azure::connect_with(
@@ -1203,6 +1207,25 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
     assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 0);
     let target = policy.target.clone();
     let reopened = connect(&target).unwrap();
+    let archive = archive_target::writer(&d.ops, &loaded, &profile).unwrap();
+    let bound = runtime::bind(&d.ops, op, &archive.writer_identities[0]).unwrap();
+    let custody = d.custody().unwrap();
+    let files = bound
+        .generate(
+            &runtime::OperatorTrust {
+                gateway_public_bundle: &fs::read(dir.path().join("tenant-gateway-public.json"))
+                    .unwrap(),
+                audience: &runtime::audience(tenant),
+                control_object: runtime::CONTROL_OBJECT,
+                s_ctl_ms: runtime::S_CTL_MS,
+                poll_interval_ms: runtime::POLL_MS,
+                skew_ms: runtime::SKEW_MS,
+                max_lifetime_ms: runtime::MAX_LIFETIME_MS,
+                readiness_propagation_ms: runtime::PROPAGATION_MS,
+            },
+            &custody.recorded_validator(&d.ops, tenant).unwrap(),
+        )
+        .unwrap();
     let mut advanced = None;
     // The REST reader submission, its approval and both strict followers
     // run while the transferred writer, its archive runtime and router live.
@@ -1210,7 +1233,26 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
         sets,
         policy,
         key.clone(),
-        |put| {
+        |mount| {
+            // The harness already loaded the real capacity file and wrote
+            // the reviewed disposable policy, not the legacy installer's.
+            for file in &files[..4] {
+                fs::write(mount.join(file.filename), &file.bytes).unwrap();
+            }
+            Some(
+                SecretProjection::for_test(
+                    "bootstrap",
+                    &aca::bound_app_name(op, "writer").unwrap(),
+                    "writer",
+                    "1",
+                    mount,
+                )
+                .unwrap()
+                .plan_writer_image_capacity(true)
+                .unwrap(),
+            )
+        },
+        |ready, put| {
             let serving = reopened.read_authority().unwrap().unwrap();
             assert_eq!(serving.record.epoch, 2);
             assert_eq!(serving.record.base, before.base);
@@ -1238,6 +1280,66 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             assert!(!seed::custody::delivery::recorded(&d.ops, op).unwrap());
             assert!(d.ops.terminal(op).unwrap().is_none());
             let planned = plan(&readers).unwrap();
+            let witness = &ready["secret_projection"];
+            assert_eq!(witness["files"].as_array().unwrap().len(), 6);
+            assert_eq!(planned["bootstrap"]["expected_writer_projection"], *witness);
+            let (objects, prefix) = reopened.coordination();
+            let claim = image::decode_claim_receipt(
+                &objects
+                    .get(
+                        &image::coordination_name(&prefix, 2, image::CLAIM_FILE),
+                        65_536,
+                    )
+                    .unwrap()
+                    .bytes,
+            )
+            .unwrap();
+            let members = Membership::open(&*objects, &prefix, 2).unwrap();
+            let request = members.claim_name(&claim.attempt.nonce);
+            let saved_request = objects.get(&request, 65_536).unwrap().bytes;
+            objects.delete(&request).unwrap();
+            assert_eq!(
+                plan(&readers).unwrap_err().code,
+                "seed_successor_capacity_unproven"
+            );
+            objects.put(&request, &saved_request, Cond::Create).unwrap();
+            let capacity = members.capacity_name(&claim.attempt.nonce);
+            let saved_capacity = objects.get(&capacity, 65_536).unwrap().bytes;
+            objects.delete(&capacity).unwrap();
+            assert_eq!(
+                plan(&readers).unwrap_err().code,
+                "seed_successor_capacity_unproven"
+            );
+            let mut invalid: Value = serde_json::from_slice(&saved_capacity).unwrap();
+            invalid["sample"]["used"] = json!(u64::MAX);
+            let version = objects
+                .put(
+                    &capacity,
+                    &serde_json::to_vec(&invalid).unwrap(),
+                    Cond::Create,
+                )
+                .unwrap();
+            assert_eq!(
+                plan(&readers).unwrap_err().code,
+                "seed_successor_capacity_unproven"
+            );
+            let mut late: Value = serde_json::from_slice(&saved_capacity).unwrap();
+            late["sampled_unix_ms"] = json!(claim.claimed_unix_ms + 1);
+            let version = objects
+                .put(
+                    &capacity,
+                    &serde_json::to_vec(&late).unwrap(),
+                    Cond::Match(&version),
+                )
+                .unwrap();
+            assert_eq!(
+                plan(&readers).unwrap_err().code,
+                "seed_successor_capacity_unproven"
+            );
+            objects
+                .put(&capacity, &saved_capacity, Cond::Match(&version))
+                .unwrap();
+            assert_eq!(plan(&readers).unwrap(), planned);
             let review_name = d.ops.name(op, "successor-approval.json");
             let (saved, _) = d.ops.get(&review_name).unwrap().unwrap();
             d.ops.store.delete(&review_name).unwrap();

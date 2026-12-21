@@ -31,7 +31,7 @@ pub(in crate::server) struct EnrollmentBinding {
 #[cfg_attr(not(test), allow(dead_code))] // K2b/K3 consume the retained binding and reverify.
 pub(in crate::server) struct VerifiedEnrollment {
     target: EnrollmentTarget,
-    writer_target: cloud::Target,
+    writer_claim: image::Receipt,
     binding: EnrollmentBinding,
     archive_target_bytes: Vec<u8>,
     expect: Expect,
@@ -43,8 +43,8 @@ impl VerifiedEnrollment {
         &self.target
     }
 
-    pub(in crate::server) fn writer_target(&self) -> &cloud::Target {
-        &self.writer_target
+    pub(in crate::server) fn writer_claim(&self) -> &image::Receipt {
+        &self.writer_claim
     }
 
     pub(in crate::server) fn binding(&self) -> &EnrollmentBinding {
@@ -203,8 +203,8 @@ pub(super) fn verify_observed(
         scope_id: record.scope_id.clone(),
         lineage: record.lineage.clone(),
         epoch: record.epoch,
-        writer_id: claim.writer_id,
-        claim_revision: claim.claim_revision,
+        writer_id: claim.writer_id.clone(),
+        claim_revision: claim.claim_revision.clone(),
         startup_attempt_nonce: attempt.nonce.clone(),
         receipt_sha256: claim_sha,
         receipt_etag: claim_blob.etag,
@@ -254,7 +254,7 @@ pub(super) fn verify_observed(
     };
     Ok(VerifiedEnrollment {
         target,
-        writer_target: claim.attempt.target,
+        writer_claim: claim,
         binding,
         archive_target_bytes: archive_target_bytes.to_vec(),
         expect,

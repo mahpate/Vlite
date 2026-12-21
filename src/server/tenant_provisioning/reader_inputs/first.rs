@@ -170,7 +170,6 @@ impl FirstReader {
             }
         }
         let text = |bytes| String::from_utf8(bytes).map_err(|_| invalid());
-        verified.reverify(sets)?;
         let plan = json!({
             "stage":"reader_plan", "reader_operation_id":op,
             "submission":{"idempotency_key":self.request_id, "request":request,

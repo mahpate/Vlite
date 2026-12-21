@@ -12,6 +12,30 @@ fn invalid() -> ApiError {
     )
 }
 
+pub(in super::super) fn expected_projection(
+    plan: &Value,
+    deployment: &str,
+    capacity_sha256: String,
+) -> Result<Value, ApiError> {
+    let (_, app) = plan["app_resource_id"]
+        .as_str()
+        .and_then(|id| id.rsplit_once('/'))
+        .ok_or_else(invalid)?;
+    // The five-file review is immutable. Only the derived mount report
+    // includes the capacity file that was unknown at configuration review.
+    let mut hashes = plan["projection_sha256"]
+        .as_object()
+        .ok_or_else(invalid)?
+        .clone();
+    if hashes
+        .insert(CAPACITY.into(), Value::String(capacity_sha256))
+        .is_some()
+    {
+        return Err(invalid());
+    }
+    SecretProjection::expected_writer(deployment, app, 1, &hashes).map_err(|_| invalid())
+}
+
 pub(in super::super) fn plan(
     intent: &Intent,
     profile: &aca::Profile,

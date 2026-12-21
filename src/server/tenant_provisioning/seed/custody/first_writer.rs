@@ -8,7 +8,9 @@ use crate::server::{
         self, LossReport,
         operations::phase_two::lifecycle::{self, Stage, TransferRun, Transferred},
     },
+    image_quarantine::Peak,
     serve_mode::unix_ms,
+    writer_authority::image::{self, membership::Membership},
 };
 use bootstrap::{Publish, PublishReceipt};
 
@@ -221,6 +223,62 @@ fn approval_mismatch() -> ApiError {
         "successor_approval_mismatch",
         "the recorded configuration must match the writer reviewed before this claim",
     )
+}
+
+/// Inspect only the attempt that won the verified claim. This checks
+/// consistency at claim time, not qualification or current free space.
+fn claimed_capacity(
+    sets: &Sets,
+    claim: &image::Receipt,
+    authority_claim_ms: Option<u64>,
+) -> Result<String, ApiError> {
+    let unproven = || {
+        conflict(
+            "seed_successor_capacity_unproven",
+            "the writer's linked attempt, capacity file and claim-time sample must agree",
+        )
+    };
+    let attempt = &claim.attempt;
+    let (store, prefix) = sets.coordination();
+    let members = Membership::open(&*store, &prefix, attempt.epoch).map_err(|_| unproven())?;
+    let (member, request) = members.lookup(&attempt.nonce).map_err(|_| unproven())?;
+    let request = request.ok_or_else(unproven)?;
+    let context = &member.context;
+    if context.writer_profile != "disposable-v1"
+        || context.incarnation != attempt.installation_id
+        || context.scope != attempt.scope_id
+        || context.lineage != attempt.lineage
+        || context.store_prefix != prefix
+        || member.expected.revision != attempt.revision
+        || member.expected.etag != attempt.etag
+        || member.expected.base != attempt.base
+    {
+        return Err(unproven());
+    }
+    let (record, file) = members
+        .capacity_with_file(&member)
+        .map_err(|_| unproven())?
+        .ok_or_else(unproven)?;
+    let claimed = authority_claim_ms.ok_or_else(unproven)?;
+    if file.platform.binary_sha256 != member.binary_sha256
+        || member.registered_unix_ms == 0
+        || member.registered_unix_ms > record.sampled_unix_ms
+        || record.sampled_unix_ms > request.requested_unix_ms
+        || request.requested_unix_ms > claimed
+        || claimed > claim.claimed_unix_ms
+        || claim.claimed_unix_ms > unix_ms()
+    {
+        return Err(unproven());
+    }
+    image::capacity::admit(
+        &record.sample,
+        &Peak {
+            additional_bytes: 0,
+            inodes: 0,
+        },
+    )
+    .map_err(|_| unproven())?;
+    Ok(file.file_sha256)
 }
 
 /// The disk an exact-base restore of `restore` needs on the planned
@@ -897,10 +955,11 @@ impl Request<'_> {
                         .find(|file| file.filename == runtime::VERIFY)
                         .ok_or_else(mismatch)?;
                     let keys = serde_json::from_slice(&bundle.bytes).map_err(|_| mismatch())?;
-                    let (reader_plan, verified) =
+                    let (mut reader_plan, verified) =
                         reader.plan(ops, intent, &target, keys, &sets, &record)?;
                     let draft = review(&verified.target().source_etag)?;
-                    if verified.writer_target() != &bound.archive
+                    let claim = verified.writer_claim();
+                    if claim.attempt.target != bound.archive
                         || verified.binding().authority_etag != before.etag
                         || held.as_ref().ok_or_else(approval_mismatch)?.0 != draft.bytes(intent)?
                     {
@@ -916,6 +975,10 @@ impl Request<'_> {
                         return Err(approval_mismatch());
                     }
                     installed.check_initial_follower(&header, reader.capacity_bytes)?;
+                    let capacity = claimed_capacity(&sets, claim, live.claimed_unix_ms)?;
+                    reader_plan["expected_writer_projection"] =
+                        runtime::successor::expected_projection(&plan, deployment, capacity)?;
+                    verified.reverify(&sets)?;
                     reader_plan
                 }
                 _ => return Err(mismatch()),
