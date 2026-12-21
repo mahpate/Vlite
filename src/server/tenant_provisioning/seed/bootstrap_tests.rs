@@ -1,4 +1,4 @@
-use super::bootstrap::{Publish, PublishReceipt, seed_publish};
+use super::bootstrap::{Publish, PublishReceipt, publish_encrypted, seed_publish};
 use super::*;
 use crate::server::{
     authority::{AuthorityError, AuthorityStore, HeadRef, Phase, WriterProfile},
@@ -218,6 +218,36 @@ fn crash_after_head_recovers_receipt_and_successful_rerun_never_claims() {
 }
 
 #[test]
+fn recovery_refuses_changes_during_manifest_readback() {
+    for change in ["receipt", "reserialized", "transfer", "rewrite"] {
+        let env = Env::new();
+        let receipt = env.run().unwrap();
+        std::fs::remove_file(env.receipt_path()).unwrap();
+        let key = format!("{PREFIX}sets/{}/manifest.json", receipt.head.set_id);
+        let seed_path = paths(env.dir.path(), ID).unwrap().1;
+        let meta = env.meta.clone();
+        env.data.hook(Op::Get, &key, move || match change {
+            "receipt" => std::fs::write(seed_path, b"partial").unwrap(),
+            "reserialized" => {
+                let mut bytes = std::fs::read(&seed_path).unwrap();
+                bytes.push(b' ');
+                std::fs::write(seed_path, bytes).unwrap();
+            }
+            "transfer" => {
+                let authority = AuthorityStore::new(meta, PREFIX.into());
+                let current = authority.read().unwrap();
+                authority
+                    .prepare_transfer(&current, current.record.epoch, &current.record.revision)
+                    .unwrap();
+            }
+            _ => meta.set_raw(KEY, &meta.raw(KEY).unwrap()),
+        });
+        env.refuse("seed_publish_receipt_mismatch");
+        assert!(!env.receipt_path().exists(), "{change}");
+    }
+}
+
+#[test]
 fn foreign_identity_lineage_and_legacy_marker_are_refused() {
     for field in ["installation_id", "scope_id", "lineage", "writer_profile"] {
         let env = Env::new();
@@ -284,6 +314,330 @@ fn encrypted_configuration_refuses_before_any_write() {
     assert_eq!(std::fs::read_dir(env.dir.path()).unwrap().count(), 0);
     assert!(env.meta.names().is_empty());
     assert!(env.data.names().is_empty());
+}
+
+struct KeySource(&'static str, u8);
+
+impl SeedKeySource for KeySource {
+    fn resolve(&self, version: &str) -> Result<Option<ResolvedSeedKey>, ApiError> {
+        assert_eq!(version, "seed-v1");
+        match self.0 {
+            "absent" => Ok(None),
+            "outage" => Err(internal("private source error")),
+            version => Ok(Some(ResolvedSeedKey {
+                secret_version: version.into(),
+                key: EncryptionKey::from_bytes([self.1; 32]),
+            })),
+        }
+    }
+}
+
+const ORIGINAL: KeySource = KeySource("seed-v1", 7);
+
+fn encrypted_seed() -> (Env, SeedReceipt) {
+    let mut env = Env::new();
+    env.config = SeedConfig::new(
+        3,
+        Encryption::SecretReference("seed-v1".into()),
+        br#"{"mode":"empty"}"#,
+    )
+    .unwrap();
+    let key = resolve_key(&env.config, &ORIGINAL).unwrap();
+    let receipt = seed(env.dir.path(), ID, &env.config, key.as_ref()).unwrap();
+    (env, receipt)
+}
+
+#[test]
+fn encrypted_publication_requires_the_original_version_receipt_and_existing_ciphertext() {
+    let plain = Env::new();
+    let error = publish_encrypted(&plain.input(), &plain.seed(), &ORIGINAL).unwrap_err();
+    assert_eq!(error.code, "seed_configuration_unsupported");
+    for (source, code) in [
+        (KeySource("absent", 0), "seed_key_unavailable"),
+        (KeySource("outage", 0), "seed_key_unavailable"),
+        (KeySource("seed-v2", 7), "seed_key_unavailable"),
+        (KeySource("seed-v1", 8), "seed_artifact_unverified"),
+    ] {
+        let (env, receipt) = encrypted_seed();
+        let error = publish_encrypted(&env.input(), &receipt, &source).unwrap_err();
+        assert_eq!(error.code, code);
+        assert!(!error.message.contains("private source error"));
+        assert!(env.meta.names().is_empty() && env.data.names().is_empty());
+        assert!(!env.receipt_path().exists());
+    }
+    for change in ["missing", "torn", "different", "oversized"] {
+        let (env, mut receipt) = encrypted_seed();
+        let (database, path) = paths(env.dir.path(), ID).unwrap();
+        match change {
+            "missing" => std::fs::remove_file(&database).unwrap(),
+            "torn" => std::fs::write(&path, b"{").unwrap(),
+            "different" => receipt.database_digest = "0".repeat(64),
+            _ => std::fs::write(&database, vec![0; MAX_BYTES as usize + 1]).unwrap(),
+        }
+        let before = (std::fs::read(&database).ok(), std::fs::read(&path).unwrap());
+        let error = publish_encrypted(&env.input(), &receipt, &ORIGINAL).unwrap_err();
+        assert_eq!(error.code, "seed_artifact_unverified");
+        assert_eq!(
+            before,
+            (std::fs::read(database).ok(), std::fs::read(path).unwrap())
+        );
+        assert!(env.meta.names().is_empty() && env.data.names().is_empty());
+        assert!(!env.receipt_path().exists());
+    }
+}
+
+#[test]
+fn encrypted_seed_replays_then_transfers_to_an_empty_capacity_checked_directory() {
+    use crate::server::{
+        cloud_backup::{FREE_BYTES, PinKind, work::RestorePermit},
+        image_quarantine::{Peak, Reservation},
+        writer_fence::attempt::AttemptNonce,
+    };
+    let (env, seed) = encrypted_seed();
+    let publish = || publish_encrypted(&env.input(), &seed, &ORIGINAL);
+    let receipt = publish().unwrap();
+    let observed = env.authority.read().unwrap();
+    assert_eq!(observed.record.head.as_ref(), Some(&receipt.head));
+    assert_eq!(receipt.head.chain_sha256, seed.database_digest);
+    let key = resolve_key(&env.config, &ORIGINAL).unwrap().unwrap();
+    let (path, seed_path) = paths(env.dir.path(), ID).unwrap();
+    assert_eq!(
+        receipt.seed_receipt_digest,
+        sha256_hex(&std::fs::read(seed_path).unwrap())
+    );
+    let (_, _, ha) = env
+        .sets
+        .resolve_ha_baseline(&env.authority)
+        .unwrap()
+        .unwrap();
+    assert_eq!(ha.schema, cloud::HA_ENCRYPTED_MANIFEST_SCHEMA);
+    assert!(ha.manifest.encrypted);
+    assert_eq!(
+        ha.manifest.database.header_sha256,
+        Some(cloud::encrypted_header_sha256(&path, &key).unwrap())
+    );
+    let names = (env.meta.names(), env.data.names());
+    std::fs::remove_file(env.receipt_path()).unwrap();
+    assert_eq!(publish().unwrap(), receipt);
+    assert_eq!(publish().unwrap(), receipt);
+    assert_eq!(env.authority.read().unwrap(), observed);
+    assert_eq!((env.meta.names(), env.data.names()), names);
+    for store in [&env.data, &env.meta] {
+        for name in store.names() {
+            let bytes = store.raw(&name).unwrap();
+            assert!(!bytes.windows(32).any(|w| w == [7; 32]));
+            assert!(!String::from_utf8_lossy(&bytes).contains(&"07".repeat(32)));
+        }
+    }
+
+    env.guards.check_transfer().unwrap();
+    let next = env
+        .authority
+        .prepare_transfer(&observed, 1, &observed.record.revision)
+        .unwrap();
+    let base = next.record.base.as_ref().unwrap();
+    assert_eq!(base, &receipt.head);
+    assert_eq!(publish().unwrap_err().code, "seed_publish_base_present");
+    let plan = env.sets.restore_plan_with_key(base, Some(&key)).unwrap();
+    let pin = env
+        .sets
+        .pin(&base.set_id, "seed restore", PinKind::Operation, 1)
+        .unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let permit = RestorePermit::new(
+        AttemptNonce::new([9; 16]),
+        next.record.epoch,
+        base.clone(),
+        plan,
+        Reservation {
+            id: "seed-restore".into(),
+            sample_revision: 1,
+            peak: Peak {
+                additional_bytes: plan.needed(),
+                inodes: 2,
+            },
+        },
+        dest.path().to_path_buf(),
+    )
+    .unwrap();
+    let previous = FREE_BYTES.with(|bytes| bytes.replace(Some(Some(plan.needed()))));
+    let result = env.sets.restore_permitted(permit, &pin.id, Some(&key));
+    FREE_BYTES.with(|bytes| bytes.set(previous));
+    env.sets.release(&base.set_id, &pin.id, 2).unwrap();
+    let (fetched, replayed) = result.unwrap();
+    assert!(replayed.is_none());
+    assert_eq!(
+        std::fs::read(&fetched.database).unwrap(),
+        std::fs::read(path).unwrap()
+    );
+    assert!(Database::open_read_only(&fetched.database).is_err());
+    let db = Database::open_read_only_encrypted(&fetched.database, &key).unwrap();
+    assert_eq!(db.lineage(), Some(seed.lineage));
+    assert!(db.is_empty());
+    assert_eq!(env.authority.read().unwrap(), next);
+}
+
+#[test]
+fn encrypted_recovery_rejects_profile_header_owner_or_staged_database_changes() {
+    for change in [
+        "header",
+        "plaintext",
+        "length",
+        "owner",
+        "rewrite",
+        "database",
+    ] {
+        let (env, seed) = encrypted_seed();
+        let publish = || publish_encrypted(&env.input(), &seed, &ORIGINAL);
+        let receipt = publish().unwrap();
+        std::fs::remove_file(env.receipt_path()).unwrap();
+        if matches!(change, "header" | "plaintext" | "length") {
+            rewrite_manifest(&env, change);
+        } else {
+            let manifest = format!("{PREFIX}sets/{}/manifest.json", receipt.head.set_id);
+            let meta = env.meta.clone();
+            let path = paths(env.dir.path(), ID).unwrap().0;
+            env.data.hook(Op::Get, &manifest, move || {
+                if change == "database" {
+                    let mut bytes = std::fs::read(&path).unwrap();
+                    bytes.push(0);
+                    std::fs::write(path, bytes).unwrap();
+                } else {
+                    let name = format!("{PREFIX}owner.json");
+                    let bytes = meta.raw(&name).unwrap();
+                    if change == "rewrite" {
+                        meta.set_raw(&name, &bytes);
+                    } else {
+                        let mut owner: Value = serde_json::from_slice(&bytes).unwrap();
+                        owner["installation_id"] = json!("different");
+                        meta.set_raw(&name, &serde_json::to_vec(&owner).unwrap());
+                    }
+                }
+            });
+        }
+        let before = env.authority.read().unwrap();
+        assert_eq!(
+            publish().unwrap_err().code,
+            "seed_publish_receipt_mismatch",
+            "{change}"
+        );
+        assert_eq!(env.authority.read().unwrap(), before);
+        assert!(!env.receipt_path().exists());
+    }
+}
+
+#[test]
+fn encrypted_recovery_requires_both_archived_objects_without_repairing_them() {
+    let (env, seed) = encrypted_seed();
+    let publish = || publish_encrypted(&env.input(), &seed, &ORIGINAL);
+    let receipt = publish().unwrap();
+    std::fs::remove_file(env.receipt_path()).unwrap();
+    let (before, _, ha) = env
+        .sets
+        .resolve_ha_baseline(&env.authority)
+        .unwrap()
+        .unwrap();
+    for entry in ha.manifest.objects {
+        let name = format!(
+            "{PREFIX}sets/{}/objects/{}",
+            receipt.head.set_id, entry.sha256
+        );
+        let original = env.data.raw(&name).unwrap();
+        env.data.remove(&name);
+        assert_eq!(publish().unwrap_err().code, "seed_publish_receipt_mismatch");
+        assert!(env.data.raw(&name).is_none());
+        let mut damaged = original.clone();
+        damaged[0] ^= 1;
+        env.data.set_raw(&name, &damaged);
+        assert_eq!(publish().unwrap_err().code, "seed_publish_receipt_mismatch");
+        assert_eq!(env.data.raw(&name).unwrap(), damaged);
+        env.data.set_raw(&name, &original);
+        env.data.fault(Op::Get, &name, Fault::Before, 0, 1);
+        assert_eq!(
+            publish().unwrap_err().status,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(!env.receipt_path().exists());
+        assert_eq!(env.authority.read().unwrap(), before);
+    }
+    assert_eq!(publish().unwrap(), receipt);
+}
+
+#[test]
+fn encrypted_publication_rechecks_ownership_and_guard_before_advancing_the_head() {
+    for change in ["owner", "guard", "approval"] {
+        let (env, seed) = encrypted_seed();
+        let meta = env.meta.clone();
+        env.data
+            .hook(Op::Put, "/manifest.json", move || match change {
+                "guard" => {
+                    Guards::new(meta, PREFIX).hold(&"1".repeat(32), ID).unwrap();
+                }
+                "approval" => meta.set_raw("seed/seed-origins/v1/prior", b"preserve"),
+                _ => meta.set_raw("seed/owner.json", &meta.raw("seed/owner.json").unwrap()),
+            });
+        let error = publish_encrypted(&env.input(), &seed, &ORIGINAL).unwrap_err();
+        assert_eq!(
+            error.code,
+            if change == "guard" {
+                "lifecycle_write_disabled"
+            } else {
+                "seed_publish_receipt_mismatch"
+            }
+        );
+        assert!(env.authority.read().unwrap().record.head.is_none());
+        assert!(!env.receipt_path().exists());
+    }
+}
+
+#[test]
+fn encrypted_replay_never_recreates_missing_authority_or_ownership() {
+    for missing in [KEY, "seed/owner.json"] {
+        let (env, seed) = encrypted_seed();
+        let publish = || publish_encrypted(&env.input(), &seed, &ORIGINAL);
+        publish().unwrap();
+        std::fs::remove_file(env.receipt_path()).unwrap();
+        env.meta.remove(missing);
+        let before = (env.meta.names(), env.data.names());
+        assert_eq!(publish().unwrap_err().code, "seed_publish_receipt_mismatch");
+        assert_eq!((env.meta.names(), env.data.names()), before);
+        assert!(!env.receipt_path().exists());
+    }
+}
+
+#[test]
+fn encrypted_publication_obeys_the_authority_guard_and_excludes_approved_origins() {
+    use super::no_readers_authorization::{
+        AbsentSeedApproval, AuthorizationError, Code, approved_publish,
+    };
+    let (env, seed) = encrypted_seed();
+    let approval = AbsentSeedApproval::new("1".repeat(32), "absent-v1").unwrap();
+    assert_eq!(
+        approved_publish(&env.input(), &approval, b"{}").unwrap_err(),
+        AuthorizationError::Refused(Code::Configuration)
+    );
+    assert!(env.meta.names().is_empty() && env.data.names().is_empty());
+    let other = Env::new();
+    let input = Publish {
+        guards: &other.guards,
+        ..env.input()
+    };
+    env.guards.hold(&"1".repeat(32), ID).unwrap();
+    let error = publish_encrypted(&input, &seed, &ORIGINAL).unwrap_err();
+    assert_eq!(error.code, "lifecycle_write_disabled");
+    assert!(matches!(env.authority.read(), Err(AuthorityError::Missing)));
+    assert!(env.data.names().is_empty());
+    let input = Publish {
+        sets: &other.sets,
+        ..env.input()
+    };
+    let error = publish_encrypted(&input, &seed, &ORIGINAL).unwrap_err();
+    assert_eq!(error.code, "seed_publish_receipt_mismatch");
+    assert!(other.meta.names().is_empty() && other.data.names().is_empty());
+    env.meta.set_raw("seed/seed-origins/v1/prior", b"preserve");
+    let error = publish_encrypted(&env.input(), &seed, &ORIGINAL).unwrap_err();
+    assert_eq!(error.code, "seed_publish_receipt_mismatch");
+    assert!(!env.receipt_path().exists());
 }
 
 #[test]
@@ -358,6 +712,20 @@ fn rewrite_manifest(env: &Env, field: &str) {
         "format" => ha.manifest.database.format_version = 4,
         "dimensions" => ha.manifest.database.dimensions += 1,
         "records" => ha.manifest.database.live_records = 1,
+        "header" => ha.manifest.database.header_sha256 = Some("a".repeat(64)),
+        "length" => {
+            ha.manifest
+                .objects
+                .iter_mut()
+                .find(|o| o.role == cloud::ROLE_DATABASE)
+                .unwrap()
+                .bytes += 1;
+        }
+        "plaintext" => {
+            ha.schema = "vlite.cloud-backup-ha-manifest/1".into();
+            ha.manifest.encrypted = false;
+            ha.manifest.database.header_sha256 = None;
+        }
         "database" => {
             ha.manifest
                 .objects

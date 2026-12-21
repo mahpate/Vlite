@@ -199,10 +199,15 @@ If a keyless `disposable-v1` start instead finds an encrypted base, it
 returns 409 `writer_authority_base_mismatch` at metadata planning, before
 registering an attempt, reserving capacity, pinning or downloading payloads.
 This does not release any existing reservation or quarantine.
-The internal restore permit can verify encrypted baselines and replay their
-checkpoints with the original key. It still requires measured free space
-before download and replay. This does not qualify encrypted image startup:
-the `disposable-v1` capacity profile and seed publisher remain keyless.
+The internal offline publisher can archive an existing encrypted seed using
+its original handoff receipt and retained key version. It never generates a
+replacement seed or key. Receipt recovery checks the staged ciphertext,
+reads back both archived objects and rechecks the archive owner, authority
+version and unextended head. After a manual transfer,
+the internal restore permit checks free space before download and replay and
+authenticates the baseline and checkpoints with the original key.
+This does not enable encrypted `disposable-v1` startup. The capacity profile,
+`authority seed-publish` CLI and no-readers approval path remain keyless.
 
 An encrypted `legacy` writer restores with its own database key (`--encryption-key-file`,
 `VLITE_ENCRYPTION_KEY` or `VLITE_ENCRYPTION_KEY_HEX`): the archived base must carry

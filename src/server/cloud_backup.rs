@@ -985,7 +985,7 @@ pub(super) struct Upload {
 }
 
 impl Upload {
-    fn check_database(
+    pub(super) fn check_database(
         &self,
         manifest: &Manifest,
         key: Option<&EncryptionKey>,
@@ -1764,6 +1764,41 @@ impl Sets {
         self.finish(pending, None, now, authorize)
     }
 
+    fn matches_upload(&self, key: &str, upload: &Upload) -> Result<bool, StoreError> {
+        let mut check = Hashing::new(std::io::sink());
+        match self.data.download(key, &mut check, upload.bytes) {
+            Ok(_) => {
+                let (_, sha, bytes) = check.finish();
+                Ok(sha == upload.sha256 && bytes == upload.bytes)
+            }
+            Err(StoreError::TooLarge) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Check a previously published capture without attempting to re-upload it.
+    pub(super) fn confirm_upload(
+        &self,
+        manifest: &Manifest,
+        upload: &Upload,
+    ) -> Result<(), ApiError> {
+        if !manifest
+            .objects
+            .iter()
+            .any(|o| o.role == upload.role && o.sha256 == upload.sha256 && o.bytes == upload.bytes)
+        {
+            return Err(corrupt("the manifest does not name the expected object"));
+        }
+        let key = self.object_key(&manifest.set_id, &upload.sha256);
+        match self.matches_upload(&key, upload) {
+            Ok(true) => Ok(()),
+            Ok(false) | Err(StoreError::NotFound) => Err(corrupt(
+                "the archived object is missing or differs from its manifest",
+            )),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Creates one immutable object and proves the committed bytes: every
     /// path, including a plain success, ends with a bounded streamed
     /// read-back of the exact length and SHA-256 the manifest will name.
@@ -1779,16 +1814,7 @@ impl Sets {
                 Err(StoreError::Conflict | StoreError::Unknown(_)) => false,
                 Err(e) => return Err(e.into()),
             };
-            let mut check = Hashing::new(std::io::sink());
-            let read = match self.data.download(&key, &mut check, upload.bytes) {
-                Ok(_) => {
-                    let (_, sha, bytes) = check.finish();
-                    Ok(sha == upload.sha256 && bytes == upload.bytes)
-                }
-                Err(StoreError::TooLarge) => Ok(false),
-                Err(e) => Err(e),
-            };
-            match read {
+            match self.matches_upload(&key, upload) {
                 Ok(true) => return Ok(()),
                 Ok(false) => {
                     return Err(if created {

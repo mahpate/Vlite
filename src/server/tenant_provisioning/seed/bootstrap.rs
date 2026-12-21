@@ -76,11 +76,75 @@ pub(in crate::server) fn seed_publish(input: &Publish<'_>) -> Result<PublishRece
     if input.config.encrypted() {
         return Err(unsupported("encrypted seed publication is not supported"));
     }
-    input.policy.check().map_err(internal)?;
-    super::no_readers_authorization::legacy_preflight(input)
-        .map_err(super::no_readers_authorization::api)?;
+    preflight(input)?;
     let seed = seed(input.staging, input.seed_id, input.config, None)?;
     publish_seed(input, &seed, true)
+}
+
+fn preflight(input: &Publish<'_>) -> Result<(), ApiError> {
+    input.policy.check().map_err(internal)?;
+    super::no_readers_authorization::legacy_preflight(input)
+        .map_err(super::no_readers_authorization::api)
+}
+
+fn owner_version(input: &Publish<'_>) -> Result<Option<String>, ApiError> {
+    let (store, prefix) = input.sets.coordination();
+    match Sets::read_owner(&*store, &prefix)? {
+        None => Ok(None),
+        Some((owner, etag)) if owner == input.installation && !etag.trim().is_empty() => {
+            Ok(Some(etag))
+        }
+        Some(_) => Err(mismatch()),
+    }
+}
+
+fn check_guard(input: &Publish<'_>) -> Result<(), ApiError> {
+    input.guards.check_write_enable().map_err(|refusal| {
+        let status = match refusal {
+            super::super::guard::Refusal::Reserved
+            | super::super::guard::Refusal::WriteDisabled => StatusCode::CONFLICT,
+            _ => StatusCode::SERVICE_UNAVAILABLE,
+        };
+        ApiError::new(status, refusal.code(), refusal.message())
+    })
+}
+
+/// Offline only: no seed creation, key generation or no-readers approval.
+/// The receipt comes from the original handoff, not from the staging directory.
+pub(in super::super) fn publish_encrypted(
+    input: &Publish<'_>,
+    seed: &SeedReceipt,
+    source: &dyn SeedKeySource,
+) -> Result<PublishReceipt, ApiError> {
+    if !input.config.encrypted() {
+        return Err(unsupported("the staged seed must be encrypted"));
+    }
+    let (store, prefix) = input.sets.coordination();
+    if prefix != input.authority.prefix() || !Arc::ptr_eq(&store, &input.authority.objects()) {
+        return Err(mismatch());
+    }
+    let input = &Publish {
+        guards: &Guards::of(input.authority),
+        ..*input
+    };
+    preflight(input)?;
+    check_guard(input)?;
+    let owner = owner_version(input)?;
+    let key = resolve_key(input.config, source)?.ok_or_else(unverified)?;
+    let (retained, bytes) = verified(
+        input.staging,
+        input.seed_id,
+        input.config,
+        Some(&key),
+        Some((MAX_BYTES, unverified)),
+    )?;
+    if &retained != seed {
+        return Err(unverified());
+    }
+    if owner_version(input)? != owner {
+        return Err(mismatch());
+    }
+    publish(input, seed, true, Some((&key, bytes)))
 }
 
 pub(super) fn publish_seed(
@@ -88,25 +152,57 @@ pub(super) fn publish_seed(
     seed: &SeedReceipt,
     legacy: bool,
 ) -> Result<PublishReceipt, ApiError> {
+    publish(input, seed, legacy, None)
+}
+
+fn publish(
+    input: &Publish<'_>,
+    seed: &SeedReceipt,
+    local_receipt: bool,
+    encrypted: Option<(&EncryptionKey, Vec<u8>)>,
+) -> Result<PublishReceipt, ApiError> {
+    let key = check_key(input.config, encrypted.as_ref().map(|(key, _)| *key))?;
+    let receipt_digest = seed_digest(input, seed)?;
     let lineage = cloud::lineage_hex(seed.lineage);
     let observed = match input.authority.read() {
         Ok(observed) => observed,
-        Err(AuthorityError::Missing) => match input.authority.create_profiled(
-            input.installation,
-            input.scope,
-            &lineage,
-            Some(WriterProfile::DisposableV1),
-        ) {
-            Ok(observed) => observed,
-            Err(AuthorityError::Exists) => input.authority.read()?,
-            Err(error) => return Err(error.into()),
-        },
+        Err(AuthorityError::Missing) => {
+            if key.is_some() {
+                // A lost authority is not permission to start the lineage over.
+                if present(&publication_path(input))? {
+                    return Err(mismatch());
+                }
+                super::no_readers_authorization::pristine_history(input)
+                    .map_err(super::no_readers_authorization::api)?;
+                preflight(input)?;
+                check_guard(input)?;
+            }
+            match input.authority.create_profiled(
+                input.installation,
+                input.scope,
+                &lineage,
+                Some(WriterProfile::DisposableV1),
+            ) {
+                Ok(observed) => observed,
+                Err(AuthorityError::Exists) => input.authority.read()?,
+                Err(error) => return Err(error.into()),
+            }
+        }
         Err(error) => return Err(error.into()),
     };
     identity(input, &observed, &lineage)?;
     let record = &observed.record;
     if record.phase == Phase::Serving && record.head.is_some() && record.base.is_none() {
-        return recover(input, seed, &observed, legacy);
+        let owner = owner_version(input)?.ok_or_else(mismatch)?;
+        return recover(
+            input,
+            seed,
+            &observed,
+            local_receipt,
+            key,
+            receipt_digest,
+            owner,
+        );
     }
     // Seed review B1: a recovery base means a transfer froze a head, so a
     // writer claimed over it is that transfer's successor, not a seed
@@ -123,14 +219,13 @@ pub(super) fn publish_seed(
     if record.phase != Phase::Recovering {
         return Err(mismatch());
     }
-    input.guards.check_write_enable().map_err(|refusal| {
-        let status = match refusal {
-            super::super::guard::Refusal::Reserved
-            | super::super::guard::Refusal::WriteDisabled => StatusCode::CONFLICT,
-            _ => StatusCode::SERVICE_UNAVAILABLE,
-        };
-        ApiError::new(status, refusal.code(), refusal.message())
-    })?;
+    if key.is_some() {
+        if present(&publication_path(input))? {
+            return Err(mismatch());
+        }
+        preflight(input)?;
+    }
+    check_guard(input)?;
     let now = admin::now_ms() as u64;
     let (claim, claimed) = input
         .authority
@@ -139,37 +234,49 @@ pub(super) fn publish_seed(
             AuthorityError::Lost => claimed(),
             error => error.into(),
         })?;
-    let (ha, uploads) = baseline(input, seed, &claim, &claimed, now)?;
+    let (ha, uploads) = baseline(input, seed, &claim, &claimed, now, encrypted)?;
+    input.authority.verify_writer(&claim)?;
+    input.sets.ensure_owner(input.installation, now)?;
+    let owner = owner_version(input)?.ok_or_else(mismatch)?;
     let authorize = || {
+        if key.is_some() {
+            preflight(input)?;
+            check_guard(input)?;
+            if owner_version(input)?.as_ref() != Some(&owner) {
+                return Err(mismatch());
+            }
+        }
         input
             .authority
             .verify_writer(&claim)
             .map(|_| ())
             .map_err(ApiError::from)
     };
-    authorize()?;
-    input.sets.ensure_owner(input.installation, now)?;
     let committed = input
         .sets
-        .publish_ha(input.authority, &claim, &ha, &uploads, now, &authorize)
+        .publish_ha_with_key(input.authority, &claim, &ha, &uploads, now, &authorize, key)
         .map_err(ApiError::from)?;
-    recover(input, seed, &committed, legacy)
+    recover(
+        input,
+        seed,
+        &committed,
+        local_receipt,
+        key,
+        receipt_digest,
+        owner,
+    )
 }
 
-fn baseline(
-    input: &Publish<'_>,
-    seed: &SeedReceipt,
-    claim: &Claim,
-    claimed: &Observed,
-    now: u64,
-) -> Result<(HaManifest, Vec<Upload>), ApiError> {
-    let (path, _) = paths(input.staging, input.seed_id)?;
-    let verification = maintenance::verify(&path)?;
-    let detail = maintenance::inspect_detail(&path)?;
-    let database = Upload::file(cloud::ROLE_DATABASE, path).map_err(internal)?;
-    if database.sha256 != seed.database_digest {
-        return Err(unverified());
+fn seed_digest(input: &Publish<'_>, seed: &SeedReceipt) -> Result<String, ApiError> {
+    let (_, path) = paths(input.staging, input.seed_id)?;
+    let bytes = read_regular_within(&path, MAX_BYTES)?.ok_or_else(mismatch)?;
+    if serde_json::from_slice::<SeedReceipt>(&bytes).as_ref().ok() != Some(seed) {
+        return Err(mismatch());
     }
+    Ok(sha256_hex(&bytes))
+}
+
+fn seed_bundle(input: &Publish<'_>, seed: &SeedReceipt, now: u64) -> Result<Upload, ApiError> {
     let config = recovery_bundle::capture(
         &admin::AdminState::default(),
         &webhooks::Dispatcher::default(),
@@ -178,21 +285,59 @@ fn baseline(
     let bundle = recovery_bundle::bundle(
         config,
         input.installation,
-        detail.lineage,
-        &database.sha256,
+        Some(seed.lineage),
+        &seed.database_digest,
         input.policy.clone(),
         None,
         now,
     );
-    let uploads = vec![
-        database,
-        Upload::bytes(
-            cloud::ROLE_BUNDLE,
-            serde_json::to_vec_pretty(&bundle).map_err(internal)?,
-        ),
-    ];
+    Ok(Upload::bytes(
+        cloud::ROLE_BUNDLE,
+        serde_json::to_vec_pretty(&bundle).map_err(internal)?,
+    ))
+}
+
+fn baseline(
+    input: &Publish<'_>,
+    seed: &SeedReceipt,
+    claim: &Claim,
+    claimed: &Observed,
+    now: u64,
+    encrypted: Option<(&EncryptionKey, Vec<u8>)>,
+) -> Result<(HaManifest, Vec<Upload>), ApiError> {
+    let (verification, detail, header, database) = if let Some((key, bytes)) = encrypted {
+        // Summarize and upload the exact bounded bytes that opened with the retained key.
+        let mut file = std::io::Cursor::new(&bytes);
+        let header = crate::format::read_log_header(&mut file, Some(key))?;
+        let summary = crate::format::summarize_known(&mut file, header.cipher.as_ref())?;
+        let detail = maintenance::complete_detail(&summary)?;
+        let verification = maintenance::Verification {
+            inspection: detail.inspection.clone(),
+            bytes: header.length,
+            crc32: crate::format::crc32_update(0, &bytes),
+        };
+        (
+            verification,
+            detail,
+            Some(sha256_hex(&header.raw)),
+            Upload::bytes(cloud::ROLE_DATABASE, bytes),
+        )
+    } else {
+        let (path, _) = paths(input.staging, input.seed_id)?;
+        let (verification, detail) = maintenance::verify_summary(&path, None)?;
+        (
+            verification,
+            detail,
+            None,
+            Upload::file(cloud::ROLE_DATABASE, path).map_err(internal)?,
+        )
+    };
+    if database.sha256 != seed.database_digest {
+        return Err(unverified());
+    }
+    let uploads = vec![database, seed_bundle(input, seed, now)?];
     let set_id = cloud::new_set_id(now)?;
-    let manifest = cloud::Manifest::new(
+    let mut manifest = cloud::Manifest::new(
         &set_id,
         input.installation,
         now,
@@ -201,9 +346,16 @@ fn baseline(
         &uploads,
         input.policy.clone(),
     );
+    let schema = if header.is_some() {
+        manifest.encrypted = true;
+        manifest.database.header_sha256 = header;
+        cloud::HA_ENCRYPTED_MANIFEST_SCHEMA
+    } else {
+        "vlite.cloud-backup-ha-manifest/1"
+    };
     Ok((
         HaManifest {
-            schema: "vlite.cloud-backup-ha-manifest/1".into(),
+            schema: schema.into(),
             authority: cloud::HaIdentity {
                 writer_id: claim.writer_id.clone(),
                 epoch: claim.epoch,
@@ -238,7 +390,10 @@ fn recover(
     input: &Publish<'_>,
     seed: &SeedReceipt,
     expected: &Observed,
-    legacy: bool,
+    local_receipt: bool,
+    key: Option<&EncryptionKey>,
+    receipt_digest: String,
+    owner: String,
 ) -> Result<PublishReceipt, ApiError> {
     let (observed, _, ha) = input
         .sets
@@ -254,7 +409,8 @@ fn recover(
         .filter(|object| object.role == cloud::ROLE_DATABASE)
         .collect();
     // A transfer or head advance during readback cannot produce our receipt.
-    if record != &expected.record
+    if observed.etag.trim().is_empty()
+        || &observed != expected
         || record.base.is_some()
         || record.phase != Phase::Serving
         || record.writer_id.as_ref() != Some(&ha.authority.writer_id)
@@ -262,6 +418,7 @@ fn recover(
         || ha.authority.scope_id != input.scope
         || ha.authority.lineage != cloud::lineage_hex(seed.lineage)
         || manifest.source_lineage.as_ref() != Some(&cloud::lineage_hex(seed.lineage))
+        || manifest.encrypted != input.config.encrypted()
         || manifest.database.format_version != 5
         || manifest.database.dimensions != input.config.dimensions
         || manifest.database.live_records != 0
@@ -269,29 +426,62 @@ fn recover(
         // the manifest's one database object is the verified seed's, and the
         // head has no index. For an unindexed head the archive already binds
         // the head's chain digest and sequence to that object and its commits.
-        || !matches!(database.as_slice(), [object] if object.sha256 == seed.database_digest)
+        || !matches!(database.as_slice(), [object] if object.sha256 == seed.database_digest
+            && object.bytes == manifest.database.bytes)
         || head.index_sha256.is_some()
     {
         return Err(mismatch());
     }
-    let (_, seed_path) = paths(input.staging, input.seed_id)?;
+    if let Some(key) = key {
+        let (path, _) = paths(input.staging, input.seed_id)?;
+        let bytes = read_regular_within(&path, MAX_BYTES)?.ok_or_else(mismatch)?;
+        let database = Upload::bytes(cloud::ROLE_DATABASE, bytes);
+        if database.sha256 != seed.database_digest {
+            return Err(mismatch());
+        }
+        database
+            .check_database(manifest, Some(key))
+            .map_err(|_| mismatch())?;
+        if &manifest.policy != input.policy {
+            return Err(mismatch());
+        }
+        let bundle = seed_bundle(input, seed, manifest.created_unix_ms)?;
+        for upload in [&database, &bundle] {
+            input
+                .sets
+                .confirm_upload(manifest, upload)
+                .map_err(|error| recovery_error(error.into()))?;
+        }
+        preflight(input)?;
+        check_guard(input)?;
+    }
+    if seed_digest(input, seed)? != receipt_digest
+        || owner_version(input)? != Some(owner)
+        || input.authority.read()? != observed
+    {
+        return Err(mismatch());
+    }
     let receipt = PublishReceipt {
         schema: "vlite.tenant-seed-publish-receipt/1".into(),
-        seed_receipt_digest: sha256_hex(&read_regular(&seed_path)?),
+        seed_receipt_digest: receipt_digest,
         writer_id: ha.authority.writer_id,
         epoch: record.epoch,
         head: head.clone(),
     };
-    if legacy {
+    if local_receipt {
         write_receipt(input, &receipt)?;
     }
     Ok(receipt)
 }
 
-fn write_receipt(input: &Publish<'_>, receipt: &PublishReceipt) -> Result<(), ApiError> {
-    let path = input
+fn publication_path(input: &Publish<'_>) -> PathBuf {
+    input
         .staging
-        .join(format!("{}.seed-publish-receipt.json", input.seed_id));
+        .join(format!("{}.seed-publish-receipt.json", input.seed_id))
+}
+
+fn write_receipt(input: &Publish<'_>, receipt: &PublishReceipt) -> Result<(), ApiError> {
+    let path = publication_path(input);
     let mut body = serde_json::to_vec(receipt).map_err(internal)?;
     body.push(b'\n');
     let mut file = match std::fs::OpenOptions::new()

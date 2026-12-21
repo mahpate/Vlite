@@ -461,7 +461,7 @@ fn pristine_local_paths(input: &bootstrap::Publish<'_>, request_digest: &str) ->
     Ok(())
 }
 
-fn pristine_history(input: &bootstrap::Publish<'_>) -> Result<()> {
+pub(super) fn pristine_history(input: &bootstrap::Publish<'_>) -> Result<()> {
     if input
         .sets
         .owner()

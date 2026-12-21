@@ -628,6 +628,77 @@ mod linux {
         assert_eq!(again, snapshot);
     }
 
+    #[test]
+    fn offline_encrypted_bootstrap_uses_the_reopened_create_and_its_original_handoff() {
+        use crate::server::{
+            authority::AuthorityStore,
+            cloud_backup::{Sets, fake::policy_capture},
+        };
+        use seed::bootstrap::{Publish, publish_encrypted};
+
+        let dir = seed_tests::private_dir();
+        let memory = Arc::new(Memory::default());
+        let d = open(&memory, dir.path());
+        let id = reserved(&d, "contoso").intent.operation_id;
+        seed_writer(&d, None, CLI_ACTOR, "contoso", None).unwrap();
+        let handoff = seed::published(&d.ops, d.handoff().unwrap(), &id).unwrap();
+        let control = memory.raw(CONTROL).unwrap();
+        let original_bytes = fs::read(key_path(dir.path(), "contoso")).unwrap();
+        drop(d);
+
+        // Exercise a separate archive, not the installed writer's live authority.
+        let meta = Arc::new(Memory::default());
+        let data = Arc::new(Memory::default());
+        let sets = Sets::new(meta, data.clone(), false, "isolated/".into());
+        let (store, prefix) = sets.coordination();
+        let authority = AuthorityStore::new(store, prefix);
+        let d = open(&memory, dir.path());
+        let loaded = d.ops.load(&id).unwrap();
+        let custody = d.custody().unwrap();
+        let original = custody
+            .original(
+                &d.ops,
+                &loaded,
+                &aca::Profile::resolve(&loaded).unwrap(),
+                None,
+            )
+            .unwrap();
+        let input = Publish {
+            authority: &authority,
+            sets: &sets,
+            guards: &crate::server::tenant_provisioning::guard::Guards::of(&authority),
+            policy: &policy_capture(),
+            installation: &seed::install::installation_id(&loaded.intent),
+            scope: &loaded.intent.tenant_id,
+            staging: &custody.seeds().unwrap(),
+            seed_id: &id,
+            config: &seed::SeedConfig::from_loaded(&loaded).unwrap(),
+        };
+        let receipt = publish_encrypted(&input, &handoff.receipt, &original).unwrap();
+        assert_eq!(receipt.head.chain_sha256, handoff.receipt.database_digest);
+        let name = format!(
+            "isolated/sets/{}/objects/{}",
+            receipt.head.set_id, receipt.head.chain_sha256
+        );
+        assert_eq!(
+            data.raw(&name).unwrap(),
+            fs::read(input.staging.join(format!("{id}.vlite"))).unwrap()
+        );
+        assert_eq!(
+            publish_encrypted(&input, &handoff.receipt, &original).unwrap(),
+            receipt
+        );
+        assert_eq!(memory.raw(CONTROL).unwrap(), control);
+        assert_eq!(
+            seed::published(&d.ops, d.handoff().unwrap(), &id).unwrap(),
+            handoff
+        );
+        assert_eq!(
+            fs::read(key_path(dir.path(), "contoso")).unwrap(),
+            original_bytes
+        );
+    }
+
     /// Unlinked, unlocked, held by another attempt or without exactly one
     /// configured writer storage: nothing is seeded or published, and an
     /// unconfigured destination refuses before the operation is claimed.
