@@ -1816,8 +1816,7 @@ admission requires both prefixes there, even when it replays a create first
 accepted without it (409 `archive_target_namespace_mismatch`). The helper
 inherits the writer's image, environment, location, storage targets and
 writer identity declarations. The reader needs its own identity, private
-HTTPS origin and
-a **different** saved lowercase v4 UUID. Both identity client IDs must be
+HTTPS origin and a **different** saved lowercase v4 UUID. Both identity client IDs must be
 nonzero lowercase GUIDs. The helper rejects an all-zero placeholder before
 contacting the controller. Native submission also rejects a zero writer
 client ID before retaining a new create, and `approve-readers` rejects a

@@ -1934,7 +1934,7 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   - `generated_installer_refuses_another_deployments_namespace_before_retention`: tenant-d with `tenants/tenant-a/` was accepted.
   - `paired_trust_requires_both_prefixes_in_the_deployment_namespace`: a legacy create replayed with `reader_trust=true` returned 202.
   - Together they cover cross-deployment and case aliases, look-alike prefixes such as `tenants/tenant-dx/`, unchanged storage after refusal, and success and replay.
-- **Verification.** Custody tests: 86 passed, 0 failed, 2 ignored. `--lib tenant_provisioning`: 1561 passed, 0 failed, 7 ignored (live or emulator gated). No cloud, Azurite or new proof was run.
+- **Verification.** Local HTTPS/Azurite run `8ae8690a4f8c` on `061401f1` allocated two tenants with distinct encrypted seeds, keys and lineages. Direct REST attempts to reuse the first tenant's archive or control namespace, with and without `reader_trust=true`, all returned 409 `archive_target_namespace_mismatch`. Reusing its share returned 409 `writer_storage_conflict`. The control bytes, four operation views, keys and seeds stayed unchanged. Neither tenant was routed; this was not an ACA deployment.
 
 ### ITEM-010 candidate credential publication (offline)
 

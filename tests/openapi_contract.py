@@ -145,6 +145,8 @@ class OpenApiTests(unittest.TestCase):
         self.assertEqual((option["name"], option["in"], option["schema"]),
                          ("reader_trust", "query", {"type": "boolean", "default": False}))
         self.assertIn("reader_trust_unavailable", create["responses"]["409"]["description"])
+        self.assertIn("archive_target_namespace_mismatch", create["responses"]["409"]["description"])
+        self.assertIn("writer_storage_conflict", create["responses"]["409"]["description"])
         accepted = schemas["TenantDeploymentAccepted"]
         self.assertNotIn("reader_trust", accepted["required"])
         bundle = schemas["TenantReaderTrust"]
