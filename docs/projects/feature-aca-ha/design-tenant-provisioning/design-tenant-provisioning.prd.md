@@ -1950,7 +1950,11 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
 - **Replay:** reject prior history before selection. Verify settled evidence
   rather than recreating it, including the owner ETag and archived payload.
   Reconcile a lost journal settlement, guard hold or phase-two seal without
-  another transfer. Refuse missing custody, stale acknowledgement, competing
+  another transfer. At ReportReady, Acknowledged and TransferPending, verify
+  the existing Held guard instead of changing the authority ETag observed by
+  the report. Never redispatch Reconciling. Settled replay and planning need
+  the current, unsuperseded phase-two reservation as well as the sealed
+  transfer. Refuse missing custody, stale acknowledgement, competing
   installation and unfenced settlement. `tests/ha_tenant_installer.py` uses
   fresh loopback Azurite control and archive stores across lock reacquisitions.
 - **Cancellation:** the same journal CAS serializes exclusion and bootstrap

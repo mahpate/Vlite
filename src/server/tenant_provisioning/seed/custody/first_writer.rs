@@ -300,6 +300,12 @@ impl Request<'_> {
             let (objects, root) = transfer::journal(ops);
             lifecycle::stage(objects, &root, &intent.principal, op, &target)
         };
+        // The sealed T as current authority: its exact phase-two claim
+        // still holds. `phase` is history, which answers after supersession.
+        let landed = || {
+            let (objects, root) = transfer::journal(ops);
+            lifecycle::landed(objects, &root, &intent.principal, op, &target)
+        };
         let bound_target = || {
             let binding = ops.binding(op)?.ok_or_else(mismatch)?;
             if binding.target != target
@@ -461,7 +467,8 @@ impl Request<'_> {
         };
         confirm()?;
         if planning
-            && (journal.bootstrap_excluded
+            && (journal.closed
+                || journal.bootstrap_excluded
                 || !matches!(
                     journal.steps.get(2).map(|s| &s.outcome),
                     Some(StepOutcome::Settled { .. })
@@ -474,7 +481,7 @@ impl Request<'_> {
                 ops.record_fenced(op, &fence, &transfer)?,
                 Decision::Settled(3)
             ) {
-            let Stage::Landed { epoch, receipt, .. } = prior else {
+            let Stage::Landed { epoch, receipt, .. } = landed()? else {
                 return Err(mismatch());
             };
             Transferred {
@@ -503,7 +510,7 @@ impl Request<'_> {
             headless: false,
             receipt: sealed,
             record,
-        } = phase()?
+        } = landed()?
         else {
             return Err(mismatch());
         };
@@ -557,7 +564,7 @@ impl Request<'_> {
             confirm()?;
             if ops.journal(op)? != journal
                 || custody.recorded_files(ops, &bound)? != files
-                || !matches!(phase()?, Stage::Landed { receipt, record: current, .. } if receipt == sealed && current == record)
+                || !matches!(landed()?, Stage::Landed { receipt, record: current, .. } if receipt == sealed && current == record)
                 || !matches!(guards.current()?, Some(g) if g.state == guard::State::WriteEnabled && g.operation_id == *op && g.tenant == *tenant)
                 || authority.read()? != before
             {

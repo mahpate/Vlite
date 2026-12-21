@@ -412,6 +412,42 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
     );
     assert_eq!(record().record, first.record);
     assert!(run(Some(&stale)).is_err());
+    // Once its report is recorded (ReportReady, Acknowledged or
+    // TransferPending) a retry continues the transfer under that same
+    // observation: taking ownership again must not barrier the authority
+    // version prepare and dispatch are conditioned on, or they would stay
+    // stale forever.
+    let stands = || {
+        let names = rest.memory.names();
+        let name = names
+            .iter()
+            .find(|name| name.contains("failover-operations/"))
+            .unwrap();
+        let record: Value = serde_json::from_slice(&rest.memory.raw(name).unwrap()).unwrap();
+        record["status"]["phase"].as_str().unwrap().to_owned()
+    };
+    let mut reported = None;
+    for phase in ["report_ready", "acknowledged", "transfer_pending"] {
+        let control = rest.memory.clone();
+        transfer_verbs::on_phase_two_write(&rest.memory, phase, move |_| {
+            control.fault(Op::Put, "failover-operations/", Fault::Refuse, 0, 1);
+        });
+        let refused = run(Some(&ack)).unwrap_err();
+        assert_ne!(
+            refused.code, "transfer_acknowledgement_mismatch",
+            "the retry reaching {phase} found its own report stale"
+        );
+        assert_eq!(stands(), phase);
+        let observed = record();
+        assert_eq!(observed.record, first.record);
+        assert_eq!(
+            *reported.get_or_insert_with(|| observed.clone()),
+            observed,
+            "the retry reaching {phase} moved the version its report observed"
+        );
+        assert!(run(Some(&stale)).is_err());
+        assert_eq!(stands(), phase);
+    }
     let control = rest.memory.clone();
     transfer_verbs::on_phase_two_write(&rest.memory, "reconciling", move |_| {
         control.fault(Op::Put, "failover-operations/", Fault::Refuse, 0, 1);
@@ -487,15 +523,66 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
             .contains("retain custody")
     );
     assert_eq!(settled.steps.len(), 3);
-    assert_eq!(run(Some(&ack)).unwrap(), Outcome::Transferred(done));
+    assert_eq!(run(Some(&ack)).unwrap(), Outcome::Transferred(done.clone()));
     assert!(run(Some(&stale)).is_err());
     assert!(run(None).is_err());
     assert_eq!(record(), second);
     assert_eq!(d.ops.journal(op).unwrap(), settled);
     assert_eq!(d.ops.delivered(op).unwrap().credential_id, validator);
-    assert_eq!(fs::read(key).unwrap(), original);
+    assert_eq!(fs::read(&key).unwrap(), original);
     assert!(!seed::custody::delivery::recorded(&d.ops, op).unwrap());
     assert!(d.ops.terminal(op).unwrap().is_none());
+    // A settled replay is current authority only while the exact phase-two
+    // reservation claim still holds: a sealed record alone is history.
+    let claims: Vec<_> = rest
+        .memory
+        .names()
+        .into_iter()
+        .filter(|name| name.contains("failover-reservations/"))
+        .collect();
+    let [claim] = claims.as_slice() else {
+        panic!("{claims:?}")
+    };
+    let (directory, file) = claim.rsplit_once('/').unwrap();
+    let claimed: u64 = file.strip_suffix(".json").unwrap().parse().unwrap();
+    let newer = format!("{directory}/{:020}.json", claimed + 1);
+    let guarded = || meta.raw(&format!("{}{}", policy.policy.target.prefix, guard::OBJECT));
+    let failover = || {
+        let names = rest.memory.names();
+        names
+            .into_iter()
+            .filter(|name| name.contains("failover-"))
+            .map(|name| {
+                let bytes = rest.memory.raw(&name);
+                (name, bytes)
+            })
+            .collect::<Vec<_>>()
+    };
+    let custody = guarded();
+    let phase_two = failover();
+    rest.memory.set_raw(&newer, b"superseding");
+    assert_eq!(
+        run(Some(&ack)).unwrap_err().code,
+        "transfer_acknowledgement_mismatch",
+        "a superseded claim must not replay T"
+    );
+    assert!(execute(&command).is_err());
+    rest.memory.remove(&newer);
+    let held = rest.memory.raw(claim).unwrap();
+    rest.memory.remove(claim);
+    assert_eq!(
+        run(Some(&ack)).unwrap_err().code,
+        "transfer_refused",
+        "a missing claim must not replay T"
+    );
+    rest.memory.set_raw(claim, b"{}");
+    assert!(run(Some(&ack)).is_err(), "nor a corrupt one");
+    rest.memory.set_raw(claim, &held);
+    assert_eq!(failover(), phase_two);
+    assert_eq!(record(), second);
+    assert_eq!(guarded(), custody);
+    assert_eq!(d.ops.journal(op).unwrap(), settled);
+    assert_eq!(run(Some(&ack)).unwrap(), Outcome::Transferred(done.clone()));
     let owner = format!("{}owner.json", policy.policy.target.prefix);
     meta.set_raw(&owner, &meta.raw(&owner).unwrap());
     assert!(run(Some(&ack)).is_err(), "owner ETag must remain pinned");

@@ -6,7 +6,9 @@
 //!   operation on exactly this target, with no cancellation requested.
 //!   Only then is the operation journal claimed for the actuator attempt
 //!   (its fence) and the target guard held, bound to the guard version the
-//!   slot recorded.
+//!   slot recorded. A retry after the report was recorded and before T was
+//!   dispatched ([`reown`]) re-checks that held guard instead of holding it
+//!   again, so no barrier retires the version the report observed.
 //! - Steps 2-6 are the phase-two driver over [`Managed`]. The phase-two
 //!   owner is the lifecycle operation, not the actuator attempt: the fence
 //!   tells attempts apart, so an attempt that takes the operation over
@@ -179,9 +181,9 @@ pub(super) struct Owner {
 }
 
 /// Step 1 held: the owner and the actuator fence its operation journal
-/// granted. Only [`own`] makes one. A retained copy is refused once
-/// another attempt takes the operation over, even if this attempt later
-/// takes it back under a new fence.
+/// granted. Only [`own`] and [`reown`] make one. A retained copy is
+/// refused once another attempt takes the operation over, even if this
+/// attempt later takes it back under a new fence.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Owned {
     owner: Owner,
@@ -262,6 +264,43 @@ pub(super) fn own(
             &owner.tenant,
             &owner.operation_id,
             slot.guard_bound.as_deref(),
+        )
+        .map_err(lifecycle)?;
+    Ok(Owned { owner, fence })
+}
+
+/// Step 1 again, for a retry of a transfer whose phase two recorded its
+/// report and never dispatched T (`ReportReady`, `Acknowledged` or
+/// `TransferPending`): the same slot check and journal claim as [`own`],
+/// then only the owner-scoped transfer grant, read-only, which every
+/// acting step re-checks anyway. The guard is not held again: holding a
+/// held guard barriers the authority, which would retire the very version
+/// the recorded report observed and prepare and dispatch are conditioned
+/// on, so they would be `Stale` forever. Nothing is skipped: reserve's
+/// claim barrier ran while this operation held the guard, a guard never
+/// returns to `Held` once it moved on, and no compare-and-swap of this
+/// operation exists before `Reconciling` is persisted, so the retry
+/// continues exactly where the interrupted attempt stopped. A guard that
+/// is absent, another operation's, write-enabled or released refuses.
+fn reown(
+    slots: &impl LifecycleSlots,
+    operations: &Operations,
+    objects: Arc<dyn ObjectStore>,
+    owner: Owner,
+) -> Result<Owned, Error> {
+    check_slot(slots, &owner, false)?;
+    let fence = operations
+        .claim(&owner.operation_id, &owner.attempt, None)
+        .map_err(lifecycle)?;
+    Guards::new(objects, &owner.target.authority_prefix)
+        .check_owner_transfer(
+            operations,
+            &OwnerTransfer {
+                target: &owner.target.authority_prefix,
+                tenant: &owner.tenant,
+                operation_id: &owner.operation_id,
+                fence: &fence,
+            },
         )
         .map_err(lifecycle)?;
     Ok(Owned { owner, fence })
@@ -732,7 +771,10 @@ const TRANSITIONS: usize = 7;
 /// transfer, which `tenant-deployment work` runs for a lifecycle transfer.
 /// Step 1 ([`own`]) claims the lifecycle operation for `run.attempt` (a
 /// fresh attempt never takes over another's: `actuator_fence_unproven`,
-/// OD-002) and holds the target's guard. Only then is the operation's one
+/// OD-002) and holds the target's guard; a retry once the journal recorded
+/// the report and before T was dispatched re-checks that guard instead
+/// ([`reown`]), so the version the report observed is never retired under
+/// it. Only then is the operation's one
 /// phase-two operation accepted, and steps 2-6 drive it from wherever its
 /// journal stands, over [`Managed`] wrapping the production
 /// [`AuthorityAdapter`]: reserve (with the barrier), the report from one
@@ -763,7 +805,24 @@ pub(in crate::server) fn transfer(run: TransferRun<'_>) -> Result<Transferred, A
         attempt,
         target: target.clone(),
     };
-    let owned = own(&slots, &operations, authority.clone(), owner, None).map_err(refusal)?;
+    // A retry once the report is recorded keeps the version it observed.
+    let reported = journal
+        .status(&phase_two_id(&principal, &operation_id, &target)?)
+        .map_err(|error| refusal(error.into()))?
+        .is_some_and(|current| {
+            matches!(
+                current.status.phase,
+                OperationPhase::ReportReady
+                    | OperationPhase::Acknowledged
+                    | OperationPhase::TransferPending
+            )
+        });
+    let owned = if reported {
+        reown(&slots, &operations, authority.clone(), owner)
+    } else {
+        own(&slots, &operations, authority.clone(), owner, None)
+    }
+    .map_err(refusal)?;
     let fence = owned.fence().clone();
     let accepted = journal
         .accept(
@@ -988,6 +1047,35 @@ pub(in crate::server) fn stage(
         Ok(TransferHistory::Lost | TransferHistory::Overtaken) | Err(_) => {
             Err(refusal(Error::Indeterminate))
         }
+    }
+}
+
+/// DD-009 decision 23(a): [`stage`]'s [`Stage::Landed`], but only while it
+/// is current authority (review F2): lifecycle transfer `operation_id`'s
+/// phase two sealed `TransferPrepared`, owned by that operation, under its
+/// exact reservation claim, present, unchanged and superseded by no newer
+/// generation. A settled replay answers from this, never from history
+/// alone: a superseded claim is `Stale` (`transfer_acknowledgement_mismatch`),
+/// a missing, foreign or corrupt one is refused, and so is any phase but a
+/// sealed T. Read-only like [`stage`]: it reads no authority and writes
+/// nothing.
+pub(in crate::server) fn landed(
+    store: Arc<dyn ObjectStore>,
+    prefix: &str,
+    principal: &str,
+    operation_id: &str,
+    target: &TargetBinding,
+) -> Result<Stage, ApiError> {
+    let journal = OperationJournal::new(store, prefix).map_err(|error| refusal(error.into()))?;
+    let id = phase_two_id(principal, operation_id, target)?;
+    let mut reader = Driver {
+        journal: &journal,
+        adapter: Unread,
+    };
+    // `Unread` answers no authority read, so only a sealed T settles here.
+    match reader.settle(&id, operation_id).map_err(refusal)? {
+        TransferHistory::Landed => sealed(&journal, &id).map_err(refusal),
+        _ => Err(refusal(Error::Invalid)),
     }
 }
 
