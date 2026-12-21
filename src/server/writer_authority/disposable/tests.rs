@@ -1253,6 +1253,11 @@ fn an_io_error_is_full_by_its_kind_or_its_platform_code() {
     }
 }
 
+/// ITEM-010, DD-009 decision 23(c): the transferred writer's runtime
+/// exercise, for the managed Create integration test.
+#[cfg(all(test, target_os = "linux"))]
+pub(in crate::server) use flow::exercise_transferred_writer;
+
 #[cfg(any(target_os = "linux", feature = "ha-fault-barriers"))]
 mod flow {
     use std::time::Duration;
@@ -4270,6 +4275,291 @@ mod flow {
             assert_eq!(fixture.ledger()["reservations"], json!([]));
             assert_eq!(fixture.env.pins(), 0);
         }
+    }
+
+    /// ITEM-010, DD-009 decision 23(c): the writer a managed Create's real
+    /// transfer hands to, run once over `sets`. They must hold an unclaimed
+    /// `disposable-v1` target already transferred to E=2, whose E1 base is
+    /// an encrypted baseline under `key`, behind a write-enabled lifecycle
+    /// guard. This restores a fresh attempt from one authority read through
+    /// the private `restore_attempt`, claims it into a metered keyed Service
+    /// with archive-before-ack, and checks the latch until this attempt's
+    /// first E2 baseline. One PUT of vector 42 through the router must be
+    /// archived before it is acknowledged. The confirmed archive is then
+    /// recovered independently with `key`. `policy` is the exact managed
+    /// writer policy. Its target names the original managed identity, so
+    /// it is never connected: every store is `sets`. Leaves the authority
+    /// claimed at E2 with that confirmed write and nothing transferred.
+    /// Synchronous and called outside any tokio runtime: `sets` may block,
+    /// so stores run on this thread or in `spawn_blocking`. The image root
+    /// uses this module's fixture capacity.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(in crate::server) fn exercise_transferred_writer(
+        sets: crate::server::cloud_backup::Sets,
+        policy: crate::server::backup_policy::Policy,
+        key: crate::EncryptionKey,
+    ) {
+        use crate::server::{
+            admin::AdminState,
+            backup_policy::{Handle, Runtime},
+            ops::Schedule,
+            tenant_provisioning::guard::{Guards, State as GuardState},
+            writer_authority::restore_base,
+        };
+        assert!(
+            tokio::runtime::Handle::try_current().is_err(),
+            "exercise_transferred_writer runs outside any tokio runtime"
+        );
+        let (objects, prefix) = sets.coordination();
+        let store = AuthorityStore::new(objects.clone(), prefix.clone());
+        let guard = Guards::of(&store)
+            .current()
+            .unwrap()
+            .expect("a lifecycle guard");
+        assert_eq!(guard.state, GuardState::WriteEnabled);
+
+        // The transferred target, from the one read the restore and claim use.
+        let observed = store.read().unwrap();
+        let transferred = observed.record.clone();
+        check_profile(&transferred, DISPOSABLE).unwrap();
+        assert!(transferred.writer_id.is_none());
+        assert_eq!(
+            transferred.phase,
+            crate::server::authority::Phase::Recovering
+        );
+        let base = transferred.base.clone().expect("a transferred base");
+        assert_eq!((transferred.epoch, base.epoch), (2, 1));
+        let scope = |record: &Record| {
+            (
+                record.installation_id.clone(),
+                record.scope_id.clone(),
+                record.lineage.clone(),
+            )
+        };
+
+        // Fixture capacity: a measurable image root with ample space.
+        let images = tempfile::tempdir().unwrap();
+        let config = tempfile::tempdir().unwrap();
+        let root = images.path().join("writer-images");
+        image::inject_free_bytes(&root, Some(u64::MAX));
+        let capacity_file = capacity_ready(&root, config.path());
+        let capacity = CapacityFile::load(&capacity_file).unwrap();
+        let valid = image::validate_root(&root).unwrap();
+        capacity.check_platform(&valid).unwrap();
+        let volume = Volume::open(&valid, &capacity).unwrap();
+
+        let mut authority = WriterAuthority {
+            store: AuthorityStore::new(objects.clone(), prefix.clone()),
+            target: policy.target.clone(),
+            sets: sets.clone(),
+            prepared: None,
+            policy: Some(policy.clone()),
+            image: None,
+            memory_bindings: false,
+            binding: None,
+            capacity_file: Some(capacity_file),
+            encryption_key: Some(key.clone()),
+        };
+        let (image, _) = authority
+            .restore_attempt(valid, volume, observed, base.clone())
+            .unwrap();
+        authority.image = Some(image);
+        let (database, backup_state) = authority.image_paths().unwrap();
+        let mut db = crate::Database::open_encrypted(&database, &key).unwrap();
+        db.set_durability(crate::Durability::Full).unwrap();
+        assert_eq!(db.sequence, base.sequence);
+        let dimensions = db.dimensions();
+        // The one claim, and the meter it installs.
+        let mut service = Service::try_new_with_encryption_key(db, key.clone())
+            .unwrap()
+            .with_archive_before_ack()
+            .unwrap()
+            .with_serve_mode(ServeMode::Writer)
+            .unwrap()
+            .with_writer_authority(authority)
+            .unwrap();
+        assert!(service.writer_fence.is_disposable());
+        assert!(service.writer_fence.budget().is_some(), "a metered attempt");
+        assert!(
+            !service.writer_fence.ready(),
+            "latched until the first baseline"
+        );
+        let work = service.writer_attempt.clone().expect("a claimed attempt");
+        let claimed = store.read().unwrap().record;
+        let writer = claimed.writer_id.clone().expect("the claim");
+        assert_eq!(claimed.epoch, 2);
+        assert_eq!(claimed.base.as_ref(), Some(&base));
+        assert!(claimed.head.is_none());
+        assert_eq!(scope(&claimed), scope(&transferred));
+        let receipt = image::coordination_name(&prefix, 2, image::CLAIM_FILE);
+        assert_eq!(
+            objects.get(&receipt, 1 << 20).unwrap().bytes,
+            std::fs::read(database.parent().unwrap().join("receipt.json")).unwrap()
+        );
+
+        // The archive runtime `admin::configured_service` installs, on the
+        // attempt's own backup-state; its connector ignores the managed
+        // target and answers the supplied stores.
+        service
+            .ops
+            .configure(None, Some(database.clone()), None, &Schedule::default())
+            .unwrap();
+        let supplied = sets.clone();
+        let runtime = Runtime::open_attempt_with(
+            backup_state,
+            work.attempt(),
+            Box::new(move |_: &Target| Ok(supplied.clone())),
+        )
+        .unwrap()
+        .with_attempt_work(work);
+        runtime.seed_installation(&claimed.installation_id).unwrap();
+        runtime
+            .configure(policy, &Handle::new(&service), now())
+            .unwrap();
+        let runtime = Arc::new(runtime);
+        let state = AdminState::default();
+        state.cloud.set(runtime.clone()).ok().unwrap();
+        service.admin = Arc::new(state);
+        service
+            .ops
+            .configure_cloud(runtime.clone(), Handle::new(&service));
+        let router = crate::server::configured_routes(service.clone());
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let path = "/v1/vectors/42";
+        let body = json!({"vector": vec![0.5_f32; dimensions]}).to_string();
+        // The initial latch, until the first baseline.
+        rt.block_on(async {
+            for (method, path, body) in [
+                ("GET", "/ready", ""),
+                ("GET", path, ""),
+                ("PUT", path, body.as_str()),
+            ] {
+                let (status, _, reply) = call(&router, method, path, body).await;
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{method} {path}");
+                assert_eq!(reply["error"]["code"], "writer_archive_not_ready");
+            }
+            service.spawn_initial_archive_base().await.unwrap();
+        });
+        let initial = store.read().unwrap().record;
+        let first = initial.head.clone().expect("the first E2 baseline");
+        assert_eq!((first.epoch, first.sequence), (2, base.sequence));
+        assert_ne!(first.set_id, base.set_id);
+        assert_eq!(
+            sets.installed_manifest(&initial).unwrap(),
+            first.manifest_sha256
+        );
+        assert_eq!(initial.writer_id.as_ref(), Some(&writer));
+
+        // Archive before ack: one write, acknowledged once confirmed.
+        let (ready, (status, _, reply)) = rt.block_on(async {
+            let ready = call(&router, "GET", "/ready", "").await.0;
+            (ready, call(&router, "PUT", path, &body).await)
+        });
+        assert_eq!(ready, StatusCode::OK);
+        assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+        assert_eq!(sequence(&service), first.sequence + 1);
+        // Torn down here, off the async workers: blocking stores may close.
+        service.ops.shutdown();
+        assert!(runtime.shutdown(Duration::from_secs(30)));
+        drop((router, service, runtime));
+        drop(rt);
+
+        let confirmed = store.read().unwrap().record;
+        let head = confirmed.head.as_ref().expect("the confirmed write");
+        assert_eq!(
+            (confirmed.epoch, head.epoch, head.sequence),
+            (2, 2, first.sequence + 1)
+        );
+        assert_eq!(head.set_id, first.set_id);
+        // No second transfer: still E=2 over the same E1 base and claim.
+        assert_eq!(confirmed.base.as_ref(), Some(&base));
+        assert_eq!(confirmed.writer_id.as_ref(), Some(&writer));
+        assert!(matches!(
+            objects.get(
+                &image::coordination_name(&prefix, 3, image::CLAIM_FILE),
+                1 << 20
+            ),
+            Err(StoreError::NotFound)
+        ));
+        assert_eq!(scope(&confirmed), scope(&transferred));
+        assert_eq!(
+            sets.installed_manifest(&confirmed).unwrap(),
+            head.manifest_sha256
+        );
+        assert_eq!(Guards::of(&store).current().unwrap(), Some(guard));
+
+        // Recovered independently, and only with the key.
+        let restored = tempfile::tempdir().unwrap();
+        let (recovered, _) = restore_base(
+            &sets,
+            &confirmed,
+            head,
+            restored.path(),
+            "image restore",
+            crate::server::cloud_backup::MAX_DATABASE_BYTES,
+            Some(&key),
+        )
+        .unwrap();
+        assert!(crate::Database::open_read_only(&recovered).is_err());
+        let db = crate::Database::open_read_only_encrypted(&recovered, &key).unwrap();
+        assert_eq!(db.sequence, head.sequence);
+        let written = db.get(42).unwrap().expect("vector 42");
+        assert_eq!(written.vector.len(), dimensions);
+        let ledger = json_file(&root.join(image::capacity::CAPACITY_DIR).join("ledger.json"));
+        assert_eq!(ledger["reservations"], json!([]));
+    }
+
+    /// ITEM-010, DD-009 decision 23(c): [`exercise_transferred_writer`] over
+    /// the transferred encrypted fixture behind a write-enabled guard. Its
+    /// policy names a managed identity this test cannot reach, so the writer
+    /// can only have used the supplied stores.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn encrypted_transferred_writer_claims_archives_and_recovers_one_write() {
+        use crate::server::{
+            cloud_backup::AuthMode,
+            tenant_provisioning::guard::{Guards, State as GuardState},
+        };
+        let key = crate::EncryptionKey::from_bytes([7; 32]);
+        let fixture = Fixture::encrypted_base(&key, true);
+        held(&fixture.env.meta, PREFIX, true);
+        let transferred = fixture.record();
+        let mut policy = fixture.policy(BUDGET);
+        policy.target.endpoint = None;
+        policy.target.auth = AuthMode::ManagedIdentity;
+        policy.target.client_id = Some("01234567-89ab-cdef-0123-456789abcdef".into());
+        policy.validate().unwrap();
+
+        crate::server::writer_authority::exercise_transferred_writer(
+            fixture.env.sets.clone(),
+            policy,
+            key,
+        );
+
+        let record = fixture.record();
+        let head = record.head.as_ref().expect("the confirmed write");
+        assert_eq!((record.epoch, head.epoch, head.sequence), (2, 2, 3));
+        assert!(record.writer_id.is_some());
+        assert_eq!(record.base, transferred.base);
+        assert_eq!(
+            (&record.installation_id, &record.scope_id, &record.lineage),
+            (
+                &transferred.installation_id,
+                &transferred.scope_id,
+                &transferred.lineage
+            )
+        );
+        let guards = Guards::of(&fixture.store);
+        assert_eq!(
+            guards.current().unwrap().unwrap().state,
+            GuardState::WriteEnabled
+        );
+        assert_eq!(fixture.env.pins(), 0);
     }
 
     /// One request through `router`: its status, headers and JSON body.

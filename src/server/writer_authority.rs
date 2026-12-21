@@ -25,6 +25,10 @@ pub(in crate::server) mod barrier;
 mod bootstrap;
 /// DD-009 S2c: the disposable writer's startup.
 mod disposable;
+/// ITEM-010, DD-009 decision 23(c): one run of the writer a managed Create
+/// transferred to, over its own stores (test builds on Linux only).
+#[cfg(all(test, target_os = "linux"))]
+pub(in crate::server) use disposable::tests::exercise_transferred_writer;
 /// DD-009 S2: the disposable writer image (`--writer-profile disposable-v1`).
 pub(in crate::server) mod image;
 /// Offline maintenance job: `vlite-server maintenance`.
