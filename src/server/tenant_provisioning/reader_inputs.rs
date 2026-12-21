@@ -2442,22 +2442,26 @@ fn internal_endpoint(
     let Some(location) = get(body, &["location"])?.and_then(Value::as_str) else {
         return Ok(false);
     };
-    let Some((label, suffix)) = domain.split_once('.') else {
-        return Ok(false);
-    };
     let name = doc.reader_app_id.rsplit('/').next().unwrap_or_default();
-    let fqdn = format!("{name}.internal.{domain}");
     Ok(
         get(environment, &["location"])?.and_then(Value::as_str) == Some(location)
-            && location.starts_with(|c: char| c.is_ascii_lowercase())
-            && location
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-            && !label.is_empty()
-            && suffix == format!("{location}.azurecontainerapps.io")
-            && Served::internal_fqdn(name, &fqdn).is_some()
-            && doc.endpoint == format!("https://{fqdn}"),
+            && aca_host(name, location, domain)
+                .is_some_and(|fqdn| doc.endpoint == format!("https://{fqdn}")),
     )
+}
+
+pub(super) fn aca_host(name: &str, location: &str, domain: &str) -> Option<String> {
+    let (label, suffix) = domain.split_once('.')?;
+    if !location.starts_with(|c: char| c.is_ascii_lowercase())
+        || !location
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        || label.is_empty()
+        || suffix != format!("{location}.azurecontainerapps.io")
+    {
+        return None;
+    }
+    Served::internal_fqdn(name, &format!("{name}.internal.{domain}"))
 }
 
 /// An explicit `https` origin: a lowercase DNS name of at least two labels

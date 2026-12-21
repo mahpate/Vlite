@@ -432,6 +432,12 @@ fn ready_over(
         client_id,
     )?
     .with_bound_creates(&intent.operation_id)?;
+    let installed = provenance.filter(|p| p.installed_readiness());
+    let owner = format!("{}:{}", aca::OWNER_TAG, intent.tenant_id);
+    let https = installed
+        .map(|_| aca::evidence::https::builder().build())
+        .transpose()
+        .map_err(|_| proof_refused())?;
     let (proof, route) = ready_create(
         ops,
         &authority,
@@ -441,8 +447,18 @@ fn ready_over(
         validator,
         crate::server::serve_mode::unix_ms,
         writer_app,
-        |id| client.app_readback(id),
-        Served::ready_get,
+        |id| match installed {
+            Some(p) => client
+                .installed_writer(id, &owner, p.body())
+                .filter(|app| p.observed(app))
+                .map(Some)
+                .ok_or_else(|| "installed_origin_unproven".into()),
+            None => client.app_readback(id),
+        },
+        |url| match &https {
+            Some(http) => Served::ready_get_with(http, url),
+            None => Served::ready_get(url),
+        },
         |id, fqdn| {
             client
                 .read_against(id, provenance.map(|p| (p, fqdn)))
@@ -460,9 +476,15 @@ fn ready_over(
         },
         None,
         validation,
-        Served::authenticated_get,
+        |url, token| match &https {
+            Some(http) => aca::evidence::https::writer_listing(http, url, token).map(|r| r.0),
+            None => Served::authenticated_get(url, token),
+        },
         provenance,
-        Served::listing_get,
+        |url, token| match &https {
+            Some(http) => aca::evidence::https::writer_listing(http, url, token),
+            None => Served::listing_get(url, token),
+        },
     )?;
     Ok(report(&proof, &route))
 }

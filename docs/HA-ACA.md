@@ -1386,6 +1386,17 @@ check cannot reinstate it. The CLI and the server's files mode retain explicit
 publication. This administrator check is separate from periodic refresh and
 does not approve a deployment, deliver credentials or activate a route.
 
+In installed mode, the controller reads the retained managed environment
+and writer app from ARM before `/ready`, before each signed read and after
+the final inventory and archive checks. Both resources must be provisioned
+in the expected region. The writer must match the original launch, creator
+and tenant, with private HTTPS ingress at
+`<writer>.internal.<environment default domain>`. That hostname must stay
+the same throughout the check. Both signed responses must be uncached,
+unambiguous format-5 collection listings (64 KiB maximum). The controller
+verifies TLS directly, without a proxy, redirects or automatic retries.
+These observations do not guarantee exclusive ownership or future availability.
+
 Before each store connection and around the signed writer checks, the server
 rechecks the original claim, credential acknowledgement and writer delivery
 digest. Both the signed installation listing and the authenticated read must

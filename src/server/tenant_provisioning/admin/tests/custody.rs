@@ -2049,7 +2049,7 @@ mod linux {
                     |asked| {
                         assert_eq!(asked, bound);
                         generation.set(d.objects.read().unwrap().0.generation());
-                        Ok(Some(live))
+                        Ok(Some(live.clone()))
                     },
                     |url| {
                         assert_eq!(url.host_str(), Some(fqdn.as_str()));

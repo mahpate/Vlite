@@ -4,7 +4,7 @@ use crate::server::authority::AuthorityStore;
 use crate::server::cloud_backup::{AuthMode, Target, azure};
 use crate::server::tenant_provisioning::aca::evidence::{
     self, Access, Binding, EffectiveAccess, Permission, PlatformFleet, Request, Subject,
-    https::{Transport, fixture::Site},
+    https::{self, Transport, fixture::Site},
     probe::ArchiveReads,
     tests::{FleetReads, Permissions, ServingReads, recorded},
 };
@@ -115,6 +115,39 @@ fn azurite(binding: &Binding) -> Result<ArchiveReads, ApiError> {
         &std::env::var("VLITE_AZURITE_BLOB_ENDPOINT").unwrap(),
         base64::prelude::BASE64_STANDARD.decode(key).unwrap(),
     )
+}
+
+// Terminate TLS at the observed hostname and pass the writer's response
+// through unchanged, including missing or duplicate proof headers.
+fn writer_ingress(base: &str, host: &str) -> Site {
+    let base = base.to_owned();
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let router = axum::Router::new().fallback(move |request: axum::extract::Request| {
+        let http = http.clone();
+        let base = base.clone();
+        async move {
+            use crate::server::principal_envelope::HEADER;
+            assert_eq!(request.method(), "GET");
+            let path = request.uri().path();
+            let mut get = http.get(format!("{base}{path}"));
+            match path {
+                "/ready" => assert!(!request.headers().contains_key(HEADER)),
+                "/v1/collections" => get = get.header(HEADER, request.headers()[HEADER].clone()),
+                _ => panic!("unexpected writer request"),
+            }
+            let response = get.send().await.unwrap();
+            let mut headers = response.headers().clone();
+            headers.remove("transfer-encoding");
+            (response.status(), headers, response.bytes().await.unwrap())
+        }
+    });
+    Site::start(host, router)
 }
 
 #[test]
@@ -556,23 +589,30 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
     let authority = AuthorityStore::new(coordination, archive_prefix);
     let guards = Guards::of(&authority);
     let acknowledged = d.ops.delivered(op).unwrap();
+    let ingress = writer_ingress(&base, &served.fqdn);
+    let https = ingress
+        .trust(https::builder(), &served.fqdn)
+        .build()
+        .unwrap();
+    let signed_reads = Cell::new(0);
     let listing = |url: &reqwest::Url, token: &str| {
+        signed_reads.set(signed_reads.get() + 1);
         assert_eq!(
             url.as_str(),
             format!("https://{}/v1/collections", served.fqdn)
         );
-        client
-            .get(format!("{base}{}", url.path()))
-            .header(crate::server::principal_envelope::HEADER, token)
-            .send()
-            .unwrap()
+        https::writer_listing(&https, url, token)
     };
     let revisions = [(true, 1, &app["properties"]["template"])];
     let mut moved = mapping.clone();
     moved["properties"]["nfsAzureFile"]["shareName"] = json!("/tenantsmb/other");
     let inventory_calls = Cell::new(0);
     let reject_authentication = Cell::new(false);
+    let origin_calls = Cell::new(0);
+    let move_origin_at = Cell::new(None);
     let prove_writer = |storage: &Value, clock: Option<&projection::ClockProof>| {
+        origin_calls.set(0);
+        signed_reads.set(0);
         ready_create(
             &d.ops,
             &authority,
@@ -584,14 +624,27 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
             app_id,
             |id| {
                 assert_eq!(id, app_id);
-                Ok(Some(app.clone()))
+                origin_calls.set(origin_calls.get() + 1);
+                let mut current = app.clone();
+                let domain = if Some(origin_calls.get()) == move_origin_at.get() {
+                    // Even mutually consistent ARM answers cannot move an in-flight probe.
+                    current["properties"]["configuration"]["ingress"]["fqdn"] = json!(format!(
+                        "{name}.internal.blue-2.westus2.azurecontainerapps.io"
+                    ));
+                    "blue-2.westus2.azurecontainerapps.io"
+                } else {
+                    "blue-1.westus2.azurecontainerapps.io"
+                };
+                Ok(arm::record_writer_origin(
+                    &intent,
+                    &provenance,
+                    &current,
+                    domain,
+                ))
             },
             |url| {
                 assert_eq!(url.as_str(), format!("https://{}/ready", served.fqdn));
-                Ok(
-                    serde_json::from_slice(&ready().error_for_status().unwrap().bytes().unwrap())
-                        .unwrap(),
-                )
+                Served::ready_get_with(&https, url)
             },
             |id, fqdn| {
                 assert_eq!(id, app_id);
@@ -613,22 +666,30 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
                 if reject_authentication.take() {
                     return Ok(401);
                 }
-                Ok(listing(url, token).status().as_u16())
+                listing(url, token).map(|r| r.0)
             },
             Some(&provenance),
-            |url, token| {
-                let response = listing(url, token);
-                Ok((
-                    response.status().as_u16(),
-                    serde_json::from_slice(&response.bytes().unwrap()).unwrap(),
-                ))
-            },
+            listing,
         )
     };
     let guard_name = format!("{}{}", authority.prefix(), guard::OBJECT);
     let guard_before = authority.objects().get(&guard_name, 64 * 1024).unwrap();
     let journal_before = d.ops.journal(op).unwrap();
     let (_, control_etag) = d.objects.read().unwrap();
+    for (at, sent) in [(2, 0), (3, 1), (4, 2)] {
+        move_origin_at.set(Some(at));
+        assert_eq!(
+            prove_writer(&mapping, None).unwrap_err().code,
+            "readiness_unproven"
+        );
+        assert_eq!(origin_calls.get(), at);
+        assert_eq!(signed_reads.get(), sent);
+        assert_eq!(inventory_calls.get(), usize::from(at == 4));
+        assert_eq!(d.objects.read().unwrap().1, control_etag);
+        assert!(d.ops.terminal(op).unwrap().is_none());
+    }
+    move_origin_at.set(None);
+    inventory_calls.set(0);
     let refusal = prove_writer(&moved, None).unwrap_err();
     assert_eq!(
         (refusal.status, refusal.code, refusal.message.as_str()),
@@ -663,6 +724,7 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
     assert_eq!(inventory_calls.get(), 1);
 
     let (causal, route) = prove_writer(&mapping, None).unwrap();
+    assert_eq!((origin_calls.get(), signed_reads.get()), (4, 2));
     assert!(causal.authenticated && !causal.clocked);
     assert_eq!(
         activate_create(

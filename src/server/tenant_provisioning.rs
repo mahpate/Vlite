@@ -2516,7 +2516,9 @@ impl Served {
         }
         let body = crate::server::cloud_backup::azure::read_limited(response, 64 * 1024)
             .map_err(|_| "body_unreadable")?;
-        serde_json::from_slice(&body).map_err(|_| "unparseable".into())
+        serde_json::from_slice(&body)
+            .map(|crate::server::unique_json::UniqueJson(value)| value)
+            .map_err(|_| "unparseable".into())
     }
 
     /// The validator's authenticated read: one envelope for `grant` (the
@@ -2866,7 +2868,7 @@ fn ready_create(
     validator: &str,
     wall: impl Fn() -> u64,
     writer_app_id: &str,
-    read_app: impl FnOnce(&str) -> Result<Option<Value>, String>,
+    mut read_app: impl FnMut(&str) -> Result<Option<Value>, String>,
     get_ready: impl FnOnce(&reqwest::Url) -> Result<Value, String>,
     read_writer: impl FnOnce(&str, &str) -> Result<Option<aca::Observed>, ApiError>,
     archive_manifest: impl FnOnce(&authority::Record) -> Result<String, ApiError>,
@@ -2946,14 +2948,6 @@ fn ready_create(
         publisher.publish_checked(&intent.tenant_id, Some(&pending), &wall, check)?
     };
     let projection_generation = projection.source_generation();
-    let mut confirm = || {
-        check(&initial)?;
-        publisher.confirm_pending(&mut projection)?;
-        if source_etag.trim().is_empty() || publisher.source().read()?.1 != source_etag {
-            return Err(proof_refused());
-        }
-        Ok(())
-    };
     let mut launched = provenance.is_none();
     let served = Served::fetch(
         writer_app_id,
@@ -2967,6 +2961,27 @@ fn ready_create(
     if !launched {
         return Err(seed::custody::delivery::provenance_unproven());
     }
+    let mut confirm = |served: &Served| {
+        // Never send a validator envelope on the strength of an earlier
+        // /ready observation. Check the same origin again after inventory.
+        if installed {
+            let app = read_app(writer_app_id)
+                .ok()
+                .flatten()
+                .ok_or_else(proof_refused)?;
+            if Served::fqdn_of(writer_app_id, &app).as_ref() != Some(&served.fqdn)
+                || !installer.is_some_and(|p| p.observed(&app))
+            {
+                return Err(proof_refused());
+            }
+        }
+        check(&initial)?;
+        publisher.confirm_pending(&mut projection)?;
+        if source_etag.trim().is_empty() || publisher.source().read()?.1 != source_etag {
+            return Err(proof_refused());
+        }
+        Ok(())
+    };
     // A writer installed by the generated init container is ready only once
     // the live writer reports that operation's exact authorized completion
     // on the database it opened; ARM delivery alone never proves it.
@@ -2978,7 +2993,7 @@ fn ready_create(
                 "observing the seed install completion needs the tenant's validator signer",
             )
         })?;
-        confirm()?;
+        confirm(&served)?;
         served.observe_install(
             validation,
             &grant,
@@ -2989,7 +3004,7 @@ fn ready_create(
             lineage,
             get_listing,
         )?;
-        confirm()?;
+        confirm(&served)?;
     }
     let authenticated = match validation {
         None => false,
@@ -3052,7 +3067,7 @@ fn ready_create(
         if archive()? != before {
             return Err(proof_refused());
         }
-        confirm()?;
+        confirm(&readiness.served)?;
     }
     Ok((proof, readiness.route))
 }

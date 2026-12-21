@@ -7788,6 +7788,16 @@ the last response, and cancellation during discovery, all refuse. The
 simulated management, permissions, selection, clock and leases do not
 prove Azure reachability, effective rights, freshness or safe activation.
 
+**ITEM-010: Installed writer origin (partial).**
+Installed REST readiness reads the retained ACA environment and writer
+before `/ready`, before each signed GET and after the archive and revision
+checks. The original private hostname, launch, owner and creator must
+still match. Each signed GET requires a bounded, uncached, format-5 listing
+over verified HTTPS. The installer rehearsal changes both ARM answers
+together before each signed request and after the final one: a changed
+host refuses proof, even when app and environment agree. Scripted ARM and
+loopback TLS do not establish live network access or a freshness lease.
+
 **EPIC-005 ITEM-012 / OD-002: binding-bound Active archive reads (partial).**
 `probe_active` no longer accepts any `Sets` whose prefix happens to match.
 It reads authority and pins through a private `ArchiveReads` source in

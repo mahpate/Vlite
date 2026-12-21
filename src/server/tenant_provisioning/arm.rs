@@ -1222,15 +1222,50 @@ impl Arm for ArmClient {
 
     fn reader_origin(&self, id: &str, owner: &str) -> Option<String> {
         let desired = self.body(app(id)?)?;
+        let env = Self::app_environment(desired)?;
+        let (_, host) = self.internal_app(id, owner, desired, env, self.body(env)?)?;
+        Some(format!("https://{host}"))
+    }
+
+    fn read(&self, resource: &str) -> Result<Option<Observed>, ArmError> {
+        self.read_against(resource, None)
+    }
+}
+
+impl ArmClient {
+    /// Generated writers retain an environment ID and location, not a domain.
+    /// Only the exact environment's current ARM response can supply the latter.
+    pub(super) fn installed_writer(&self, id: &str, owner: &str, desired: &Value) -> Option<Value> {
+        app(id)?;
+        let location = desired.get("location")?.as_str()?;
+        let expected = serde_json::json!({"location": location});
+        let (found, _) = self.internal_app(
+            id,
+            owner,
+            desired,
+            Self::app_environment(desired)?,
+            &expected,
+        )?;
+        Some(found)
+    }
+
+    fn app_environment(desired: &Value) -> Option<&str> {
         let properties = desired.get("properties")?;
         let env = properties
             .get("managedEnvironmentId")
             .or_else(|| properties.get("environmentId"))?
             .as_str()?;
-        if resource_id::parse(env)?.0 != Type::ManagedEnvironment {
-            return None;
-        }
-        let expected = self.body(env)?;
+        (resource_id::parse(env)?.0 == Type::ManagedEnvironment).then_some(env)
+    }
+
+    fn internal_app(
+        &self,
+        id: &str,
+        owner: &str,
+        desired: &Value,
+        env: &str,
+        expected: &Value,
+    ) -> Option<(Value, String)> {
         let token = self.token()?;
         let environment = self.get(env, &token).ok()??;
         let found = self.get(id, &token).ok()??;
@@ -1295,16 +1330,11 @@ impl Arm for ArmClient {
             return None;
         }
         let fqdn = aca::at(ingress, &["fqdn"]).ok()??.as_str()?;
-        let name = id.rsplit('/').next()?;
-        (fqdn == format!("{name}.internal.{domain}")).then(|| format!("https://{fqdn}"))
+        let name = id.rsplit('/').next()?.to_ascii_lowercase();
+        let host = super::reader_inputs::aca_host(&name, desired["location"].as_str()?, domain)?;
+        (fqdn == host).then_some((found, host))
     }
 
-    fn read(&self, resource: &str) -> Result<Option<Observed>, ArmError> {
-        self.read_against(resource, None)
-    }
-}
-
-impl ArmClient {
     /// A read-only comparison. A readiness probe can check the retained writer
     /// launch without adding a dispatchable body to its management client.
     pub(super) fn read_against(
@@ -2169,7 +2199,7 @@ impl super::seed::custody::delivery::Transport for KeyDelivery<'_> {
 #[cfg(all(test, target_os = "linux"))]
 pub(super) use tests::{
     ReaderAttempt, record_reader_attempt, record_reader_fleet, record_reader_origins,
-    record_writer_inventory,
+    record_writer_inventory, record_writer_origin,
 };
 
 #[cfg(test)]
@@ -6714,6 +6744,98 @@ mod tests {
     }
 
     #[test]
+    fn installed_writer_observes_the_declared_environment_before_ready() {
+        use super::super::Served;
+        let name = aca::bound_app_name(BOUND_OP, "writer").unwrap();
+        let id = app(&name);
+        let env = format!("{SCOPE}/managedEnvironments/env-1");
+        let domain = "blue-1.westus2.azurecontainerapps.io";
+        let fqdn = format!("{name}.internal.{domain}");
+        let environment = json!({"id":env,"location":"West US 2","properties":{
+            "defaultDomain":domain,"provisioningState":"Succeeded"
+        }});
+        let mut body = desired(IMAGE);
+        body["properties"]["configuration"]["ingress"] =
+            json!({"external":false,"allowInsecure":false,"transport":"http","targetPort":8080});
+        let mut live = bound_found(&id, Some(OWNER), PRINCIPAL);
+        live["properties"]["configuration"]["ingress"] =
+            body["properties"]["configuration"]["ingress"].clone();
+        live["properties"]["configuration"]["ingress"]["fqdn"] = json!(fqdn);
+        let check = |environment: &Value, live: &Value, allowed| {
+            let (listener, base) = bind();
+            let fake = serve(
+                listener,
+                vec![
+                    jwt_token(),
+                    on(line("GET", &env), ok(environment.clone())),
+                    on(line("GET", &id), ok(live.clone())),
+                ],
+            );
+            let client = adapter(&base, vec![], None)
+                .with_bound_creates(BOUND_OP)
+                .unwrap();
+            let sent = std::cell::Cell::new(false);
+            let observed = Served::fetch(
+                &id,
+                |id| Ok(client.installed_writer(id, OWNER, &body)),
+                |url| {
+                    sent.set(true);
+                    assert_eq!(url.host_str(), Some(fqdn.as_str()));
+                    Ok(json!({"status":"ready","mode":"writer","epoch":1}))
+                },
+            );
+            fake.finish();
+            assert_eq!(sent.get(), allowed);
+            assert_eq!(observed.is_ok(), allowed);
+        };
+        check(&environment, &live, true);
+        let mut changed = environment.clone();
+        changed["properties"]["defaultDomain"] = json!("blue-2.westus2.azurecontainerapps.io");
+        check(&changed, &live, false);
+        for (path, value) in [
+            ("/location", json!("West US 3")),
+            ("/properties/provisioningState", json!("Updating")),
+            ("/properties/defaultDomain", Value::Null),
+        ] {
+            let mut changed = environment.clone();
+            *changed.pointer_mut(path).unwrap() = value;
+            check(&changed, &live, false);
+        }
+        let mut changed = environment.clone();
+        changed["properties"]["DefaultDomain"] = json!(domain);
+        check(&changed, &live, false);
+        for (path, value) in [
+            ("/systemData/createdBy", json!("another")),
+            ("/properties/environmentId", json!(format!("{env}-other"))),
+            ("/properties/configuration/ingress/external", json!(true)),
+            (
+                "/properties/configuration/ingress/allowInsecure",
+                json!(true),
+            ),
+            (
+                "/properties/configuration/ingress/fqdn",
+                json!(format!("{name}.internal.other.example")),
+            ),
+        ] {
+            let mut changed = live.clone();
+            *changed.pointer_mut(path).unwrap() = value;
+            check(&environment, &changed, false);
+        }
+        for domain in [
+            "extra.blue-1.westus2.azurecontainerapps.io",
+            "blue-1.westus2.example.org",
+            "blue-1.eastus.azurecontainerapps.io",
+        ] {
+            let mut changed = environment.clone();
+            changed["properties"]["defaultDomain"] = json!(domain);
+            let mut echo = live.clone();
+            echo["properties"]["configuration"]["ingress"]["fqdn"] =
+                json!(format!("{name}.internal.{domain}"));
+            check(&changed, &echo, false);
+        }
+    }
+
+    #[test]
     fn internal_reader_origin_requires_matching_arm_environment_and_ingress() {
         let name = aca::bound_app_name(BOUND_OP, "reader").unwrap();
         let id = app(&name);
@@ -7120,6 +7242,39 @@ mod tests {
             .with_bound_creates(operation)
             .unwrap();
         let result = client.read_against(id, Some((provenance, fqdn)));
+        fake.finish();
+        result
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::server::tenant_provisioning) fn record_writer_origin(
+        intent: &Intent,
+        provenance: &KeyProvenance,
+        app: &Value,
+        domain: &str,
+    ) -> Option<Value> {
+        let id = app["id"].as_str().unwrap();
+        let env = ArmClient::app_environment(provenance.body()).unwrap();
+        let environment = json!({"id": env, "location": "West US 2", "properties": {
+            "provisioningState": "Succeeded", "defaultDomain": domain
+        }});
+        let mut found = app.clone();
+        found["systemData"] = json!({"createdBy": PRINCIPAL, "createdByType": "Application"});
+        found["properties"]["provisioningState"] = json!("Succeeded");
+        let (listener, base) = bind();
+        let fake = serve(
+            listener,
+            vec![
+                jwt_token(),
+                on(line("GET", env), ok(environment)),
+                on(line("GET", id), ok(found)),
+            ],
+        );
+        let client = adapter(&base, vec![], None)
+            .with_bound_creates(&intent.operation_id)
+            .unwrap();
+        let owner = format!("{OWNER_TAG}:{}", intent.tenant_id);
+        let result = client.installed_writer(id, &owner, provenance.body());
         fake.finish();
         result
     }
@@ -7949,6 +8104,11 @@ mod tests {
             reply(503, &[], &ready.to_string()),
             ok(json!({"pad": "x".repeat(70 * 1024)})),
             reply(200, &[], "not json"),
+            reply(
+                200,
+                &[],
+                r#"{"status":"starting","status":"ready","mode":"writer","epoch":3}"#,
+            ),
         ];
         for answer in answers {
             let (listener, base) = bind();
