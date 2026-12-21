@@ -357,6 +357,10 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
         expected_revision: report.revision.clone(),
     };
     assert_eq!(result["bootstrap"]["acknowledgement"], json!(ack));
+    let mut launch = input.clone();
+    launch["step"] = json!({"kind":"writer_plan","acknowledgement":ack});
+    assert!(execute(&launch).is_err(), "planning must not transfer");
+    assert_eq!(d.ops.journal(op).unwrap(), journal);
     let object = format!(
         "{}sets/{}/objects/{}",
         policy.policy.target.prefix,
@@ -479,6 +483,7 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
         StepOutcome::Uncertain {}
     );
     assert!(run(Some(&stale)).is_err());
+    assert!(execute(&launch).is_err(), "missing Create settlement");
     let Outcome::Transferred(done) = run(Some(&ack)).unwrap() else {
         panic!()
     };
@@ -516,6 +521,27 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
     let result = execute(&command).unwrap();
     assert_eq!(result["bootstrap"]["receipt"], done.receipt);
     assert_eq!(result["bootstrap"]["phase_two_id"], done.phase_two_id);
+    let planned = execute(&launch).unwrap();
+    assert_eq!(planned, execute(&launch).unwrap());
+    let writer = &planned["bootstrap"];
+    assert_eq!(writer["stage"], "writer_plan");
+    assert_eq!(writer["receipt"], done.receipt);
+    assert_eq!(writer["authority_revision"], second.record.revision);
+    assert_eq!(
+        writer["plan"]["app_resource_id"],
+        d.ops.binding(op).unwrap().unwrap().target.app_resource_id
+    );
+    assert_eq!(writer["plan"]["deployable"], false);
+    assert_eq!(
+        writer["plan"]["projection_sha256"]["archive-policy.json"],
+        policy.capture().unwrap().sha256
+    );
+    let mut changed = launch.clone();
+    changed["step"]["acknowledgement"] = json!(stale);
+    assert!(execute(&changed).is_err());
+    changed = launch.clone();
+    changed["step"]["capacity"] = json!({"qualified":true});
+    assert!(execute(&changed).is_err());
     assert!(
         status(&d, op).unwrap()["next_step"]
             .as_str()
@@ -567,6 +593,7 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
         "a superseded claim must not replay T"
     );
     assert!(execute(&command).is_err());
+    assert!(execute(&launch).is_err());
     rest.memory.remove(&newer);
     let held = rest.memory.raw(claim).unwrap();
     rest.memory.remove(claim);
@@ -586,6 +613,7 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
     let owner = format!("{}owner.json", policy.policy.target.prefix);
     meta.set_raw(&owner, &meta.raw(&owner).unwrap());
     assert!(run(Some(&ack)).is_err(), "owner ETag must remain pinned");
+    assert!(execute(&launch).is_err());
     assert_eq!(record(), second);
     assert_eq!(d.ops.journal(op).unwrap(), settled);
 }
@@ -656,6 +684,24 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
         bootstrap_writer::execute(&d, None, op, request.to_string().as_bytes(), connect)
     };
     assert!(plan(&readers).is_err(), "no plan before the writer claims");
+    let mut launch = input.clone();
+    launch["step"]["kind"] = json!("writer_plan");
+    let writer = plan(&launch).unwrap();
+    let signer = dir.path().join(format!("tenant-validator-{tenant}.key"));
+    let retained = dir.path().join("retained-signer");
+    fs::rename(&signer, &retained).unwrap();
+    assert_eq!(
+        plan(&launch).unwrap_err().code,
+        "validator_signer_custody_unproven"
+    );
+    assert!(!signer.exists());
+    fs::rename(&retained, &signer).unwrap();
+    assert_eq!(writer, plan(&launch).unwrap());
+    assert_eq!(
+        writer["bootstrap"]["receipt"],
+        transferred["bootstrap"]["receipt"]
+    );
+    assert_eq!(writer["bootstrap"]["plan"]["deployable"], false);
     let policy: crate::server::backup_policy::Policy =
         serde_json::from_value(input["policy"].clone()).unwrap();
     let sets = connect(&policy.target).unwrap();
@@ -699,6 +745,7 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
     assert_eq!(serving.record.epoch, 2);
     assert_eq!(serving.record.base, before.base);
     assert_eq!(serving.record.head.as_ref().unwrap().sequence, 1);
+    assert!(plan(&launch).is_err(), "no second launch after a claim");
     assert!(serving.record.writer_id.is_some());
     assert!(
         bootstrap_writer::execute(&d, None, op, input.to_string().as_bytes(), connect).is_err()
@@ -714,8 +761,6 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
     assert!(!seed::custody::delivery::recorded(&d.ops, op).unwrap());
     assert!(d.ops.terminal(op).unwrap().is_none());
     let planned = plan(&readers).unwrap();
-    let signer = dir.path().join(format!("tenant-validator-{tenant}.key"));
-    let retained = dir.path().join("retained-signer");
     fs::rename(&signer, &retained).unwrap();
     assert_eq!(
         plan(&readers).unwrap_err().code,

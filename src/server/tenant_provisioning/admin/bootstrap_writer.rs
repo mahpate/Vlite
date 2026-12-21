@@ -86,6 +86,7 @@ pub(super) fn execute(
     let action = match &input.step {
         Step::Publish {} => "bootstrap-writer-publish",
         Step::Transfer { .. } => "bootstrap-writer-transfer",
+        Step::WriterPlan { .. } => "bootstrap-writer-plan",
         Step::ReaderPlan { .. } => "bootstrap-writer-reader-plan",
     };
     if !audit_event(log, action_event(CLI_ACTOR, operation, action)) {

@@ -1960,6 +1960,14 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
 - **Cancellation:** the same journal CAS serializes exclusion and bootstrap
   selection. If cancellation wins, a lost journal acknowledgement or failed
   control write can be retried without permitting a stale first writer.
+- **Writer preview:** `writer_plan` requires the settled transfer and exact
+  unclaimed Recovering E2. It reuses the reserved app, identity, registry
+  and pinned image, replacing the Azure Files installer with an internal
+  single-replica `EmptyDir` writer and synchronous archive acknowledgement.
+  `vlite.seed-successor-plan/1` binds the desired configuration and five
+  projected file digests, including the reviewed disposable policy. It
+  names but does not supply measured capacity. It cannot deliver secrets,
+  dispatch an app or authorize the alternative launch.
 - **Reader inputs:** `reader_plan` requires the original acknowledgement,
   held Create, recorded signer and trust bundle, serving E2 and verified
   claim and first-head receipts. It returns a writer-only reader submission

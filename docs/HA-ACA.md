@@ -2316,6 +2316,23 @@ with the same inputs. Do not recreate missing evidence or repeat publication
 after transfer. A claimed seed without a head requires investigation; a
 successor that already claimed is not an unclaimed transfer replay.
 
+To inspect the proposed writer **before it claims epoch 2**, keep the same
+reviewed acknowledgement and replace `step` with:
+
+```json
+{"kind":"writer_plan","acknowledgement":{"report_id":"<reviewed-id>","expected_epoch":"1","expected_revision":"<reviewed-revision>"}}
+```
+
+`bootstrap.plan` is a **nondeployable preview** for the original reserved
+app, not a second app. It shows one internal writer using `EmptyDir`, Full
+durability and archive-before-ack. Check the transfer receipt, app ID,
+configuration digest and five projected file hashes. The capacity file is
+only a reference: the preview supplies neither a measurement nor a secret
+value. It requires the recorded signer and trust bundle, does not change
+the reservation, and stops working once a writer claims the transfer.
+Do not submit the body to ARM. The original installer's approval does not
+authorize this configuration.
+
 Once the successor claims and publishes its first encrypted baseline, the
 same command can prepare reader inputs while the Create is still unrouted.
 Keep the reviewed acknowledgement and replace `step` with:

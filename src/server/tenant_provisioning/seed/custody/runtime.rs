@@ -1,4 +1,4 @@
-//! Nonsecret config for the exact encrypted legacy seed-installer launch.
+//! Nonsecret config for an encrypted installer or its disposable successor.
 //! Pure rendering is separate from custody, which pins the public bundle
 //! for both roles in the operation store.
 use super::*;
@@ -9,6 +9,8 @@ use crate::server::tenant_provisioning::{
 };
 use crate::server::{backup_policy, control_state, gateway_trust, principal_envelope};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+pub(super) mod successor;
 
 const TRUST: &str = "trust.json";
 pub(super) const VERIFY: &str = "public-keys.json";
@@ -516,6 +518,89 @@ mod tests {
             max_lifetime_ms: 60_000,
             readiness_propagation_ms: 0,
         }
+    }
+
+    #[test]
+    fn successor_is_the_reserved_writer_with_a_fresh_local_image_and_pinned_policy() {
+        let target = archive_target::tests::linked(1);
+        let identity = target.writer_identities[0].clone();
+        let (ops, op) = accepted("successor", target, true, true);
+        let loaded = ops.load(&op).unwrap();
+        let profile = aca::Profile::resolve(&loaded).unwrap();
+        let writer = bind(&ops, &op, &identity).unwrap();
+        let bundle = public_bundle(&[&signer("gateway", 8)], 1);
+        let files = writer
+            .generate(&trust(&bundle), &validator(writer.tenant()))
+            .unwrap();
+        let mut policy: backup_policy::Policy = serde_json::from_slice(&files[4].bytes).unwrap();
+        policy.drill_every = 0;
+        policy.disposable_writer = Some(backup_policy::DisposableWriterPolicy {
+            max_unarchived_commits: 8,
+            max_unarchived_bytes: 1 << 20,
+        });
+        let render = |policy: &backup_policy::Policy, files: &[FileProjection; 5]| {
+            successor::plan(&loaded.intent, &profile, &writer, policy, files)
+        };
+        let plan = render(&policy, &files).unwrap();
+        assert_eq!(plan, render(&policy, &files).unwrap());
+        let body = &plan["body"];
+        let original = profile.installer_body(&op).unwrap();
+        assert_eq!(plan["app_resource_id"], profile.resources()[0].resource);
+        assert_eq!(plan["deployable"], false);
+        assert_eq!(plan["config_digest"], digest::config_digest(body));
+        assert_eq!(body["identity"], original["identity"]);
+        let template = &body["properties"]["template"];
+        assert!(template.get("initContainers").is_none());
+        assert_eq!(template["scale"], json!({"minReplicas":1,"maxReplicas":1}));
+        assert_eq!(template["volumes"][0]["storageType"], "EmptyDir");
+        let container = &template["containers"][0];
+        assert_eq!(
+            container["image"],
+            original["properties"]["template"]["containers"][0]["image"]
+        );
+        assert_eq!(container["args"][1], "disposable-v1");
+        assert_eq!(container["args"][3], "/data/writer-images");
+        assert_eq!(
+            container["args"].as_array().unwrap().last().unwrap(),
+            "--archive-before-ack"
+        );
+        assert_eq!(
+            container["env"][4],
+            original["properties"]["template"]["containers"][0]["env"][0]
+        );
+        assert_eq!(template["volumes"][1], aca::seed_token_volume(&op).unwrap());
+        let config = &template["volumes"][2]["secrets"];
+        assert_eq!(config.as_array().unwrap().len(), 6);
+        assert_eq!(config[5]["path"], "writer-image-capacity.json");
+        let hashes = &plan["projection_sha256"];
+        assert_eq!(hashes.as_object().unwrap().len(), 5);
+        for file in &files[..4] {
+            assert_eq!(hashes[file.filename], sha256_hex(&file.bytes));
+        }
+        assert_eq!(
+            hashes[POLICY],
+            sha256_hex(&serde_json::to_vec(&policy).unwrap())
+        );
+        assert_ne!(hashes[POLICY], sha256_hex(&files[4].bytes));
+        let text = plan.to_string();
+        for forbidden in [
+            "AzureFile",
+            "seed-install",
+            "vectors.vlite",
+            "public_key\"",
+            "create-if-missing",
+        ] {
+            assert!(!text.contains(forbidden), "{forbidden}");
+        }
+        let mut foreign = policy.clone();
+        foreign.target.prefix.push_str("other/");
+        assert!(render(&foreign, &files).is_err());
+        foreign = policy.clone();
+        foreign.disposable_writer = None;
+        assert!(render(&foreign, &files).is_err());
+        let mut changed = files;
+        changed[3].bytes.push(b' ');
+        assert!(render(&policy, &changed).is_err());
     }
 
     #[test]

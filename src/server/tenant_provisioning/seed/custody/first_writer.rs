@@ -105,6 +105,9 @@ pub(in crate::server::tenant_provisioning) enum BootstrapStep {
     Transfer {
         acknowledgement: TransferAcknowledgement,
     },
+    WriterPlan {
+        acknowledgement: TransferAcknowledgement,
+    },
     ReaderPlan {
         acknowledgement: TransferAcknowledgement,
         reader: reader_inputs::FirstReader,
@@ -178,11 +181,15 @@ impl Request<'_> {
         let ack = match step {
             BootstrapStep::Publish {} => None,
             BootstrapStep::Transfer { acknowledgement }
+            | BootstrapStep::WriterPlan { acknowledgement }
             | BootstrapStep::ReaderPlan {
                 acknowledgement, ..
             } => Some(acknowledgement),
         };
-        let planning = matches!(step, BootstrapStep::ReaderPlan { .. });
+        let planning = matches!(
+            step,
+            BootstrapStep::WriterPlan { .. } | BootstrapStep::ReaderPlan { .. }
+        );
         let intent = self.intent;
         let op = &intent.operation_id;
         let tenant = &intent.tenant_id;
@@ -538,29 +545,48 @@ impl Request<'_> {
         {
             return Err(mismatch());
         }
-        if let BootstrapStep::ReaderPlan { reader, .. } = step {
+        if planning {
             let live = &before.record;
-            if live.epoch != record.epoch
-                || live.scope_id != target.scope_id
-                || live.lineage != target.lineage
-                || live.installation_id != target.installation_id
-                || live.base != record.base
-                || live.binding.is_some()
-                || live.writer_profile != record.writer_profile
-                || live.phase != authority::Phase::Serving
-                || live.writer_id.is_none()
-                || live.head.is_none()
-            {
-                return Err(mismatch());
-            }
-            sets.installed_manifest(live)?;
             let files = custody.recorded_files(ops, &bound)?;
-            let bundle = files
-                .iter()
-                .find(|file| file.filename == runtime::VERIFY)
-                .ok_or_else(mismatch)?;
-            let keys = serde_json::from_slice(&bundle.bytes).map_err(|_| mismatch())?;
-            let plan = reader.plan(ops, intent, &target, keys, &sets, &record)?;
+            let plan = match step {
+                BootstrapStep::WriterPlan { .. }
+                    if live == record.as_ref() && live.phase == authority::Phase::Recovering =>
+                {
+                    let plan = runtime::successor::plan(intent, &profile, &bound, policy, &files)?;
+                    if plan["app_resource_id"] != target.app_resource_id
+                        || plan["projection_sha256"]["archive-policy.json"] != input.policy.sha256
+                    {
+                        return Err(mismatch());
+                    }
+                    json!({
+                        "stage":"writer_plan","epoch":done.epoch,"phase_two_id":done.phase_two_id,
+                        "receipt":sealed,"authority_revision":live.revision,"plan":plan
+                    })
+                }
+                BootstrapStep::ReaderPlan { reader, .. } => {
+                    if live.epoch != record.epoch
+                        || live.scope_id != target.scope_id
+                        || live.lineage != target.lineage
+                        || live.installation_id != target.installation_id
+                        || live.base != record.base
+                        || live.binding.is_some()
+                        || live.writer_profile != record.writer_profile
+                        || live.phase != authority::Phase::Serving
+                        || live.writer_id.is_none()
+                        || live.head.is_none()
+                    {
+                        return Err(mismatch());
+                    }
+                    sets.installed_manifest(live)?;
+                    let bundle = files
+                        .iter()
+                        .find(|file| file.filename == runtime::VERIFY)
+                        .ok_or_else(mismatch)?;
+                    let keys = serde_json::from_slice(&bundle.bytes).map_err(|_| mismatch())?;
+                    reader.plan(ops, intent, &target, keys, &sets, &record)?
+                }
+                _ => return Err(mismatch()),
+            };
             confirm()?;
             if ops.journal(op)? != journal
                 || custody.recorded_files(ops, &bound)? != files
