@@ -87,6 +87,7 @@ pub(super) fn execute(
         Step::Publish {} => "bootstrap-writer-publish",
         Step::Transfer { .. } => "bootstrap-writer-transfer",
         Step::WriterPlan { .. } => "bootstrap-writer-plan",
+        Step::ApproveWriter { .. } => "bootstrap-writer-approve-configuration",
         Step::ReaderPlan { .. } => "bootstrap-writer-reader-plan",
     };
     if !audit_event(log, action_event(CLI_ACTOR, operation, action)) {
@@ -105,6 +106,10 @@ pub(super) fn execute(
             "next_step": "retain custody pending qualified encrypted writer startup; no writer was deployed",
         }),
         Outcome::Plan(plan) => plan,
+        Outcome::ConfigurationApproved => json!({
+            "stage":"writer_configuration_approved", "deployable":false,
+            "next_step":"retain custody; this review does not qualify capacity or authorize deployment",
+        }),
     };
     Ok(json!({"operation_id": operation, "tenant_id": intent.tenant_id, "bootstrap": result}))
 }

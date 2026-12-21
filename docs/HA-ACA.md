@@ -2333,6 +2333,17 @@ the reservation, and stops working once a writer claims the transfer.
 Do not submit the body to ARM. The original installer's approval does not
 authorize this configuration.
 
+After independently reviewing the preview, record the configuration decision
+with `step.kind` set to `approve_writer`, the same `step.acknowledgement`,
+and `step.approval` set to the exact `bootstrap.approval_draft` object.
+Do not copy the body or add secrets. The command regenerates the draft from
+the current unclaimed transfer and original key custody. An exact retry
+reads back the same create-only record; a changed or conflicting approval
+is refused. If the command is interrupted, retry the original request, not
+a replacement. `writer_configuration_approved` still reports
+`deployable: false`: it neither approves measured capacity nor sends
+credentials, starts a replica or activates routing.
+
 Once the successor claims and publishes its first encrypted baseline, the
 same command can prepare reader inputs while the Create is still unrouted.
 Keep the reviewed acknowledgement and replace `step` with:

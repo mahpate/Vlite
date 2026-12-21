@@ -1968,6 +1968,14 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   projected file digests, including the reviewed disposable policy. It
   names but does not supply measured capacity. It cannot deliver secrets,
   dispatch an app or authorize the alternative launch.
+- **Configuration review:** `approve_writer` compares a separately submitted
+  draft to the re-derived original app, configuration and transfer receipt.
+  Its digest binds the Create, target, fence, owner, original key projection,
+  runtime files, guard and unclaimed authority versions. A create-only
+  `successor-approval.json` must read back exactly. Recheck the reservation
+  and evidence before and after recording; a stale record never establishes
+  deployment authority. No legacy approval, deployment intent, capacity
+  qualification, credential delivery or installation receipt is inferred.
 - **Reader inputs:** `reader_plan` requires the original acknowledgement,
   held Create, recorded signer and trust bundle, serving E2 and verified
   claim and first-head receipts. It returns a writer-only reader submission

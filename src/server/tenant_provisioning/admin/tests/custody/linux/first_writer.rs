@@ -542,6 +542,56 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
     changed = launch.clone();
     changed["step"]["capacity"] = json!({"qualified":true});
     assert!(execute(&changed).is_err());
+    let approval_name = d.ops.name(op, "successor-approval.json");
+    let draft = &writer["approval_draft"];
+    assert_eq!(draft["app_resource_id"], writer["plan"]["app_resource_id"]);
+    assert_eq!(draft["config_digest"], writer["plan"]["config_digest"]);
+    assert_eq!(draft["receipt"], done.receipt);
+    let mut approve = launch.clone();
+    approve["step"]["kind"] = json!("approve_writer");
+    approve["step"]["approval"] = draft.clone();
+    for field in [
+        "app_resource_id",
+        "config_digest",
+        "receipt",
+        "binding_sha256",
+    ] {
+        let mut wrong = approve.clone();
+        wrong["step"]["approval"][field] = json!("a".repeat(64));
+        assert_eq!(
+            execute(&wrong).unwrap_err().code,
+            "successor_approval_mismatch"
+        );
+    }
+    let mut wrong = approve.clone();
+    wrong["step"]["approval"]["deployable"] = json!(true);
+    assert!(execute(&wrong).is_err());
+    assert!(rest.memory.raw(&approval_name).is_none());
+    rest.memory
+        .fault(Op::Put, &approval_name, Fault::Before, 0, 1);
+    assert!(execute(&approve).is_err());
+    assert!(rest.memory.raw(&approval_name).is_none());
+    rest.memory
+        .fault(Op::Put, &approval_name, Fault::After, 0, 1);
+    let approved = execute(&approve).unwrap();
+    assert_eq!(
+        approved["bootstrap"]["stage"],
+        "writer_configuration_approved"
+    );
+    assert_eq!(approved["bootstrap"]["deployable"], false);
+    let saved = rest.memory.raw(&approval_name).unwrap();
+    let stored: Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(stored["operation_id"], *op);
+    assert_eq!(stored["approval"], *draft);
+    assert_eq!(execute(&approve).unwrap(), approved);
+    assert_eq!(execute(&launch).unwrap(), planned);
+    rest.memory.set_raw(&approval_name, b"{}");
+    assert_eq!(
+        execute(&approve).unwrap_err().code,
+        "successor_approval_conflict"
+    );
+    assert_eq!(rest.memory.raw(&approval_name).unwrap(), b"{}");
+    rest.memory.set_raw(&approval_name, &saved);
     assert!(
         status(&d, op).unwrap()["next_step"]
             .as_str()
@@ -594,6 +644,7 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
     );
     assert!(execute(&command).is_err());
     assert!(execute(&launch).is_err());
+    assert!(execute(&approve).is_err());
     rest.memory.remove(&newer);
     let held = rest.memory.raw(claim).unwrap();
     rest.memory.remove(claim);
@@ -610,6 +661,17 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
     assert_eq!(guarded(), custody);
     assert_eq!(d.ops.journal(op).unwrap(), settled);
     assert_eq!(run(Some(&ack)).unwrap(), Outcome::Transferred(done.clone()));
+    let guard_name = format!("{}{}", policy.policy.target.prefix, guard::OBJECT);
+    let during_review = meta.clone();
+    rest.memory.hook(Op::Put, &approval_name, move || {
+        during_review.set_raw(&guard_name, &during_review.raw(&guard_name).unwrap());
+    });
+    assert!(execute(&approve).is_err(), "guard changed during approval");
+    assert_eq!(
+        execute(&approve).unwrap_err().code,
+        "successor_approval_mismatch"
+    );
+    assert_eq!(rest.memory.raw(&approval_name).unwrap(), saved);
     let owner = format!("{}owner.json", policy.policy.target.prefix);
     meta.set_raw(&owner, &meta.raw(&owner).unwrap());
     assert!(run(Some(&ack)).is_err(), "owner ETag must remain pinned");

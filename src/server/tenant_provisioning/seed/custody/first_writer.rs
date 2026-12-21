@@ -108,10 +108,45 @@ pub(in crate::server::tenant_provisioning) enum BootstrapStep {
     WriterPlan {
         acknowledgement: TransferAcknowledgement,
     },
+    ApproveWriter {
+        acknowledgement: TransferAcknowledgement,
+        approval: WriterApproval,
+    },
     ReaderPlan {
         acknowledgement: TransferAcknowledgement,
         reader: reader_inputs::FirstReader,
     },
+}
+
+/// Configuration review only. This is neither a capacity qualification
+/// nor evidence that a credential-bearing request was sent to ARM.
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(in crate::server::tenant_provisioning) struct WriterApproval {
+    app_resource_id: String,
+    config_digest: String,
+    receipt: String,
+    binding_sha256: String,
+}
+
+impl WriterApproval {
+    fn record(&self, ops: &Operations, intent: &Intent) -> Result<(), ApiError> {
+        let name = ops.name(&intent.operation_id, "successor-approval.json");
+        let bytes = serde_json::to_vec(&json!({
+            "schema":"vlite.seed-successor-approval/1",
+            "operation_id":intent.operation_id, "request_digest":intent.request_digest,
+            "tenant_id":intent.tenant_id, "approval":self
+        }))
+        .map_err(internal)?;
+        ops.create(&name, &bytes)?;
+        if ops.get(&name)?.ok_or_else(indeterminate)?.0 != bytes {
+            return Err(conflict(
+                "successor_approval_conflict",
+                "a different writer configuration approval is already recorded for this create",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -119,6 +154,7 @@ pub(in crate::server::tenant_provisioning) enum Outcome {
     Published(Box<LossReport>),
     Transferred(Transferred),
     Plan(Value),
+    ConfigurationApproved,
 }
 
 impl From<&LossReport> for TransferAcknowledgement {
@@ -182,13 +218,18 @@ impl Request<'_> {
             BootstrapStep::Publish {} => None,
             BootstrapStep::Transfer { acknowledgement }
             | BootstrapStep::WriterPlan { acknowledgement }
+            | BootstrapStep::ApproveWriter {
+                acknowledgement, ..
+            }
             | BootstrapStep::ReaderPlan {
                 acknowledgement, ..
             } => Some(acknowledgement),
         };
         let planning = matches!(
             step,
-            BootstrapStep::WriterPlan { .. } | BootstrapStep::ReaderPlan { .. }
+            BootstrapStep::WriterPlan { .. }
+                | BootstrapStep::ApproveWriter { .. }
+                | BootstrapStep::ReaderPlan { .. }
         );
         let intent = self.intent;
         let op = &intent.operation_id;
@@ -547,9 +588,30 @@ impl Request<'_> {
         }
         if planning {
             let live = &before.record;
+            let guard = guards.version()?.ok_or_else(mismatch)?;
+            if guard.0.state != guard::State::WriteEnabled
+                || guard.0.operation_id != *op
+                || guard.0.tenant != *tenant
+                || guard.1.trim().is_empty()
+                || before.etag.trim().is_empty()
+            {
+                return Err(mismatch());
+            }
             let files = custody.recorded_files(ops, &bound)?;
+            let recheck = || {
+                confirm()?;
+                if ops.journal(op)? != journal
+                    || custody.recorded_files(ops, &bound)? != files
+                    || !matches!(landed()?, Stage::Landed { receipt, record: current, .. } if receipt == sealed && current == record)
+                    || guards.version()?.as_ref() != Some(&guard)
+                    || authority.read()? != before
+                {
+                    return Err(mismatch());
+                }
+                Ok(())
+            };
             let plan = match step {
-                BootstrapStep::WriterPlan { .. }
+                BootstrapStep::WriterPlan { .. } | BootstrapStep::ApproveWriter { .. }
                     if live == record.as_ref() && live.phase == authority::Phase::Recovering =>
                 {
                     let plan = runtime::successor::plan(intent, &profile, &bound, policy, &files)?;
@@ -558,9 +620,42 @@ impl Request<'_> {
                     {
                         return Err(mismatch());
                     }
+                    let draft = WriterApproval {
+                        app_resource_id: target.app_resource_id.clone(),
+                        config_digest: plan["config_digest"].as_str().ok_or_else(mismatch)?.into(),
+                        receipt: sealed.clone(),
+                        binding_sha256: digest(&(
+                            "vlite.seed-successor-review/1",
+                            op,
+                            &target,
+                            &transfer.request_digest,
+                            &done.phase_two_id,
+                            &sealed,
+                            &guard,
+                            &before.etag,
+                            live,
+                            original.writer_binding(),
+                            &plan["schema"],
+                            &plan["body"],
+                            &plan["projection_sha256"],
+                        ))?,
+                    };
+                    if let BootstrapStep::ApproveWriter { approval, .. } = step {
+                        if *approval != draft {
+                            return Err(conflict(
+                                "successor_approval_mismatch",
+                                "review the current writer plan for this unclaimed transfer",
+                            ));
+                        }
+                        recheck()?;
+                        draft.record(ops, intent)?;
+                        recheck()?;
+                        return Ok(Outcome::ConfigurationApproved);
+                    }
                     json!({
                         "stage":"writer_plan","epoch":done.epoch,"phase_two_id":done.phase_two_id,
-                        "receipt":sealed,"authority_revision":live.revision,"plan":plan
+                        "receipt":sealed,"authority_revision":live.revision,"plan":plan,
+                        "approval_draft":draft
                     })
                 }
                 BootstrapStep::ReaderPlan { reader, .. } => {
@@ -587,15 +682,7 @@ impl Request<'_> {
                 }
                 _ => return Err(mismatch()),
             };
-            confirm()?;
-            if ops.journal(op)? != journal
-                || custody.recorded_files(ops, &bound)? != files
-                || !matches!(landed()?, Stage::Landed { receipt, record: current, .. } if receipt == sealed && current == record)
-                || !matches!(guards.current()?, Some(g) if g.state == guard::State::WriteEnabled && g.operation_id == *op && g.tenant == *tenant)
-                || authority.read()? != before
-            {
-                return Err(mismatch());
-            }
+            recheck()?;
             return Ok(Outcome::Plan(plan));
         }
         if authority.read()?.record != *record {
