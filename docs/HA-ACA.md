@@ -2511,6 +2511,11 @@ Compare `bootstrap.expected_writer_projection` with `secret_projection`
 from the intended writer's authenticated `/ready` response. The expected
 report combines the five reviewed files with `writer-image-capacity.json`
 from the attempt that claimed this transfer, not the newest attempt.
+The file must cover the original encrypted seed restore, including the
+recovery bundle. Its restore peak plus overhead must fit the budget, and
+the budget cannot exceed the reviewed Consumption replica's allowance.
+The later claim sample is checked after release of that reservation;
+it does not establish how much space was free before the restore.
 `seed_successor_capacity_unproven` means its membership, capacity or
 claim-time sample could not be verified. Planning does not contact the
 writer. Even an exact match does not qualify the capacity profile, prove

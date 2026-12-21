@@ -231,6 +231,8 @@ fn claimed_capacity(
     sets: &Sets,
     claim: &image::Receipt,
     authority_claim_ms: Option<u64>,
+    restore: &RestorePlan,
+    allowance: u64,
 ) -> Result<String, ApiError> {
     let unproven = || {
         conflict(
@@ -270,6 +272,17 @@ fn claimed_capacity(
     {
         return Err(unproven());
     }
+    // The sample follows release of the restore reservation. Check that
+    // the original peak could fit, but don't charge it to this sample again.
+    let peak = file.restore_peak(restore).map_err(|_| unproven())?;
+    if file.budget_bytes > allowance
+        || peak
+            .additional_bytes
+            .checked_add(file.overhead_bytes)
+            .is_none_or(|required| required > file.budget_bytes)
+    {
+        return Err(unproven());
+    }
     image::capacity::admit(
         &record.sample,
         &Peak {
@@ -281,14 +294,7 @@ fn claimed_capacity(
     Ok(file.file_sha256)
 }
 
-/// The disk an exact-base restore of `restore` needs on the planned
-/// writer's EmptyDir against what its exact supported Consumption size
-/// allows. A measurement or qualification of the writer it is not.
-pub(in crate::server::tenant_provisioning) fn capacity(
-    body: &Value,
-    restore: &RestorePlan,
-    scratch_bytes: Option<u64>,
-) -> Result<Value, ApiError> {
+fn consumption_allowance(body: &Value) -> Result<u64, ApiError> {
     let template = &body["properties"]["template"];
     let main = &template["containers"][0];
     let (cpu, memory) = (&main["resources"]["cpu"], &main["resources"]["memory"]);
@@ -303,7 +309,7 @@ pub(in crate::server::tenant_provisioning) fn capacity(
             *data == json!({"name":"data","storageType":"EmptyDir"})
                 && rest.iter().all(|volume| volume["storageType"] == "Secret")
         });
-    let (Some(allowance), Some(image), Some(1), None, None, true) = (
+    let (Some(allowance), Some(_), Some(1), None, None, true) = (
         allowance,
         main["image"].as_str(),
         template["containers"].as_array().map(Vec::len),
@@ -316,6 +322,18 @@ pub(in crate::server::tenant_provisioning) fn capacity(
             "only a single-container writer of 0.25/0.5Gi, 0.5/1Gi, 1/2Gi or 2/4Gi on the Consumption profile whose only non-secret volume is its EmptyDir data volume can be sized",
         ));
     };
+    Ok(allowance)
+}
+
+/// Compare the exact restore floor with the planned Consumption replica's
+/// allowance. This is not a measurement or a qualification.
+pub(in crate::server::tenant_provisioning) fn capacity(
+    body: &Value,
+    restore: &RestorePlan,
+    scratch_bytes: Option<u64>,
+) -> Result<Value, ApiError> {
+    let allowance = consumption_allowance(body)?;
+    let main = &body["properties"]["template"]["containers"][0];
     // needed() saturates on overflow, above every supported allowance.
     let floor = restore.needed();
     let Some(restored) = restore
@@ -344,7 +362,8 @@ pub(in crate::server::tenant_provisioning) fn capacity(
     }
     Ok(json!({
         "writer":{
-            "image":image, "cpu":cpu, "memory":memory, "workload_profile":"Consumption",
+            "image":main["image"], "cpu":main["resources"]["cpu"],
+            "memory":main["resources"]["memory"], "workload_profile":"Consumption",
             "volume":"data", "storage_type":"EmptyDir", "emptydir_allowance_bytes":allowance
         },
         "restore":{
@@ -855,6 +874,11 @@ impl Request<'_> {
                 }
                 Ok(())
             };
+            let seed_restore = || {
+                let key = resolve_key(input.config, &original)?.ok_or_else(mismatch)?;
+                let restore = sets.restore_plan_with_key(&receipt.head, Some(&key))?;
+                Ok::<_, ApiError>((key, restore))
+            };
             let plan = match step {
                 BootstrapStep::WriterPlan { .. }
                 | BootstrapStep::ApproveWriter { .. }
@@ -876,8 +900,7 @@ impl Request<'_> {
                         if held.0 != draft.bytes(intent)? {
                             return Err(approval_mismatch());
                         }
-                        let key = resolve_key(input.config, &original)?.ok_or_else(mismatch)?;
-                        let restore = sets.restore_plan_with_key(&receipt.head, Some(&key))?;
+                        let (key, restore) = seed_restore()?;
                         let scratch = match step {
                             BootstrapStep::MeasureImage {
                                 work_dir,
@@ -975,7 +998,14 @@ impl Request<'_> {
                         return Err(approval_mismatch());
                     }
                     installed.check_initial_follower(&header, reader.capacity_bytes)?;
-                    let capacity = claimed_capacity(&sets, claim, live.claimed_unix_ms)?;
+                    let (_, restore) = seed_restore()?;
+                    let capacity = claimed_capacity(
+                        &sets,
+                        claim,
+                        live.claimed_unix_ms,
+                        &restore,
+                        consumption_allowance(&plan["body"])?,
+                    )?;
                     reader_plan["expected_writer_projection"] =
                         runtime::successor::expected_projection(&plan, deployment, capacity)?;
                     verified.reverify(&sets)?;

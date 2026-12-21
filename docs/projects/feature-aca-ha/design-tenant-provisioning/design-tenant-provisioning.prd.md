@@ -2030,7 +2030,10 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   Derive `expected_writer_projection` from the reviewed five configuration
   digests and the capacity file of the verified claim's linked member.
   Require its exact transfer observation, tenant context, executable and
-  admissible claim-time sample. This is an expected mount report, not a
+  admissible claim-time sample. Check the file's envelope against the
+  authenticated E1 restore, not the advancing E2 head. The peak and overhead
+  must fit its budget within the approved app size, without counting the
+  released reservation again at claim time. This is an expected mount report, not a
   capacity qualification, a probe or an activation receipt.
   It returns a writer-only reader submission
   and a separate approval draft, not authority to launch. Managed encrypted

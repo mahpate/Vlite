@@ -1343,6 +1343,56 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
                 .put(&capacity, &saved_capacity, Cond::Match(&version))
                 .unwrap();
             assert_eq!(plan(&readers).unwrap(), planned);
+            // Keep the entire membership chain consistent. Neither a
+            // successful zero-peak sample nor a matching file digest proves
+            // that this budget could restore the approved base on this app.
+            let member_name = members.member_name(1);
+            let head_name = members.head_name();
+            let member = objects.get(&member_name, 65_536).unwrap().bytes;
+            let head = objects.get(&head_name, 65_536).unwrap().bytes;
+            let replace = |name: &str, bytes: &[u8]| {
+                let etag = objects.get(name, 65_536).unwrap().etag;
+                objects.put(name, bytes, Cond::Match(&etag)).unwrap();
+            };
+            let (original, _) = members.lookup(&claim.attempt.nonce).unwrap();
+            let (record, file) = members.capacity_with_file(&original).unwrap().unwrap();
+            let allowance = sized["bootstrap"]["writer"]["emptydir_allowance_bytes"]
+                .as_u64()
+                .unwrap();
+            for (field, value) in [
+                ("/restore_envelope/max_bundle_bytes", 0),
+                ("/budget_bytes", allowance + 1),
+                ("/budget_bytes", restore["floor_bytes"].as_u64().unwrap()),
+            ] {
+                let mut document: Value = serde_json::from_slice(file.bytes()).unwrap();
+                *document.pointer_mut(field).unwrap() = json!(value);
+                let bytes = serde_json::to_vec(&document).unwrap();
+                let changed = image::capacity::CapacityFile::parse(&bytes).unwrap();
+                let mut linked = original.clone();
+                linked.context.measurement = Some(changed.measurement());
+                let linked = serde_json::to_vec(&linked).unwrap();
+                let mut tip: Value = serde_json::from_slice(&head).unwrap();
+                tip["tip"] = json!(sha256_hex(&linked));
+                let mut evidence = record.clone();
+                evidence.capacity_file = base64::prelude::BASE64_STANDARD.encode(bytes);
+                evidence.sample.budget = changed.budget_bytes;
+                evidence.sample.measurement = Some(changed.measurement());
+                evidence.capacity_file_sha256 = changed.file_sha256;
+                replace(&member_name, &linked);
+                replace(&head_name, &serde_json::to_vec(&tip).unwrap());
+                replace(&capacity, &serde_json::to_vec(&evidence).unwrap());
+                let (current, _) = members.lookup(&claim.attempt.nonce).unwrap();
+                assert_eq!(members.capacity(&current).unwrap().unwrap(), evidence);
+                assert_eq!(
+                    plan(&readers).err().map(|e| e.code),
+                    Some("seed_successor_capacity_unproven"),
+                    "{field}={value}"
+                );
+            }
+            replace(&member_name, &member);
+            replace(&head_name, &head);
+            replace(&capacity, &saved_capacity);
+            assert_eq!(plan(&readers).unwrap(), planned);
             let review_name = d.ops.name(op, "successor-approval.json");
             let (saved, _) = d.ops.get(&review_name).unwrap().unwrap();
             d.ops.store.delete(&review_name).unwrap();
