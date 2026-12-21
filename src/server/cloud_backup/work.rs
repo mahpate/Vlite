@@ -455,16 +455,18 @@ impl Space<'_> {
                 free_bytes(dir),
                 restore_space_needed(database.saturating_add(segments), 0),
             ),
-            Self::Permit { plan, .. } => {
-                let allocated = allocated_under(dir).map_err(internal)?;
-                strict(
-                    free_bytes(dir),
-                    plan.needed().saturating_sub(allocated),
-                    dir,
-                )
-            }
+            Self::Permit { plan, .. } => remaining_space(plan, dir),
         }
     }
+}
+
+fn remaining_space(plan: &RestorePlan, dir: &FilePath) -> Result<(), ApiError> {
+    let allocated = allocated_under(dir).map_err(internal)?;
+    strict(
+        free_bytes(dir),
+        plan.needed().saturating_sub(allocated),
+        dir,
+    )
 }
 
 /// The permit's fail-closed space check: unmeasurable or short free space
@@ -559,6 +561,11 @@ impl Sets {
         )?;
         let replayed =
             self.restore_ha_head_in_with_key(&fetched, &destination, &base, space, key)?;
+        // A baseline-only restore skips before_replay. Require the remaining
+        // margin before handing off either kind of encrypted image for installation.
+        if key.is_some() {
+            remaining_space(&plan, &destination)?;
+        }
         Ok((fetched, replayed))
     }
 }

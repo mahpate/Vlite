@@ -332,6 +332,22 @@ impl WriterAuthority {
         if record.phase != Phase::Recovering || base.epoch >= record.epoch {
             return Err(mismatch("the base must precede the recovering epoch"));
         }
+        let (image, report) = self.restore_attempt(root, volume, observed, base)?;
+        self.image = Some(image);
+        Ok(report)
+    }
+
+    // Restoring an attempt does not enroll it for a claim. Only prepare_image
+    // can attach the result to the writer after its profile checks.
+    fn restore_attempt(
+        &self,
+        root: image::Root,
+        volume: Volume,
+        observed: Observed,
+        base: HeadRef,
+    ) -> Result<(PreparedImage, Value), String> {
+        let record = &observed.record;
+        let capacity = volume.file();
         // Slice C2c: this process's identity, replica and binary, observed
         // once, after the authority's checks and before the attempt's first
         // effect (its nonce, announcement and reservation).
@@ -462,7 +478,7 @@ impl WriterAuthority {
                     Ok(journal) => journal,
                     Err(error) => return Err(attempt.quarantine(journal_refusal(&error), now())),
                 };
-                self.image = Some(PreparedImage {
+                let image = PreparedImage {
                     attempt,
                     observed,
                     nonce,
@@ -476,8 +492,8 @@ impl WriterAuthority {
                         journal,
                     }),
                     claimed: false,
-                });
-                Ok(report)
+                };
+                Ok((image, report))
             }
             // The restore's charge stays: its bytes may be on the volume.
             Err(error) => Err(attempt.quarantine(error, now())),

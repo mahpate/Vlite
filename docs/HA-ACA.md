@@ -204,8 +204,11 @@ its original handoff receipt and retained key version. It never generates a
 replacement seed or key. Receipt recovery checks the staged ciphertext,
 reads back both archived objects and rechecks the archive owner, authority
 version and unextended head. After a manual transfer,
-the internal restore permit checks free space before download and replay and
-authenticates the baseline and checkpoints with the original key.
+the internal restore permit checks free space before download, before
+checkpoint replay and again before handing off the encrypted database for
+installation. This last check also covers a baseline with no checkpoints.
+The original key authenticates the baseline and checkpoints. A failed
+restore quarantines the attempt and retains its capacity reservation.
 This does not enable encrypted `disposable-v1` startup. The capacity profile,
 `authority seed-publish` CLI and no-readers approval path remain keyless.
 

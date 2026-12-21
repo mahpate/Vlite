@@ -619,8 +619,8 @@ fn configuration_and_root_refusals_precede_the_authority_read() {
     assert_eq!((fixture.gets(), fixture.puts()), (0, 0));
 }
 
-/// A disposable image's keyless restore permit does not take an encrypted
-/// database: refused before the root, the authority read or any attempt.
+/// The measured startup profile is keyless even though the internal restore
+/// permit can authenticate an encrypted database.
 #[test]
 fn a_disposable_image_refuses_an_encrypted_database_at_the_precheck() {
     let fixture = Fixture::transferred(DISPOSABLE, false);
@@ -2605,6 +2605,129 @@ mod flow {
     fn membership(fixture: &Fixture) -> image::membership::Membership<'_> {
         image::membership::Membership::open(&*fixture.env.meta, PREFIX, fixture.record().epoch)
             .unwrap()
+    }
+
+    #[test]
+    fn encrypted_attempts_account_for_failed_downloads_and_install_only_the_transferred_head() {
+        use crate::server::cloud_backup::FREE_BYTES;
+
+        let key = crate::EncryptionKey::from_bytes([7; 32]);
+        let wrong = crate::EncryptionKey::from_bytes([8; 32]);
+        for checkpoint in [false, true] {
+            let fixture = Fixture::encrypted_base(&key, checkpoint);
+            let observed = fixture.store.read().unwrap();
+            let base = observed.record.base.clone().unwrap();
+            let baseline =
+                hash_file(&fixture.env.dir.path().join("encrypted-snapshot.vlite")).unwrap();
+            let head = hash_file(&fixture.env.dir.path().join("encrypted.vlite")).unwrap();
+            let members = membership(&fixture);
+            let restore = |seq, supplied: &crate::EncryptionKey| {
+                let mut authority = fixture.authority(BUDGET);
+                authority.set_encryption_key(Some(supplied.clone()));
+                let capacity = CapacityFile::load(&fixture.capacity).unwrap();
+                let root = image::validate_root(&fixture.root).unwrap();
+                capacity.check_platform(&root).unwrap();
+                let volume = Volume::open(&root, &capacity).unwrap();
+                let result =
+                    authority.restore_attempt(root, volume, observed.clone(), base.clone());
+                assert!(authority.image_paths().is_none());
+                assert_eq!(fixture.env.pins(), 0);
+                assert_eq!(fixture.store.read().unwrap(), observed);
+                assert_eq!(fixture.puts(), 0);
+                assert!(fixture.env.meta.raw(CLAIM).is_none());
+                let member: image::membership::Member = serde_json::from_slice(
+                    &fixture.env.meta.raw(&members.member_name(seq)).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(member.expected.etag, observed.etag);
+                assert_eq!(member.expected.revision, observed.record.revision);
+                let registration = history::read(&fixture.epoch_dir())
+                    .unwrap()
+                    .into_iter()
+                    .find(|entry| entry.registration.attempt.nonce == member.nonce)
+                    .unwrap()
+                    .registration;
+                assert_eq!(registration.attempt.base, member.expected.base);
+                assert_eq!(registration.context, member.context);
+                assert_eq!(registration.volume, member.volume);
+                (member.nonce, result)
+            };
+            for (seq, supplied, code, retained) in [
+                (1, &wrong, "writer_authority_base_mismatch", &baseline),
+                (2, &key, "writer_image_space_insufficient", &head),
+            ] {
+                if seq == 2 {
+                    // Lose the measurement after the last preflight, even
+                    // when replay has already appended the entire checkpoint.
+                    let objects = format!("{PREFIX}sets/{}/objects/", base.set_id);
+                    let object = if let Some(index) = &base.index_sha256 {
+                        let bytes = fixture.env.data.raw(&format!("{objects}{index}")).unwrap();
+                        let index: crate::server::cloud_backup::archive::HaIndex =
+                            serde_json::from_slice(&bytes).unwrap();
+                        format!("{objects}{}", index.checkpoints[0].checkpoint.bundle_sha256)
+                    } else {
+                        format!("{objects}{}", baseline.0)
+                    };
+                    fixture.env.data.hook(Op::Get, &object, || {
+                        FREE_BYTES.with(|free| free.set(Some(None)));
+                    });
+                }
+                let old = FREE_BYTES.with(|free| free.get());
+                let (nonce, result) = restore(seq, supplied);
+                FREE_BYTES.with(|free| free.set(old));
+                refused(&result.err().expect("failed restore"), code);
+                let failed = fixture.attempt(&nonce);
+                quarantined(&failed, code, "intent");
+                assert!(!failed.join("database.vlite").exists());
+                assert_eq!(
+                    &hash_file(&failed.join("download/database.vlite")).unwrap(),
+                    retained
+                );
+                let ledger = fixture.ledger();
+                let kept = ledger["reservations"].as_array().unwrap();
+                assert!(kept.iter().any(|charge| charge["owner"] == nonce
+                    && charge["work"] == "restore"
+                    && charge["bytes"] == PEAK_BYTES));
+            }
+            let ledger = fixture.ledger();
+            assert_eq!(ledger["revision"], 3);
+            assert_eq!(ledger["reservations"].as_array().unwrap().len(), 2);
+            let (nonce, result) = restore(3, &key);
+            let (image, report) = result.unwrap();
+            let attempt = fixture.attempt(&nonce);
+            let database = attempt.join("database.vlite");
+            let (sha, bytes) = hash_file(&database).unwrap();
+            assert_eq!((sha.as_str(), bytes), (head.0.as_str(), head.1));
+            assert_eq!(report["sequence"], base.sequence);
+            assert_eq!(report["lineage"], observed.record.lineage);
+            assert_eq!(image.attempt.database(), database);
+            assert!(
+                attempt
+                    .join("work/journal-00000000000000000001.log")
+                    .is_file()
+            );
+            assert!(!attempt.join("download/database.vlite").exists());
+            assert_eq!(
+                json_file(&attempt.join("image.json"))["restored"],
+                json!({"commits":base.sequence,"bytes":bytes,"database_sha256":sha})
+            );
+            let after = fixture.ledger();
+            assert_eq!(after["revision"], 5);
+            assert_eq!(after["reservations"], ledger["reservations"]);
+            assert_eq!(history::read(&fixture.epoch_dir()).unwrap().len(), 3);
+            assert!(crate::Database::open_read_only(&database).is_err());
+            let db = crate::Database::open_read_only_encrypted(&database, &key).unwrap();
+            assert_eq!(db.sequence, base.sequence);
+            assert_eq!(db.get(1).unwrap().unwrap().payload, b"one");
+            if checkpoint {
+                assert_eq!(db.get(2).unwrap().unwrap().payload, b"two");
+            }
+            drop(db);
+            drop(image);
+            quarantined(&attempt, "internal_error", "restored");
+            assert_eq!(fixture.ledger(), after);
+            assert_eq!(fixture.store.read().unwrap(), observed);
+        }
     }
 
     /// Decision 38: a start registers its attempt in its epoch's membership
