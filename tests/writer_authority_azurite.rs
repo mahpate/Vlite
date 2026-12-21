@@ -1562,6 +1562,38 @@ fn encrypted_ack_survives_immediate_hard_stop_and_manual_transfer_without_source
     assert_eq!(transferred["writer_present"], false);
     assert_eq!(transferred["base"], head);
     assert!(transferred["head"].is_null());
+    #[cfg(target_os = "linux")]
+    {
+        let scratch = tempfile::tempdir().unwrap();
+        let measured = operator(
+            &["maintenance", "measure-image"],
+            &env.target,
+            &env.key,
+            &[
+                "--work-dir",
+                scratch.path().to_str().unwrap(),
+                "--scratch-bytes",
+                "134217728",
+                "--expected-epoch",
+                "2",
+                "--expected-revision",
+                transferred["revision"].as_str().unwrap(),
+                "--encryption-key-file",
+                key_file.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(measured["source"], "base");
+        assert_eq!(measured["qualified"], false);
+        assert_eq!(measured["sequence"], initial + 1);
+        assert_eq!(measured["manifest_sha256"], head["manifest_sha256"]);
+        assert_eq!(measured["index_sha256"], head["index_sha256"]);
+        assert!(measured["segment_bytes"].as_u64().unwrap() > 0);
+        assert_eq!(measured["restored_bytes"], ciphertext.len() as u64);
+        assert_eq!(measured["spool_bytes"], measured["restored_bytes"]);
+        assert_eq!(measured["samples"][2]["files"], 3);
+        assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0);
+        assert_eq!(show(), transferred);
+    }
     let wrong_file = env.directory.path().join("wrong.key");
     bytes[0] ^= 1;
     std::fs::write(&wrong_file, bytes).unwrap();

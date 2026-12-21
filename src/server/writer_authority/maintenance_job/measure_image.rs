@@ -1,0 +1,260 @@
+//! Offline encrypted archive exercise. Only the scratch copy and a reader
+//! pin are writable. No writer attempt, capacity profile or claim is made.
+
+use super::*;
+use crate::server::{
+    authority::{HeadRef, Phase, Record},
+    cloud_backup::{self as cloud, Sets, archive::RestorePlan, work::Spool},
+    ops,
+    writer_authority::{check_fetched, image, mismatch, restore_error},
+};
+
+const USAGE: &str = "vlite-server maintenance measure-image --target-file <json> [--shared-key-file <path>] --work-dir <empty-dir> --scratch-bytes <n> --expected-epoch <n> --expected-revision <32 lowercase hex> [--encryption-key-file <path>]";
+
+pub(super) fn command(
+    args: &[OsString],
+    env: KeyEnv,
+    connect: impl FnOnce(&Path, Option<&Path>) -> Result<WriterAuthority, String>,
+    now: u64,
+) -> Result<Value, String> {
+    let invalid = |msg: &str| format!("invalid_arguments: {msg}; usage: {USAGE}");
+    let mut values = flags(
+        args,
+        &[
+            "--target-file",
+            "--shared-key-file",
+            "--work-dir",
+            "--scratch-bytes",
+            "--expected-epoch",
+            "--expected-revision",
+            "--encryption-key-file",
+        ],
+        USAGE,
+    )?;
+    let mut required = |name: &str| {
+        values
+            .remove(name)
+            .ok_or_else(|| invalid(&format!("{name} is required")))
+    };
+    let number = |name, value: OsString| {
+        utf8(name, value)?
+            .parse::<u64>()
+            .ok()
+            .filter(|n| *n != 0)
+            .ok_or_else(|| invalid(&format!("{name} must be a positive integer")))
+    };
+    let target = PathBuf::from(required("--target-file")?);
+    let work = PathBuf::from(required("--work-dir")?);
+    let budget = number("--scratch-bytes", required("--scratch-bytes")?)?;
+    let epoch = number("--expected-epoch", required("--expected-epoch")?)?;
+    let revision = utf8("--expected-revision", required("--expected-revision")?)?;
+    if !valid_operation(&revision) {
+        return Err(invalid("invalid --expected-revision"));
+    }
+    let key = encryption_key(values.remove("--encryption-key-file"), env)?
+        .ok_or_else(|| invalid("an encryption key is required"))?;
+    let shared = values.remove("--shared-key-file").map(PathBuf::from);
+    if !std::fs::symlink_metadata(&work)
+        .map_err(io("inspect scratch"))?
+        .is_dir()
+        || std::fs::read_dir(&work)
+            .map_err(io("list scratch"))?
+            .next()
+            .is_some()
+    {
+        return Err(invalid("--work-dir must be an empty, real directory"));
+    }
+    let scratch = cloud::private_dir(&work, "encrypted-exercise-").map_err(io("create scratch"))?;
+    let result = (|| {
+        let root = image::validate_root(scratch.path())?;
+        let dir = root.path();
+        let platform = image::capacity::observe_platform(dir).map_err(|_| {
+            fail(
+                "writer_image_measurement_unavailable",
+                "cannot identify the platform",
+            )
+        })?;
+        if image::capacity::fresh_binary_sha256().as_ref() != Some(&platform.binary_sha256) {
+            return Err(fail(
+                "writer_image_measurement_unavailable",
+                "cannot confirm the running executable",
+            ));
+        }
+        let WriterAuthority { store, sets, .. } = connect(&target, shared.as_deref())?;
+        let conflict = || {
+            fail(
+                "writer_authority_conflict",
+                "the archive or its owner changed",
+            )
+        };
+        let observed = store.read().map_err(describe)?;
+        let record = &observed.record;
+        if record.epoch != epoch || record.revision != revision || observed.etag.trim().is_empty() {
+            return Err(conflict());
+        }
+        let owner = || Sets::read_owner(&*store.objects(), store.prefix()).map_err(restore_error);
+        let initial_owner = owner()?.ok_or_else(conflict)?;
+        if initial_owner.0 != record.installation_id || initial_owner.1.trim().is_empty() {
+            return Err(conflict());
+        }
+        let (source, head) = match record.phase {
+            Phase::Serving => {
+                sets.installed_manifest(record).map_err(restore_error)?;
+                ("head", record.head.as_ref())
+            }
+            Phase::Recovering if record.writer_id.is_none() && record.maintenance.is_none() => {
+                ("base", record.base.as_ref())
+            }
+            _ => return Err(conflict()),
+        };
+        let head = head.ok_or_else(image::base_missing)?;
+        let plan = sets
+            .restore_plan_with_key(head, Some(&key))
+            .map_err(restore_error)?;
+        // One restored database plus two complete spools, including the
+        // retained predecessor, with the restore's bundle and margin.
+        let required = plan
+            .needed()
+            .checked_add(plan.database)
+            .and_then(|n| n.checked_add(plan.segments))
+            .ok_or_else(|| mismatch("image exercise size overflow"))?;
+        let volume = image::probe::volume(dir)?;
+        if required > budget || required > volume.available_bytes || volume.available_inodes < 3 {
+            return Err(restore_error(image::space_error(
+                "insufficient scratch for two retained spools",
+            )));
+        }
+        image::check_space(dir, required)?;
+        let pin = sets
+            .pin_reader(&head.set_id, "encrypted image exercise", now)
+            .map_err(restore_error)?;
+        let measured = exercise(&sets, record, head, &pin.id, &key, dir, plan);
+        if let Err(error) = sets.release_reader(&head.set_id, &pin.id) {
+            return Err(fail(
+                "maintenance_pin_release_failed",
+                format!(
+                    "cannot release pin {} on {}: {}",
+                    pin.id, head.set_id, error.code
+                ),
+            ));
+        }
+        let mut report = measured?;
+        if owner()?.as_ref() != Some(&initial_owner) || store.read().map_err(describe)? != observed
+        {
+            return Err(conflict());
+        }
+        report["platform"] = json!(platform);
+        report["authority_etag_sha256"] = json!(sha_hex(observed.etag.as_bytes()));
+        report["owner_etag_sha256"] = json!(sha_hex(initial_owner.1.as_bytes()));
+        report["source"] = json!(source);
+        report["required_scratch_bytes"] = json!(required);
+        report["available_bytes"] = json!(volume.available_bytes);
+        report["available_inodes"] = json!(volume.available_inodes);
+        report["total_bytes"] = json!(volume.total_bytes);
+        report["total_inodes"] = json!(volume.total_inodes);
+        Ok(report)
+    })();
+    scratch.close().map_err(io("remove exercise scratch"))?;
+    result
+}
+
+fn exercise(
+    sets: &Sets,
+    record: &Record,
+    head: &HeadRef,
+    pin: &str,
+    key: &crate::EncryptionKey,
+    dir: &Path,
+    plan: RestorePlan,
+) -> Result<Value, String> {
+    let pinned = sets
+        .pinned_record(&head.set_id, pin)
+        .map_err(restore_error)?;
+    if pinned.manifest_sha256 != head.manifest_sha256
+        || pinned.installation_id != record.installation_id
+    {
+        return Err(mismatch("the pinned archive does not match the authority"));
+    }
+    image::check_space(dir, plan.needed())?;
+    let fetched = sets
+        .fetch_with_key(&head.set_id, pin, dir, plan.database, Some(key))
+        .map_err(restore_error)?;
+    check_fetched(&fetched, record, head)?;
+    image::check_space(dir, plan.needed().saturating_sub(plan.database))?;
+    sets.restore_ha_head_with_key(&fetched, dir, head, Some(key))
+        .map_err(restore_error)?;
+    let path = &fetched.database;
+    let restored = facts(path, &record.lineage, Some(key))?;
+    if restored.sequence != head.sequence || restored.bytes > plan.database + plan.segments {
+        return Err(mismatch(
+            "the replayed database differs from the archive plan",
+        ));
+    }
+    let mut db = crate::Database::open_read_only_encrypted(path, key)
+        .map_err(|e| fail("maintenance_database_invalid", e))?;
+    let (digest, bytes) = db
+        .maintenance_image()
+        .map_err(|e| fail("maintenance_database_invalid", e))?;
+    if digest != restored.sha256 || bytes != restored.bytes {
+        return Err(mismatch(
+            "the opened encrypted image changed after verification",
+        ));
+    }
+    let mut samples = vec![sample(dir, "restored", 1)?];
+    for phase in ["first_spool", "retained_pair"] {
+        let remaining = 3 - samples.len() as u64;
+        image::check_space(dir, remaining * bytes + cloud::RESTORE_SPACE_MARGIN)?;
+        if image::probe::volume(dir)?.available_inodes < remaining {
+            return Err(restore_error(image::space_error(
+                "insufficient spool inodes",
+            )));
+        }
+        ops::prepare_snapshot(&mut db).map_err(restore_error)?;
+        let spool = Spool::new(dir, bytes).map_err(restore_error)?;
+        let copied = ops::copy_retained(&mut db, &spool.path).map_err(restore_error)?;
+        if copied.bytes != bytes || facts(&spool.path, &record.lineage, Some(key))? != restored {
+            return Err(mismatch(
+                "the snapshot spool differs from the encrypted image",
+            ));
+        }
+        samples.push(sample(dir, phase, samples.len() + 1)?);
+    }
+    db.close()
+        .map_err(|e| fail("maintenance_database_invalid", e))?;
+    image::check_space(dir, cloud::RESTORE_SPACE_MARGIN)?;
+    if sets
+        .pinned_record(&head.set_id, pin)
+        .map_err(restore_error)?
+        .manifest_sha256
+        != head.manifest_sha256
+    {
+        return Err(mismatch("the archive changed during the exercise"));
+    }
+    Ok(json!({
+        "schema":"vlite.encrypted-image-exercise/1", "qualified":false,
+        "epoch":record.epoch, "revision":record.revision, "sequence":head.sequence,
+        "archive_epoch":head.epoch, "writer_profile":record.writer_profile,
+        "manifest_sha256":head.manifest_sha256, "index_sha256":head.index_sha256,
+        "archived_policy_sha256":fetched.manifest.policy.sha256,
+        "database_bytes":plan.database, "bundle_bytes":plan.bundle, "segment_bytes":plan.segments,
+        "restored_bytes":bytes, "spool_bytes":bytes, "samples":samples
+    }))
+}
+
+fn sample(dir: &Path, phase: &str, expected: usize) -> Result<Value, String> {
+    let mut files = 0;
+    for entry in std::fs::read_dir(dir).map_err(io("sample exercise directory"))? {
+        let kind = entry
+            .and_then(|e| e.file_type())
+            .map_err(io("inspect exercise file"))?;
+        if !kind.is_file() {
+            return Err(mismatch("unexpected entry in the exercise directory"));
+        }
+        files += 1;
+    }
+    if files != expected {
+        return Err(mismatch("unexpected exercise file count"));
+    }
+    let bytes = cloud::work::allocated_under(dir).map_err(io("measure allocated bytes"))?;
+    Ok(json!({"phase":phase, "allocated_bytes":bytes, "files":files}))
+}

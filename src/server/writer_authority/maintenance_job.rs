@@ -35,6 +35,8 @@ use crate::server::{
     tenant_provisioning::{Interlock, InterlockGuard, maintenance_interlock},
 };
 
+mod measure_image;
+
 const USAGE: &str = "vlite-server maintenance freeze|run|abort|recover-claim|discard|finalize|status --target-file <json> [--shared-key-file <path>] --operation-id <32 lowercase hex> [freeze and recover-claim, both required: --expected-epoch <n> --expected-revision <32 lowercase hex>] [freeze only: --planned-cut encrypted-v1] [run, abort, recover-claim, finalize: --database <path>] [run and recover-claim: --writer-stopped confirmed (required)] [run only: --admin-dir <dir> --work-dir <dir on the database volume> --window HH:MM-HH:MM (UTC)] [run, abort, recover-claim: --encryption-key-file <path>] [discard only: --acknowledge-unarchived-loss discard (required)]; or: vlite-server maintenance scheduled --target-file <json> [--shared-key-file <path>] --database <path> --window HH:MM-HH:MM (UTC) [--planned-cut encrypted-v1] [--admin-dir <dir>] [--work-dir <dir>] [--stop-timeout-seconds <n, default 900>] [--claim-timeout-seconds <n, default 900>] [--min-interval-hours <n, default 20>] [--encryption-key-file <path>]. An encrypted database needs its key for run, abort, recover-claim and scheduled: --encryption-key-file, VLITE_ENCRYPTION_KEY or VLITE_ENCRYPTION_KEY_HEX (exactly one)";
 const SCHEDULE_SCHEMA: &str = "vlite.maintenance-schedule/1";
 /// Seconds between probes of the remote handoff while a scheduled run waits
@@ -339,6 +341,7 @@ fn maintenance_command_with(
                     | "finalize"
                     | "status"
                     | "scheduled"
+                    | "measure-image"
             )
         })
         .unwrap_or("invalid")
@@ -347,11 +350,14 @@ fn maintenance_command_with(
         let usage = |detail: &str| format!("invalid_arguments: {detail}; usage: {USAGE}");
         if verb == "invalid" {
             return Err(usage(
-                "the verb must be freeze, run, abort, recover-claim, discard, finalize, status or scheduled",
+                "the verb must be freeze, run, abort, recover-claim, discard, finalize, status, scheduled or measure-image",
             ));
         }
         if verb == "scheduled" {
             return scheduled_command(&args[1..], key_env, connect, &now_ms);
+        }
+        if verb == "measure-image" {
+            return measure_image::command(&args[1..], key_env, connect, now_ms());
         }
         let mut allowed = vec!["--target-file", "--shared-key-file", "--operation-id"];
         match verb.as_str() {

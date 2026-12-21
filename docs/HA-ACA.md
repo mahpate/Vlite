@@ -479,6 +479,37 @@ capacity budget, writer admission, or qualification result. Errors print
 `writer_image_measurement_unavailable` (503). Success exits 0.
 A database named `writer-image-probe` needs a `./` path prefix.
 
+### Exercise an encrypted archive on a separate scratch volume
+
+Use the actual Linux writer executable with a run-owned, empty scratch
+directory on the proposed storage class. Never use a running writer's volume.
+Read the epoch and revision with `authority show` and supply the original
+encryption key through the existing file or environment mechanism:
+
+```text
+vlite-server maintenance measure-image --target-file <archive-target.json>
+  --work-dir <empty-dir> --scratch-bytes <limit>
+  --expected-epoch <epoch> --expected-revision <revision>
+  --encryption-key-file <path>
+```
+
+For the local emulator only, also provide `--shared-key-file`. The command
+uses the serving head or an unclaimed recovering base, including any archived
+checkpoints. It needs archive reads and temporary reader-pin access. Before
+downloading, the scratch limit and available bytes must cover three copies
+of the database plus replay growth, the bundle and the restore margin.
+The job authenticates the restored ciphertext, rereads the opened image and
+verifies two simultaneous snapshot copies. It removes its private scratch
+directory and releases its pin. If interrupted, inspect retained files and
+pins before retrying; never assume that age proves they are unused.
+
+`vlite.encrypted-image-exercise/1` reports the executable and filesystem,
+archive identity and sizes, and allocated file bytes and counts at each
+stage. These are **samples, not upper bounds**. The command never claims
+authority, installs an image, serves requests or publishes a snapshot. It
+does not measure a writer's journal, upload failures or ongoing growth,
+and does not substitute for approved capacity or ACA qualification.
+
 ## Planned or unplanned writer failover
 
 **When:** preparing a manual handoff after maintenance or writer loss in an

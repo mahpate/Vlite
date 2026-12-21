@@ -88,7 +88,7 @@ pub(in crate::server) fn inject_volume(dir: &Path, volume: Option<VolumeMeasurem
         .insert(injection_key(dir), volume);
 }
 
-fn volume(dir: &Path) -> Result<VolumeMeasurement, String> {
+pub(in crate::server) fn volume(dir: &Path) -> Result<VolumeMeasurement, String> {
     #[cfg(any(test, feature = "ha-fault-barriers"))]
     if let Some(value) = VOLUMES
         .lock()

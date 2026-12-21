@@ -1587,6 +1587,173 @@ fn enc_freeze(e: &Encrypted) {
     enc_cmd(e, "freeze", &args, KeyEnv::default()).unwrap();
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn measure_image_rehearses_the_encrypted_head_without_claiming_or_installing() {
+    let e = encrypted_writer();
+    let authority = encrypted_authority(&e, None);
+    let before = authority.store.read().unwrap();
+    let head = before.record.head.as_ref().unwrap();
+    let plan = authority.sets.restore_plan(head).unwrap();
+    let names = e.ha.meta.names();
+    let scratch = tempfile::tempdir().unwrap();
+    let measure = |revision: &str, budget: u64, env| {
+        let args = [
+            "measure-image",
+            "--target-file",
+            db_arg(&e.target),
+            "--work-dir",
+            db_arg(scratch.path()),
+            "--expected-epoch",
+            "1",
+            "--expected-revision",
+            revision,
+            "--scratch-bytes",
+            &budget.to_string(),
+        ]
+        .map(OsString::from);
+        let result = maintenance_command_with(
+            &args,
+            env,
+            |_, _| Ok(encrypted_authority(&e, None)),
+            || NOON,
+        );
+        assert_eq!(authority.store.read().unwrap(), before);
+        assert_eq!(e.ha.meta.names(), names);
+        assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0);
+        result
+    };
+    let budget = plan.needed() + plan.database + plan.segments;
+    let revision = &before.record.revision;
+    let measured = measure(revision, budget, hex_env(&KEY)).unwrap();
+    assert_eq!(measured["schema"], "vlite.encrypted-image-exercise/1");
+    assert_eq!(measured["qualified"], false);
+    assert_eq!(measured["source"], "head");
+    assert_eq!(measured["sequence"], head.sequence);
+    assert_eq!(measured["manifest_sha256"], head.manifest_sha256);
+    assert_eq!(
+        measured["authority_etag_sha256"],
+        sha_hex(before.etag.as_bytes())
+    );
+    assert_eq!(measured["required_scratch_bytes"], budget);
+    assert_eq!(measured["restored_bytes"], plan.database);
+    assert_eq!(measured["spool_bytes"], plan.database);
+    assert_eq!(
+        measured["platform"]["binary_sha256"]
+            .as_str()
+            .unwrap()
+            .len(),
+        64
+    );
+    assert_eq!(measured["samples"][2]["files"], 3);
+    let allocated = |index: usize| {
+        measured["samples"][index]["allocated_bytes"]
+            .as_u64()
+            .unwrap()
+    };
+    assert!(allocated(0) > 0 && allocated(1) > allocated(0) && allocated(2) > allocated(1));
+    assert!(
+        measure(revision, budget, KeyEnv::default())
+            .unwrap_err()
+            .starts_with("invalid_arguments:")
+    );
+    assert!(measure(revision, budget, hex_env(&[8; 32])).is_err());
+    crate::server::ops::SPOOL_FAULT.with(|fault| fault.set(Some(std::io::ErrorKind::StorageFull)));
+    assert!(
+        measure(revision, budget, hex_env(&KEY))
+            .unwrap_err()
+            .starts_with("writer_image_space_insufficient:")
+    );
+    e.ha.meta
+        .fault(Op::Put, "reader-pins/", Fault::Refuse, 0, 1);
+    assert!(
+        measure(revision, budget - 1, hex_env(&KEY))
+            .unwrap_err()
+            .starts_with("writer_image_space_insufficient:")
+    );
+    // The budget refusal happened before the first pin attempt.
+    assert!(measure(revision, budget, hex_env(&KEY)).is_err());
+    assert!(
+        measure(OP, budget, hex_env(&KEY))
+            .unwrap_err()
+            .starts_with("writer_authority_conflict:")
+    );
+    let meta = e.ha.meta.clone();
+    e.ha.data.hook(Op::Get, "/objects/", move || {
+        let owner = "vlite/prod/owner.json";
+        meta.set_raw(owner, &meta.raw(owner).unwrap());
+    });
+    assert!(
+        measure(revision, budget, hex_env(&KEY))
+            .unwrap_err()
+            .starts_with("writer_authority_conflict:")
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn measure_image_refuses_changed_authority_unmeasurable_space_and_unreleased_pins() {
+    use crate::server::writer_authority::image;
+    let e = encrypted_writer();
+    let authority = encrypted_authority(&e, None);
+    let before = authority.store.read().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let measure = || {
+        let args = [
+            "measure-image",
+            "--target-file",
+            db_arg(&e.target),
+            "--work-dir",
+            db_arg(scratch.path()),
+            "--expected-epoch",
+            "1",
+            "--expected-revision",
+            &before.record.revision,
+            "--scratch-bytes",
+            "134217728",
+        ]
+        .map(OsString::from);
+        maintenance_command_with(
+            &args,
+            hex_env(&KEY),
+            |_, _| Ok(encrypted_authority(&e, None)),
+            || NOON,
+        )
+        .unwrap_err()
+    };
+    let existing = scratch.path().join("keep");
+    std::fs::write(&existing, b"mine").unwrap();
+    assert!(measure().starts_with("invalid_arguments:"));
+    assert_eq!(std::fs::read(&existing).unwrap(), b"mine");
+    std::fs::remove_file(existing).unwrap();
+    image::inject_free_bytes(scratch.path(), None);
+    assert!(measure().starts_with("writer_image_space_insufficient:"));
+    image::inject_free_bytes(scratch.path(), Some(u64::MAX));
+    let meta = e.ha.meta.clone();
+    e.ha.data.hook(Op::Get, "/objects/", move || {
+        let name = "vlite/prod/authority.json";
+        meta.set_raw(name, &meta.raw(name).unwrap());
+    });
+    assert!(measure().starts_with("writer_authority_conflict:"));
+    let changed = authority.store.read().unwrap();
+    assert_eq!(before.record, changed.record);
+    assert_ne!(before.etag, changed.etag);
+    let pins = || {
+        e.ha.meta
+            .names()
+            .into_iter()
+            .filter(|n| n.contains("/reader-pins/"))
+            .count()
+    };
+    assert_eq!(pins(), 0);
+    e.ha.meta
+        .fault(Op::Delete, "reader-pins/", Fault::Refuse, 0, 1);
+    assert!(measure().starts_with("maintenance_pin_release_failed:"));
+    assert_eq!(pins(), 1);
+    assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0);
+    assert_eq!(authority.store.read().unwrap(), changed);
+}
+
 #[cfg(unix)]
 #[test]
 fn recover_claim_requires_stopped_authenticated_exact_successor_and_fences_late_publication() {
