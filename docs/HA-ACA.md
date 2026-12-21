@@ -580,6 +580,15 @@ enabled (`null` otherwise) and is unavailable on a gateway-trusted backend,
 where `authority show` reports the authority state instead; neither alone is
 proof of recovery correctness.
 
+**Recovery into an empty directory.** For an encrypted legacy writer with
+`--archive-before-ack`, the local Azurite regression restores the transferred
+base into a new directory without the old database or its adjacent
+`.cloud-backup` state. Keep the original encryption key, authority target
+and matching archive policy available separately. Without a measured
+stopped-source sequence, report loss as `unknown` even if all expected
+records are present. This does not qualify an ACA volume or replace the
+managed installer's placement and ownership checks.
+
 **If an encrypted legacy replacement reports a key mismatch:** keep
 traffic off the replacement. For `writer_authority_base_mismatch` with
 this diagnostic, check the original database key and intended archive.

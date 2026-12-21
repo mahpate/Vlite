@@ -521,7 +521,11 @@ impl ArchiveWriter {
     }
 
     fn start_command(&self) -> Command {
-        let mut start = writer_command(&self.database, &self.target, &self.key);
+        self.start_command_for(&self.database)
+    }
+
+    fn start_command_for(&self, database: &Path) -> Command {
+        let mut start = writer_command(database, &self.target, &self.key);
         start
             .arg("--archive-policy-file")
             .arg(&self.policy)
@@ -1488,8 +1492,8 @@ fn encrypted_ack_survives_immediate_hard_stop_and_manual_transfer_without_source
     );
     let key_file = env.directory.path().join("writer.key");
     std::fs::write(&key_file, bytes).unwrap();
-    let start = |key: &Path, grouped: bool| {
-        let mut cmd = env.start_command();
+    let start = |database: &Path, key: &Path, grouped: bool| {
+        let mut cmd = env.start_command_for(database);
         cmd.args(["--archive-before-ack", "--encryption-key-file"])
             .arg(key);
         if grouped {
@@ -1498,7 +1502,7 @@ fn encrypted_ack_survives_immediate_hard_stop_and_manual_transfer_without_source
         cmd
     };
     let show = || operator(&["authority", "show"], &env.target, &env.key, &[]);
-    let mut writer = Server::spawn(start(&key_file, true));
+    let mut writer = Server::spawn(start(&env.database, &key_file, true));
     let initial = show()["head"]["sequence"].as_u64().unwrap();
     acknowledged(&writer.url, 1, FIRST, 1);
     // No polling, sleep, flush or graceful shutdown between success and SIGKILL.
@@ -1561,11 +1565,17 @@ fn encrypted_ack_survives_immediate_hard_stop_and_manual_transfer_without_source
     let wrong_file = env.directory.path().join("wrong.key");
     bytes[0] ^= 1;
     std::fs::write(&wrong_file, bytes).unwrap();
-    assert_wrong_key_refusal(start(&wrong_file, false));
+    let rejected = tempfile::tempdir().unwrap();
+    let rejected_db = rejected.path().join("writer.vlite");
+    assert_wrong_key_refusal(start(&rejected_db, &wrong_file, false));
     assert_eq!(show(), transferred);
+    assert!(!rejected_db.try_exists().unwrap());
+    // A new volume carries neither the original file nor its .cloud-backup state.
+    let replacement = tempfile::tempdir().unwrap();
+    let database = replacement.path().join("writer.vlite");
+    let mut successor = Server::spawn(start(&database, &key_file, false));
+    assert!(std::fs::read(&database).unwrap() == ciphertext);
     assert!(!env.database.try_exists().unwrap());
-    let mut successor = Server::spawn(start(&key_file, false));
-    assert!(std::fs::read(&env.database).unwrap() == ciphertext);
     let restored = show();
     assert_eq!(restored["base"], head);
     assert_eq!(restored["head"]["epoch"], 2);
@@ -1578,12 +1588,52 @@ fn encrypted_ack_survives_immediate_hard_stop_and_manual_transfer_without_source
     assert_eq!(read.headers()["x-vlite-epoch"], "2");
     acknowledged(&successor.url, 2, SECOND, 2);
     successor.child.kill().unwrap();
-    successor.child.wait().unwrap();
-    assert_eq!(show()["head"]["sequence"], initial + 2);
-    let recovered = Database::open_read_only_encrypted(&env.database, &key).unwrap();
+    assert!(!successor.child.wait().unwrap().success());
+    let head = show()["head"].clone();
+    assert_eq!(head["sequence"], initial + 2);
+    let recovered = Database::open_read_only_encrypted(&database, &key).unwrap();
     assert_eq!(recovered.lineage(), Some(lineage));
     assert_eq!(recovered.read_snapshot().unwrap().sequence(), initial + 2);
     for (id, payload) in [(1, FIRST), (2, SECOND)] {
         assert_eq!(recovered.get(id).unwrap().unwrap().payload, payload);
+    }
+    drop(recovered);
+    let ciphertext = std::fs::read(&database).unwrap();
+    replacement.close().unwrap();
+
+    // No stopped-source observation is supplied on the second transfer.
+    // Synchronous publication must not turn this into a claimed zero-loss RPO.
+    let blind = operator(&["failover", "report"], &env.target, &env.key, &[]);
+    let report = &blind["report"];
+    assert_eq!(report["archived"], head);
+    assert_eq!(report["loss"], json!({"kind":"unknown"}));
+    let transfer = operator(
+        &["failover", "execute"],
+        &env.target,
+        &env.key,
+        &[
+            "--ack-report-id",
+            report["report_id"].as_str().unwrap(),
+            "--expected-epoch",
+            "2",
+            "--expected-revision",
+            report["revision"].as_str().unwrap(),
+            "--old-replicas",
+            "0",
+        ],
+    );
+    assert_eq!(transfer["result"]["record"]["base"], head);
+    let third = tempfile::tempdir().unwrap();
+    let database = third.path().join("writer.vlite");
+    let writer = Server::spawn(start(&database, &key_file, false));
+    assert!(std::fs::read(&database).unwrap() == ciphertext);
+    assert_eq!(show()["head"]["epoch"], 3);
+    for id in [1, 2] {
+        let read = client()
+            .get(format!("{}/v1/vectors/{id}", writer.url))
+            .send()
+            .unwrap();
+        assert_eq!(read.status(), 200);
+        assert_eq!(read.headers()["x-vlite-epoch"], "3");
     }
 }
