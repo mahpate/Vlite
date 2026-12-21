@@ -3509,9 +3509,7 @@ pub(super) fn run_to(
         } => {
             let client = controller
                 .ok_or_else(|| invalid("bootstrap-writer requires a managed control identity"))?;
-            bootstrap_writer::execute(deployments, log, &operation, &request, |archive| {
-                bootstrap_writer::archive(archive, &client)
-            })
+            bootstrap_writer::managed(deployments, log, &operation, &request, &client)
         }
         Command::ApproveReaders { request } => {
             let (view, new) =

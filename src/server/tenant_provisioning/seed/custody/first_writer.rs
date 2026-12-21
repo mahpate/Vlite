@@ -14,6 +14,9 @@ use crate::server::{
 };
 use bootstrap::{Publish, PublishReceipt};
 
+mod probe;
+pub(in crate::server::tenant_provisioning) use probe::Probe;
+
 const BOOTSTRAP: &str = "seed-bootstrap";
 const TRANSFER: &str = "seed-bootstrap-transfer";
 const APPROVAL: &str = "successor-approval.json";
@@ -153,6 +156,15 @@ pub(in crate::server::tenant_provisioning) enum BootstrapStep {
         acknowledgement: TransferAcknowledgement,
         work_dir: PathBuf,
         scratch_bytes: u64,
+    },
+    PublishPending {
+        acknowledgement: TransferAcknowledgement,
+    },
+    RenewPending {
+        acknowledgement: TransferAcknowledgement,
+    },
+    ProbeWriter {
+        acknowledgement: TransferAcknowledgement,
     },
     ReaderPlan {
         acknowledgement: TransferAcknowledgement,
@@ -379,12 +391,21 @@ pub(in crate::server::tenant_provisioning) fn capacity(
 }
 
 impl Request<'_> {
+    fn pending(&self, seed: &SeedReceipt) -> projection::Pending {
+        projection::Pending {
+            operation_id: self.intent.operation_id.clone(),
+            audience: runtime::audience(&self.intent.tenant_id),
+            lineage: seed.lineage,
+            validator: self.validator.to_owned(),
+        }
+    }
+
     fn check_slot(
         &self,
         ops: &Operations,
         state: &Snapshot,
         seed: &SeedReceipt,
-    ) -> Result<(), ApiError> {
+    ) -> Result<credentials::Grant, ApiError> {
         let intent = self.intent;
         if !admin::reserved_create(state, intent)
             || state
@@ -396,7 +417,8 @@ impl Request<'_> {
             return Err(mismatch());
         }
         let grant = validator_bound(ops, state, intent, self.validator, seed.lineage, unix_ms())?;
-        delivery::check_installer_grant(state, intent, &grant)
+        delivery::check_installer_grant(state, intent, &grant)?;
+        Ok(grant)
     }
 
     #[cfg(all(test, target_os = "linux"))]
@@ -404,7 +426,7 @@ impl Request<'_> {
         &self,
         d: &Deployments,
         ack: Option<&TransferAcknowledgement>,
-        connect: impl FnOnce(&Target) -> Result<Sets, ApiError>,
+        connect: impl Fn(&Target) -> Result<Sets, ApiError>,
     ) -> Result<Outcome, ApiError> {
         let step = match ack {
             Some(ack) => BootstrapStep::Transfer {
@@ -412,19 +434,23 @@ impl Request<'_> {
             },
             None => BootstrapStep::Publish {},
         };
-        self.execute(d, &step, connect)
+        self.execute(d, &step, connect, || panic!("unexpected ARM probe"))
     }
 
-    pub(in crate::server::tenant_provisioning) fn execute(
+    pub(in crate::server::tenant_provisioning) fn execute<'a>(
         &self,
         d: &Deployments,
         step: &BootstrapStep,
-        connect: impl FnOnce(&Target) -> Result<Sets, ApiError>,
+        connect: impl Fn(&Target) -> Result<Sets, ApiError>,
+        open_probe: impl FnOnce() -> Result<Probe<'a>, ApiError>,
     ) -> Result<Outcome, ApiError> {
         let ack = match step {
             BootstrapStep::Publish {} => None,
             BootstrapStep::Transfer { acknowledgement }
             | BootstrapStep::WriterPlan { acknowledgement }
+            | BootstrapStep::PublishPending { acknowledgement }
+            | BootstrapStep::RenewPending { acknowledgement }
+            | BootstrapStep::ProbeWriter { acknowledgement }
             | BootstrapStep::CapacityRequirements { acknowledgement }
             | BootstrapStep::MeasureImage {
                 acknowledgement, ..
@@ -439,6 +465,9 @@ impl Request<'_> {
         let planning = matches!(
             step,
             BootstrapStep::WriterPlan { .. }
+                | BootstrapStep::PublishPending { .. }
+                | BootstrapStep::RenewPending { .. }
+                | BootstrapStep::ProbeWriter { .. }
                 | BootstrapStep::ApproveWriter { .. }
                 | BootstrapStep::CapacityRequirements { .. }
                 | BootstrapStep::MeasureImage { .. }
@@ -856,6 +885,9 @@ impl Request<'_> {
             let name = ops.name(op, APPROVAL);
             let held = match step {
                 BootstrapStep::CapacityRequirements { .. }
+                | BootstrapStep::PublishPending { .. }
+                | BootstrapStep::RenewPending { .. }
+                | BootstrapStep::ProbeWriter { .. }
                 | BootstrapStep::MeasureImage { .. }
                 | BootstrapStep::ReaderPlan { .. } => {
                     let approval = ops.get(&name)?.ok_or_else(|| {
@@ -882,9 +914,64 @@ impl Request<'_> {
                 let restore = sets.restore_plan_with_key(&receipt.head, Some(&key))?;
                 Ok::<_, ApiError>((key, restore))
             };
+            let publisher = || {
+                let (objects, prefix) = connect(&bound.control)?.coordination();
+                if prefix != bound.control.prefix {
+                    return Err(mismatch());
+                }
+                projection::Publisher::new(
+                    d.objects().clone(),
+                    objects,
+                    format!("{prefix}{}", runtime::CONTROL_OBJECT),
+                    runtime::S_CTL_MS,
+                )
+                .map_err(|_| mismatch())
+            };
+            // The writer polls before it claims. Only the sealed, unclaimed
+            // transfer may establish admission. A live claim can only renew it.
+            let write_pending = |validate: &dyn Fn() -> Result<(), ApiError>| {
+                let publisher = publisher()?;
+                let pending = self.pending(seed);
+                let check = |snapshot: &Snapshot| {
+                    validate()?;
+                    if !marked(snapshot) {
+                        return Err(mismatch());
+                    }
+                    self.check_slot(ops, snapshot, seed).map(drop)
+                };
+                let (stage, written) = match step {
+                    BootstrapStep::PublishPending { .. } => (
+                        "pending_published",
+                        publisher.bootstrap_pending(tenant, &pending, unix_ms, check)?,
+                    ),
+                    BootstrapStep::RenewPending { .. } => (
+                        "pending_renewed",
+                        publisher.renew_pending(tenant, &pending, unix_ms, check)?,
+                    ),
+                    _ => return Err(mismatch()),
+                };
+                let (current, version) = publisher.source().read()?;
+                check(&current)?;
+                if version.trim().is_empty() || publisher.source().read()?.1 != version {
+                    return Err(proof_refused());
+                }
+                let (observed, _) =
+                    publisher.observe_pending(tenant, &pending, &current, unix_ms)?;
+                if serde_json::to_vec(&observed).map_err(internal)?
+                    != serde_json::to_vec(&written).map_err(internal)?
+                {
+                    return Err(proof_refused());
+                }
+                Ok(Outcome::Plan(json!({
+                    "stage":stage, "admission":"pending", "activated":false, "deployable":false,
+                    "generation":written.source_generation(), "witness_revision":written.witness_revision(),
+                })))
+            };
             let plan = match step {
                 BootstrapStep::WriterPlan { .. }
                 | BootstrapStep::ApproveWriter { .. }
+                | BootstrapStep::PublishPending { .. }
+                | BootstrapStep::RenewPending { .. }
                 | BootstrapStep::CapacityRequirements { .. }
                 | BootstrapStep::MeasureImage { .. }
                     if live == record.as_ref() && live.phase == authority::Phase::Recovering =>
@@ -902,6 +989,16 @@ impl Request<'_> {
                     if let Some(held) = &held {
                         if held.0 != draft.bytes(intent)? {
                             return Err(approval_mismatch());
+                        }
+                        if matches!(
+                            step,
+                            BootstrapStep::PublishPending { .. }
+                                | BootstrapStep::RenewPending { .. }
+                        ) {
+                            return write_pending(&|| {
+                                recheck()?;
+                                check_approval()
+                            });
                         }
                         let (key, restore) = seed_restore()?;
                         let scratch = match step {
@@ -967,7 +1064,10 @@ impl Request<'_> {
                         })
                     }
                 }
-                BootstrapStep::ReaderPlan { reader, .. } => {
+                BootstrapStep::ReaderPlan { .. }
+                | BootstrapStep::RenewPending { .. }
+                | BootstrapStep::ProbeWriter { .. } => {
+                    use crate::server::reader_apply::enrollment;
                     if live.epoch != record.epoch
                         || live.scope_id != target.scope_id
                         || live.lineage != target.lineage
@@ -981,13 +1081,32 @@ impl Request<'_> {
                     {
                         return Err(mismatch());
                     }
-                    let bundle = files
-                        .iter()
-                        .find(|file| file.filename == runtime::VERIFY)
-                        .ok_or_else(mismatch)?;
-                    let keys = serde_json::from_slice(&bundle.bytes).map_err(|_| mismatch())?;
-                    let (mut reader_plan, verified) =
-                        reader.plan(ops, intent, &target, keys, &sets, &record)?;
+                    let file = |name: &str| {
+                        files
+                            .iter()
+                            .find(|file| file.filename == name)
+                            .map(|file| file.bytes.as_slice())
+                            .ok_or_else(mismatch)
+                    };
+                    let (reader_plan, verified) =
+                        if let BootstrapStep::ReaderPlan { reader, .. } = step {
+                            let keys = serde_json::from_slice(file(runtime::VERIFY)?)
+                                .map_err(|_| mismatch())?;
+                            let (plan, verified) =
+                                reader.plan(ops, intent, &target, keys, &sets, &record)?;
+                            (Some((plan, reader.capacity_bytes)), verified)
+                        } else {
+                            let verified = enrollment::verify(
+                                &sets,
+                                &bound.archive.prefix,
+                                file(runtime::ARCHIVE)?,
+                                enrollment::Expect {
+                                    lifecycle: Some(record.as_ref().clone()),
+                                    route_binding_generation: 0,
+                                },
+                            )?;
+                            (None, verified)
+                        };
                     let draft = review(&verified.target().source_etag)?;
                     let claim = verified.writer_claim();
                     if claim.attempt.target != bound.archive
@@ -1005,19 +1124,58 @@ impl Request<'_> {
                     if captured.revision_unix_ms.is_none() || *captured != reviewed {
                         return Err(approval_mismatch());
                     }
-                    installed.check_initial_follower(&header, reader.capacity_bytes)?;
                     let (_, restore) = seed_restore()?;
-                    let capacity = claimed_capacity(
-                        &sets,
-                        claim,
-                        live.claimed_unix_ms,
-                        &restore,
-                        consumption_allowance(&plan["body"])?,
-                    )?;
-                    reader_plan["expected_writer_projection"] =
-                        runtime::successor::expected_projection(&plan, deployment, capacity)?;
-                    verified.reverify(&sets)?;
-                    reader_plan
+                    let capacity = || {
+                        claimed_capacity(
+                            &sets,
+                            claim,
+                            live.claimed_unix_ms,
+                            &restore,
+                            consumption_allowance(&plan["body"])?,
+                        )
+                    };
+                    let digest = capacity()?;
+                    let expected =
+                        runtime::successor::expected_projection(&plan, deployment, digest.clone())?;
+                    if let Some((mut reader_plan, bytes)) = reader_plan {
+                        installed.check_initial_follower(&header, bytes)?;
+                        reader_plan["expected_writer_projection"] = expected;
+                        verified.reverify(&sets)?;
+                        reader_plan
+                    } else {
+                        let confirm_writer = || {
+                            recheck()?;
+                            check_approval()?;
+                            verified.reverify(&sets)?;
+                            if capacity()? != digest
+                                || sets.installed_manifest(live)? != installed.head.manifest_sha256
+                            {
+                                return Err(proof_refused());
+                            }
+                            Ok(())
+                        };
+                        if matches!(step, BootstrapStep::RenewPending { .. }) {
+                            return write_pending(&confirm_writer);
+                        }
+                        let signer = custody.recorded_validator(ops, tenant)?;
+                        let evidence = probe::Expected {
+                            app: &draft.app_resource_id,
+                            body: &plan["body"],
+                            epoch: live.epoch,
+                            claim: &verified.target().receipt_sha256,
+                            projection: &expected,
+                            seed,
+                        };
+                        let report = open_probe()?.observe(
+                            self,
+                            ops,
+                            &publisher()?,
+                            &signer.signer,
+                            &evidence,
+                            confirm_writer,
+                        )?;
+                        return Ok(Outcome::Plan(report));
+                    }
                 }
                 _ => return Err(mismatch()),
             };

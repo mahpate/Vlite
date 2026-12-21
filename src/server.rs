@@ -2842,6 +2842,11 @@ fn ready_identity(service: &Service, mut body: Value) -> Result<Value, ApiError>
     {
         body["mode"] = json!("writer");
         body["epoch"] = json!(epoch);
+        if service.archive_before_ack
+            && let Some(digest) = service.writer_fence.claim_receipt_sha256()
+        {
+            body["claim_receipt_sha256"] = json!(digest);
+        }
     }
     if let Some(projection) = &service.secret_projection
         && let Some(report) = projection.ready_report()?

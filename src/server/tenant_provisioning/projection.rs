@@ -46,8 +46,8 @@
 //! Once either clock expires an accepted witness, wall-clock motion within
 //! the allowance cannot make that witness fresh again.
 //!
-//! Not covered (see the PRD, section 15): there is no production publisher
-//! (the control worker, ITEM-010/016). A backend opts in only by its
+//! Pending publication does not qualify Active serving (see the PRD,
+//! section 15). A backend opts in only by its
 //! `--gateway-trust-file`'s `control_projection` (exclusive with
 //! `control_state`, so there is no full-feed fallback); without a clock
 //! proof it serves only a pending validation and refuses a routed tenant.
@@ -380,6 +380,32 @@ impl Publisher {
         &self.source
     }
 
+    /// Observe only. A probe cannot publish, renew or reinstate admission.
+    pub(super) fn observe_pending(
+        &self,
+        tenant: &str,
+        pending: &Pending,
+        snapshot: &Snapshot,
+        wall: impl FnOnce() -> u64,
+    ) -> Result<(Projection, String), ApiError> {
+        let (current, _, etag) =
+            read(&*self.store, &self.name, tenant, self.s_ctl_ms)?.ok_or_else(missing)?;
+        let (record, admission) = derive(snapshot, tenant, Some(pending))?;
+        if etag.trim().is_empty()
+            || current.source_generation != snapshot.generation()
+            || current.source_digest != source_digest(snapshot)
+            || current.admission != admission
+            || serde_json::to_value(&current.tenant).map_err(internal)?
+                != serde_json::to_value(record).map_err(internal)?
+        {
+            return Err(super::proof_refused());
+        }
+        if !(current.read_start_unix_ms..current.deadline_unix_ms).contains(&wall()) {
+            return Err(stale());
+        }
+        Ok((current, etag))
+    }
+
     /// A readiness check can follow a witnessed renewal, but not skip an
     /// intervening revision that might have withdrawn the admission.
     pub(super) fn confirm_pending(&self, previous: &mut Projection) -> Result<(), ApiError> {
@@ -513,11 +539,16 @@ impl Publisher {
         };
         check(&snapshot)?;
         // Any pending validation, explicit included, holds only on that source.
-        if pending.is_some() && self.source.read()?.1 != source_etag {
-            return Err(conflict(
-                "projection_source_changed",
-                "control state changed during pending validation",
-            ));
+        if pending.is_some() {
+            if source_etag.trim().is_empty() || self.source.read()?.1 != source_etag {
+                return Err(conflict(
+                    "projection_source_changed",
+                    "control state changed during pending validation",
+                ));
+            }
+            if !(read_start..projection.deadline_unix_ms).contains(&wall()) {
+                return Err(stale());
+            }
         }
         match self.store.put(&self.name, &bytes, cond) {
             Ok(_) => Ok(projection),
@@ -1498,6 +1529,52 @@ pub(in crate::server) mod tests {
     }
 
     #[test]
+    fn pending_observation_requires_the_exact_live_source_and_never_renews_it() {
+        let memory = world(false, 0x1234);
+        let p = publisher(&memory);
+        let expected = pending("backend-t", 0x1234);
+        let (source, version) = p.source().read().unwrap();
+        let observe = |wall| p.observe_pending(T, &expected, &source, || wall);
+        assert_eq!(code(observe(1_000)), "projection_missing");
+        assert!(memory.raw(NAME).is_none());
+        let witness = p
+            .bootstrap_pending(T, &expected, || 1_000, |_| Ok(()))
+            .unwrap();
+        let original = memory.get(NAME, MAX_PROJECTION_BYTES).unwrap();
+        for now in [1_000, 1_000 + S_CTL - 1] {
+            let (seen, etag) = observe(now).unwrap();
+            assert_eq!(etag, original.etag);
+            assert_eq!(seen.witness_revision(), witness.witness_revision());
+        }
+        for now in [999, 1_000 + S_CTL] {
+            assert_eq!(code(observe(now)), "projection_stale");
+        }
+        assert_eq!(
+            code(p.observe_pending(T, &pending("other", 0x1234), &source, || 1_000)),
+            "readiness_unproven"
+        );
+        assert_eq!(
+            memory.get(NAME, MAX_PROJECTION_BYTES).unwrap().etag,
+            original.etag
+        );
+        for mutation in ["generation", "digest", "withdrawn", "record"] {
+            let mut changed = witness.clone();
+            match mutation {
+                "generation" => changed.source_generation += 1,
+                "digest" => changed.source_digest = "0".repeat(64),
+                "withdrawn" => changed.admission = None,
+                "record" => changed.tenant = Some(tenants::Tenant::for_test(T, Some(1))),
+                _ => unreachable!(),
+            }
+            let bytes = serde_json::to_vec(&changed).unwrap();
+            memory.set_raw(NAME, &bytes);
+            assert_eq!(code(observe(1_000)), "readiness_unproven", "{mutation}");
+            assert_eq!(memory.raw(NAME).unwrap(), bytes);
+        }
+        assert_eq!(p.source().read().unwrap().1, version);
+    }
+
+    #[test]
     fn renewal_never_creates_or_replaces_a_different_or_withdrawn_admission() {
         let memory = world(false, 0x1234);
         let p = publisher(&memory);
@@ -1529,6 +1606,36 @@ pub(in crate::server) mod tests {
         publisher(&active).publish(T, None, || 1_000).unwrap();
         memory.set_raw(NAME, &active.raw(NAME).unwrap());
         assert_eq!(code(renew()), "projection_pending_changed");
+    }
+
+    #[test]
+    fn pending_validation_cannot_publish_after_its_deadline_or_a_clock_regression() {
+        let memory = world(false, 0x1234);
+        let p = publisher(&memory);
+        let pending = pending("backend-t", 0x1234);
+        let time = std::cell::Cell::new(1_000);
+        let wall = || time.get();
+        let check = |_: &Snapshot| {
+            time.set(1_000 + S_CTL);
+            Ok(())
+        };
+        assert_eq!(
+            code(p.bootstrap_pending(T, &pending, wall, check)),
+            "projection_stale"
+        );
+        assert!(memory.raw(NAME).is_none());
+        time.set(1_000);
+        p.bootstrap_pending(T, &pending, wall, |_| Ok(())).unwrap();
+        let original = memory.raw(NAME);
+        for end in [999, 1_000 + S_CTL] {
+            time.set(1_000);
+            let result = p.renew_pending(T, &pending, wall, |_| {
+                time.set(end);
+                Ok(())
+            });
+            assert_eq!(code(result), "projection_stale");
+            assert_eq!(memory.raw(NAME), original);
+        }
     }
 
     #[test]

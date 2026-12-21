@@ -2032,6 +2032,23 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   Refuse extra init containers, literal overrides and any missing, duplicate
   or unexpected secret among the key, token and six projected files.
   Name-only inventory does not prove delivery or authorize activation.
+- **Pending validation:** `publish_pending` requires the sealed, unclaimed
+  E2, original acknowledgement and retained configuration review. Bind
+  the original read-only validator and seed lineage to the Create's control
+  projection before writer startup. `renew_pending` requires a matching
+  predecessor and also accepts a verified Serving E2 with its first head.
+  Check custody, approval, guard, authority and the reserved source around
+  the conditional write. Neither action restores a withdrawn admission.
+- **Successor observation:** `probe_writer` requires the verified claim,
+  first head, installed policy, reviewed capacity linkage and an existing
+  Pending witness. Check the internal ARM origin and latest ready revision
+  around a signed HTTPS collection listing. The listing and `/ready` must
+  agree with the claim receipt digest. Require the exact six-file projection,
+  epoch, operation, source generation and witness revision on `/ready`.
+  Neither the probe nor its result `writer_observed` can publish admission,
+  authorize deployment, activate a route or release the Create. Connected
+  coverage uses real TLS, a configured writer and Azurite with scripted
+  ARM responses, not an ACA deployment.
 - **Reader inputs:** `reader_plan` requires the original acknowledgement,
   held Create, recorded signer and trust bundle, serving E2 and verified
   claim and first-head receipts. Reconstruct the exact writer review from
@@ -2080,9 +2097,12 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   then poll independently. Without another manual step, both must serve a
   third acknowledged value at sequence 3 on the same pins. During the
   swap, only a `reader_stale` refusal or a consistent sequence/value pair
-  is accepted. Stopping the workers releases their pins. A second full
-  snapshot through the original runtime changes the set at the same
-  sequence and epoch. Check the five journal events, a single reserve and
+  is accepted. A full snapshot through the original runtime changes the set
+  at sequence 3 without replacing the claim. Both workers must acquire
+  distinct replacement pins, release their original pins and independently
+  serve the fourth acknowledged value on the new set. Stopping the workers
+  releases all reader pins. Repeat the full snapshot at sequence 4. For
+  each rollover check the five journal events, a single reserve and
   release, physical removal of the old spool and retention of the new one.
   After the
   restore, the first baseline, each acknowledged checkpoint and shutdown,

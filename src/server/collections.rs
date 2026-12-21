@@ -194,6 +194,11 @@ async fn list(
     if let Some(report) = report {
         body["seed_install"] = report;
     }
+    if service.archive_before_ack
+        && let Some(digest) = service.writer_fence.claim_receipt_sha256()
+    {
+        body["claim_receipt_sha256"] = json!(digest);
+    }
     Ok(Json(body))
 }
 

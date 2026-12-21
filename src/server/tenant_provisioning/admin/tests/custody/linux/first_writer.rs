@@ -194,9 +194,9 @@ fn issue(rest: &mut Fixture, mut d: Deployments, name: &str) -> (Intent, Value) 
     (intent, input)
 }
 
-fn check_successor_origin(intent: &Intent, plan: &Value) {
-    use crate::server::tenant_provisioning::arm;
-    let domain = "blue-1.westus2.azurecontainerapps.io";
+const DOMAIN: &str = "blue-1.westus2.azurecontainerapps.io";
+
+fn successor_app(intent: &Intent, plan: &Value) -> Value {
     let name = aca::bound_app_name(&intent.operation_id, "writer").unwrap();
     let body = &plan["body"];
     let mut app = body.clone();
@@ -204,7 +204,9 @@ fn check_successor_origin(intent: &Intent, plan: &Value) {
     app["type"] = json!("Microsoft.App/containerApps");
     app["tags"] = json!({(aca::OWNER_TAG):format!("{}:{}", aca::OWNER_TAG, intent.tenant_id)});
     app["properties"]["configuration"]["ingress"]["fqdn"] =
-        json!(format!("{name}.internal.{domain}"));
+        json!(format!("{name}.internal.{DOMAIN}"));
+    app["properties"]["latestRevisionName"] = json!(format!("{name}--first"));
+    app["properties"]["latestReadyRevisionName"] = json!(format!("{name}--first"));
     let template = &body["properties"]["template"];
     let mut names = vec![json!({"name":template["containers"][0]["env"][4]["secretRef"]})];
     for volume in &template["volumes"].as_array().unwrap()[1..] {
@@ -214,8 +216,19 @@ fn check_successor_origin(intent: &Intent, plan: &Value) {
     }
     assert_eq!(names.len(), 8);
     names.reverse();
-    let observe = |app: &Value| arm::record_writer_origin(intent, body, app, domain).is_some();
     app["properties"]["configuration"]["secrets"] = json!(names);
+    app
+}
+
+fn check_successor_origin(intent: &Intent, plan: &Value) {
+    use crate::server::tenant_provisioning::arm;
+    let mut app = successor_app(intent, plan);
+    let names = app["properties"]["configuration"]["secrets"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let observe =
+        |app: &Value| arm::record_writer_origin(intent, &plan["body"], app, DOMAIN).is_some();
     assert!(observe(&app));
     let mut defaults = app.clone();
     defaults["properties"]["template"]["containers"][0]["resources"]["ephemeralStorage"] =
@@ -266,6 +279,248 @@ fn check_successor_origin(intent: &Intent, plan: &Value) {
     assert!(!observe(&changed));
     app["properties"]["template"]["containers"][0]["env"][4]["value"] = json!("unexpected");
     assert!(!observe(&app));
+}
+
+fn check_successor_https(
+    d: &Deployments,
+    intent: &Intent,
+    input: &Value,
+    plan: &Value,
+    service: &crate::server::Service,
+    mount: &std::path::Path,
+    connect: impl Fn(&Target) -> Result<Sets, ApiError>,
+) {
+    use crate::server::{
+        GatewayTrust, GatewayTrustConfig,
+        tenant_provisioning::{aca::evidence::https, arm},
+    };
+    use seed::custody::{first_writer::Probe, runtime};
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let op = &intent.operation_id;
+    let tenant = &intent.tenant_id;
+    let app = successor_app(intent, plan);
+    let host = app["properties"]["configuration"]["ingress"]["fqdn"]
+        .as_str()
+        .unwrap();
+    let control =
+        serde_json::from_slice(&fs::read(mount.join("control-target.json")).unwrap()).unwrap();
+    let (store, prefix) = connect(&control).unwrap().coordination();
+    let object = format!("{prefix}{}", runtime::CONTROL_OBJECT);
+    let publisher =
+        projection::Publisher::new(d.objects.clone(), store.clone(), &object, runtime::S_CTL_MS)
+            .unwrap();
+    let scratch = seed_tests::private_dir();
+    let file = scratch.path().join("trust.json");
+    // Relocate the verifier and expand the test store's prefix in a copy,
+    // never editing the projected mount the configured writer reports.
+    let mut config: Value =
+        serde_json::from_slice(&fs::read(mount.join("trust.json")).unwrap()).unwrap();
+    assert_eq!(
+        config["control_projection"]["store"]["object"],
+        runtime::CONTROL_OBJECT
+    );
+    config["control_projection"]["store"]["object"] = json!(object);
+    config["public_key_bundle_file"] = json!(mount.join("public-keys.json"));
+    fs::write(&file, serde_json::to_vec(&config).unwrap()).unwrap();
+    let bytes = serde_json::to_vec(input).unwrap();
+    let pending_step = |kind: &str| {
+        let mut request = input.clone();
+        request["step"]["kind"] = json!(kind);
+        bootstrap_writer::execute(
+            d,
+            None,
+            op,
+            &serde_json::to_vec(&request).unwrap(),
+            &connect,
+        )
+    };
+    assert!(
+        pending_step("publish_pending").is_err(),
+        "no bootstrap after claim"
+    );
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Case {
+        Valid,
+        Moved(usize),
+        Revision,
+        Overlong,
+        Denied,
+        Ready(&'static str),
+        Listing,
+        Renewed,
+        Withdrawn,
+    }
+    for case in [
+        Case::Valid,
+        Case::Moved(2),
+        Case::Moved(3),
+        Case::Revision,
+        Case::Overlong,
+        Case::Denied,
+        Case::Ready("claim_receipt_sha256"),
+        Case::Ready("secret_projection"),
+        Case::Ready("witness_revision"),
+        Case::Listing,
+        Case::Renewed,
+        Case::Withdrawn,
+    ] {
+        let witness = pending_step("renew_pending").unwrap();
+        let witness = &witness["bootstrap"];
+        assert_eq!(witness["stage"], "pending_renewed");
+        assert_eq!(witness["activated"], false);
+        assert_eq!(witness["deployable"], false);
+        let version = store.get(&object, 65_536).unwrap().etag;
+        let trust = GatewayTrust::start_projection_on(
+            GatewayTrustConfig::read(&file).unwrap(),
+            store.clone(),
+            None,
+        )
+        .unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let reads = calls.clone();
+        let router = crate::server::routes(service.clone().with_gateway_trust(&trust)).layer(
+            axum::middleware::from_fn(
+                move |req: axum::extract::Request, next: axum::middleware::Next| {
+                    let calls = calls.clone();
+                    async move {
+                        let listing = req.uri().path() == "/v1/collections";
+                        if listing
+                            && req
+                                .headers()
+                                .contains_key(crate::server::principal_envelope::HEADER)
+                        {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            if case == Case::Denied {
+                                return axum::http::Response::builder()
+                                    .status(403)
+                                    .body(axum::body::Body::empty())
+                                    .unwrap();
+                            }
+                        }
+                        let response = next.run(req).await;
+                        let field = match (case, listing) {
+                            (Case::Ready(field), false) => field,
+                            (Case::Listing, true) => "claim_receipt_sha256",
+                            _ => return response,
+                        };
+                        assert_eq!(response.status(), StatusCode::OK);
+                        let (mut parts, body) = response.into_parts();
+                        let mut value: Value = serde_json::from_slice(
+                            &axum::body::to_bytes(body, 65_536).await.unwrap(),
+                        )
+                        .unwrap();
+                        value[field] = match field {
+                            "witness_revision" => json!(value[field].as_u64().unwrap() + 1),
+                            "secret_projection" => {
+                                let mut changed = value[field].clone();
+                                changed["projection_sha256"] = json!("0".repeat(64));
+                                changed
+                            }
+                            _ => json!("0".repeat(64)),
+                        };
+                        parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+                        axum::http::Response::from_parts(
+                            parts,
+                            axum::body::Body::from(serde_json::to_vec(&value).unwrap()),
+                        )
+                    }
+                },
+            ),
+        );
+        let site = https::fixture::Site::start(host, router);
+        let http = site.trust(https::builder(), host).build().unwrap();
+        if case == Case::Valid {
+            assert_eq!(
+                http.get(format!("https://{host}/v1/collections"))
+                    .send()
+                    .unwrap()
+                    .status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        let origins = Cell::new(0);
+        let result = bootstrap_writer::execute_over(d, None, op, &bytes, &connect, || {
+            Ok(Probe {
+                http,
+                origin: Box::new(|id, owner, body| {
+                    assert_eq!(id, plan["app_resource_id"]);
+                    assert_eq!(owner, format!("{}:{tenant}", aca::OWNER_TAG));
+                    assert_eq!(*body, plan["body"]);
+                    origins.set(origins.get() + 1);
+                    let mut live = app.clone();
+                    if case == Case::Revision {
+                        live["properties"]["latestRevisionName"] = json!("unready--revision");
+                    }
+                    if case == Case::Overlong {
+                        let name =
+                            format!("{}--{}", host.split('.').next().unwrap(), "a".repeat(128));
+                        live["properties"]["latestRevisionName"] = json!(name);
+                        live["properties"]["latestReadyRevisionName"] = json!(name);
+                    }
+                    if origins.get() == 2 && case == Case::Renewed {
+                        let seed = seed::published(&d.ops, d.handoff().unwrap(), op).unwrap();
+                        let pending = projection::Pending {
+                            operation_id: op.clone(),
+                            audience: runtime::audience(tenant),
+                            lineage: seed.receipt.lineage,
+                            validator: input["validator"].as_str().unwrap().into(),
+                        };
+                        publisher
+                            .renew_pending(tenant, &pending, now, |_| Ok(()))
+                            .unwrap();
+                    }
+                    if origins.get() == 3 && case == Case::Withdrawn {
+                        publisher.publish(tenant, None, now).unwrap();
+                    }
+                    let domain = if case == Case::Moved(origins.get()) {
+                        live["properties"]["configuration"]["ingress"]["fqdn"] =
+                            json!(host.replace("blue-1", "blue-2"));
+                        "blue-2.westus2.azurecontainerapps.io"
+                    } else {
+                        DOMAIN
+                    };
+                    arm::record_writer_origin(intent, body, &live, domain)
+                }),
+            })
+        });
+        drop(site);
+        trust.stop();
+        assert_eq!(
+            store.get(&object, 65_536).unwrap().etag != version,
+            matches!(case, Case::Renewed | Case::Withdrawn),
+            "{case:?}"
+        );
+        let signed = matches!(
+            case,
+            Case::Valid | Case::Moved(3) | Case::Denied | Case::Listing | Case::Withdrawn
+        );
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            usize::from(signed),
+            "{case:?}"
+        );
+        if matches!(case, Case::Denied | Case::Listing) {
+            assert_eq!(result.unwrap_err().code, "validator_unauthenticated");
+        } else if case != Case::Valid {
+            assert_eq!(result.unwrap_err().code, "readiness_unproven", "{case:?}");
+        } else {
+            let observed = &result.unwrap()["bootstrap"];
+            assert_eq!(observed["stage"], "writer_observed");
+            assert_eq!(observed["activated"], false);
+            assert_eq!(observed["deployable"], false);
+            assert_eq!(observed["witness_revision"], witness["witness_revision"]);
+            assert_eq!(observed["generation"], witness["generation"]);
+            assert_eq!(origins.get(), 3);
+        }
+    }
+    let withdrawn = store.get(&object, 65_536).unwrap().etag;
+    assert_eq!(
+        pending_step("renew_pending").unwrap_err().code,
+        "projection_pending_changed"
+    );
+    assert_eq!(store.get(&object, 65_536).unwrap().etag, withdrawn);
 }
 
 #[test]
@@ -1163,6 +1418,25 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
     let mut launch = input.clone();
     launch["step"]["kind"] = json!("writer_plan");
     let writer = plan(&launch).unwrap();
+    let mut probe = launch.clone();
+    probe["step"]["kind"] = json!("probe_writer");
+    let mut publish = launch.clone();
+    publish["step"]["kind"] = json!("publish_pending");
+    let mut renew = launch.clone();
+    renew["step"]["kind"] = json!("renew_pending");
+    assert_eq!(
+        plan(&publish).unwrap_err().code,
+        "successor_approval_missing"
+    );
+    assert_eq!(plan(&probe).unwrap_err().code, "successor_approval_missing");
+    for field in ["url", "controller", "body", "secret_projection", "approval"] {
+        let mut supplied = probe.clone();
+        supplied["step"][field] = json!("unexpected");
+        assert_eq!(
+            plan(&supplied).unwrap_err().code,
+            "operation_request_invalid"
+        );
+    }
     let signer = dir.path().join(format!("tenant-validator-{tenant}.key"));
     let retained = dir.path().join("retained-signer");
     fs::rename(&signer, &retained).unwrap();
@@ -1188,6 +1462,7 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
     );
     assert_eq!(approved["bootstrap"]["deployable"], false);
     assert_eq!(plan(&review).unwrap(), approved);
+    assert!(plan(&probe).is_err(), "no probe before the writer claims");
     let policy: crate::server::backup_policy::Policy =
         serde_json::from_value(input["policy"].clone()).unwrap();
     assert_eq!(
@@ -1287,6 +1562,18 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
     let reopened = connect(&target).unwrap();
     let archive = archive_target::writer(&d.ops, &loaded, &profile).unwrap();
     let bound = runtime::bind(&d.ops, op, &archive.writer_identities[0]).unwrap();
+    assert_eq!(plan(&renew).unwrap_err().code, "projection_pending_changed");
+    let started = plan(&publish).unwrap();
+    assert_eq!(started["bootstrap"]["stage"], "pending_published");
+    assert_eq!(started["bootstrap"]["witness_revision"], 1);
+    assert_eq!(started["bootstrap"]["generation"], state.generation());
+    assert_eq!(started["bootstrap"]["activated"], false);
+    assert_eq!(started["bootstrap"]["deployable"], false);
+    let refreshed = plan(&renew).unwrap();
+    assert_eq!(refreshed["bootstrap"]["witness_revision"], 2);
+    assert_eq!(d.objects.read().unwrap().1, control_version);
+    assert_eq!(d.ops.journal(op).unwrap(), journal);
+    assert_eq!(reopened.read_authority().unwrap().unwrap(), observation);
     let custody = d.custody().unwrap();
     let files = bound
         .generate(
@@ -1304,6 +1591,15 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             &custody.recorded_validator(&d.ops, tenant).unwrap(),
         )
         .unwrap();
+    let control = files
+        .iter()
+        .find(|f| f.filename == "control-target.json")
+        .unwrap();
+    let (projections, root) = connect(&serde_json::from_slice(&control.bytes).unwrap())
+        .unwrap()
+        .coordination();
+    let name = format!("{root}{}", runtime::CONTROL_OBJECT);
+    assert!(!projections.get(&name, 65_536).unwrap().etag.is_empty());
     let mut advanced = None;
     // The REST reader submission, its approval and both strict followers
     // run while the transferred writer, its archive runtime and router live.
@@ -1330,7 +1626,7 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
                 .unwrap(),
             )
         },
-        |ready, put| {
+        |ready, service, mount, put, snapshot| {
             let serving = reopened.read_authority().unwrap().unwrap();
             assert_eq!(serving.record.epoch, 2);
             assert_eq!(serving.record.base, before.base);
@@ -1361,6 +1657,18 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             let witness = &ready["secret_projection"];
             assert_eq!(witness["files"].as_array().unwrap().len(), 6);
             assert_eq!(planned["bootstrap"]["expected_writer_projection"], *witness);
+            check_successor_https(
+                &d,
+                &intent,
+                &probe,
+                &writer["bootstrap"]["plan"],
+                service,
+                mount,
+                connect,
+            );
+            assert_eq!(d.objects.read().unwrap().1, control_version);
+            assert_eq!(d.ops.journal(op).unwrap(), journal);
+            assert_eq!(reopened.read_authority().unwrap().unwrap(), serving);
             let (objects, prefix) = reopened.coordination();
             let claim = image::decode_claim_receipt(
                 &objects
@@ -1616,18 +1924,16 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             );
             assert_eq!(verified.unwrap().target().source_revision, before.revision);
             assert!(d.ops.journal(reader_op).unwrap().steps.is_empty());
-            strict_followers(&reopened, &resolved, before.clone(), &key, put);
-            // Only the confirmed head moved: two more writes in the same set.
+            strict_followers(&reopened, &resolved, before.clone(), &key, put, snapshot);
+            // The fourth write extends the replacement snapshot.
             let next = reopened.read_authority().unwrap().unwrap().record;
             let (first, head) = (
                 serving.record.head.as_ref().unwrap(),
                 next.head.as_ref().unwrap(),
             );
-            assert_eq!((head.epoch, head.sequence), (2, 3));
-            assert_eq!(
-                (&head.set_id, &head.manifest_sha256),
-                (&first.set_id, &first.manifest_sha256)
-            );
+            assert_eq!((head.epoch, head.sequence), (2, 4));
+            assert_ne!(head.set_id, first.set_id);
+            assert_ne!(head.manifest_sha256, first.manifest_sha256);
             let mut expected = serving.record.clone();
             expected.head = next.head.clone();
             expected.revision.clone_from(&next.revision);
@@ -1661,13 +1967,14 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
 
 /// Two strict followers enrolled from `resolved` while the writer is live:
 /// each serves the first write, follows the second by its own step and
-/// follows the third by background polling, all on its original pin.
+/// follows the third by polling, then rolls to a new pin and follows the fourth.
 fn strict_followers(
     sets: &Sets,
     resolved: &reader_inputs::Resolved,
     transferred: crate::server::authority::Record,
     key: &crate::EncryptionKey,
     put: &mut dyn FnMut(f32) -> u64,
+    snapshot: &mut dyn FnMut() -> crate::server::authority::HeadRef,
 ) {
     use crate::server::{
         ReaderApply, ReaderApplyConfig, ServeMode, Service,
@@ -1743,15 +2050,17 @@ fn strict_followers(
         let app = crate::server::router(service.clone());
         (apply, service, app)
     });
-    let held = || {
-        let mut held: Vec<_> = pins()
+    let held = |set: &str| {
+        let mut held: Vec<_> = sets
+            .reader_pin_snapshot(set)
+            .unwrap()
             .into_iter()
             .map(|pin| (pin.pin.id, pin.pin.reason))
             .collect();
         held.sort();
         held
     };
-    let live = held();
+    let live = held(&anchor.baseline_set_id);
     assert_eq!(live.len(), 2);
     assert_ne!(live[0].0, live[1].0);
     for name in names {
@@ -1805,41 +2114,101 @@ fn strict_followers(
         assert_eq!(apply.step(service, unix_ms()), Step::Confirmed);
         assert_eq!(read(app), second);
     }
-    assert_eq!(held(), live);
+    assert_eq!(held(&anchor.baseline_set_id), live);
     verified.reverify(sets).unwrap();
     for (apply, service, _) in &mut readers {
         apply.start(service.clone());
     }
     assert_eq!(put(0.125), 3);
     let third = (3, json!([0.125, 0.125, 0.125]));
+    let converge = |prior: &(u64, Value), next: &(u64, Value)| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut advanced = [false; 2];
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "reader polling timed out: {advanced:?}"
+            );
+            for (i, (_, service, app)) in readers.iter().enumerate() {
+                assert!(service.reader_failure().is_none(), "{}", names[i]);
+                if let Some(seen) = try_read(app) {
+                    if &seen == next {
+                        advanced[i] = true;
+                    } else {
+                        assert!(!advanced[i], "reader regressed: {}", names[i]);
+                        assert_eq!(&seen, prior);
+                    }
+                }
+            }
+            if advanced == [true, true] {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    converge(&second, &third);
+    assert_eq!(held(&anchor.baseline_set_id), live);
+    verified.reverify(sets).unwrap();
+
+    let rolled = snapshot();
+    assert_ne!(rolled.set_id, anchor.baseline_set_id);
+    assert_eq!((rolled.epoch, rolled.sequence), (2, 3));
     let deadline = Instant::now() + Duration::from_secs(30);
-    let mut advanced = [false; 2];
     loop {
-        assert!(
-            Instant::now() < deadline,
-            "reader polling timed out: {advanced:?}"
-        );
+        assert!(Instant::now() < deadline, "reader rollover timed out");
         for (i, (_, service, app)) in readers.iter().enumerate() {
             assert!(service.reader_failure().is_none(), "{}", names[i]);
             if let Some(seen) = try_read(app) {
-                if seen == third {
-                    advanced[i] = true;
-                } else {
-                    assert!(!advanced[i], "reader regressed: {}", names[i]);
-                    assert_eq!(seen, second);
-                }
+                assert_eq!(seen, third, "reader regressed: {}", names[i]);
             }
         }
-        if advanced == [true, true] {
+        // A retiring pin can disappear between LIST and GET. Wait for
+        // retirement before taking the strict evidence snapshots.
+        if sets
+            .reader_pins()
+            .unwrap()
+            .iter()
+            .all(|(set, _)| set != &anchor.baseline_set_id)
+        {
             break;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    assert_eq!(held(), live);
+    assert!(pins().is_empty());
+    let moved = held(&rolled.set_id);
+    assert_eq!(moved.len(), 2);
+    assert_ne!(moved[0].0, moved[1].0);
+    for (name, (_, service, _)) in names.iter().zip(&readers) {
+        let (id, _) = moved
+            .iter()
+            .find(|(_, reason)| *reason == reader_apply::pin_reason(name))
+            .unwrap();
+        assert_eq!(
+            service
+                .reader
+                .as_ref()
+                .unwrap()
+                .observation()
+                .unwrap()
+                .pinned,
+            Some(reader_apply::PinnedSet::new(&rolled.set_id, id))
+        );
+    }
+    for (old, reason) in &live {
+        assert!(moved.iter().all(|(new, _)| new != old));
+        assert!(moved.iter().any(|(_, new)| new == reason));
+    }
+    verified.reverify(sets).unwrap();
+    assert_eq!(put(0.0625), 4);
+    converge(&third, &(4, json!([0.0625, 0.0625, 0.0625])));
+    assert_eq!(held(&rolled.set_id), moved);
+    assert!(pins().is_empty());
+    let head = sets.read_authority().unwrap().unwrap().record.head.unwrap();
+    assert_eq!((head.sequence, &head.set_id), (4, &rolled.set_id));
     verified.reverify(sets).unwrap();
     for (apply, service, _) in readers {
         apply.stop();
         assert!(service.reader_failure().is_none());
     }
-    assert!(pins().is_empty());
+    assert!(sets.reader_pins().unwrap().is_empty());
 }

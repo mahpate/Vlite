@@ -16,7 +16,7 @@ const TRUST: &str = "trust.json";
 pub(super) const VERIFY: &str = "public-keys.json";
 const READER_TRUST: &str = "reader-trust.json";
 const CONTROL: &str = "control-target.json";
-const ARCHIVE: &str = "archive-target.json";
+pub(super) const ARCHIVE: &str = "archive-target.json";
 const POLICY: &str = "archive-policy.json";
 
 pub(in crate::server::tenant_provisioning) const CONTROL_OBJECT: &str = "control/projection.json";

@@ -4314,6 +4314,11 @@ mod flow {
             assert_eq!(reply["error"]["code"], "writer_archive_not_ready");
         }
         service.spawn_initial_archive_base().await.unwrap();
+        for path in ["/ready", "/v1/collections"] {
+            let (status, _, body) = call(&router, "GET", path, "").await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(body.get("claim_receipt_sha256").is_none());
+        }
         let initial = fixture.record();
         let first = initial.head.as_ref().expect("encrypted first head");
         assert_eq!((first.epoch, first.sequence), (2, 2));
@@ -4608,8 +4613,9 @@ mod flow {
     /// while that writer, its archive runtime and router are still up. Its
     /// `put` sends one more synchronous PUT of vector 42 with every
     /// component set to the given value. That PUT must be acknowledged only
-    /// once the authority head confirms it, and `put` returns the new
-    /// sequence. After shutdown the confirmed archive is recovered
+    /// once the authority head confirms it in the current set. `snapshot`
+    /// replaces that set at the confirmed position and reclaims its spool.
+    /// After shutdown the confirmed archive is recovered
     /// independently with `key` and must hold the last value written.
     /// `policy` is the exact managed writer policy. Its target names the
     /// original managed identity, so it is never connected: every store is
@@ -4627,7 +4633,13 @@ mod flow {
         policy: crate::server::backup_policy::Policy,
         key: crate::EncryptionKey,
         mount: impl FnOnce(&Path) -> Option<crate::server::secret_projection::SecretProjection>,
-        live: impl FnOnce(&Value, &mut dyn FnMut(f32) -> u64),
+        live: impl FnOnce(
+            &Value,
+            &Service,
+            &Path,
+            &mut dyn FnMut(f32) -> u64,
+            &mut dyn FnMut() -> HeadRef,
+        ),
     ) {
         use crate::server::{
             admin::configured_service,
@@ -4873,6 +4885,10 @@ mod flow {
             (ready, call(&router, "PUT", path, &body).await)
         });
         assert_eq!(ready, StatusCode::OK);
+        assert_eq!(
+            witness["claim_receipt_sha256"],
+            crate::server::cloud_backup::sha_hex(&objects.get(&receipt, 65_536).unwrap().bytes)
+        );
         assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
         assert_eq!(sequence(&service), first.sequence + 1);
         settled("first checkpoint");
@@ -4880,7 +4896,8 @@ mod flow {
         // Still live: each further write is confirmed before it is acked.
         let mut written = 0.5_f32;
         let mut expected = first.sequence + 1;
-        live(&witness, &mut |value| {
+        let mut put = |value| {
+            let set = store.read().unwrap().record.head.unwrap().set_id;
             let body = json!({"vector": vec![value; dimensions]}).to_string();
             let (status, _, reply) = rt.block_on(call(&router, "PUT", path, &body));
             assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
@@ -4888,58 +4905,73 @@ mod flow {
             assert_eq!(sequence(&service), expected);
             let head = store.read().unwrap().record.head.expect("a confirmed head");
             assert_eq!((head.epoch, head.sequence), (2, expected));
-            assert_eq!(head.set_id, first.set_id);
+            assert_eq!(head.set_id, set);
             settled(&format!("checkpoint {expected}"));
             written = value;
             expected
-        });
+        };
         // Exercise the writer's full snapshot cycle without waiting for the
         // scheduler. Reclamation removes the old spool, not a second charge.
-        let (before, state) = settled("before rollover");
-        assert_eq!(state.materialized.len(), 1);
-        let (old, &bytes) = state.materialized.iter().next().unwrap();
-        let old = staging.join(old);
-        assert_eq!(std::fs::metadata(&old).unwrap().len(), bytes);
-        assert_eq!(
-            sets.restore_plan_with_key(&first, Some(&key))
-                .unwrap()
-                .database,
-            bytes
-        );
-        assert!(before.used >= allocated(&database) + allocated(&old));
-        let mut kinds = journal_kinds(&work);
-        let report = rt.block_on(snapshot_cycle(&service)).unwrap();
-        let latest = store.read().unwrap().record;
-        let second = latest.head.as_ref().unwrap();
+        let mut snapshot = || {
+            let from = store.read().unwrap().record;
+            let current = from.head.as_ref().unwrap();
+            let (before, state) = settled("before rollover");
+            assert_eq!(state.materialized.len(), 1);
+            let (old, &bytes) = state.materialized.iter().next().unwrap();
+            let old = staging.join(old);
+            assert_eq!(std::fs::metadata(&old).unwrap().len(), bytes);
+            assert_eq!(
+                sets.restore_plan_with_key(current, Some(&key))
+                    .unwrap()
+                    .database,
+                bytes
+            );
+            assert!(before.used >= allocated(&database) + allocated(&old));
+            let mut kinds = journal_kinds(&work);
+            let report = rt.block_on(snapshot_cycle(&service)).unwrap();
+            let latest = store.read().unwrap().record;
+            let second = latest.head.clone().unwrap();
+            assert_ne!(second.set_id, current.set_id);
+            assert_eq!((second.epoch, second.sequence), (2, current.sequence));
+            let mut unchanged = from;
+            unchanged.head = latest.head.clone();
+            unchanged.revision.clone_from(&latest.revision);
+            assert_eq!(latest, unchanged);
+            assert_eq!(report["set_id"], second.set_id);
+            assert_eq!(
+                sets.installed_manifest(&latest).unwrap(),
+                second.manifest_sha256
+            );
+            let (after, state) = settled("replacement baseline");
+            assert_eq!(after.revision, before.revision + 2);
+            assert_eq!(state.materialized.len(), 1);
+            let kept = staging.join(state.materialized.keys().next().unwrap());
+            assert_ne!(old, kept);
+            assert_eq!(
+                std::fs::symlink_metadata(&old).unwrap_err().kind(),
+                std::io::ErrorKind::NotFound
+            );
+            assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 1);
+            assert!(after.used >= allocated(&database) + allocated(&kept));
+            kinds.extend(
+                [
+                    "spool_reserved",
+                    "spool_settled:materialized",
+                    "uploads_registered",
+                    "uploads_settled:advanced",
+                    "spool_reclaimed",
+                ]
+                .map(String::from),
+            );
+            assert_eq!(journal_kinds(&work), kinds);
+            second
+        };
+        live(&witness, &service, config.path(), &mut put, &mut snapshot);
+        let second = snapshot();
         assert_ne!(second.set_id, first.set_id);
-        assert_eq!((second.epoch, second.sequence), (2, expected));
-        assert_eq!(report["set_id"], second.set_id);
-        assert_eq!(
-            sets.installed_manifest(&latest).unwrap(),
-            second.manifest_sha256
-        );
-        let (after, state) = settled("replacement baseline");
-        assert_eq!(after.revision, before.revision + 2);
-        assert_eq!(state.materialized.len(), 1);
-        let kept = staging.join(state.materialized.keys().next().unwrap());
-        assert_ne!(old, kept);
-        assert_eq!(
-            std::fs::symlink_metadata(&old).unwrap_err().kind(),
-            std::io::ErrorKind::NotFound
-        );
-        assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 1);
-        assert!(after.used >= allocated(&database) + allocated(&kept));
-        kinds.extend(
-            [
-                "spool_reserved",
-                "spool_settled:materialized",
-                "uploads_registered",
-                "uploads_settled:advanced",
-                "spool_reclaimed",
-            ]
-            .map(String::from),
-        );
-        assert_eq!(journal_kinds(&work), kinds);
+        assert_eq!(second.sequence, expected);
+        let latest = store.read().unwrap().record;
+        assert_eq!(latest.head.as_ref(), Some(&second));
         drop(router);
         rt.block_on(service.close()).unwrap();
         drop(service);
@@ -4955,7 +4987,7 @@ mod flow {
             assert_eq!(std::fs::metadata(&spool).unwrap().len(), bytes, "{name}");
             assert_eq!(
                 bytes,
-                sets.restore_plan_with_key(second, Some(&key))
+                sets.restore_plan_with_key(&second, Some(&key))
                     .unwrap()
                     .database,
                 "{name}"
@@ -5040,12 +5072,16 @@ mod flow {
             policy,
             key,
             |_| None,
-            |ready, put| {
+            |ready, _, _, put, snapshot| {
                 assert!(ready.get("secret_projection").is_none());
                 let claimed = fixture.record();
                 assert!(claimed.writer_id.is_some(), "called while claimed");
                 assert_eq!(claimed.head.as_ref().unwrap().sequence, 3);
+                let rolled = snapshot();
+                assert_ne!(rolled.set_id, claimed.head.unwrap().set_id);
+                assert_eq!((rolled.epoch, rolled.sequence), (2, 3));
                 assert_eq!(put(0.25), 4);
+                assert_eq!(fixture.record().head.unwrap().set_id, rolled.set_id);
                 live = true;
             },
         );

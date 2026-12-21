@@ -260,6 +260,10 @@ impl WriterFence {
         self.with_admission(|_, admission| admission.identity().clone())
     }
 
+    pub(super) fn claim_receipt_sha256(&self) -> Option<String> {
+        self.with_admission(|_, admission| admission.claim_receipt_sha256().to_owned())
+    }
+
     /// The disposable writer's unarchived budget, fixed for the attempt.
     pub(super) fn budget(&self) -> Option<admission::Budget> {
         self.inner.as_ref().and_then(|inner| inner.budget)

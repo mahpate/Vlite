@@ -92,7 +92,7 @@ const UNMAPPED: &str = "unmapped";
 /// The longest error code kept (as `aca.rs` keeps them).
 const CODE_MAX: usize = 128;
 /// The longest revision name addressed.
-const NAME_MAX: usize = 128;
+pub(super) const NAME_MAX: usize = 128;
 /// The ARM resource type of a listed revision.
 const REVISION_TYPE: &str = "Microsoft.App/containerApps/revisions";
 /// ITEM-010: the pinned `Microsoft.ManagedIdentity` api-version of the one

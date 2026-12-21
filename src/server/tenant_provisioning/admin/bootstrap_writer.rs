@@ -4,7 +4,7 @@ use crate::server::{
     backup_policy::{Admitted, Policy},
     cloud_backup::{AuthMode, Sets, Target, azure},
 };
-use seed::custody::first_writer::{BootstrapStep as Step, Outcome, Request};
+use seed::custody::first_writer::{BootstrapStep as Step, Outcome, Probe, Request};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58,12 +58,43 @@ pub(super) fn archive(target: &Target, controller: &str) -> Result<Sets, ApiErro
     )
 }
 
+pub(super) fn managed(
+    d: &Deployments,
+    log: Option<&audit::Log>,
+    operation: &str,
+    bytes: &[u8],
+    controller: &str,
+) -> Result<Value, ApiError> {
+    execute_over(
+        d,
+        log,
+        operation,
+        bytes,
+        |target| archive(target, controller),
+        || Probe::managed(operation, controller),
+    )
+}
+
+#[cfg(all(test, target_os = "linux"))]
 pub(super) fn execute(
     d: &Deployments,
     log: Option<&audit::Log>,
     operation: &str,
     bytes: &[u8],
-    connect: impl FnOnce(&Target) -> Result<Sets, ApiError>,
+    connect: impl Fn(&Target) -> Result<Sets, ApiError>,
+) -> Result<Value, ApiError> {
+    execute_over(d, log, operation, bytes, connect, || {
+        panic!("unexpected ARM probe")
+    })
+}
+
+pub(super) fn execute_over<'a>(
+    d: &Deployments,
+    log: Option<&audit::Log>,
+    operation: &str,
+    bytes: &[u8],
+    connect: impl Fn(&Target) -> Result<Sets, ApiError>,
+    open_probe: impl FnOnce() -> Result<Probe<'a>, ApiError>,
 ) -> Result<Value, ApiError> {
     let input: Input = serde_json::from_slice(bytes)
         .map_err(|_| invalid("the request file is not a valid bootstrap-writer request"))?;
@@ -90,12 +121,15 @@ pub(super) fn execute(
         Step::ApproveWriter { .. } => "bootstrap-writer-approve-configuration",
         Step::CapacityRequirements { .. } => "bootstrap-writer-capacity-requirements",
         Step::MeasureImage { .. } => "bootstrap-writer-measure-image",
+        Step::PublishPending { .. } => "bootstrap-writer-publish-pending",
+        Step::RenewPending { .. } => "bootstrap-writer-renew-pending",
+        Step::ProbeWriter { .. } => "bootstrap-writer-probe",
         Step::ReaderPlan { .. } => "bootstrap-writer-reader-plan",
     };
     if !audit_event(log, action_event(CLI_ACTOR, operation, action)) {
         return Err(internal("cannot audit the bootstrap-writer request"));
     }
-    let outcome = request.execute(d, &input.step, connect)?;
+    let outcome = request.execute(d, &input.step, connect, open_probe)?;
     let result = match outcome {
         Outcome::Published(report) => json!({
             "stage": "published", "report": report,

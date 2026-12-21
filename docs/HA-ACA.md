@@ -2489,6 +2489,41 @@ retrying. This measures the **executing binary and scratch volume**, not a
 deployed ACA replica. Both `deployable` and `qualified` remain false. Once
 the writer claims the transfer, neither preclaim step is available.
 
+**Pending validation is separate from deployment.** The writer reads its
+control projection before claiming. With the configuration approval still
+intact and the original epoch-2 transfer unclaimed, use the same
+`bootstrap-writer` request with this `step`:
+
+```json
+{
+  "kind": "publish_pending",
+  "acknowledgement": {"report_id":"<reviewed-id>","expected_epoch":"1","expected_revision":"<reviewed-revision>"}
+}
+```
+
+`pending_published` identifies the source generation and witness revision
+in the Create's own control projection. Only the acknowledged, read-only
+validator for this tenant, operation and lineage is admitted. Use
+`"kind":"renew_pending"` to refresh an existing witness, either before
+claim or after the same writer has published its first head. Renewal
+cannot initialize a missing projection. Neither operation can replace a
+withdrawn or different admission. A concurrent change or a lost write
+response requires checking the current projection before retrying.
+
+After the first head, use `"kind":"probe_writer"` with the same
+acknowledgement for a **read-only** check. Run it from a controller with
+access to the internal ACA hostname. It derives the origin from ARM, checks
+the latest ready revision, and matches `/ready` against the exact Pending
+witness, epoch, six-file mount and SHA-256 of the writer's claim receipt.
+A signed `GET /v1/collections` must confirm the same claim. The app,
+approval, authority, validator and projection must remain stable through
+the check. The probe never renews the ten-second witness. A renewal
+during the check invalidates the observation; start a fresh check.
+
+`writer_observed` is not a deployment receipt or proof of Active freshness.
+None of these steps dispatches an app, qualifies capacity, releases the
+reservation or routes customers. `activated` and `deployable` remain false.
+
 Once the successor claims and publishes its first encrypted baseline, the
 same command can prepare reader inputs while the Create is still unrouted.
 Keep the reviewed acknowledgement and replace `step` with:

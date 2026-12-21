@@ -257,6 +257,10 @@ impl Admission {
         &self.identity
     }
 
+    pub(super) fn claim_receipt_sha256(&self) -> &str {
+        &self.linkage.claim_receipt_sha256
+    }
+
     pub(crate) fn budget(&self) -> Budget {
         self.budget
     }

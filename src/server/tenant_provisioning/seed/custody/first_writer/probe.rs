@@ -1,0 +1,144 @@
+//! Read-only observation of an already claimed successor. No projection
+//! publication, installer receipt, route change or activation proof.
+use super::*;
+use aca::evidence::https;
+
+type ReadOrigin<'a> = dyn Fn(&str, &str, &Value) -> Option<Value> + 'a;
+
+pub(in crate::server::tenant_provisioning) struct Probe<'a> {
+    pub(in crate::server::tenant_provisioning) http: reqwest::blocking::Client,
+    pub(in crate::server::tenant_provisioning) origin: Box<ReadOrigin<'a>>,
+}
+
+pub(super) struct Expected<'a> {
+    pub app: &'a str,
+    pub body: &'a Value,
+    pub epoch: u64,
+    pub claim: &'a str,
+    pub projection: &'a Value,
+    pub seed: &'a SeedReceipt,
+}
+
+impl Probe<'_> {
+    pub(in crate::server::tenant_provisioning) fn managed(
+        operation: &str,
+        controller: &str,
+    ) -> Result<Self, ApiError> {
+        let arm = arm::ArmClient::new(
+            BTreeMap::new(),
+            cloud_backup::azure::IdentitySource::from_env(),
+            Some(controller.to_owned()),
+        )?
+        .with_bound_creates(operation)?;
+        Ok(Self {
+            http: https::builder().build().map_err(|_| proof_refused())?,
+            origin: Box::new(move |id, owner, body| arm.installed_writer(id, owner, body)),
+        })
+    }
+
+    pub(super) fn observe(
+        &self,
+        request: &Request<'_>,
+        ops: &Operations,
+        publisher: &projection::Publisher,
+        signer: &ValidatorSigner,
+        expected: &Expected<'_>,
+        recheck: impl Fn() -> Result<(), ApiError>,
+    ) -> Result<Value, ApiError> {
+        let intent = request.intent;
+        let tenant = &intent.tenant_id;
+        let pending = request.pending(expected.seed);
+        let source = publisher.source();
+        let (state, version) = source.read()?;
+        let grant = request.check_slot(ops, &state, expected.seed)?;
+        if version.trim().is_empty() {
+            return Err(proof_refused());
+        }
+        let inspect = || publisher.observe_pending(tenant, &pending, &state, unix_ms);
+        let (witness, etag) = inspect()?;
+        let owner = format!("{}:{tenant}", aca::OWNER_TAG);
+        let origin =
+            || (self.origin)(expected.app, &owner, expected.body).ok_or_else(proof_refused);
+        let app = origin()?;
+        let host = Served::fqdn_of(expected.app, &app).ok_or_else(proof_refused)?;
+        let revision = aca::at(&app, &["properties", "latestReadyRevisionName"])
+            .ok()
+            .flatten()
+            .and_then(Value::as_str)
+            .ok_or_else(proof_refused)?;
+        let name = host.split('.').next().ok_or_else(proof_refused)?;
+        if revision.len() > arm::NAME_MAX
+            || !revision
+                .strip_prefix(&format!("{name}--"))
+                .is_some_and(|suffix| {
+                    !suffix.is_empty()
+                        && suffix
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                })
+            || aca::at(&app, &["properties", "latestRevisionName"])
+                .ok()
+                .flatten()
+                .and_then(Value::as_str)
+                != Some(revision)
+        {
+            return Err(proof_refused());
+        }
+        let url =
+            reqwest::Url::parse(&format!("https://{host}/ready")).map_err(|_| proof_refused())?;
+        let ready = Served::ready_get_with(&self.http, &url).map_err(|_| proof_refused())?;
+        let served = Served::observe(expected.app, &app, &ready).ok_or_else(proof_refused)?;
+        if served.epoch != expected.epoch
+            || served.pending_operation.as_ref() != Some(&intent.operation_id)
+            || served.generation != witness.source_generation()
+            || served.minimum != served.generation
+            || ready["witness_revision"].as_u64() != Some(witness.witness_revision())
+            || ready["claim_receipt_sha256"].as_str() != Some(expected.claim)
+            || ready.get("secret_projection") != Some(expected.projection)
+        {
+            return Err(proof_refused());
+        }
+        // Never send a validator envelope based only on the earlier ARM
+        // read. The same app and Pending version must bracket the signed GET.
+        let confirm = || {
+            if origin()? != app {
+                return Err(proof_refused());
+            }
+            recheck()?;
+            let (live, current) = source.read()?;
+            let active = request.check_slot(ops, &live, expected.seed)?;
+            if current != version
+                || credentials::Principal::of(&active) != credentials::Principal::of(&grant)
+                || inspect()?.1 != etag
+            {
+                return Err(proof_refused());
+            }
+            Ok(())
+        };
+        confirm()?;
+        served.authenticate(
+            signer,
+            &grant,
+            &pending.audience,
+            served.generation,
+            unix_ms(),
+            |url, token| {
+                let (status, listing) = https::writer_listing(&self.http, url, token)?;
+                if listing["claim_receipt_sha256"].as_str() != Some(expected.claim)
+                    || listing.get("seed_install").is_some()
+                {
+                    return Err("writer_claim_mismatch".into());
+                }
+                Ok(status)
+            },
+        )?;
+        confirm()?;
+        Ok(json!({
+            "stage":"writer_observed", "admission":"pending", "deployable":false,
+            "activated":false, "app_resource_id":expected.app, "revision":revision,
+            "epoch":served.epoch, "claim_receipt_sha256":expected.claim,
+            "generation":served.generation, "witness_revision":witness.witness_revision(),
+            "secret_projection":expected.projection
+        }))
+    }
+}
