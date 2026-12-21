@@ -3,7 +3,7 @@ use super::*;
 use crate::server::{
     authority::WriterProfile,
     backup_policy::Admitted,
-    cloud_backup::{Sets, Target},
+    cloud_backup::{RESTORE_SPACE_MARGIN, Sets, Target, archive::RestorePlan},
     failover::{
         self, LossReport,
         operations::phase_two::lifecycle::{self, Stage, TransferRun, Transferred},
@@ -14,12 +14,43 @@ use bootstrap::{Publish, PublishReceipt};
 
 const BOOTSTRAP: &str = "seed-bootstrap";
 const TRANSFER: &str = "seed-bootstrap-transfer";
+const APPROVAL: &str = "successor-approval.json";
+/// The total ephemeral storage ACA documents for a Consumption replica,
+/// which its EmptyDir volumes share with the container, for each exact
+/// supported writer size. Any other size fails closed.
+const CONSUMPTION: [(f64, &str, u64); 4] = [
+    (0.25, "0.5Gi", 1 << 30),
+    (0.5, "1Gi", 2 << 30),
+    (1.0, "2Gi", 4 << 30),
+    (2.0, "4Gi", 8 << 30),
+];
 
 pub(in crate::server::tenant_provisioning) fn started(journal: &Journal) -> bool {
     journal
         .steps
         .iter()
         .any(|step| step.action.operation == BOOTSTRAP)
+}
+
+fn measurement_failed(error: String) -> ApiError {
+    // Keep the recovery handle for an unreleased pin, not local I/O paths.
+    let message = match error.split_once(": ") {
+        Some(("maintenance_pin_release_failed", _)) => error,
+        Some((code, _))
+            if !code.is_empty()
+                && code
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') =>
+        {
+            format!("encrypted image measurement failed: {code}")
+        }
+        _ => "encrypted image measurement failed".into(),
+    };
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "seed_successor_measurement_failed",
+        message,
+    )
 }
 
 fn mismatch() -> ApiError {
@@ -112,6 +143,15 @@ pub(in crate::server::tenant_provisioning) enum BootstrapStep {
         acknowledgement: TransferAcknowledgement,
         approval: WriterApproval,
     },
+    /// Read-only sizing of the recorded writer configuration approval.
+    CapacityRequirements {
+        acknowledgement: TransferAcknowledgement,
+    },
+    MeasureImage {
+        acknowledgement: TransferAcknowledgement,
+        work_dir: PathBuf,
+        scratch_bytes: u64,
+    },
     ReaderPlan {
         acknowledgement: TransferAcknowledgement,
         reader: reader_inputs::FirstReader,
@@ -130,14 +170,19 @@ pub(in crate::server::tenant_provisioning) struct WriterApproval {
 }
 
 impl WriterApproval {
-    fn record(&self, ops: &Operations, intent: &Intent) -> Result<(), ApiError> {
-        let name = ops.name(&intent.operation_id, "successor-approval.json");
-        let bytes = serde_json::to_vec(&json!({
+    /// The exact record an approval of this create keeps.
+    fn bytes(&self, intent: &Intent) -> Result<Vec<u8>, ApiError> {
+        serde_json::to_vec(&json!({
             "schema":"vlite.seed-successor-approval/1",
             "operation_id":intent.operation_id, "request_digest":intent.request_digest,
             "tenant_id":intent.tenant_id, "approval":self
         }))
-        .map_err(internal)?;
+        .map_err(internal)
+    }
+
+    fn record(&self, ops: &Operations, intent: &Intent) -> Result<(), ApiError> {
+        let name = ops.name(&intent.operation_id, APPROVAL);
+        let bytes = self.bytes(intent)?;
         ops.create(&name, &bytes)?;
         if ops.get(&name)?.ok_or_else(indeterminate)?.0 != bytes {
             return Err(conflict(
@@ -169,6 +214,88 @@ impl From<&LossReport> for TransferAcknowledgement {
 
 fn digest(value: &impl Serialize) -> Result<String, ApiError> {
     Ok(sha256_hex(&serde_json::to_vec(value).map_err(internal)?))
+}
+
+fn approval_mismatch() -> ApiError {
+    conflict(
+        "successor_approval_mismatch",
+        "review the current writer plan for this unclaimed transfer",
+    )
+}
+
+/// The disk an exact-base restore of `restore` needs on the planned
+/// writer's EmptyDir against what its exact supported Consumption size
+/// allows. A measurement or qualification of the writer it is not.
+pub(in crate::server::tenant_provisioning) fn capacity(
+    body: &Value,
+    restore: &RestorePlan,
+    scratch_bytes: Option<u64>,
+) -> Result<Value, ApiError> {
+    let template = &body["properties"]["template"];
+    let main = &template["containers"][0];
+    let (cpu, memory) = (&main["resources"]["cpu"], &main["resources"]["memory"]);
+    let allowance = CONSUMPTION
+        .into_iter()
+        .find(|(vcpu, size, _)| cpu.as_f64() == Some(*vcpu) && memory == *size)
+        .map(|(_, _, bytes)| bytes);
+    let only_data = template["volumes"]
+        .as_array()
+        .and_then(|volumes| volumes.split_first())
+        .is_some_and(|(data, rest)| {
+            *data == json!({"name":"data","storageType":"EmptyDir"})
+                && rest.iter().all(|volume| volume["storageType"] == "Secret")
+        });
+    let (Some(allowance), Some(image), Some(1), None, None, true) = (
+        allowance,
+        main["image"].as_str(),
+        template["containers"].as_array().map(Vec::len),
+        template.get("initContainers"),
+        body["properties"].get("workloadProfileName"),
+        only_data,
+    ) else {
+        return Err(conflict(
+            "seed_successor_capacity_unsupported",
+            "only a single-container writer of 0.25/0.5Gi, 0.5/1Gi, 1/2Gi or 2/4Gi on the Consumption profile whose only non-secret volume is its EmptyDir data volume can be sized",
+        ));
+    };
+    // needed() saturates on overflow, above every supported allowance.
+    let floor = restore.needed();
+    let Some(restored) = restore
+        .database
+        .checked_add(restore.segments)
+        .filter(|_| floor <= allowance)
+    else {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "seed_successor_capacity_insufficient",
+            format!(
+                "restoring the transferred head needs {floor} bytes; the writer's Consumption replica allows {allowance}"
+            ),
+        ));
+    };
+    if let Some(budget) = scratch_bytes
+        && (budget > allowance
+            || restore
+                .exercise_bytes()
+                .is_none_or(|required| required > budget))
+    {
+        return Err(conflict(
+            "seed_successor_capacity_insufficient",
+            "scratch_bytes must cover the restore and the extra spool without exceeding the writer's Consumption allowance",
+        ));
+    }
+    Ok(json!({
+        "writer":{
+            "image":image, "cpu":cpu, "memory":memory, "workload_profile":"Consumption",
+            "volume":"data", "storage_type":"EmptyDir", "emptydir_allowance_bytes":allowance
+        },
+        "restore":{
+            "database_bytes":restore.database, "bundle_bytes":restore.bundle,
+            "segment_bytes":restore.segments, "restored_bytes":restored,
+            "margin_bytes":RESTORE_SPACE_MARGIN, "floor_bytes":floor
+        },
+        "headroom_bytes":allowance - floor
+    }))
 }
 
 impl Request<'_> {
@@ -218,6 +345,10 @@ impl Request<'_> {
             BootstrapStep::Publish {} => None,
             BootstrapStep::Transfer { acknowledgement }
             | BootstrapStep::WriterPlan { acknowledgement }
+            | BootstrapStep::CapacityRequirements { acknowledgement }
+            | BootstrapStep::MeasureImage {
+                acknowledgement, ..
+            }
             | BootstrapStep::ApproveWriter {
                 acknowledgement, ..
             }
@@ -229,6 +360,8 @@ impl Request<'_> {
             step,
             BootstrapStep::WriterPlan { .. }
                 | BootstrapStep::ApproveWriter { .. }
+                | BootstrapStep::CapacityRequirements { .. }
+                | BootstrapStep::MeasureImage { .. }
                 | BootstrapStep::ReaderPlan { .. }
         );
         let intent = self.intent;
@@ -611,7 +744,10 @@ impl Request<'_> {
                 Ok(())
             };
             let plan = match step {
-                BootstrapStep::WriterPlan { .. } | BootstrapStep::ApproveWriter { .. }
+                BootstrapStep::WriterPlan { .. }
+                | BootstrapStep::ApproveWriter { .. }
+                | BootstrapStep::CapacityRequirements { .. }
+                | BootstrapStep::MeasureImage { .. }
                     if live == record.as_ref() && live.phase == authority::Phase::Recovering =>
                 {
                     let plan = runtime::successor::plan(intent, &profile, &bound, policy, &files)?;
@@ -642,21 +778,96 @@ impl Request<'_> {
                     };
                     if let BootstrapStep::ApproveWriter { approval, .. } = step {
                         if *approval != draft {
-                            return Err(conflict(
-                                "successor_approval_mismatch",
-                                "review the current writer plan for this unclaimed transfer",
-                            ));
+                            return Err(approval_mismatch());
                         }
                         recheck()?;
                         draft.record(ops, intent)?;
                         recheck()?;
                         return Ok(Outcome::ConfigurationApproved);
                     }
-                    json!({
-                        "stage":"writer_plan","epoch":done.epoch,"phase_two_id":done.phase_two_id,
-                        "receipt":sealed,"authority_revision":live.revision,"plan":plan,
-                        "approval_draft":draft
-                    })
+                    if matches!(
+                        step,
+                        BootstrapStep::CapacityRequirements { .. }
+                            | BootstrapStep::MeasureImage { .. }
+                    ) {
+                        // Only the exact approval of this very review, read
+                        // twice around the archive reads; never recorded here.
+                        let name = ops.name(op, APPROVAL);
+                        let held = ops.get(&name)?.ok_or_else(|| {
+                            conflict(
+                                "successor_approval_missing",
+                                "approve the current writer configuration before sizing it",
+                            )
+                        })?;
+                        if held.0 != draft.bytes(intent)? || held.1.trim().is_empty() {
+                            return Err(approval_mismatch());
+                        }
+                        let key = resolve_key(input.config, &original)?.ok_or_else(mismatch)?;
+                        let restore = sets.restore_plan_with_key(&receipt.head, Some(&key))?;
+                        let scratch = match step {
+                            BootstrapStep::MeasureImage {
+                                work_dir,
+                                scratch_bytes,
+                                ..
+                            } => {
+                                if !work_dir.is_absolute() {
+                                    return Err(invalid("work_dir must be an absolute path"));
+                                }
+                                Some((work_dir, *scratch_bytes))
+                            }
+                            _ => None,
+                        };
+                        let sized =
+                            capacity(&plan["body"], &restore, scratch.map(|(_, bytes)| bytes))?;
+                        let requirements = json!({
+                            "stage":"capacity_requirements",
+                            "schema":"vlite.seed-successor-capacity/1",
+                            "deployable":false, "qualified":false, "blockers":plan["blockers"],
+                            "app_resource_id":draft.app_resource_id,
+                            "config_digest":draft.config_digest, "receipt":sealed,
+                            "binding_sha256":draft.binding_sha256,
+                            "approval_sha256":sha256_hex(&held.0),
+                            "phase_two_id":done.phase_two_id,
+                            "authority_revision":live.revision, "base":receipt.head,
+                            "archive_policy_sha256":input.policy.sha256,
+                            "writer":sized["writer"], "restore":sized["restore"],
+                            "headroom_bytes":sized["headroom_bytes"],
+                            "next_step":"retain custody; measure and qualify the encrypted writer against these requirements; no writer was deployed",
+                        });
+                        let check_approval = || {
+                            if ops.get(&name)?.as_ref() != Some(&held) {
+                                return Err(approval_mismatch());
+                            }
+                            Ok(())
+                        };
+                        check_approval()?;
+                        if let Some((work_dir, budget)) = scratch {
+                            recheck()?;
+                            let exercise =
+                                crate::server::writer_authority::measure_encrypted_image(
+                                    &sets,
+                                    &before,
+                                    &key,
+                                    work_dir,
+                                    budget,
+                                    unix_ms(),
+                                )
+                                .map_err(measurement_failed)?;
+                            check_approval()?;
+                            json!({
+                                "stage":"image_measured", "qualified":false, "deployable":false,
+                                "requirements":requirements, "exercise":exercise,
+                            })
+                        } else {
+                            requirements
+                        }
+                    } else {
+                        json!({
+                            "stage":"writer_plan","epoch":done.epoch,"phase_two_id":done.phase_two_id,
+                            "receipt":sealed,"authority_revision":live.revision,"plan":plan,
+                            "approval_draft":draft
+                        })
+                    }
                 }
                 BootstrapStep::ReaderPlan { reader, .. } => {
                     if live.epoch != record.epoch

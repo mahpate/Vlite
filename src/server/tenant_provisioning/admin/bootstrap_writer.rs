@@ -88,6 +88,8 @@ pub(super) fn execute(
         Step::Transfer { .. } => "bootstrap-writer-transfer",
         Step::WriterPlan { .. } => "bootstrap-writer-plan",
         Step::ApproveWriter { .. } => "bootstrap-writer-approve-configuration",
+        Step::CapacityRequirements { .. } => "bootstrap-writer-capacity-requirements",
+        Step::MeasureImage { .. } => "bootstrap-writer-measure-image",
         Step::ReaderPlan { .. } => "bootstrap-writer-reader-plan",
     };
     if !audit_event(log, action_event(CLI_ACTOR, operation, action)) {

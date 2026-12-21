@@ -1698,6 +1698,7 @@ fn measure_image_refuses_changed_authority_unmeasurable_space_and_unreleased_pin
     let authority = encrypted_authority(&e, None);
     let before = authority.store.read().unwrap();
     let scratch = tempfile::tempdir().unwrap();
+    let connected = std::cell::Cell::new(false);
     let measure = || {
         let args = [
             "measure-image",
@@ -1716,7 +1717,10 @@ fn measure_image_refuses_changed_authority_unmeasurable_space_and_unreleased_pin
         maintenance_command_with(
             &args,
             hex_env(&KEY),
-            |_, _| Ok(encrypted_authority(&e, None)),
+            |_, _| {
+                connected.set(true);
+                Ok(encrypted_authority(&e, None))
+            },
             || NOON,
         )
         .unwrap_err()
@@ -1724,6 +1728,7 @@ fn measure_image_refuses_changed_authority_unmeasurable_space_and_unreleased_pin
     let existing = scratch.path().join("keep");
     std::fs::write(&existing, b"mine").unwrap();
     assert!(measure().starts_with("invalid_arguments:"));
+    assert!(!connected.get(), "reject invalid scratch before connecting");
     assert_eq!(std::fs::read(&existing).unwrap(), b"mine");
     std::fs::remove_file(existing).unwrap();
     image::inject_free_bytes(scratch.path(), None);

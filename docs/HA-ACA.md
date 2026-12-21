@@ -2381,6 +2381,86 @@ a replacement. `writer_configuration_approved` still reports
 `deployable: false`: it neither approves measured capacity nor sends
 credentials, starts a replica or activates routing.
 
+To size that approved writer **before any deployment**, repeat the same
+`step.acknowledgement` with `step.kind` set to `capacity_requirements` and
+no other step fields. The command regenerates the review and requires the
+recorded approval to match it byte for byte. It reads that record before
+and after reading the transfer's archive metadata. A missing record returns
+`successor_approval_missing`. A changed or corrupt record, or one made stale
+by a later guard change, returns `successor_approval_mismatch`. The command
+never creates, repairs or replaces the record.
+
+The command uses the confirmed encrypted seed key to read the transferred
+base. It reports the writer's database (D), replay segment (S) and bundle
+(B) sizes, plus the restore floor `2(D+S) + B + 64 MiB`.
+`bootstrap.headroom_bytes` is the documented Consumption ephemeral storage
+for the approved size minus that floor. The
+[per-replica allowances](https://learn.microsoft.com/azure/container-apps/storage-mounts#ephemeral-storage)
+are:
+
+| Approved size | Allowance |
+| --- | --- |
+| 0.25 vCPU / 0.5Gi | 1 GiB |
+| 0.5 vCPU / 1Gi | 2 GiB |
+| 1 vCPU / 2Gi | 4 GiB |
+| 2 vCPU / 4Gi | 8 GiB |
+
+The command refuses with `seed_successor_capacity_unsupported` if the
+writer has any other size, a workload profile, a second container or any
+volume besides the `data` `EmptyDir` and `Secret` projections. It refuses
+with `seed_successor_capacity_insufficient` if the floor exceeds the
+allowance.
+
+The result also binds the writer to its approval:
+
+- the approval SHA-256
+- the configuration digest, receipt and binding
+- the phase-two ID and authority revision
+- the base and the archive-policy SHA-256
+
+An exact retry returns the same result. Apart from the local audit log,
+sizing writes nothing.
+
+`capacity_requirements` reports `deployable: false` and `qualified: false`,
+and keeps the plan's blockers. Its numbers are requirements, not
+measurements. The allowance is shared with the container's own writable
+layer. Memory and inode limits are not checked. Measure and qualify the
+encrypted writer image against these figures before any deployment. Its
+capacity file must cover them in its restore envelope.
+
+To rehearse that exact base on Linux without exporting the tenant key,
+keep the same `bootstrap-writer` request and replace `step` with:
+
+```json
+{
+  "kind": "measure_image",
+  "acknowledgement": {"report_id":"<reviewed-id>","expected_epoch":"1","expected_revision":"<reviewed-revision>"},
+  "work_dir": "/mnt/scratch/tenant-exercise",
+  "scratch_bytes": 134217728
+}
+```
+
+Use a fresh, empty directory with an absolute path outside administrator
+storage. Choose `scratch_bytes` at least as large as `restore.floor_bytes`
+plus `restore.restored_bytes` for the second spool, and no larger than
+`writer.emptydir_allowance_bytes`. The example is not a recommended size.
+The controller needs permission to create and remove temporary reader pins.
+It resolves the original seed key in custody; do **not** supply another key
+or use the tagged custody file as an encryption key file.
+
+`seed_successor_measurement_failed` reports the underlying error code
+without local paths. For `maintenance_pin_release_failed` it also identifies
+the retained pin and set for operator recovery.
+
+`image_measured` includes `requirements` and the local encrypted recovery
+`exercise`. The application, archive and transfer must still match the
+review; even a rewrite of the same approval bytes during the exercise
+invalidates the result. A `seed_successor_measurement_failed` error includes
+the underlying failure. Inspect any retained pin or scratch files before
+retrying. This measures the **executing binary and scratch volume**, not a
+deployed ACA replica. Both `deployable` and `qualified` remain false. Once
+the writer claims the transfer, neither preclaim step is available.
+
 Once the successor claims and publishes its first encrypted baseline, the
 same command can prepare reader inputs while the Create is still unrouted.
 Keep the reviewed acknowledgement and replace `step` with:

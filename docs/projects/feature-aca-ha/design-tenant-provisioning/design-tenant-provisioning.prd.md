@@ -1976,6 +1976,37 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   and evidence before and after recording; a stale record never establishes
   deployment authority. No legacy approval, deployment intent, capacity
   qualification, credential delivery or installation receipt is inferred.
+- **Capacity requirements (partial):** `capacity_requirements` takes only
+  the original acknowledgement. It rederives the review against the
+  unclaimed E2 and requires the exact recorded approval with a version,
+  before and after work. Without one it returns
+  `successor_approval_missing`; a changed, corrupt or stale record returns
+  `successor_approval_mismatch`. It never creates or repairs the record.
+  Using the confirmed seed key, it reads the transfer's archive restore
+  metadata. It returns the database, segment and bundle sizes and the floor
+  `2(D+S) + B + 64 MiB`. The floor is checked against the documented
+  Consumption ephemeral allowance for the pinned writer size: 0.25/0.5Gi,
+  0.5/1Gi, 1/2Gi or 2/4Gi gives 1, 2, 4 or 8 GiB. Any other size,
+  workload profile, sidecar or non-`Secret` volume besides `data` is refused as
+  `seed_successor_capacity_unsupported`. A floor above the allowance is
+  refused as `seed_successor_capacity_insufficient`. The result binds the
+  approval digest, configuration, receipt, phase two, authority revision,
+  base and archive-policy digest. It reports `deployable` and `qualified` as
+  false and keeps the plan's blockers. Linux tests cover the missing,
+  corrupt and mid-sizing rewritten approval, stale guard and owner, exact
+  sizes, byte-for-byte non-mutation of the stores and exact replay. It
+  measures nothing, does not check memory or inodes, and neither
+  qualifies nor deploys the writer. A measured encrypted capacity file must
+  still cover these requirements.
+- **Managed preclaim exercise (partial):** `measure_image` repeats the
+  approved sizing checks and uses the in-custody seed key and the same
+  archive connection to restore the exact unclaimed base under a temporary
+  reader pin. Require the restore floor plus one additional full spool
+  within the approved size's allowance. Verify both retained encrypted
+  spools, release the pin, remove private scratch and recheck approval,
+  reservation, guard and authority versions. Report the local platform,
+  executable and sampled allocations alongside the requirements. No
+  deployment, qualification, capacity issuance or writer claim follows.
 - **Internal synchronous startup:** before claiming, check the encrypted
   image, keys and policy against the restore. Configure the archive on the
   claimed paths, stores and ledger, and confirm the first encrypted head
@@ -2002,8 +2033,12 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   with distinct pins. A second synchronous PUT of a changed value is then
   confirmed in the authority head before it is acknowledged. Each follower
   advances only by its own reader step, on its own pin, to sequence 2 with
-  the changed value, the same epoch 2 and lineage. Dropping them releases
-  their pins. After writer shutdown the updated ciphertext is restored
+  the changed value, the same epoch 2 and lineage. Both background workers
+  then poll independently. Without another manual step, both must serve a
+  third acknowledged value at sequence 3 on the same pins. During the
+  swap, only a `reader_stale` refusal or a consistent sequence/value pair
+  is accepted. Stopping the workers releases their pins. After writer
+  shutdown the updated ciphertext is restored
   independently, only with the key, and the capacity ledger is empty.
   No directory entry is published. This does not
   exercise managed identity, network routing or platform storage on ACA.

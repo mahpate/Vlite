@@ -54,17 +54,51 @@ pub(super) fn command(
     let key = encryption_key(values.remove("--encryption-key-file"), env)?
         .ok_or_else(|| invalid("an encryption key is required"))?;
     let shared = values.remove("--shared-key-file").map(PathBuf::from);
-    if !std::fs::symlink_metadata(&work)
+    check_scratch(&work)?;
+    let WriterAuthority { store, sets, .. } = connect(&target, shared.as_deref())?;
+    let observed = store.read().map_err(describe)?;
+    if observed.record.epoch != epoch || observed.record.revision != revision {
+        return Err(conflict());
+    }
+    measure_encrypted_image(&sets, &observed, &key, &work, budget, now)
+}
+
+fn conflict() -> String {
+    fail(
+        "writer_authority_conflict",
+        "the archive or its owner changed",
+    )
+}
+
+fn check_scratch(work: &Path) -> Result<(), String> {
+    if !std::fs::symlink_metadata(work)
         .map_err(io("inspect scratch"))?
         .is_dir()
-        || std::fs::read_dir(&work)
+        || std::fs::read_dir(work)
             .map_err(io("list scratch"))?
             .next()
             .is_some()
     {
-        return Err(invalid("--work-dir must be an empty, real directory"));
+        return Err(fail(
+            "invalid_arguments",
+            "the scratch path must be an empty, real directory",
+        ));
     }
-    let scratch = cloud::private_dir(&work, "encrypted-exercise-").map_err(io("create scratch"))?;
+    Ok(())
+}
+
+/// Keep the resolved key in custody and use only the caller's archive
+/// connection. Never select a replacement head while preparing scratch.
+pub(in crate::server) fn measure_encrypted_image(
+    sets: &Sets,
+    observed: &Observed,
+    key: &crate::EncryptionKey,
+    work: &Path,
+    budget: u64,
+    now: u64,
+) -> Result<Value, String> {
+    check_scratch(work)?;
+    let scratch = cloud::private_dir(work, "encrypted-exercise-").map_err(io("create scratch"))?;
     let result = (|| {
         let root = image::validate_root(scratch.path())?;
         let dir = root.path();
@@ -80,16 +114,10 @@ pub(super) fn command(
                 "cannot confirm the running executable",
             ));
         }
-        let WriterAuthority { store, sets, .. } = connect(&target, shared.as_deref())?;
-        let conflict = || {
-            fail(
-                "writer_authority_conflict",
-                "the archive or its owner changed",
-            )
-        };
-        let observed = store.read().map_err(describe)?;
+        let (objects, prefix) = sets.coordination();
+        let store = AuthorityStore::new(objects, prefix);
         let record = &observed.record;
-        if record.epoch != epoch || record.revision != revision || observed.etag.trim().is_empty() {
+        if observed.etag.trim().is_empty() || store.read().map_err(describe)? != *observed {
             return Err(conflict());
         }
         let owner = || Sets::read_owner(&*store.objects(), store.prefix()).map_err(restore_error);
@@ -109,14 +137,10 @@ pub(super) fn command(
         };
         let head = head.ok_or_else(image::base_missing)?;
         let plan = sets
-            .restore_plan_with_key(head, Some(&key))
+            .restore_plan_with_key(head, Some(key))
             .map_err(restore_error)?;
-        // One restored database plus two complete spools, including the
-        // retained predecessor, with the restore's bundle and margin.
         let required = plan
-            .needed()
-            .checked_add(plan.database)
-            .and_then(|n| n.checked_add(plan.segments))
+            .exercise_bytes()
             .ok_or_else(|| mismatch("image exercise size overflow"))?;
         let volume = image::probe::volume(dir)?;
         if required > budget || required > volume.available_bytes || volume.available_inodes < 3 {
@@ -128,7 +152,7 @@ pub(super) fn command(
         let pin = sets
             .pin_reader(&head.set_id, "encrypted image exercise", now)
             .map_err(restore_error)?;
-        let measured = exercise(&sets, record, head, &pin.id, &key, dir, plan);
+        let measured = exercise(sets, record, head, &pin.id, key, dir, plan);
         if let Err(error) = sets.release_reader(&head.set_id, &pin.id) {
             return Err(fail(
                 "maintenance_pin_release_failed",
@@ -139,7 +163,7 @@ pub(super) fn command(
             ));
         }
         let mut report = measured?;
-        if owner()?.as_ref() != Some(&initial_owner) || store.read().map_err(describe)? != observed
+        if owner()?.as_ref() != Some(&initial_owner) || store.read().map_err(describe)? != *observed
         {
             return Err(conflict());
         }

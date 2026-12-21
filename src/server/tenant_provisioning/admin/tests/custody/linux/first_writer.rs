@@ -5,7 +5,7 @@ use crate::server::{
     cloud_backup::{Sets, Target},
     failover::Loss,
 };
-use seed::custody::first_writer::{Outcome, Request};
+use seed::custody::first_writer::{Outcome, Request, capacity};
 
 #[test]
 fn bootstrap_writer_is_an_explicit_file_only_operator_command() {
@@ -360,6 +360,9 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
     let mut launch = input.clone();
     launch["step"] = json!({"kind":"writer_plan","acknowledgement":ack});
     assert!(execute(&launch).is_err(), "planning must not transfer");
+    let mut sizing = launch.clone();
+    sizing["step"]["kind"] = json!("capacity_requirements");
+    assert!(execute(&sizing).is_err(), "sizing must not transfer");
     assert_eq!(d.ops.journal(op).unwrap(), journal);
     let object = format!(
         "{}sets/{}/objects/{}",
@@ -484,6 +487,7 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
     );
     assert!(run(Some(&stale)).is_err());
     assert!(execute(&launch).is_err(), "missing Create settlement");
+    assert!(execute(&sizing).is_err(), "missing Create settlement");
     let Outcome::Transferred(done) = run(Some(&ack)).unwrap() else {
         panic!()
     };
@@ -567,6 +571,12 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
     wrong["step"]["approval"]["deployable"] = json!(true);
     assert!(execute(&wrong).is_err());
     assert!(rest.memory.raw(&approval_name).is_none());
+    // Sizing needs the recorded approval; it never records one itself.
+    assert_eq!(
+        execute(&sizing).unwrap_err().code,
+        "successor_approval_missing"
+    );
+    assert!(rest.memory.raw(&approval_name).is_none());
     rest.memory
         .fault(Op::Put, &approval_name, Fault::Before, 0, 1);
     assert!(execute(&approve).is_err());
@@ -585,13 +595,206 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
     assert_eq!(stored["approval"], *draft);
     assert_eq!(execute(&approve).unwrap(), approved);
     assert_eq!(execute(&launch).unwrap(), planned);
+    // Sizing the approved writer before any deployment: exact, repeatable
+    // and read-only, from the transfer's authenticated restore metadata.
+    let contents = |store: &Memory| {
+        store
+            .names()
+            .into_iter()
+            .map(|name| {
+                let bytes = store.raw(&name);
+                (name, bytes)
+            })
+            .collect::<Vec<_>>()
+    };
+    let stores = || (contents(&rest.memory), contents(&meta), contents(&data));
+    let before = stores();
+    let sized = execute(&sizing).unwrap();
+    assert_eq!(execute(&sizing).unwrap(), sized);
+    assert_eq!(stores(), before, "sizing must not write");
+    assert_eq!(d.ops.journal(op).unwrap(), settled);
+    assert_eq!(record(), second);
+    let capacity = &sized["bootstrap"];
+    assert_eq!(capacity["stage"], "capacity_requirements");
+    assert_eq!(capacity["deployable"], false);
+    assert_eq!(capacity["qualified"], false);
+    assert_eq!(capacity["approval_sha256"], sha256_hex(&saved));
+    for field in [
+        "app_resource_id",
+        "config_digest",
+        "receipt",
+        "binding_sha256",
+    ] {
+        assert_eq!(capacity[field], draft[field], "{field}");
+    }
+    assert_eq!(capacity["phase_two_id"], done.phase_two_id);
+    assert_eq!(capacity["authority_revision"], second.record.revision);
+    assert_eq!(
+        capacity["archive_policy_sha256"],
+        policy.capture().unwrap().sha256
+    );
+    assert_eq!(capacity["base"], json!(second.record.base));
+    let main = &writer["plan"]["body"]["properties"]["template"]["containers"][0];
+    assert_eq!(
+        capacity["writer"],
+        json!({
+            "image": main["image"], "cpu": 0.5, "memory": "1Gi",
+            "workload_profile": "Consumption", "volume": "data",
+            "storage_type": "EmptyDir", "emptydir_allowance_bytes": 2u64 << 30,
+        })
+    );
+    let loaded = d.ops.load(op).unwrap();
+    let profile = aca::Profile::resolve(&loaded).unwrap();
+    let seed_key = {
+        use seed::SeedKeySource;
+        d.custody()
+            .unwrap()
+            .original(&d.ops, &loaded, &profile, None)
+            .unwrap()
+            .resolve(profile.seed_key_version().unwrap())
+            .unwrap()
+            .unwrap()
+            .key
+    };
+    let restore = sets
+        .restore_plan_with_key(second.record.base.as_ref().unwrap(), Some(&seed_key))
+        .unwrap();
+    assert!(restore.database > 0 && restore.bundle > 0);
+    assert_eq!(
+        capacity["restore"],
+        json!({
+            "database_bytes": restore.database, "bundle_bytes": restore.bundle,
+            "segment_bytes": restore.segments,
+            "restored_bytes": restore.database + restore.segments,
+            "margin_bytes": 64u64 << 20, "floor_bytes": restore.needed(),
+        })
+    );
+    assert_eq!(capacity["headroom_bytes"], (2u64 << 30) - restore.needed());
+    let scratch = tempfile::tempdir().unwrap();
+    let required = restore.needed() + restore.database + restore.segments;
+    let mut measure = sizing.clone();
+    measure["step"]["kind"] = json!("measure_image");
+    measure["step"]["work_dir"] = json!(scratch.path());
+    measure["step"]["scratch_bytes"] = json!(required);
+    let measured = execute(&measure).unwrap();
+    let result = &measured["bootstrap"];
+    assert_eq!(result["stage"], "image_measured");
+    assert_eq!(&result["requirements"], capacity);
+    assert_eq!(result["deployable"], false);
+    assert_eq!(result["qualified"], false);
+    let exercise = &result["exercise"];
+    assert_eq!(exercise["required_scratch_bytes"], required);
+    assert_eq!(
+        exercise["authority_etag_sha256"],
+        sha256_hex(second.etag.as_bytes())
+    );
+    assert_eq!(
+        exercise["manifest_sha256"],
+        capacity["base"]["manifest_sha256"]
+    );
+    assert_eq!(
+        exercise["archived_policy_sha256"],
+        capacity["archive_policy_sha256"]
+    );
+    assert_eq!(exercise["restored_bytes"], restore.database);
+    assert_eq!(exercise["samples"][2]["files"], 3);
+    assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 0);
+    assert_eq!(stores(), before);
+    assert_eq!(record(), second);
+    assert_eq!(fs::read(&key).unwrap(), original);
+    assert!(
+        !measured
+            .to_string()
+            .contains(&scratch.path().display().to_string())
+    );
+    for budget in [required - 1, (2u64 << 30) + 1] {
+        let mut wrong = measure.clone();
+        wrong["step"]["scratch_bytes"] = json!(budget);
+        assert_eq!(
+            execute(&wrong).unwrap_err().code,
+            "seed_successor_capacity_insufficient"
+        );
+    }
+    let mut wrong = measure.clone();
+    wrong["step"]["work_dir"] = json!("relative");
+    assert!(execute(&wrong).is_err());
+    for field in [
+        "qualified",
+        "encryption_key",
+        "approval",
+        "authority_revision",
+    ] {
+        let mut extra = measure.clone();
+        extra["step"][field] = json!(true);
+        assert_eq!(
+            execute(&extra).unwrap_err().code,
+            "operation_request_invalid"
+        );
+    }
+    let unmeasurable = tempfile::tempdir().unwrap();
+    crate::server::writer_authority::image::inject_free_bytes(unmeasurable.path(), None);
+    wrong["step"]["work_dir"] = json!(unmeasurable.path());
+    let failure = execute(&wrong).unwrap_err();
+    assert_eq!(failure.code, "seed_successor_measurement_failed");
+    assert!(failure.message.contains("writer_image_space_insufficient"));
+    assert!(
+        !failure
+            .message
+            .contains(&unmeasurable.path().display().to_string())
+    );
+    assert_eq!(fs::read_dir(unmeasurable.path()).unwrap().count(), 0);
+    assert_eq!(stores(), before);
+    let approval = rest.memory.clone();
+    let (name, bytes) = (approval_name.clone(), saved.clone());
+    meta.hook(Op::Put, "reader-pins/", move || {
+        approval.set_raw(&name, &bytes)
+    });
+    assert_eq!(
+        execute(&measure).unwrap_err().code,
+        "successor_approval_mismatch"
+    );
+    assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 0);
+    assert_eq!(stores(), before);
+    assert_eq!(d.ops.journal(op).unwrap(), settled);
+    let mut wrong = sizing.clone();
+    wrong["step"]["qualified"] = json!(true);
+    assert!(execute(&wrong).is_err(), "no caller-set qualification");
+    wrong = sizing.clone();
+    wrong["step"]["approval"] = draft.clone();
+    assert!(execute(&wrong).is_err());
+    wrong = sizing.clone();
+    wrong["step"]["acknowledgement"] = json!(stale);
+    assert!(execute(&wrong).is_err());
+    // The approval re-recorded while sizing (same bytes, a new version).
+    let (rerecord, archive) = (rest.memory.clone(), data.clone());
+    let (name, bytes) = (approval_name.clone(), saved.clone());
+    rest.memory.hook(Op::Get, &approval_name, move || {
+        archive.hook(Op::Get, "manifest.json", move || {
+            rerecord.set_raw(&name, &bytes)
+        });
+    });
+    assert_eq!(
+        execute(&sizing).unwrap_err().code,
+        "successor_approval_mismatch"
+    );
+    assert_eq!(rest.memory.raw(&approval_name).unwrap(), saved);
+    assert_eq!(execute(&sizing).unwrap(), sized);
     rest.memory.set_raw(&approval_name, b"{}");
+    assert_eq!(
+        execute(&measure).unwrap_err().code,
+        "successor_approval_mismatch"
+    );
+    assert_eq!(
+        execute(&sizing).unwrap_err().code,
+        "successor_approval_mismatch"
+    );
     assert_eq!(
         execute(&approve).unwrap_err().code,
         "successor_approval_conflict"
     );
     assert_eq!(rest.memory.raw(&approval_name).unwrap(), b"{}");
     rest.memory.set_raw(&approval_name, &saved);
+    assert_eq!(execute(&sizing).unwrap(), sized);
     assert!(
         status(&d, op).unwrap()["next_step"]
             .as_str()
@@ -645,6 +848,7 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
     assert!(execute(&command).is_err());
     assert!(execute(&launch).is_err());
     assert!(execute(&approve).is_err());
+    assert!(execute(&sizing).is_err());
     rest.memory.remove(&newer);
     let held = rest.memory.raw(claim).unwrap();
     rest.memory.remove(claim);
@@ -661,6 +865,7 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
     assert_eq!(guarded(), custody);
     assert_eq!(d.ops.journal(op).unwrap(), settled);
     assert_eq!(run(Some(&ack)).unwrap(), Outcome::Transferred(done.clone()));
+    assert_eq!(execute(&sizing).unwrap(), sized);
     let guard_name = format!("{}{}", policy.policy.target.prefix, guard::OBJECT);
     let during_review = meta.clone();
     rest.memory.hook(Op::Put, &approval_name, move || {
@@ -671,13 +876,123 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
         execute(&approve).unwrap_err().code,
         "successor_approval_mismatch"
     );
+    assert_eq!(
+        execute(&sizing).unwrap_err().code,
+        "successor_approval_mismatch",
+        "the recorded approval no longer binds the current guard"
+    );
     assert_eq!(rest.memory.raw(&approval_name).unwrap(), saved);
     let owner = format!("{}owner.json", policy.policy.target.prefix);
     meta.set_raw(&owner, &meta.raw(&owner).unwrap());
     assert!(run(Some(&ack)).is_err(), "owner ETag must remain pinned");
     assert!(execute(&launch).is_err());
+    assert!(execute(&sizing).is_err());
     assert_eq!(record(), second);
     assert_eq!(d.ops.journal(op).unwrap(), settled);
+}
+
+/// ITEM-010: sizing states only the documented allowance of an exact
+/// supported Consumption writer with an EmptyDir data volume, and refuses
+/// any other size or a restore floor beyond that allowance.
+#[test]
+fn writer_capacity_is_bounded_to_supported_consumption_sizes() {
+    use crate::server::cloud_backup::archive::RestorePlan;
+    let size = |body: &Value, restore: &RestorePlan| capacity(body, restore, None);
+    let body = |resources: Value| {
+        json!({"properties":{"template":{
+            "containers":[{"image":"example.azurecr.io/vlite@sha256:00","resources":resources}],
+            "volumes":[{"name":"data","storageType":"EmptyDir"}]}}})
+    };
+    let restore = RestorePlan {
+        database: 1 << 20,
+        bundle: 4096,
+        segments: 512,
+    };
+    for (resources, allowance) in [
+        (json!({"cpu": 0.25, "memory": "0.5Gi"}), 1u64 << 30),
+        (json!({"cpu": 0.5, "memory": "1Gi"}), 2 << 30),
+        (json!({"cpu": 1, "memory": "2Gi"}), 4 << 30),
+        (json!({"cpu": 2, "memory": "4Gi"}), 8 << 30),
+    ] {
+        let sized = size(&body(resources.clone()), &restore).unwrap();
+        assert_eq!(sized["writer"]["cpu"], resources["cpu"]);
+        assert_eq!(sized["writer"]["emptydir_allowance_bytes"], allowance);
+        assert_eq!(sized["restore"]["restored_bytes"], (1 << 20) + 512);
+        assert_eq!(sized["restore"]["floor_bytes"], restore.needed());
+        assert_eq!(sized["headroom_bytes"], allowance - restore.needed());
+    }
+    let unsupported = |body: &Value| size(body, &restore).unwrap_err().code;
+    for resources in [
+        json!({"cpu": 0.75, "memory": "1.5Gi"}),
+        json!({"cpu": 0.5, "memory": "2Gi"}),
+        json!({"cpu": "0.5", "memory": "1Gi"}),
+        json!({"cpu": 4, "memory": "8Gi"}),
+        json!({"cpu": 0.5}),
+    ] {
+        assert_eq!(
+            unsupported(&body(resources)),
+            "seed_successor_capacity_unsupported"
+        );
+    }
+    let supported = body(json!({"cpu": 0.5, "memory": "1Gi"}));
+    let mut changed = supported.clone();
+    changed["properties"]["workloadProfileName"] = json!("D4");
+    assert_eq!(unsupported(&changed), "seed_successor_capacity_unsupported");
+    changed = supported.clone();
+    changed["properties"]["template"]["initContainers"] = json!([{"name":"restore"}]);
+    assert_eq!(unsupported(&changed), "seed_successor_capacity_unsupported");
+    changed = supported.clone();
+    changed["properties"]["template"]["volumes"][0]["storageType"] = json!("AzureFile");
+    assert_eq!(unsupported(&changed), "seed_successor_capacity_unsupported");
+    // Secret projections may accompany `data`; no other disk volume may.
+    let secret = json!({"name":"seed-token","storageType":"Secret","secrets":[]});
+    changed = supported.clone();
+    changed["properties"]["template"]["volumes"]
+        .as_array_mut()
+        .unwrap()
+        .push(secret.clone());
+    assert!(size(&changed, &restore).is_ok());
+    for extra in [
+        json!({"name":"scratch","storageType":"EmptyDir"}),
+        json!({"name":"share","storageType":"AzureFile","storageName":"s"}),
+    ] {
+        let mut more = changed.clone();
+        more["properties"]["template"]["volumes"]
+            .as_array_mut()
+            .unwrap()
+            .push(extra);
+        assert_eq!(unsupported(&more), "seed_successor_capacity_unsupported");
+    }
+    changed["properties"]["template"]["volumes"] = json!([secret]);
+    assert_eq!(unsupported(&changed), "seed_successor_capacity_unsupported");
+    changed = supported.clone();
+    let sidecar = changed["properties"]["template"]["containers"][0].clone();
+    changed["properties"]["template"]["containers"]
+        .as_array_mut()
+        .unwrap()
+        .push(sidecar);
+    assert_eq!(unsupported(&changed), "seed_successor_capacity_unsupported");
+    // A floor of exactly the allowance fits; one byte more, or one past
+    // u64, does not.
+    let smallest = body(json!({"cpu": 0.25, "memory": "0.5Gi"}));
+    let mut exact = RestorePlan {
+        database: 100,
+        bundle: (1 << 30) - 300 - (64 << 20),
+        segments: 50,
+    };
+    let sized = size(&smallest, &exact).unwrap();
+    assert_eq!(sized["restore"]["floor_bytes"], 1u64 << 30);
+    assert_eq!(sized["headroom_bytes"], 0);
+    exact.bundle += 1;
+    assert_eq!(
+        size(&smallest, &exact).unwrap_err().code,
+        "seed_successor_capacity_insufficient"
+    );
+    exact.database = u64::MAX;
+    assert_eq!(
+        size(&supported, &exact).unwrap_err().code,
+        "seed_successor_capacity_insufficient"
+    );
 }
 
 #[test]
@@ -814,6 +1129,58 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
     let guard = guards.current().unwrap().unwrap();
     assert_eq!(guard.operation_id, *op);
     assert_eq!(guard.state, guard::State::WriteEnabled);
+    let mut sizing = launch.clone();
+    sizing["step"]["kind"] = json!("capacity_requirements");
+    let sized = plan(&sizing).unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let mut measure = sizing.clone();
+    measure["step"]["kind"] = json!("measure_image");
+    measure["step"]["work_dir"] = json!(scratch.path());
+    measure["step"]["scratch_bytes"] = json!(128u64 << 20);
+    let observation = sets.read_authority().unwrap().unwrap();
+    let measured = plan(&measure).unwrap();
+    let result = &measured["bootstrap"];
+    assert_eq!(result["requirements"], sized["bootstrap"]);
+    assert_eq!(result["qualified"], false);
+    assert_eq!(result["deployable"], false);
+    let sample = &result["exercise"];
+    assert_eq!(sample["source"], "base");
+    assert_eq!(sample["epoch"], 2);
+    assert_eq!(sample["archive_epoch"], 1);
+    assert_eq!(sample["sequence"], 0);
+    assert_eq!(sample["writer_profile"], json!(WriterProfile::DisposableV1));
+    assert_eq!(
+        sample["manifest_sha256"],
+        sized["bootstrap"]["base"]["manifest_sha256"]
+    );
+    assert_eq!(
+        sample["archived_policy_sha256"],
+        sized["bootstrap"]["archive_policy_sha256"]
+    );
+    assert_eq!(
+        sample["spool_bytes"],
+        sized["bootstrap"]["restore"]["database_bytes"]
+    );
+    for field in ["database_bytes", "segment_bytes", "bundle_bytes"] {
+        assert_eq!(sample[field], sized["bootstrap"]["restore"][field]);
+    }
+    let restore = &sized["bootstrap"]["restore"];
+    assert_eq!(
+        sample["required_scratch_bytes"],
+        restore["floor_bytes"].as_u64().unwrap() + restore["restored_bytes"].as_u64().unwrap()
+    );
+    assert!(
+        sets.reader_pin_snapshot(&before.base.as_ref().unwrap().set_id)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(guards.current().unwrap().as_ref(), Some(&guard));
+    assert_eq!(sample["samples"][2]["files"], 3);
+    assert_eq!(sets.read_authority().unwrap().unwrap(), observation);
+    assert_eq!(d.ops.journal(op).unwrap(), journal);
+    assert_eq!(d.objects.read().unwrap().1, control_version);
+    assert_eq!(plan(&sizing).unwrap(), sized);
+    assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 0);
     let target = policy.target.clone();
     let reopened = connect(&target).unwrap();
     let mut advanced = None;
@@ -830,6 +1197,11 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             assert_eq!(serving.record.head.as_ref().unwrap().sequence, 1);
             assert!(plan(&launch).is_err(), "no second launch after a claim");
             assert!(plan(&review).is_err(), "no stale review after a claim");
+            assert!(plan(&sizing).is_err(), "no preclaim sizing after a claim");
+            assert!(
+                plan(&measure).is_err(),
+                "no measurement of a different epoch or head"
+            );
             assert!(serving.record.writer_id.is_some());
             assert!(
                 bootstrap_writer::execute(&d, None, op, input.to_string().as_bytes(), connect)
@@ -916,13 +1288,13 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             assert_eq!(verified.unwrap().target().source_revision, before.revision);
             assert!(d.ops.journal(reader_op).unwrap().steps.is_empty());
             strict_followers(&reopened, &resolved, before.clone(), &key, put);
-            // Only the confirmed head moved: one more write in the same set.
+            // Only the confirmed head moved: two more writes in the same set.
             let next = reopened.read_authority().unwrap().unwrap().record;
             let (first, head) = (
                 serving.record.head.as_ref().unwrap(),
                 next.head.as_ref().unwrap(),
             );
-            assert_eq!((head.epoch, head.sequence), (2, 2));
+            assert_eq!((head.epoch, head.sequence), (2, 3));
             assert_eq!(
                 (&head.set_id, &head.manifest_sha256),
                 (&first.set_id, &first.manifest_sha256)
@@ -945,8 +1317,8 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
 }
 
 /// Two strict followers enrolled from `resolved` while the writer is live:
-/// each serves the first write, then follows `put`'s changed second write by
-/// its own [`ReaderApply::step`] on its own pin, and releases that pin.
+/// each serves the first write, follows the second by its own step and
+/// follows the third by background polling, all on its original pin.
 fn strict_followers(
     sets: &Sets,
     resolved: &reader_inputs::Resolved,
@@ -959,6 +1331,7 @@ fn strict_followers(
         reader_apply::{self, Step, enrollment},
         serve_mode::unix_ms,
     };
+    use std::time::{Duration, Instant};
     use tower::ServiceExt;
     let scratch = seed_tests::private_dir();
     let file = |name: &str| {
@@ -1012,7 +1385,7 @@ fn strict_followers(
     let pins = || sets.reader_pin_snapshot(&anchor.baseline_set_id).unwrap();
     assert!(pins().is_empty());
     let names = ["reader-one", "reader-two"];
-    let readers = names.map(|name| {
+    let mut readers = names.map(|name| {
         let apply = enroll(name, true, key.clone()).unwrap();
         let slot = scratch.path().join(name).join("reader-a/database.vlite");
         assert!(crate::Database::open_read_only(&slot).is_err());
@@ -1048,25 +1421,30 @@ fn strict_followers(
         .enable_all()
         .build()
         .unwrap();
-    let read = |app: &axum::Router| {
+    let try_read = |app: &axum::Router| {
         let request = axum::http::Request::get("/v1/vectors/42")
             .body(axum::body::Body::empty())
             .unwrap();
         let reply = rt.block_on(app.clone().oneshot(request)).unwrap();
-        assert_eq!(reply.status(), StatusCode::OK);
-        assert_eq!(reply.headers()["x-vlite-epoch"], "2");
-        assert_eq!(reply.headers()["x-vlite-lineage"], anchor.lineage);
-        let sequence = reply.headers()["x-vlite-applied-sequence"]
+        let (parts, body) = reply.into_parts();
+        let bytes = rt.block_on(axum::body::to_bytes(body, 4096)).unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        if parts.status == StatusCode::SERVICE_UNAVAILABLE {
+            // Strict readers refuse reads during the post-swap authority check.
+            assert_eq!(body["error"]["code"], "reader_stale");
+            return None;
+        }
+        assert_eq!(parts.status, StatusCode::OK);
+        assert_eq!(parts.headers["x-vlite-epoch"], "2");
+        assert_eq!(parts.headers["x-vlite-lineage"], anchor.lineage);
+        let sequence = parts.headers["x-vlite-applied-sequence"]
             .to_str()
             .unwrap()
             .parse::<u64>()
             .unwrap();
-        let bytes = rt
-            .block_on(axum::body::to_bytes(reply.into_body(), 4096))
-            .unwrap();
-        let body: Value = serde_json::from_slice(&bytes).unwrap();
-        (sequence, body["vector"].clone())
+        Some((sequence, body["vector"].clone()))
     };
+    let read = |app: &axum::Router| try_read(app).expect("confirmed reader");
     let first = (1, json!([0.5, 0.5, 0.5]));
     let second = (2, json!([0.25, 0.25, 0.25]));
     for (_, _, app) in &readers {
@@ -1086,6 +1464,39 @@ fn strict_followers(
     }
     assert_eq!(held(), live);
     verified.reverify(sets).unwrap();
-    drop(readers);
+    for (apply, service, _) in &mut readers {
+        apply.start(service.clone());
+    }
+    assert_eq!(put(0.125), 3);
+    let third = (3, json!([0.125, 0.125, 0.125]));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut advanced = [false; 2];
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "reader polling timed out: {advanced:?}"
+        );
+        for (i, (_, service, app)) in readers.iter().enumerate() {
+            assert!(service.reader_failure().is_none(), "{}", names[i]);
+            if let Some(seen) = try_read(app) {
+                if seen == third {
+                    advanced[i] = true;
+                } else {
+                    assert!(!advanced[i], "reader regressed: {}", names[i]);
+                    assert_eq!(seen, second);
+                }
+            }
+        }
+        if advanced == [true, true] {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(held(), live);
+    verified.reverify(sets).unwrap();
+    for (apply, service, _) in readers {
+        apply.stop();
+        assert!(service.reader_failure().is_none());
+    }
     assert!(pins().is_empty());
 }

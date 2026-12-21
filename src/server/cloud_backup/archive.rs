@@ -372,6 +372,14 @@ impl RestorePlan {
     pub(in crate::server) fn needed(&self) -> u64 {
         restore_space_needed(self.database.saturating_add(self.segments), self.bundle)
     }
+
+    /// The non-serving exercise retains one more complete spool alongside
+    /// the restore's two copies. This is not a writer capacity reservation.
+    pub(in crate::server) fn exercise_bytes(&self) -> Option<u64> {
+        self.needed()
+            .checked_add(self.database)?
+            .checked_add(self.segments)
+    }
 }
 
 impl HaArchive {
