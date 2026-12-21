@@ -1591,6 +1591,9 @@ fn encrypted_ack_survives_immediate_hard_stop_and_manual_transfer_without_source
         assert_eq!(measured["restored_bytes"], ciphertext.len() as u64);
         assert_eq!(measured["spool_bytes"], measured["restored_bytes"]);
         assert_eq!(measured["samples"][2]["files"], 3);
+        for (i, count) in [2, 3, 4].into_iter().enumerate() {
+            assert_eq!(measured["samples"][i]["scratch_used_inodes"], count);
+        }
         let retained = &measured["samples"][2];
         let used = retained["scratch_used_bytes"].as_u64().unwrap();
         assert!(used >= retained["allocated_bytes"].as_u64().unwrap());

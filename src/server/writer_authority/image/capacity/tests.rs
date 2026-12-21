@@ -495,11 +495,11 @@ fn zero_peaks_invalid_owners_and_arithmetic_overflow_refuse() {
         assert_eq!(admit(&s, &peak()), Err(Unknown::Capacity));
     }
     assert!(matches!(
-        availability(0, 1, 1, 1, 0),
+        availability(0, 1, 1, 1, 1, 0),
         Err(Unknown::Unreadable(_))
     ));
     assert!(matches!(
-        availability(0, u64::MAX, 2, 1, 1),
+        availability(0, 1, u64::MAX, 2, 1, 1),
         Err(Unknown::Unreadable(_))
     ));
 }
@@ -664,13 +664,24 @@ fn walk_includes_subtrees_temporary_files_and_deduplicates_hardlinks() {
     fs::create_dir(&subtree).unwrap();
     let data = subtree.join("data");
     let baseline = native_measure(dir.path()).unwrap().used;
+    let inodes = native_measure(dir.path()).unwrap().used_inodes.unwrap();
+    assert!(inodes >= 3, "root, private directory and subtree: {inodes}");
     fs::write(&data, vec![1; 128 * 1024]).unwrap();
     let allocated = fs::symlink_metadata(&data).unwrap().blocks() * 512;
     assert!(native_measure(dir.path()).unwrap().used >= baseline + allocated);
+    assert_eq!(
+        native_measure(dir.path()).unwrap().used_inodes,
+        Some(inodes + 1)
+    );
     let before = native_measure(dir.path()).unwrap().used;
     fs::hard_link(&data, subtree.join("hardlink")).unwrap();
     symlink(&data, subtree.join("symlink")).unwrap();
     assert!(native_measure(dir.path()).unwrap().used < before + allocated);
+    // The hardlink is the same inode; only the symlink adds one.
+    assert_eq!(
+        native_measure(dir.path()).unwrap().used_inodes,
+        Some(inodes + 2)
+    );
     let before = native_measure(dir.path()).unwrap().used;
     fs::write(
         volume.directory().join("ledger.json.0123456789abcdef.tmp"),
@@ -678,6 +689,10 @@ fn walk_includes_subtrees_temporary_files_and_deduplicates_hardlinks() {
     )
     .unwrap();
     assert!(native_measure(dir.path()).unwrap().used >= before + allocated);
+    assert_eq!(
+        native_measure(dir.path()).unwrap().used_inodes,
+        Some(inodes + 3)
+    );
 }
 
 fn check_injected_platform(file: &CapacityFile, path: &Path) -> Evidence<()> {
@@ -857,7 +872,10 @@ fn walk_accounting_is_platform_neutral_and_fail_closed() {
             directory,
         })
     };
-    assert_eq!(walk(dir.path(), 1, MAX_WALK_ENTRIES, inspect), Ok(14 * 512));
+    assert_eq!(
+        walk(dir.path(), 1, MAX_WALK_ENTRIES, inspect),
+        Ok((14 * 512, 4))
+    );
     assert!(matches!(
         walk(dir.path(), 2, MAX_WALK_ENTRIES, inspect),
         Err(Unknown::Invalid(_))
@@ -892,12 +910,44 @@ fn walk_cap_accepts_exactly_the_cap_including_root() {
             directory: path == dir.path(),
         })
     };
-    assert_eq!(walk(dir.path(), 1, 2, inspect), Ok(1024));
+    assert_eq!(walk(dir.path(), 1, 2, inspect), Ok((1024, 2)));
     fs::write(dir.path().join("two"), b"x").unwrap();
     assert!(matches!(
         walk(dir.path(), 1, 2, inspect),
         Err(Unknown::Unreadable(_))
     ));
+}
+
+#[test]
+fn walk_counts_root_inclusive_distinct_inodes_once_per_hardlink_alias() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["one", "two", "three"] {
+        fs::write(dir.path().join(name), b"x").unwrap();
+    }
+    let entry = |path: &Path, inode: u64| Entry {
+        device: 1,
+        inode,
+        blocks: 8,
+        directory: path == dir.path(),
+    };
+    let distinct = |path: &Path| {
+        let inode = match path.file_name().and_then(|name| name.to_str()) {
+            Some("one") => 2,
+            Some("two") => 3,
+            Some("three") => 4,
+            _ => 1,
+        };
+        Ok(entry(path, inode))
+    };
+    assert_eq!(
+        walk(dir.path(), 1, MAX_WALK_ENTRIES, distinct),
+        Ok((4 * 8 * 512, 4))
+    );
+    let aliased = |path: &Path| Ok(entry(path, if path == dir.path() { 1 } else { 2 }));
+    assert_eq!(
+        walk(dir.path(), 1, MAX_WALK_ENTRIES, aliased),
+        Ok((2 * 8 * 512, 2))
+    );
 }
 
 #[test]
@@ -1119,6 +1169,7 @@ fn injections_use_canonical_roots_and_latest_values() {
         }),
     );
     assert_eq!(measure(&canonical).unwrap().used, 7);
+    assert_eq!(measure(&canonical).unwrap().used_inodes, None);
     inject_measurement(&canonical, None);
     assert!(matches!(measure(&alias), Err(Unknown::Unreadable(_))));
     inject_filesystem(&alias, Some("ext4"));

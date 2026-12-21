@@ -1656,6 +1656,7 @@ fn measure_image_rehearses_the_encrypted_head_without_claiming_or_installing() {
     for (index, sample) in measured["samples"].as_array().unwrap().iter().enumerate() {
         let used = sample["scratch_used_bytes"].as_u64().unwrap();
         let remaining = 2 - index as u64;
+        assert_eq!(sample["scratch_used_inodes"], index + 2);
         assert!(allocated(index) <= used);
         assert!(used + remaining * plan.database <= budget);
         assert!(
@@ -2666,4 +2667,70 @@ fn key_files_and_passphrases_parse_like_server_startup() {
     let error =
         encryption_key(Some(dir.path().join("absent").into()), KeyEnv::default()).unwrap_err();
     assert_eq!(code(&error), "invalid_arguments", "{error}");
+}
+
+#[test]
+fn image_samples_report_no_inodes_for_injected_readings_and_keep_injected_failures() {
+    use super::measure_image::{Scratch, sample};
+    use crate::server::writer_authority::image::capacity;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("image"), b"x").unwrap();
+    let scratch = Scratch {
+        dir: dir.path(),
+        budget: 1 << 30,
+        payload: 0,
+    };
+    capacity::inject_measurement(
+        dir.path(),
+        Some(capacity::Measured {
+            used: 1 << 20,
+            available_bytes: 1 << 30,
+            available_inodes: 10,
+        }),
+    );
+    let reading = sample(&scratch, "restored", 1, 1).unwrap();
+    assert_eq!(reading["files"], 1);
+    assert_eq!(reading["scratch_used_bytes"], 1 << 20);
+    // An injected reading has no walk, so no inode count is invented.
+    assert!(
+        reading
+            .as_object()
+            .unwrap()
+            .contains_key("scratch_used_inodes")
+    );
+    assert_eq!(reading["scratch_used_inodes"], Value::Null);
+    capacity::inject_measurement(dir.path(), None);
+    let error = sample(&scratch, "restored", 1, 1).unwrap_err();
+    assert!(
+        error.starts_with("writer_image_space_insufficient:"),
+        "{error}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn native_image_samples_count_distinct_inodes_and_refuse_aliased_spools() {
+    use super::measure_image::{Scratch, sample};
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("image");
+    let spool = dir.path().join("spool");
+    std::fs::write(&image, vec![1; 4096]).unwrap();
+    let scratch = Scratch {
+        dir: dir.path(),
+        budget: 1 << 40,
+        payload: 0,
+    };
+    let reading = sample(&scratch, "restored", 1, 4096).unwrap();
+    assert_eq!(reading["scratch_used_inodes"], 2, "root and image");
+    std::fs::hard_link(&image, &spool).unwrap();
+    let error = sample(&scratch, "first_spool", 2, 4096).unwrap_err();
+    assert!(
+        error.starts_with("writer_authority_base_mismatch:"),
+        "{error}"
+    );
+    assert!(error.contains("distinct inodes"), "{error}");
+    std::fs::remove_file(&spool).unwrap();
+    std::fs::write(&spool, vec![1; 4096]).unwrap();
+    let reading = sample(&scratch, "first_spool", 2, 4096).unwrap();
+    assert_eq!(reading["scratch_used_inodes"], 3);
 }

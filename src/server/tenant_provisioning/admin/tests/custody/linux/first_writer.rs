@@ -1200,6 +1200,9 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
     );
     assert_eq!(guards.current().unwrap().as_ref(), Some(&guard));
     assert_eq!(sample["samples"][2]["files"], 3);
+    for (i, count) in [2, 3, 4].into_iter().enumerate() {
+        assert_eq!(sample["samples"][i]["scratch_used_inodes"], count);
+    }
     assert_eq!(sets.read_authority().unwrap().unwrap(), observation);
     assert_eq!(d.ops.journal(op).unwrap(), journal);
     assert_eq!(d.objects.read().unwrap().1, control_version);

@@ -188,10 +188,10 @@ pub(in crate::server) fn measure_encrypted_image(
     result
 }
 
-struct Scratch<'a> {
-    dir: &'a Path,
-    budget: u64,
-    payload: u64,
+pub(super) struct Scratch<'a> {
+    pub(super) dir: &'a Path,
+    pub(super) budget: u64,
+    pub(super) payload: u64,
 }
 
 impl Scratch<'_> {
@@ -294,7 +294,7 @@ fn exercise(
     }))
 }
 
-fn sample(
+pub(super) fn sample(
     scratch: &Scratch<'_>,
     phase: &str,
     expected: usize,
@@ -316,6 +316,16 @@ fn sample(
     }
     let remaining = 3 - files as u64;
     let usage = scratch.check(remaining * bytes, remaining)?;
+    // The native walk counts the private directory and each distinct file
+    // once, so a hardlinked spool falls short. Injected readings carry none.
+    if usage
+        .used_inodes
+        .is_some_and(|inodes| inodes != files as u64 + 1)
+    {
+        return Err(mismatch(
+            "exercise files do not have distinct inodes in the measured scratch",
+        ));
+    }
     let allocated = cloud::work::allocated_under(dir).map_err(io("measure allocated bytes"))?;
     if allocated > usage.used {
         return Err(mismatch(
@@ -324,7 +334,7 @@ fn sample(
     }
     Ok(json!({
         "phase":phase, "allocated_bytes":allocated, "files":files,
-        "scratch_used_bytes":usage.used, "available_bytes":usage.available_bytes,
-        "available_inodes":usage.available_inodes,
+        "scratch_used_bytes":usage.used, "scratch_used_inodes":usage.used_inodes,
+        "available_bytes":usage.available_bytes, "available_inodes":usage.available_inodes,
     }))
 }

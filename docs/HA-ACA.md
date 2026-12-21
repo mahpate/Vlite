@@ -511,8 +511,15 @@ pins before retrying; never assume that age proves they are unused.
 `vlite.encrypted-image-exercise/1` reports the executable and filesystem,
 archive identity and sizes, and the caller's `scratch_limit_bytes`. Each
 sample includes `allocated_bytes` for files, `scratch_used_bytes` for the
-whole private directory including its own blocks, `files`, `available_bytes`
-and `available_inodes`. These are **samples, not upper bounds**. The
+whole private directory including its own blocks, `scratch_used_inodes`,
+`files`, `available_bytes` and `available_inodes`. `scratch_used_inodes`
+counts distinct inodes found by the same bounded, single-device walk that
+sums the blocks. It includes the private directory and counts a hardlinked
+file once. A sample whose files do not each have their own inode, such as a
+spool hardlinked to the image, is refused with
+`writer_authority_base_mismatch`. The count is null, and this check is
+skipped, only when a test or fault-barrier build injects the measurement.
+These are **samples, not upper bounds**. The
 command does not impose a filesystem quota. It never claims
 authority, installs an image, serves requests or publishes a snapshot. It
 does not measure a writer's journal, upload failures or ongoing growth,

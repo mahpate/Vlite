@@ -2006,7 +2006,11 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   blocks against the limit with the remaining payload, and free space and
   inodes before download, before replay and at each sample. Verify both
   retained encrypted spools, release the pin, remove private scratch and
-  recheck approval, reservation, guard and authority versions. Report the local platform,
+  recheck approval, reservation, guard and authority versions. Each sample
+  also reports the distinct scratch inodes, including the private directory,
+  from the same bounded, device-checked walk that counts the blocks; a
+  hardlinked file counts once. It refuses a sample whose spool shares
+  another file's inode. Report the local platform,
   executable and sampled allocations alongside the requirements. No
   deployment, qualification, capacity issuance or writer claim follows.
 - **Internal synchronous startup:** before claiming, check the encrypted

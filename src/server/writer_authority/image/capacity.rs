@@ -777,6 +777,7 @@ impl CapacityReservation for Work {
                 used: sample.used,
                 available_bytes: sample.available_bytes,
                 available_inodes: sample.available_inodes,
+                used_inodes: None,
             },
         )?;
         if expected != *sample {
@@ -847,6 +848,9 @@ pub(in crate::server::writer_authority) struct Usage {
     pub used: u64,
     pub available_bytes: u64,
     pub available_inodes: u64,
+    /// Distinct inodes under the root, the root included, from the same
+    /// bounded walk as `used`. `None` unless natively walked.
+    pub used_inodes: Option<u64>,
 }
 
 #[cfg(any(test, feature = "ha-fault-barriers"))]
@@ -911,6 +915,7 @@ pub(in crate::server::writer_authority) fn measure(root: &Path) -> Evidence<Usag
                 used: m.used,
                 available_bytes: m.available_bytes,
                 available_inodes: m.available_inodes,
+                used_inodes: None,
             })
             .ok_or(Unknown::Unreadable("injected measurement"));
     }
@@ -1037,7 +1042,7 @@ fn native_measure(root: &Path) -> Evidence<Usage> {
         .get(&injection_key(root))
         .copied()
         .unwrap_or(cap);
-    let used = walk(root, device, cap, entry_metadata)?;
+    let (used, used_inodes) = walk(root, device, cap, entry_metadata)?;
     let mut stat = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
     // SAFETY: the directory fd and output buffer are valid for fstatvfs.
     if unsafe { libc::fstatvfs(directory.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
@@ -1047,6 +1052,7 @@ fn native_measure(root: &Path) -> Evidence<Usage> {
     let stat = unsafe { stat.assume_init() };
     availability(
         used,
+        used_inodes,
         stat.f_bavail,
         stat.f_frsize,
         stat.f_favail,
@@ -1054,7 +1060,14 @@ fn native_measure(root: &Path) -> Evidence<Usage> {
     )
 }
 
-fn availability(used: u64, blocks: u64, size: u64, inodes: u64, files: u64) -> Evidence<Usage> {
+fn availability(
+    used: u64,
+    used_inodes: u64,
+    blocks: u64,
+    size: u64,
+    inodes: u64,
+    files: u64,
+) -> Evidence<Usage> {
     if files == 0 {
         return Err(Unknown::Unreadable("unmeasurable inode availability"));
     }
@@ -1064,6 +1077,7 @@ fn availability(used: u64, blocks: u64, size: u64, inodes: u64, files: u64) -> E
             .checked_mul(size)
             .ok_or(Unknown::Unreadable("availability overflow"))?,
         available_inodes: inodes,
+        used_inodes: Some(used_inodes),
     })
 }
 
@@ -1086,12 +1100,14 @@ fn entry_metadata(path: &Path) -> Evidence<Entry> {
     })
 }
 
+/// Allocated bytes and distinct inodes, the root included. A hardlink is
+/// counted once; any other entry, a symlink included, is its own inode.
 fn walk(
     root: &Path,
     device: u64,
     cap: usize,
     inspect: impl Fn(&Path) -> Evidence<Entry>,
-) -> Evidence<u64> {
+) -> Evidence<(u64, u64)> {
     let mut pending = vec![root.to_path_buf()];
     let mut visited = std::collections::HashSet::new();
     let mut entries = 0usize;
@@ -1127,7 +1143,7 @@ fn walk(
             }
         }
     }
-    Ok(used)
+    Ok((used, visited.len() as u64))
 }
 
 #[cfg(not(target_os = "linux"))]
