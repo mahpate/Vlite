@@ -4384,6 +4384,136 @@ mod flow {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn synchronous_start_refuses_a_restored_volume_without_room_to_publish_before_claim() {
+        let (fixture, authority, key) = encrypted_restore().await;
+        let (database, _) = authority.image_paths().unwrap();
+        let nonce = authority.image.as_ref().unwrap().nonce.hex();
+        let mut db = crate::Database::open_encrypted(&database, &key).unwrap();
+        db.set_durability(crate::Durability::Full).unwrap();
+        // The restore was released, but the remaining budget cannot even
+        // hold its first retained copy. Do not strand the epoch without a head.
+        fixture.measure(Some((CAPACITY_BUDGET - CAPACITY_OVERHEAD, u64::MAX, 64)));
+        let error = Service::try_new_with_encryption_key(db, key)
+            .unwrap()
+            .with_archive_before_ack()
+            .unwrap()
+            .with_serve_mode(ServeMode::Writer)
+            .unwrap()
+            .with_writer_authority(authority)
+            .err()
+            .expect("insufficient room for synchronous publication");
+        refused(&error, "writer_image_space_insufficient");
+        assert_eq!(fixture.puts(), 0);
+        assert!(fixture.record().writer_id.is_none());
+        let members = membership(&fixture);
+        for name in [members.capacity_name(&nonce), members.claim_name(&nonce)] {
+            assert!(fixture.env.meta.raw(&name).is_none());
+        }
+        quarantined(
+            database.parent().unwrap(),
+            "writer_image_space_insufficient",
+            "restored",
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn synchronous_writes_recheck_capacity_before_mutation_and_can_resume() {
+        for grouped in [false, true] {
+            let (fixture, service, router, _) = encrypted_writer(true, grouped).await;
+            service.spawn_initial_archive_base().await.unwrap();
+            let before = fixture.record();
+            let ledger = fixture.ledger();
+            let full = StatusCode::INSUFFICIENT_STORAGE;
+            for (measurement, expected) in [
+                (
+                    Some((CAPACITY_BUDGET - CAPACITY_OVERHEAD, u64::MAX, 64)),
+                    full,
+                ),
+                (Some((0, CAPACITY_RESERVE, 64)), full),
+                (Some((0, u64::MAX, 1)), full),
+                (None, StatusCode::SERVICE_UNAVAILABLE),
+            ] {
+                fixture.measure(measurement);
+                let (status, _, body) = call(&router, "PUT", "/v1/vectors/3", VECTOR).await;
+                assert_eq!(status, expected, "{body}");
+                let code = if expected == full {
+                    "writer_image_space_insufficient"
+                } else {
+                    "writer_attempt_work_unavailable"
+                };
+                assert_eq!(body["error"]["code"], code);
+                assert_eq!(sequence(&service), 2);
+                assert_eq!(fixture.record(), before);
+                assert_eq!(fixture.ledger(), ledger);
+                assert_eq!(call(&router, "GET", "/ready", "").await.0, StatusCode::OK);
+                assert!(!*service.writer_stop_signal().unwrap().borrow());
+            }
+            fixture.measure(Some((0, CAPACITY_BUDGET, 64)));
+            let (status, _, body) = call(&router, "PUT", "/v1/vectors/3", VECTOR).await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+            assert_eq!(fixture.record().head.unwrap().sequence, 3);
+        }
+    }
+
+    async fn snapshot_cycle(service: &Service) -> Result<Value, crate::server::ApiError> {
+        let runtime = service.admin.cloud.get().unwrap().clone();
+        let handle = crate::server::backup_policy::Handle::new(service);
+        tokio::task::spawn_blocking(move || runtime.run_now(&handle))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn synchronous_publication_needs_growth_and_the_grown_spool_but_not_the_previous_one() {
+        use crate::server::cloud_backup::MAX_DATABASE_BYTES;
+        let (fixture, service, router, _) = encrypted_writer(true, false).await;
+        service.spawn_initial_archive_base().await.unwrap();
+        let before = fixture.record();
+        let ledger = fixture.ledger();
+        let attempt = service.writer_attempt.as_ref().unwrap();
+        let database = std::fs::metadata(&attempt.database).unwrap().len();
+        let growth = service.writer_fence.budget().unwrap().bytes;
+        let snapshot = publication_peak(database, 0).unwrap();
+        let available = snapshot.additional_bytes + CAPACITY_RESERVE;
+        let (status, _, body) = call(&router, "POST", "/v1/admin/cloud-backup/run", "").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"]["code"], "archive_ack_unsupported");
+        // Enough bytes and one inode for the raw spool is not enough to
+        // rotate the journal and persist the associated accounting.
+        for (free, inodes) in [
+            (available - 1, snapshot.inodes),
+            (available, snapshot.inodes - 1),
+        ] {
+            fixture.measure(Some((0, free, inodes)));
+            let error = snapshot_cycle(&service).await.unwrap_err();
+            assert_eq!(error.code, "writer_image_space_insufficient");
+            assert_eq!(fixture.record(), before);
+            assert_eq!(fixture.ledger(), ledger);
+        }
+        fixture.measure(Some((0, available, snapshot.inodes)));
+        snapshot_cycle(&service).await.unwrap();
+        assert_ne!(fixture.record().head, before.head);
+
+        let write_bytes = available + 2 * growth;
+        for (free, expected) in [
+            (write_bytes - 1, StatusCode::INSUFFICIENT_STORAGE),
+            (write_bytes, StatusCode::NO_CONTENT),
+        ] {
+            fixture.measure(Some((0, free, snapshot.inodes)));
+            let (status, _, body) = call(&router, "PUT", "/v1/vectors/3", VECTOR).await;
+            assert_eq!(status, expected, "{body}");
+        }
+        assert_eq!(fixture.record().head.unwrap().sequence, 3);
+        assert!(publication_peak(MAX_DATABASE_BYTES - growth, growth).is_ok());
+        for bytes in [MAX_DATABASE_BYTES - growth + 1, u64::MAX] {
+            assert!(matches!(
+                publication_peak(bytes, growth),
+                Err(Unknown::Capacity)
+            ));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn encrypted_attempt_cannot_acknowledge_a_head_after_losing_its_confirmed_position() {
         let (fixture, service, router, _) = encrypted_writer(true, false).await;
         service.spawn_initial_archive_base().await.unwrap();
@@ -4763,6 +4893,53 @@ mod flow {
             written = value;
             expected
         });
+        // Exercise the writer's full snapshot cycle without waiting for the
+        // scheduler. Reclamation removes the old spool, not a second charge.
+        let (before, state) = settled("before rollover");
+        assert_eq!(state.materialized.len(), 1);
+        let (old, &bytes) = state.materialized.iter().next().unwrap();
+        let old = staging.join(old);
+        assert_eq!(std::fs::metadata(&old).unwrap().len(), bytes);
+        assert_eq!(
+            sets.restore_plan_with_key(&first, Some(&key))
+                .unwrap()
+                .database,
+            bytes
+        );
+        assert!(before.used >= allocated(&database) + allocated(&old));
+        let mut kinds = journal_kinds(&work);
+        let report = rt.block_on(snapshot_cycle(&service)).unwrap();
+        let latest = store.read().unwrap().record;
+        let second = latest.head.as_ref().unwrap();
+        assert_ne!(second.set_id, first.set_id);
+        assert_eq!((second.epoch, second.sequence), (2, expected));
+        assert_eq!(report["set_id"], second.set_id);
+        assert_eq!(
+            sets.installed_manifest(&latest).unwrap(),
+            second.manifest_sha256
+        );
+        let (after, state) = settled("replacement baseline");
+        assert_eq!(after.revision, before.revision + 2);
+        assert_eq!(state.materialized.len(), 1);
+        let kept = staging.join(state.materialized.keys().next().unwrap());
+        assert_ne!(old, kept);
+        assert_eq!(
+            std::fs::symlink_metadata(&old).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 1);
+        assert!(after.used >= allocated(&database) + allocated(&kept));
+        kinds.extend(
+            [
+                "spool_reserved",
+                "spool_settled:materialized",
+                "uploads_registered",
+                "uploads_settled:advanced",
+                "spool_reclaimed",
+            ]
+            .map(String::from),
+        );
+        assert_eq!(journal_kinds(&work), kinds);
         drop(router);
         rt.block_on(service.close()).unwrap();
         drop(service);
@@ -4778,7 +4955,7 @@ mod flow {
             assert_eq!(std::fs::metadata(&spool).unwrap().len(), bytes, "{name}");
             assert_eq!(
                 bytes,
-                sets.restore_plan_with_key(&first, Some(&key))
+                sets.restore_plan_with_key(second, Some(&key))
                     .unwrap()
                     .database,
                 "{name}"
@@ -4793,7 +4970,7 @@ mod flow {
             (confirmed.epoch, head.epoch, head.sequence),
             (2, 2, expected)
         );
-        assert_eq!(head.set_id, first.set_id);
+        assert_eq!(confirmed, latest);
         // No second transfer: still E=2 over the same E1 base and claim.
         assert_eq!(confirmed.base.as_ref(), Some(&base));
         assert_eq!(confirmed.writer_id.as_ref(), Some(&writer));

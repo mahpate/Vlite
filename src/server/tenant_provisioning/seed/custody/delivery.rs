@@ -289,6 +289,46 @@ fn init_bound(found: &Value, body: &Value) -> bool {
         })
 }
 
+/// The approved successor has no installer. ARM's desired-subset digest
+/// alone would allow additional init containers and literal env overrides.
+pub(in crate::server::tenant_provisioning) fn successor_bound(
+    operation: &str,
+    id: &str,
+    body: &Value,
+    found: &Value,
+) -> Option<()> {
+    let (_, name) = id.rsplit_once('/')?;
+    let key = aca::seed_key_reference(operation).ok()?;
+    let mut names = Vec::new();
+    refs(body, &mut names)?;
+    let want: std::collections::BTreeSet<_> = names.iter().copied().map(str::to_owned).collect();
+    let mut observed = Vec::new();
+    refs(found, &mut observed)?;
+    let main = container(found)?;
+    let stated = container(body)?;
+    let template = aca::at(found, &["properties", "template"]).ok()??;
+    if !aca::is_bound_app_name(operation, name)
+        || !aca::at(found, &["type"]).ok()??.as_str()?.eq_ignore_ascii_case("Microsoft.App/containerApps")
+        || aca::at(template, &["containers"]).is_err()
+        || aca::at(template, &["initContainers"]).ok()?.is_some_and(|v| {
+            !v.is_null() && !v.as_array().is_some_and(Vec::is_empty)
+        })
+        || ["name", "image", "command", "args", "env", "volumeMounts"].iter().any(|field| {
+            !matches!(aca::at(main, &[field]), Ok(Some(value)) if value == &stated[field])
+        })
+        || (names_storage(main) && !defaulted(main, stated))
+        || names.len() != 8
+        || want.len() != names.len()
+        || !want.contains(key.split_once('@')?.0)
+        || !want.contains(&aca::seed_token_name(operation)?)
+        || observed != names
+        || aca::secret_inventory_drift(want, found)
+    {
+        return None;
+    }
+    Some(())
+}
+
 /// The live app carries the operation's owner, the bound environment and
 /// the retained launch (its generated installer, if any, included, as
 /// [`init_bound`] reads it), and names exactly the delivered secrets.

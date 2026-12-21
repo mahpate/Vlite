@@ -2442,6 +2442,13 @@ The result also binds the writer to its approval:
 An exact retry returns the same result. Apart from the local audit log,
 sizing writes nothing.
 
+`bootstrap.first_publication` reports the additional bytes and inodes
+needed **after restore**. The first snapshot must fit alongside the
+restored database, claim records, runtime state and journal. Compare
+these requirements with the remaining capacity after the restore
+reservation is released, not with the original empty volume. Do not add
+the entire restore peak to this second peak.
+
 `capacity_requirements` reports `deployable: false` and `qualified: false`,
 and keeps the plan's blockers. Its numbers are requirements, not
 measurements. The allowance is shared with the container's own writable
@@ -2516,12 +2523,28 @@ recovery bundle. Its restore peak plus overhead must fit the budget, and
 the budget **plus the free-space reserve** must fit the reviewed
 Consumption replica's allowance. Free space reported by the host can
 exceed the replica's limit.
-The later claim sample is checked after release of that reservation;
-it does not establish how much space was free before the restore.
+The later claim sample must admit the first publication. It does not
+establish how much space was free before the restore or remains now.
 `seed_successor_capacity_unproven` means its membership, capacity or
 claim-time sample could not be verified. Planning does not contact the
 writer. Even an exact match does not qualify the capacity profile, prove
 replica identity or activate a route.
+
+For a disposable writer, ARM readback must match the reviewed internal
+app, launch and mounts, with no installer or other init container. The
+secret inventory must name only the operation's encryption key, backend
+token and six projected files, each once. ARM confirms names and
+references, not the secret values or which files a replica loaded.
+
+In the encrypted disposable writer rehearsal, the writer checks space
+before claiming, before each synchronous write or write group, and before
+cutting a full snapshot. A write must leave room for the metered growth
+in both the database and a replacement snapshot if checkpointing cannot
+continue. The old snapshot is already counted in measured use. A
+pre-write `507 writer_image_space_insufficient` leaves the database
+unchanged. Restore headroom before retrying. This check cannot reserve
+shared space: a failure after commit can still return
+`502 write_outcome_unknown` and stop the writer.
 
 Each reader must fit the current encrypted baseline plus the log frames
 appended by its checkpoints. Repeated segment headers and digests do not

@@ -8,8 +8,8 @@ use crate::server::{
         self, LossReport,
         operations::phase_two::lifecycle::{self, Stage, TransferRun, Transferred},
     },
-    image_quarantine::Peak,
     serve_mode::unix_ms,
+    writer_authority::ClaimedAttempt,
     writer_authority::image::{self, membership::Membership},
 };
 use bootstrap::{Publish, PublishReceipt};
@@ -286,14 +286,14 @@ fn claimed_capacity(
     {
         return Err(unproven());
     }
-    image::capacity::admit(
-        &record.sample,
-        &Peak {
-            additional_bytes: 0,
-            inodes: 0,
-        },
-    )
-    .map_err(|_| unproven())?;
+    // confirmed_seed accepts a snapshot only, so its authenticated length
+    // is exactly the restored length checked by the writer before claim.
+    if restore.segments != 0 {
+        return Err(unproven());
+    }
+    ClaimedAttempt::first_publication_peak(restore.database)
+        .and_then(|baseline| image::capacity::admit(&record.sample, &baseline))
+        .map_err(|_| unproven())?;
     Ok(file.file_sha256)
 }
 
@@ -919,6 +919,9 @@ impl Request<'_> {
                         };
                         let sized =
                             capacity(&plan["body"], &restore, scratch.map(|(_, bytes)| bytes))?;
+                        let baseline = ClaimedAttempt::first_publication_peak(restore.database)
+                            .map_err(|_| conflict("seed_successor_capacity_insufficient",
+                                "the transferred snapshot exceeds the writer's publication limit"))?;
                         let requirements = json!({
                             "stage":"capacity_requirements",
                             "schema":"vlite.seed-successor-capacity/1",
@@ -931,6 +934,8 @@ impl Request<'_> {
                             "authority_revision":live.revision, "base":receipt.head,
                             "archive_policy_sha256":input.policy.sha256,
                             "writer":sized["writer"], "restore":sized["restore"],
+                            "first_publication":{"additional_bytes":baseline.additional_bytes,
+                                "additional_inodes":baseline.inodes},
                             "headroom_bytes":sized["headroom_bytes"],
                             "next_step":"retain custody; measure and qualify the encrypted writer against these requirements; no writer was deployed",
                         });

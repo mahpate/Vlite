@@ -35,7 +35,7 @@ const STATE: &str = "state.json";
 const FORMAT: u32 = 1;
 const INSTALLATION: &str = "installation-id";
 const STAGING: &str = "staging";
-const MAX_FILE: u64 = 64 * 1024;
+pub(super) const MAX_FILE: u64 = 64 * 1024;
 /// IDs kept per list in the persisted collection summary; the HTTP response
 /// and the audit log carry the complete lists.
 const SUMMARY_SAMPLE: usize = 20;
@@ -674,6 +674,7 @@ pub(super) struct Handle {
     file_backed: bool,
     metrics: Arc<Metrics>,
     writer_fence: writer_fence::WriterFence,
+    synchronous_attempt: Option<Arc<writer_authority::ClaimedAttempt>>,
 }
 
 impl Handle {
@@ -688,6 +689,11 @@ impl Handle {
             file_backed: s.ops.file_backed(),
             metrics: s.metrics.clone(),
             writer_fence: s.writer_fence.clone(),
+            synchronous_attempt: if s.archive_before_ack {
+                s.writer_attempt.clone()
+            } else {
+                None
+            },
         }
     }
 
@@ -1418,7 +1424,12 @@ impl Runtime {
                 "the disposable writer's archive runtime has no attempt work port",
             ));
         };
-        if *work.attempt() != attempt {
+        if *work.attempt() != attempt
+            || handle
+                .synchronous_attempt
+                .as_ref()
+                .is_some_and(|claimed| !Arc::ptr_eq(work, &claimed.work))
+        {
             return Err(cloud::work::unavailable(
                 "the archive runtime's attempt work port accounts for another attempt",
             ));
@@ -2513,7 +2524,11 @@ impl Runtime {
             let database = handle.database.upgrade().ok_or_else(unavailable)?;
             let mut owner = database.write().map_err(internal)?;
             let db = owner.as_mut().ok_or_else(unavailable)?;
-            cloud::check_database_size(db.file.0.metadata().map_err(internal)?.len())?;
+            let bytes = db.file.0.metadata().map_err(internal)?.len();
+            cloud::check_database_size(bytes)?;
+            if let Some(attempt) = &handle.synchronous_attempt {
+                attempt.check_publication_space(bytes, 0)?;
+            }
             // A reload installs bindings only under this lock, so the set
             // copied here matches the binding records in the snapshot.
             let current = handle.served.current();
@@ -3186,6 +3201,13 @@ pub(super) fn with_archive_ack<T>(
         || archive.manifest.manifest.source_lineage != lineage_hex(db.lineage())
     {
         return Err(unavailable());
+    }
+    if let Some(budget) = ack.handle.writer_fence.budget() {
+        let attempt = ack.handle.synchronous_attempt.as_ref().ok_or_else(|| {
+            cloud::work::unavailable("the synchronous writer has no claimed image volume")
+        })?;
+        attempt
+            .check_publication_space(db.file.0.metadata().map_err(internal)?.len(), budget.bytes)?;
     }
     let result = write(db);
     let sequence = db.sequence;

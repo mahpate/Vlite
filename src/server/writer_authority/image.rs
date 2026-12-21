@@ -54,6 +54,7 @@ pub(in crate::server) mod probe;
 pub(in crate::server) mod reader;
 
 pub(in crate::server) use root::{Root, validate_root};
+pub(super) use witness::MAX_WITNESS_BYTES;
 pub(in crate::server) use witness::{AttemptRecord, BaseRef, Receipt, Restored};
 use witness::{Image, Intent, Quarantine, Stage};
 

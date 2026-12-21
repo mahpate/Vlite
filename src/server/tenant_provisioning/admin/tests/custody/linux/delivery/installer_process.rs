@@ -642,7 +642,7 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
                 };
                 Ok(arm::record_writer_origin(
                     &intent,
-                    &provenance,
+                    provenance.body(),
                     &current,
                     domain,
                 ))

@@ -79,7 +79,7 @@ pub(in crate::server) struct DisposableWork {
     identity: AttemptIdentity,
     owner: String,
     context: Context,
-    volume: Volume,
+    pub(super) volume: Volume,
     journal: WorkJournal,
     /// `{backup-state}/staging` of the attempt.
     staging: PathBuf,

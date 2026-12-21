@@ -1633,9 +1633,12 @@ fn one<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
 /// which names exist, never their contents. A body without the reader
 /// layout (a writer's) is not compared.
 pub(super) fn secret_drift(desired: Option<&Value>, found: &Value) -> bool {
-    let Some(want) = desired.and_then(reader_secret_names) else {
-        return false;
-    };
+    desired
+        .and_then(reader_secret_names)
+        .is_some_and(|want| secret_inventory_drift(want, found))
+}
+
+pub(super) fn secret_inventory_drift(want: BTreeSet<String>, found: &Value) -> bool {
     let live = one(found, "properties")
         .and_then(|p| one(p, "configuration"))
         .and_then(|c| one(c, "secrets"))

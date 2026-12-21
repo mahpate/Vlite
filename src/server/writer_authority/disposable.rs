@@ -637,13 +637,71 @@ impl Drop for Injectable<'_> {
 /// second policy read could select a different identity after the claim.
 pub(in crate::server) struct ClaimedAttempt {
     pub(in crate::server) work: Arc<dyn AttemptWork>,
+    volume: Volume,
     database: PathBuf,
     backup_state: PathBuf,
     policy: Policy,
     sets: super::Sets,
 }
 
+/// A checkpoint can fall back to a full snapshot before upload registration.
+/// Budget a rotation at each journal call, including a previously failed append.
+/// The volume sample already counts prior spools, journals and abandoned files.
+fn publication_peak(database: u64, growth: u64) -> Evidence<Peak> {
+    use image::journal::{MAX_LINE_BYTES, SUMMARY_MAX_BYTES};
+    const CALLS: u64 = 5;
+    const METADATA: u64 = CALLS * (MAX_LINE_BYTES + SUMMARY_MAX_BYTES)
+        + 2 * image::capacity::MAX_LEDGER_BYTES
+        + 4 * super::super::backup_policy::MAX_FILE;
+    // Allow for the metered frames in both the database and the new copy.
+    let spool = database.checked_add(growth).ok_or(Unknown::Capacity)?;
+    if spool > super::super::cloud_backup::MAX_DATABASE_BYTES {
+        return Err(Unknown::Capacity);
+    }
+    let additional_bytes = spool
+        .checked_add(growth)
+        .and_then(|n| n.checked_add(METADATA))
+        .ok_or(Unknown::Capacity)?;
+    Ok(Peak {
+        additional_bytes,
+        // Summary/segment pairs, spool, ledger replacements and status files.
+        inodes: 2 * CALLS + 1 + 2 + 4,
+    })
+}
+
 impl ClaimedAttempt {
+    /// The post-restore sample precedes the local claim request, receipt,
+    /// image replacement, backup and staging directories, installation ID
+    /// and initial policy/status. Leave room for these before the first cut.
+    pub(in crate::server) fn first_publication_peak(database: u64) -> Evidence<Peak> {
+        let snapshot = publication_peak(database, 0)?;
+        let startup = image::history::MAX_RECORD_BYTES
+            + 2 * image::MAX_WITNESS_BYTES
+            + 4 * super::super::backup_policy::MAX_FILE;
+        Ok(Peak {
+            additional_bytes: snapshot
+                .additional_bytes
+                .checked_add(startup)
+                .ok_or(Unknown::Capacity)?,
+            inodes: snapshot.inodes + 7,
+        })
+    }
+
+    pub(in crate::server) fn check_publication_space(
+        &self,
+        database: u64,
+        growth: u64,
+    ) -> Result<(), ApiError> {
+        self.volume
+            .sample()
+            .and_then(|sample| {
+                image::capacity::admit(&sample, &publication_peak(database, growth)?)
+            })
+            .map_err(|error| {
+                super::super::cloud_backup::work::refusal(&error, "encrypted publication")
+            })
+    }
+
     pub(in crate::server) fn open_synchronous(
         &self,
         fence: &WriterFence,
@@ -759,6 +817,7 @@ pub(super) fn claim(
                 .with_writer_fence(fence)
                 .map(|service| {
                     service.with_writer_attempt(ClaimedAttempt {
+                        volume: work.volume.clone(),
                         work,
                         database: image.attempt.database(),
                         backup_state: image.attempt.backup_state(),
@@ -785,7 +844,7 @@ fn claim_steps(
     policy: &Policy,
     image: &mut PreparedImage,
     sequence: Option<u64>,
-) -> Result<(WriterFence, Arc<dyn AttemptWork>), String> {
+) -> Result<(WriterFence, Arc<DisposableWork>), String> {
     if service.lineage != Some(image.lineage) || sequence != Some(image.sequence) {
         return Err(mismatch(
             "the opened database differs from the restored image",
@@ -810,7 +869,19 @@ fn claim_steps(
     // record that cannot be confirmed is 503, and other bytes already there
     // are `writer_image_attempt_exists`. Each sends no claim request and no
     // CAS, and the caller quarantines the attempt at `restored`.
-    membership.publish_capacity(&capacity_record(image)?)?;
+    let capacity = capacity_record(image)?;
+    if service.archive_before_ack {
+        let restored = image
+            .attempt
+            .restored_image()
+            .ok_or_else(|| mismatch("missing restored image"))?;
+        ClaimedAttempt::first_publication_peak(restored.bytes)
+            .and_then(|peak| image::capacity::admit(&capacity.sample, &peak))
+            .map_err(|error| {
+                image::capacity_refusal("publish the first encrypted baseline", &error, true)
+            })?;
+    }
+    membership.publish_capacity(&capacity)?;
     // Slice C2c: the claim request is published in the history before the
     // one claim CAS. It is write-ahead: the CAS may have been sent, and a
     // request without a receipt is unresolved, neither sent nor unsent (pool
@@ -858,7 +929,7 @@ fn claim_steps(
         .work
         .take()
         .ok_or_else(|| "internal_error: the attempt's work port was already built".to_owned())?;
-    let work: Arc<dyn AttemptWork> = Arc::new(DisposableWork::new(
+    let work = Arc::new(DisposableWork::new(
         identity.clone(),
         parts.context,
         parts.volume,

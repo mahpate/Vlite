@@ -2014,10 +2014,24 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   executable and sampled allocations alongside the requirements. No
   deployment, qualification, capacity issuance or writer claim follows.
 - **Internal synchronous startup:** before claiming, check the encrypted
-  image, keys and policy against the restore. Configure the archive on the
+  image, keys and policy against the restore. Check the post-restore
+  sample against `first_publication` before publishing a claim request.
+  Allow for claim and runtime files, journal rotations, ledger replacements
+  and a new spool. Recheck the same volume before each full snapshot and
+  under the writer lock before a synchronous mutation or group, allowing
+  for growth in both the database and a fallback snapshot. Count the
+  previous spool in measured use, not again in the new peak. Refusal
+  before mutation leaves the writer usable; failures after commit remain
+  ambiguous. The actual spool reservation is still conditional.
+  Configure the archive on the
   claimed paths, stores and ledger, and confirm the first encrypted head
   before binding. A failed publication leaves the listener closed. This
   path uses test-only capacity; it does not qualify encrypted CLI startup.
+- **Successor ARM readback:** verify the original operation-bound app,
+  environment, internal origin, main container launch and exact mounts.
+  Refuse extra init containers, literal overrides and any missing, duplicate
+  or unexpected secret among the key, token and six projected files.
+  Name-only inventory does not prove delivery or authorize activation.
 - **Reader inputs:** `reader_plan` requires the original acknowledgement,
   held Create, recorded signer and trust bundle, serving E2 and verified
   claim and first-head receipts. Reconstruct the exact writer review from
@@ -2034,7 +2048,8 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   authenticated E1 restore, not the advancing E2 head. The peak and overhead
   must fit its budget. The budget plus free-space reserve must fit the
   approved app size even if the node reports more available space. Do not
-  count the released restore reservation again at claim time.
+  count the released restore reservation again at claim time. Require the
+  same first-publication byte and inode headroom as the claiming writer.
   This is an expected mount report, not a
   capacity qualification, a probe or an activation receipt.
   It returns a writer-only reader submission
@@ -2065,7 +2080,11 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   then poll independently. Without another manual step, both must serve a
   third acknowledged value at sequence 3 on the same pins. During the
   swap, only a `reader_stale` refusal or a consistent sequence/value pair
-  is accepted. Stopping the workers releases their pins. After the
+  is accepted. Stopping the workers releases their pins. A second full
+  snapshot through the original runtime changes the set at the same
+  sequence and epoch. Check the five journal events, a single reserve and
+  release, physical removal of the old spool and retention of the new one.
+  After the
   restore, the first baseline, each acknowledged checkpoint and shutdown,
   the volume sample counts measured use and holds no byte or inode
   reservation. The attempt's journal also holds no reserved spool, open

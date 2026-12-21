@@ -15,7 +15,7 @@ pub(in crate::server) const IMAGE_SCHEMA: &str = "vlite.writer-image/1";
 pub(in crate::server) const RECEIPT_SCHEMA: &str = "vlite.writer-image-receipt/1";
 pub(in crate::server) const QUARANTINE_SCHEMA: &str = "vlite.writer-image-quarantine/1";
 /// Largest witness file read.
-const MAX_WITNESS_BYTES: u64 = 64 * 1024;
+pub(in crate::server::writer_authority) const MAX_WITNESS_BYTES: u64 = 64 * 1024;
 
 /// How far an attempt got. `image.json` moves from `intent` to `restored` to
 /// `claimed`, or to `quarantined` from any of them.

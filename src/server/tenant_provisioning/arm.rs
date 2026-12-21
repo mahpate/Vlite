@@ -1253,6 +1253,17 @@ impl ArmClient {
             Self::app_environment(desired)?,
             &expected,
         )?;
+        // Only the legacy installer uses init and a seed bundle. For a
+        // generated Secret-volume writer without it, verify the reviewed
+        // successor launch, not the reader's projection layout.
+        if aca::secret_volume(desired) && aca::seed_install_operation(desired).is_none() {
+            super::seed::custody::delivery::successor_bound(
+                self.bound.as_deref()?,
+                id,
+                desired,
+                &found,
+            )?;
+        }
         Some(found)
     }
 
@@ -7256,12 +7267,12 @@ mod tests {
     #[cfg(target_os = "linux")]
     pub(in crate::server::tenant_provisioning) fn record_writer_origin(
         intent: &Intent,
-        provenance: &KeyProvenance,
+        desired: &Value,
         app: &Value,
         domain: &str,
     ) -> Option<Value> {
         let id = app["id"].as_str().unwrap();
-        let env = ArmClient::app_environment(provenance.body()).unwrap();
+        let env = ArmClient::app_environment(desired).unwrap();
         let environment = json!({"id": env, "location": "West US 2", "properties": {
             "provisioningState": "Succeeded", "defaultDomain": domain
         }});
@@ -7281,7 +7292,7 @@ mod tests {
             .with_bound_creates(&intent.operation_id)
             .unwrap();
         let owner = format!("{OWNER_TAG}:{}", intent.tenant_id);
-        let result = client.installed_writer(id, &owner, provenance.body());
+        let result = client.installed_writer(id, &owner, desired);
         fake.finish();
         result
     }

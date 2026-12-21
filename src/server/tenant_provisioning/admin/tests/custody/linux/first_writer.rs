@@ -194,6 +194,80 @@ fn issue(rest: &mut Fixture, mut d: Deployments, name: &str) -> (Intent, Value) 
     (intent, input)
 }
 
+fn check_successor_origin(intent: &Intent, plan: &Value) {
+    use crate::server::tenant_provisioning::arm;
+    let domain = "blue-1.westus2.azurecontainerapps.io";
+    let name = aca::bound_app_name(&intent.operation_id, "writer").unwrap();
+    let body = &plan["body"];
+    let mut app = body.clone();
+    app["id"] = plan["app_resource_id"].clone();
+    app["type"] = json!("Microsoft.App/containerApps");
+    app["tags"] = json!({(aca::OWNER_TAG):format!("{}:{}", aca::OWNER_TAG, intent.tenant_id)});
+    app["properties"]["configuration"]["ingress"]["fqdn"] =
+        json!(format!("{name}.internal.{domain}"));
+    let template = &body["properties"]["template"];
+    let mut names = vec![json!({"name":template["containers"][0]["env"][4]["secretRef"]})];
+    for volume in &template["volumes"].as_array().unwrap()[1..] {
+        for projection in volume["secrets"].as_array().unwrap() {
+            names.push(json!({"name":projection["secretRef"]}));
+        }
+    }
+    assert_eq!(names.len(), 8);
+    names.reverse();
+    let observe = |app: &Value| arm::record_writer_origin(intent, body, app, domain).is_some();
+    app["properties"]["configuration"]["secrets"] = json!(names);
+    assert!(observe(&app));
+    let mut defaults = app.clone();
+    defaults["properties"]["template"]["containers"][0]["resources"]["ephemeralStorage"] =
+        json!("2Gi");
+    defaults["properties"]["configuration"]["secrets"][0]["value"] = Value::Null;
+    assert!(observe(&defaults));
+    for i in 0..names.len() {
+        let mut missing = app.clone();
+        missing["properties"]["configuration"]["secrets"]
+            .as_array_mut()
+            .unwrap()
+            .remove(i);
+        assert!(!observe(&missing), "missing writer secret {i}");
+    }
+    for extra in [names[0].clone(), json!({"name":"unreviewed"})] {
+        let mut changed = app.clone();
+        changed["properties"]["configuration"]["secrets"]
+            .as_array_mut()
+            .unwrap()
+            .push(extra);
+        assert!(!observe(&changed));
+    }
+    for (path, value) in [
+        (
+            "/properties/configuration/secrets/0",
+            json!({"name":names[0]["name"],"value":"unexpected"}),
+        ),
+        ("/properties/configuration/secrets", Value::Null),
+        ("/properties/configuration/secrets/0/name", json!("other")),
+        (
+            "/properties/template/containers/0/env/1/value",
+            json!("wrong-app"),
+        ),
+        (
+            "/properties/template/volumes/2/secrets/0/secretRef",
+            json!("other"),
+        ),
+    ] {
+        let mut changed = app.clone();
+        *changed.pointer_mut(path).unwrap() = value;
+        assert!(!observe(&changed));
+    }
+    let mut changed = app.clone();
+    changed["properties"]["template"]["initContainers"] = json!([{"name":"extra"}]);
+    assert!(!observe(&changed));
+    let mut changed = app.clone();
+    changed["properties"]["template"]["containers"][0]["ENV"] = json!([]);
+    assert!(!observe(&changed));
+    app["properties"]["template"]["containers"][0]["env"][4]["value"] = json!("unexpected");
+    assert!(!observe(&app));
+}
+
 #[test]
 fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
     let dir = seed_tests::private_dir();
@@ -536,6 +610,7 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
         d.ops.binding(op).unwrap().unwrap().target.app_resource_id
     );
     assert_eq!(writer["plan"]["deployable"], false);
+    check_successor_origin(&intent, &writer["plan"]);
     assert_eq!(
         writer["plan"]["projection_sha256"]["archive-policy.json"],
         policy.capture().unwrap().sha256
@@ -1356,6 +1431,27 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             };
             let (original, _) = members.lookup(&claim.attempt.nonce).unwrap();
             let (record, file) = members.capacity_with_file(&original).unwrap().unwrap();
+            // A valid restore and a non-negative balance do not prove room
+            // for the required first baseline on this post-restore volume.
+            let peak = &sized["bootstrap"]["first_publication"];
+            let bytes = peak["additional_bytes"].as_u64().unwrap() + record.sample.free_reserve;
+            let inodes = peak["additional_inodes"].as_u64().unwrap();
+            for (available, free_inodes, fits) in [
+                (bytes - 1, inodes, false),
+                (bytes, inodes - 1, false),
+                (bytes, inodes, true),
+            ] {
+                let mut edge = record.clone();
+                edge.sample.available_bytes = available;
+                edge.sample.available_inodes = free_inodes;
+                replace(&capacity, &serde_json::to_vec(&edge).unwrap());
+                assert_eq!(
+                    plan(&readers).err().map(|e| e.code),
+                    (!fits).then_some("seed_successor_capacity_unproven"),
+                    "{available} bytes, {free_inodes} inodes"
+                );
+            }
+            replace(&capacity, &saved_capacity);
             let allowance = sized["bootstrap"]["writer"]["emptydir_allowance_bytes"]
                 .as_u64()
                 .unwrap();
@@ -1546,9 +1642,18 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             advanced = Some(next);
         },
     );
-    // After shutdown the claim, its last confirmed head and the guard stay.
-    let advanced = advanced.expect("the live readers ran");
-    assert_eq!(reopened.read_authority().unwrap().unwrap().record, advanced);
+    // The full snapshot changed the set, not the confirmed position or claim.
+    let mut advanced = advanced.expect("the live readers ran");
+    let latest = reopened.read_authority().unwrap().unwrap().record;
+    let prior = advanced.head.as_ref().unwrap();
+    let head = latest.head.as_ref().unwrap();
+    assert_ne!(head.set_id, prior.set_id);
+    assert_ne!(latest.revision, advanced.revision);
+    assert!(head.index_sha256.is_none());
+    assert_eq!((head.epoch, head.sequence), (prior.epoch, prior.sequence));
+    advanced.head.clone_from(&latest.head);
+    advanced.revision.clone_from(&latest.revision);
+    assert_eq!(latest, advanced);
     assert_eq!(guards.current().unwrap(), Some(guard));
     assert_eq!(d.ops.journal(op).unwrap(), journal);
     assert_eq!(d.objects.read().unwrap().1, control_version);
