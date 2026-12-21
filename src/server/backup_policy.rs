@@ -133,6 +133,20 @@ pub(super) struct ArchivePolicy {
 }
 
 impl Policy {
+    fn check_budget(&self, handle: &Handle) -> Result<(), ApiError> {
+        if self
+            .disposable_writer
+            .map(writer_fence::admission::Budget::from)
+            != handle.writer_fence.budget()
+        {
+            return Err(conflict(
+                "archive_policy_invalid",
+                "disposable_writer must equal this writer's startup budget: absent unless it started as a DD-009 disposable writer, and fixed for its startup attempt",
+            ));
+        }
+        Ok(())
+    }
+
     fn archive_interval_ms(&self) -> Option<u64> {
         let archive = self.archive.as_ref().filter(|a| a.enabled)?;
         self.enabled
@@ -1590,17 +1604,7 @@ impl Runtime {
     ) -> Result<Value, ApiError> {
         handle.refusal_for_policy()?;
         policy.validate().map_err(unprocessable)?;
-        // DD-009 S3: the startup profile fixes the budget for the attempt.
-        if policy
-            .disposable_writer
-            .map(writer_fence::admission::Budget::from)
-            != handle.writer_fence.budget()
-        {
-            return Err(conflict(
-                "archive_policy_invalid",
-                "disposable_writer must equal this writer's startup budget: absent unless it started as a DD-009 disposable writer, and fixed for its startup attempt",
-            ));
-        }
+        policy.check_budget(handle)?;
         handle.check_authority(&policy.target, None)?;
         let _active = self.enter()?;
         let _busy = self.try_busy()?;
@@ -3100,9 +3104,11 @@ impl ArchiveAck {
     fn head(&self) -> Result<cloud::archive::HaArchive, ApiError> {
         self.handle.refusal()?;
         let (sets, policy, installation) = self.runtime.connect()?;
-        if policy.archive_interval_ms().is_none() || self.handle.writer_fence.is_disposable() {
+        if policy.archive_interval_ms().is_none() {
             return Err(not_configured());
         }
+        policy.check_budget(&self.handle)?;
+        self.runtime.attempt_work(&self.handle)?;
         self.handle
             .check_authority(&policy.target, Some(&installation))?;
         if sets.owner()?.as_ref() != Some(&installation) {

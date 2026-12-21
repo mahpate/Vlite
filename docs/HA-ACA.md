@@ -215,6 +215,13 @@ the unarchived write budget is exhausted, a failed upload leaves writes
 blocked. A confirmed snapshot restores the budget, but a later acknowledged
 write is absent from a restore of that snapshot. This is asynchronous
 archiving with test capacity, not the archive-before-ack guarantee.
+
+A separate internal rehearsal uses full durability and archive-before-ack
+with the attempt's own archive workspace and write budget. Both grouped
+and individual writes wait for the confirmed checkpoint and an empty
+unarchived backlog. A failed upload or loss of local confirmation stops
+the writer and returns `write_outcome_unknown`. A manual transfer after
+an upload refusal recovered every acknowledged write in this rehearsal.
 This does not enable encrypted `disposable-v1` startup. The capacity profile,
 `authority seed-publish` CLI and no-readers approval path remain keyless.
 

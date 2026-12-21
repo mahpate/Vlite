@@ -4040,11 +4040,11 @@ mod flow {
     const VECTOR: &str = r#"{"vector":[1.0,0.5,-1.0]}"#;
 
     // Fixture capacity exercises the runtime, not production admission.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn encrypted_attempt_claims_and_refills_its_write_budget_only_from_confirmed_heads() {
-        use crate::server::{
-            admin::AdminState, backup_policy::Handle, writer_authority::restore_base,
-        };
+    async fn encrypted_writer(
+        archive_before_ack: bool,
+        grouped: bool,
+    ) -> (Fixture, Service, axum::Router, crate::EncryptionKey) {
+        use crate::server::{admin::AdminState, backup_policy::Handle};
         let key = crate::EncryptionKey::from_bytes([7; 32]);
         let fixture = Fixture::encrypted_base(&key, true);
         let mut authority = fixture.authority(BUDGET);
@@ -4075,9 +4075,16 @@ mod flow {
                 .unwrap();
             authority.image = Some(image);
             let (database, backup_state) = authority.image_paths().unwrap();
-            let db = crate::Database::open_encrypted(&database, &supplied).unwrap();
-            let service = Service::try_new_with_encryption_key(db, supplied)
-                .unwrap()
+            let mut db = crate::Database::open_encrypted(&database, &supplied).unwrap();
+            db.set_durability(crate::Durability::Full).unwrap();
+            let mut service = Service::try_new_with_encryption_key(db, supplied).unwrap();
+            if archive_before_ack {
+                service = service.with_archive_before_ack().unwrap();
+            }
+            if grouped {
+                service = service.with_group_commit(Default::default()).unwrap();
+            }
+            let service = service
                 .with_serve_mode(ServeMode::Writer)
                 .unwrap()
                 .with_writer_authority(authority)
@@ -4098,6 +4105,13 @@ mod flow {
         service.admin = Arc::new(state);
         service.ops.configure_cloud(runtime, Handle::new(&service));
         let router = crate::server::configured_routes(service.clone());
+        (fixture, service, router, key)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn encrypted_attempt_claims_and_refills_its_write_budget_only_from_confirmed_heads() {
+        use crate::server::writer_authority::restore_base;
+        let (fixture, service, router, key) = encrypted_writer(false, false).await;
         for (method, path, body) in [
             ("GET", "/ready", ""),
             ("GET", "/v1/vectors/2", ""),
@@ -4175,6 +4189,87 @@ mod flow {
         assert!(db.get(11).unwrap().is_none());
         assert_eq!(fixture.ledger()["reservations"], json!([]));
         assert_eq!(fixture.env.pins(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn encrypted_attempt_cannot_acknowledge_a_head_after_losing_its_confirmed_position() {
+        let (fixture, service, router, _) = encrypted_writer(true, false).await;
+        service.spawn_initial_archive_base().await.unwrap();
+        let meta = fixture.env.meta.clone();
+        let fence = service.writer_fence.clone();
+        fixture.env.meta.hook(Op::Put, AUTHORITY, move || {
+            // The last owner read follows checkpoint confirmation but precedes the reply.
+            meta.hook(Op::Get, "owner.json", move || {
+                assert!(!fence.needs_snapshot());
+                assert!(fence.admit_read().is_err());
+                fence.mark_archive_unknown("receipt_unapplied");
+            });
+        });
+        let (status, _, body) = call(&router, "PUT", "/v1/vectors/3", VECTOR).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        assert_eq!(body["error"]["code"], "write_outcome_unknown");
+        assert_eq!(fixture.record().head.unwrap().sequence, 3);
+        assert!(service.writer_fence.needs_snapshot());
+        assert!(*service.writer_stop_signal().unwrap().borrow());
+        assert!(service.writer_fence.admit_read().is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn encrypted_attempt_acknowledges_only_recoverable_writes_across_manual_transfer() {
+        use crate::server::writer_authority::restore_base;
+        for grouped in [false, true] {
+            let (fixture, service, router, key) = encrypted_writer(true, grouped).await;
+            service.spawn_initial_archive_base().await.unwrap();
+            let first = fixture.record().head.unwrap();
+            assert_eq!(first.sequence, 2);
+            for id in 3..=11 {
+                let (status, _, body) =
+                    call(&router, "PUT", &format!("/v1/vectors/{id}"), VECTOR).await;
+                assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+                let head = fixture.record().head.unwrap();
+                assert_eq!(head.sequence, id);
+                assert_eq!(head.set_id, first.set_id);
+                assert!(head.index_sha256.is_some());
+            }
+            let confirmed = fixture.record().head.unwrap();
+            fixture
+                .env
+                .data
+                .fault(Op::Put, "/objects/", Fault::Refuse, 0, 1);
+            let (status, _, body) = call(&router, "PUT", "/v1/vectors/12", VECTOR).await;
+            assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+            assert_eq!(body["error"]["code"], "write_outcome_unknown");
+            assert_eq!(sequence(&service), 12);
+            assert!(*service.writer_stop_signal().unwrap().borrow());
+            assert!(service.writer_fence.admit_read().is_err());
+            assert!(service.writer_fence.admit_mutation().is_err());
+            let current = fixture.store.read().unwrap();
+            assert_eq!(current.record.head.as_ref(), Some(&confirmed));
+            let transferred = fixture
+                .store
+                .prepare_transfer(&current, 2, &current.record.revision)
+                .unwrap();
+            assert_eq!(transferred.record.base.as_ref(), Some(&confirmed));
+            let dir = tempfile::tempdir().unwrap();
+            let (path, _) = restore_base(
+                &fixture.env.sets,
+                &transferred.record,
+                &confirmed,
+                dir.path(),
+                "image restore",
+                crate::server::cloud_backup::MAX_DATABASE_BYTES,
+                Some(&key),
+            )
+            .unwrap();
+            let db = crate::Database::open_read_only_encrypted(&path, &key).unwrap();
+            assert_eq!(db.sequence, 11);
+            for id in 1..=11 {
+                assert!(db.get(id).unwrap().is_some());
+            }
+            assert!(db.get(12).unwrap().is_none());
+            assert_eq!(fixture.ledger()["reservations"], json!([]));
+            assert_eq!(fixture.env.pins(), 0);
+        }
     }
 
     /// One request through `router`: its status, headers and JSON body.

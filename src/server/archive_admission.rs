@@ -361,6 +361,14 @@ impl Admission {
         matches!(self.position, Position::Known { .. })
     }
 
+    /// A synchronous reply must cover the entire local ledger, not just a
+    /// matching remote sequence that this attempt has never confirmed.
+    pub(crate) fn fully_archived(&self, sequence: u64) -> bool {
+        self.ledger
+            .is_some_and(|ledger| ledger.sequence == sequence)
+            && self.unarchived() == Ok((0, 0))
+    }
+
     /// Marks the position unknown. Returns whether it was known.
     pub(crate) fn mark_unknown(&mut self, reason: &'static str) -> bool {
         self.generation = self.generation.wrapping_add(1);

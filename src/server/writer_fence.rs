@@ -782,7 +782,12 @@ impl WriterFence {
 
     pub(super) fn confirm_archive(&self, head: &super::authority::HeadRef) -> Result<(), ApiError> {
         if self.verify_then(true, |gate, observed| {
-            if observed.record.head.as_ref() != Some(head) {
+            if observed.record.head.as_ref() != Some(head)
+                || gate
+                    .admission
+                    .as_ref()
+                    .is_some_and(|admission| !admission.fully_archived(head.sequence))
+            {
                 return false;
             }
             gate.archive_pending = false;
