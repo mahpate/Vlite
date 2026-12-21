@@ -376,6 +376,26 @@ impl Publisher {
         &self.source
     }
 
+    /// A readiness check can follow a witnessed renewal, but not skip an
+    /// intervening revision that might have withdrawn the admission.
+    pub(super) fn confirm_pending(&self, previous: &mut Projection) -> Result<(), ApiError> {
+        let (current, digest, _) =
+            read(&*self.store, &self.name, &previous.tenant_id, self.s_ctl_ms)?
+                .ok_or_else(super::proof_refused)?;
+        if previous.pending_operation().is_none()
+            || current.read_start_unix_ms < previous.read_start_unix_ms
+            || !(previous.renewed_by(&current)
+                || digest
+                    == sha256_hex(
+                        &serde_json::to_vec(previous).expect("a projection always serializes"),
+                    ))
+        {
+            return Err(super::proof_refused());
+        }
+        *previous = current;
+        Ok(())
+    }
+
     /// Issues a new witness for `tenant` from a new source read; `wall`
     /// (Unix ms) is read before it. Nothing is written on any refusal.
     pub(in crate::server) fn publish(

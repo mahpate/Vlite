@@ -7635,6 +7635,60 @@ This is local Blob emulator evidence, not proof of Azure storage
 durability, writer exclusion, response timing across transfer, capacity,
 production activation or automatic provisioning on ACA.
 
+**ITEM-010: installer-bound REST readiness (partial, opt-in).**
+Before this slice, the REST `ready` route needed one static set of gateway
+trust and target files per tenant. That was the case even for a generated
+encrypted installer, whose delivery already binds its archive, control
+projection and validator. `"ready": "installed"` in the
+`--tenant-deployments-file` is a strict alternative to the `ready` files
+object. Under it, only a generated encrypted installer's create is proven.
+The archive and control projection are rebound from the authenticated
+retained launch, exactly as delivered. Each is reached as the controller's
+managed identity on the public endpoint, with no emulator or custom
+endpoint. The audience, object and S_ctl are the installed writer's.
+
+Before either derived tenant store is opened, the server requires:
+
+- the linked create, still held by its seed claim;
+- the exact delivered writer;
+- the acknowledged, live, read-only candidate validator;
+- the original seed;
+- settled installer delivery with verified key provenance;
+- an existing tenant signer and its original public commitment.
+
+Readiness reuses `ready_create` with the files path. Installed mode signs
+both writer reads with the original tenant signer in locked admin custody
+and requires both to succeed. It renews only an existing, matching Pending
+admission (`projection_pending_changed` if absent, different or withdrawn).
+Files mode and the CLI retain explicit publication. The administrator check
+does not replace periodic refresh, repair missing signer records, deliver
+a key, approve deployment or activate a route.
+
+Recheck the original journal fence, credential acknowledgement and writer
+delivery intent digest before each derived connection, before the signed
+reads and at proof completion. Require unchanged control-state ETag and
+Pending admission across installer observations. Only a consecutive renewal
+of the same source and admission can advance the observed witness; a gap
+cannot exclude withdrawal. These checks do not make independent reads atomic.
+
+Local regressions cover these cases:
+
+- config parsing, including duplicate fields;
+- unresolved installation and missing signer commitment;
+- refusal before acknowledged delivery;
+- a wrong validator, app or delivery record;
+- a key-only or plain create;
+- cancellation during manifest verification, takeover and loss of delivery;
+- identical control-state rewrite, withdrawal and a concurrent renewal;
+- the derived targets and refusal before the next connection on claim loss.
+
+The non-root Docker/Azurite rehearsal checks the derived targets, audience,
+object and S_ctl against the delivered configuration, probes the encrypted
+writer and confirms withdrawal cannot be undone. It also injects a failed
+second authentication after a valid listing. ARM is scripted; public Azure
+Blob, live ACA and activation remain unqualified. Serving freshness still
+refuses production activation.
+
 **ITEM-012: reader checkpoint and inventory corroboration (partial).**
 The offline collector and the lifecycle publication check require every
 replica's applied sequence to equal the observed serving head's sequence.

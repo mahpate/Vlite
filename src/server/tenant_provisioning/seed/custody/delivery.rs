@@ -831,6 +831,94 @@ pub(in crate::server::tenant_provisioning) fn refresh_pending(
         .map(drop)
 }
 
+/// What `"ready":"installed"` proves readiness over: the generated
+/// installer's create, the archive and control projection its retained
+/// launch was delivered (as the controller's identity), and its recorded
+/// key delivery. Only [`ready_binding`] builds one.
+pub(in crate::server::tenant_provisioning) struct InstalledReady {
+    pub(in crate::server::tenant_provisioning) loaded: Loaded,
+    pub(in crate::server::tenant_provisioning) archive: cloud_backup::Target,
+    pub(in crate::server::tenant_provisioning) control: cloud_backup::Target,
+    pub(in crate::server::tenant_provisioning) provenance: KeyProvenance,
+}
+
+/// The stores readiness may contact for `operation`'s writer `writer_app`
+/// and validator `validator`, with no operator file: exactly the archive
+/// and control projection the create's generated encrypted installer was
+/// delivered, rebound from its authenticated retained launch
+/// ([`bound_installer`]) with the controller's `client_id` in place of the
+/// writer's, as [`deliver`] and [`refresh_pending`] reach them. Only a
+/// create linked to its deployment whose launch is that installer, still
+/// held by the claim that seeded it, with this validator its acknowledged
+/// live read-only candidate, and its key delivery to exactly this writer
+/// recorded against the original and the same seed lineage. Reads the
+/// controller's records only; neither tenant target is opened here.
+pub(in crate::server::tenant_provisioning) fn ready_binding(
+    deployments: &Deployments,
+    operation: &str,
+    writer_app: &str,
+    validator: &str,
+    client_id: Option<String>,
+) -> Result<InstalledReady, ApiError> {
+    let ops = deployments.ops();
+    let loaded = ops.load(operation)?;
+    let intent = &loaded.intent;
+    let Payload::Create {
+        archive_target: target,
+        ..
+    } = &intent.payload
+    else {
+        return Err(invalid("only a create operation proves readiness"));
+    };
+    let deployment = target
+        .as_ref()
+        .and_then(|target| target.deployment_id.as_deref())
+        .ok_or_else(installer_unbound)?;
+    let (linked, profile, _) = archive_target::linked_writer(ops, deployment)?;
+    if linked.intent != *intent {
+        return Err(mismatch());
+    }
+    let body = profile
+        .installer_body(operation)
+        .ok_or_else(installer_unbound)?;
+    profile.require_bound_creates(operation)?;
+    let fence = admin::seed_fence(ops, operation)?;
+    ops.holds(operation, &fence)?;
+    let acknowledged = ops.delivered(operation)?;
+    let pending = pending_validator(deployments, intent)?;
+    if validator != pending.validator || acknowledged.credential_id != pending.validator {
+        return Err(conflict(
+            "validator_unbound",
+            "the validator is not this operation's acknowledged, live read-only candidate credential",
+        ));
+    }
+    let mut provenance = recorded_installer(deployments, &linked, &profile)?;
+    if !provenance.writer.eq_ignore_ascii_case(writer_app) {
+        return Err(provenance_unproven());
+    }
+    if !provenance.pending_install || provenance.seed.lineage != pending.lineage {
+        return Err(install_unproven());
+    }
+    provenance.ready_claim = Some((fence, acknowledged));
+    let bound = bound_installer(ops, &linked, &profile, body)?;
+    let (mut archive, mut control) = (bound.archive, bound.control);
+    archive.client_id = client_id.clone();
+    control.client_id = client_id;
+    Ok(InstalledReady {
+        loaded: linked,
+        archive,
+        control,
+        provenance,
+    })
+}
+
+fn installer_unbound() -> ApiError {
+    conflict(
+        "ready_installer_unbound",
+        "only a generated encrypted installer's create proves readiness from its retained binding",
+    )
+}
+
 /// Credential issuance is a separate administrator action: never mint and
 /// discard the customer's one-time token to get a writer started.
 pub(in crate::server::tenant_provisioning) fn pending_validator(
@@ -922,6 +1010,8 @@ pub(in crate::server::tenant_provisioning) struct KeyProvenance {
     /// For a generated installer's create: the exact completion receipt
     /// its writer must report for the authorized install.
     completion: Option<Vec<u8>>,
+    /// Only the installed REST mode derives its stores under this claim.
+    ready_claim: Option<(Fence, Delivered)>,
     pending_install: bool,
     unresolved_install: Option<(u64, String)>,
     pub(in crate::server::tenant_provisioning) settled_install: bool,
@@ -931,6 +1021,33 @@ pub(in crate::server::tenant_provisioning) struct KeyProvenance {
 }
 
 impl KeyProvenance {
+    pub(in crate::server::tenant_provisioning) fn installed_readiness(&self) -> bool {
+        self.ready_claim.is_some()
+    }
+
+    pub(in crate::server::tenant_provisioning) fn check_ready_claim(
+        &self,
+        ops: &Operations,
+        snapshot: &Snapshot,
+        intent: &Intent,
+    ) -> Result<(), ApiError> {
+        if !admin::pending_create(snapshot, intent) {
+            return Err(proof_refused());
+        }
+        if let Some((fence, acknowledged)) = &self.ready_claim {
+            let op = &self.operation_id;
+            if ops.delivered(op)? != *acknowledged
+                || !ops
+                    .get(&ops.name(op, INTENT))?
+                    .is_some_and(|(raw, _)| sha256_hex(&raw) == self.delivery_digest)
+            {
+                return Err(provenance_unproven());
+            }
+            ops.holds(op, fence)?;
+        }
+        Ok(())
+    }
+
     pub(in crate::server::tenant_provisioning) fn check_storage(
         &self,
         read: impl FnOnce(&str) -> Result<Option<Value>, String>,
@@ -1116,6 +1233,7 @@ pub(in crate::server::tenant_provisioning) fn provenance(
     };
     Ok(Some(KeyProvenance {
         completion,
+        ready_claim: None,
         pending_install,
         unresolved_install,
         settled_install,

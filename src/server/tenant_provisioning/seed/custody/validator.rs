@@ -32,6 +32,24 @@ impl Directory {
         ops: &Operations,
         tenant: &str,
     ) -> Result<Automatic, ApiError> {
+        self.load_validator(ops, tenant, true)
+    }
+
+    /// Observation cannot create a key or finish an interrupted commitment.
+    pub(in super::super::super) fn recorded_validator(
+        &self,
+        ops: &Operations,
+        tenant: &str,
+    ) -> Result<Automatic, ApiError> {
+        self.load_validator(ops, tenant, false)
+    }
+
+    fn load_validator(
+        &self,
+        ops: &Operations,
+        tenant: &str,
+        provision: bool,
+    ) -> Result<Automatic, ApiError> {
         if !is_hex(tenant, 32) {
             return Err(refused());
         }
@@ -51,7 +69,7 @@ impl Directory {
         let path = self.path.join(format!("tenant-validator-{tenant}.key"));
         let file = match open_unfollowed(&path, false) {
             Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(e) if provision && e.kind() == std::io::ErrorKind::NotFound => {
                 // A recorded key that is gone is lost, not replaceable.
                 if ops.get(&record)?.is_some() {
                     return Err(refused());
@@ -88,7 +106,8 @@ impl Directory {
         let public = URL_SAFE_NO_PAD.encode(ring::signature::KeyPair::public_key(&pair).as_ref());
         let expected = record_for(&public)?;
         // A crash after the key but before its record completes here.
-        if !ops.create(&record, &expected)? && ops.get(&record)?.ok_or_else(refused)?.0 != expected
+        if !(provision && ops.create(&record, &expected)?)
+            && ops.get(&record)?.ok_or_else(refused)?.0 != expected
         {
             return Err(refused());
         }

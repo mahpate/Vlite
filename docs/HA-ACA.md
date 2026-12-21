@@ -1353,8 +1353,48 @@ uses the tenant's automatic signer and reports its public `validator_key`.
 The writer must trust the `validator-<tenant>` key in its own gateway
 bundle. Without either signer the proof stays unauthenticated. Signing
 does not establish serving freshness.
-Without that object the route answers 409
+Without a `ready` configuration the route answers 409
 `tenant_deployments_ready_not_configured`.
+
+For generated encrypted installers, set `"ready": "installed"` instead
+of configuring files for one tenant. The server derives the archive and
+control projection from each create's retained launch. It uses the
+controller's managed identity at the default Azure Blob endpoints and
+the writer's audience (`backend-<tenant>`), object (`control/projection.json`)
+and S_ctl (10 s). Before opening either tenant store, it verifies:
+
+- the create is linked to its deployment and still held by the claim that
+  seeded it;
+- `writer_app` is the delivered writer;
+- `validator` is the create's acknowledged, live, read-only candidate
+  credential;
+- the original seed, the settled installer delivery and the existing signer
+  in locked admin custody. Readiness never creates a key or repairs a missing
+  signer record.
+
+A plain or key-only encrypted create is refused with
+`ready_installer_unbound`. A missing or unacknowledged delivery is refused
+with `credential_delivery_unacknowledged`, and another validator with
+`validator_unbound`. Another app, or a changed delivery record, is refused
+with `seed_key_provenance_unproven`. For `seed_install_unproven` after dispatch,
+reconcile the original delivery by readback; a successful PUT alone is
+insufficient. A cancelled create is refused with `operation_not_provisionable`.
+
+**Installed readiness only renews an existing Pending admission.** An absent,
+different or withdrawn admission returns `projection_pending_changed`; this
+check cannot reinstate it. The CLI and the server's files mode retain explicit
+publication. This administrator check is separate from periodic refresh and
+does not approve a deployment, deliver credentials or activate a route.
+
+Before each store connection and around the signed writer checks, the server
+rechecks the original claim, credential acknowledgement and writer delivery
+digest. Both the signed installation listing and the authenticated read must
+succeed. A validator rejection on the latter returns
+`validator_unauthenticated`, not an unauthenticated proof. During observation
+a cancellation, a change to the control-state ETag (even for identical bytes),
+or loss of Pending admission invalidates readiness. A consecutive renewal of
+the same admission and source is allowed; a gap in observed revisions requires
+a fresh check. These are separate object reads, not an atomic snapshot.
 
 **If publication races another change**, select **Check status** first.
 `projection_source_changed` means the control state changed during

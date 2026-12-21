@@ -3441,6 +3441,291 @@ mod linux {
             assert_eq!(memory.raw(&path).unwrap(), refreshed);
         }
 
+        /// `ready` under `"ready":"installed"` for `writer` and `validator`,
+        /// with a store connector that must never be reached: the refusal
+        /// code, after asserting nothing was written.
+        fn installed_refused(
+            d: &Deployments,
+            memory: &Memory,
+            writer: &str,
+            validator: &str,
+        ) -> String {
+            let op = Operations::operation_id(CLI_ACTOR, "contoso");
+            let before = memory.names();
+            let error = crate::server::tenant_provisioning::ready::installed(
+                d,
+                &op,
+                writer,
+                validator,
+                Some("controller-mi".into()),
+                |_| panic!("no store is contacted"),
+            )
+            .unwrap_err();
+            assert_eq!(memory.names(), before);
+            error.code.to_owned()
+        }
+
+        /// `"ready":"installed"` takes no operator target or trust file: it
+        /// contacts exactly the archive and control projection the
+        /// generated installer's retained binding names, as the controller's
+        /// identity, and only after the exact delivered writer, its
+        /// acknowledged live read-only validator, the original seed and
+        /// claim and the recorded installer key delivery are all proven.
+        /// Loss of the reservation, claim or delivery stops the next connection.
+        #[test]
+        fn installed_ready_reaches_only_the_installer_bound_stores_once_proven() {
+            use crate::server::tenant_provisioning::seed::custody::runtime;
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let op = Operations::operation_id(CLI_ACTOR, "contoso");
+            let writer = format!(
+                "{}/{}",
+                WRITER.rsplit_once('/').unwrap().0,
+                aca::bound_app_name(&op, "writer").unwrap()
+            );
+            let refused =
+                |writer: &str, validator: &str| installed_refused(&d, &memory, writer, validator);
+            let intent = reserved_with(&d, "contoso", |p| bound_installer(p, &op)).intent;
+            // Not yet seeded under the admin claim.
+            assert_eq!(
+                refused(&writer, "abcdefgh2345"),
+                "seed_install_unauthorized"
+            );
+            seed_reserved_installer(&d, None, CLI_ACTOR, &intent).unwrap();
+            assert_eq!(
+                refused(&writer, "abcdefgh2345"),
+                "credential_delivery_unacknowledged"
+            );
+            issue_validator(&d, &intent);
+            let validator = d.ops.delivery(&op).unwrap().unwrap().credential_id;
+            assert_eq!(
+                refused(&writer, &validator),
+                "credential_delivery_unacknowledged"
+            );
+            // Delivered, but the validator is not yet acknowledged.
+            let first = arm([status(404), status(201)]);
+            assert_eq!(run(&d, &first).unwrap(), Delivery::Dispatched);
+            assert!(
+                first.sent.borrow()[1]
+                    .1
+                    .contains(writer.rsplit('/').next().unwrap())
+            );
+            assert_eq!(
+                refused(&writer, &validator),
+                "credential_delivery_unacknowledged"
+            );
+            let delivery = d.ops.delivery(&op).unwrap().unwrap();
+            d.ops
+                .acknowledge_delivery(&op, delivery.generation, &delivery.credential_id)
+                .unwrap();
+            // A successful PUT alone does not establish delivery to the
+            // expected app. Reconcile by a single, value-free GET.
+            assert_eq!(refused(&writer, &validator), "seed_install_unproven");
+            let sent: Value =
+                serde_json::from_slice(first.sent.borrow()[1].3.as_ref().unwrap()).unwrap();
+            let mut app = live(&sent);
+            app["id"] = json!(writer);
+            let readback = arm([found(&app)]);
+            assert_eq!(run(&d, &readback).unwrap(), Delivery::NamesPresent);
+            assert_eq!(methods(&readback), ["GET"]);
+            // Another well-formed validator, or any app but the delivered one.
+            assert_eq!(refused(&writer, "abcdefgh2345"), "validator_unbound");
+            let foreign = format!(
+                "{}/{}",
+                WRITER.rsplit_once('/').unwrap().0,
+                aca::bound_app_name(&"f".repeat(32), "writer").unwrap()
+            );
+            for app in [WRITER, foreign.as_str()] {
+                assert_eq!(
+                    refused(app, &validator),
+                    "seed_key_provenance_unproven",
+                    "{app}"
+                );
+            }
+            // A tampered delivery intent proves nothing.
+            let name = d.ops.name(&op, DELIVERY);
+            let original = memory.raw(&name).unwrap();
+            let mut changed: Value = serde_json::from_slice(&original).unwrap();
+            changed["projected_sha256"] = json!("a".repeat(64));
+            memory.set_raw(&name, &serde_json::to_vec(&changed).unwrap());
+            assert_eq!(refused(&writer, &validator), "seed_key_provenance_unproven");
+            memory.set_raw(&name, &original);
+
+            // Readiness observes the original signer; it must not finish
+            // provisioning a missing commitment, even with the key on disk.
+            let commitment = format!("{}/validators/{}.json", d.ops.prefix, intent.tenant_id);
+            let committed = memory.raw(&commitment).unwrap();
+            memory.remove(&commitment);
+            assert_eq!(
+                refused(&writer, &validator),
+                "validator_signer_custody_unproven"
+            );
+            assert!(memory.raw(&commitment).is_none());
+            memory.set_raw(&commitment, &committed);
+
+            // Proven: the record-bound archive, then the control projection,
+            // as the controller's managed identity on the public endpoint.
+            // The second connection fails here, so nothing is published.
+            let expected = linked(1);
+            let control = expected.control_projection.clone().unwrap();
+            let projection = format!("{}{}", control.prefix, runtime::CONTROL_OBJECT);
+            let published = memory.raw(&projection).unwrap();
+            let names = memory.names();
+            let seen = RefCell::new(Vec::new());
+            let error = crate::server::tenant_provisioning::ready::installed(
+                &d,
+                &op,
+                &writer,
+                &validator,
+                Some("controller-mi".into()),
+                |target| {
+                    seen.borrow_mut().push(target.clone());
+                    if seen.borrow().len() > 1 {
+                        return Err(conflict("store_unreachable", "stopped before ARM"));
+                    }
+                    Ok(cloud_backup::Sets::new(
+                        memory.clone(),
+                        memory.clone(),
+                        true,
+                        target.prefix.clone(),
+                    ))
+                },
+            )
+            .unwrap_err();
+            assert_eq!(error.code, "store_unreachable");
+            assert_eq!(memory.names(), names);
+            assert_eq!(memory.raw(&projection).unwrap(), published);
+            let seen = seen.into_inner();
+            assert_eq!(seen.len(), 2);
+            let at = |t: &cloud_backup::Target| {
+                (
+                    t.account.clone(),
+                    t.container.clone(),
+                    t.coordination_container.clone(),
+                    t.prefix.clone(),
+                )
+            };
+            assert_eq!(
+                at(&seen[0]),
+                (
+                    expected.account.clone(),
+                    expected.container.clone(),
+                    expected.coordination_container.clone(),
+                    expected.prefix.clone()
+                )
+            );
+            assert_eq!(
+                at(&seen[1]),
+                (
+                    control.account,
+                    control.container,
+                    control.coordination_container,
+                    control.prefix
+                )
+            );
+            for target in &seen {
+                assert_eq!(target.client_id.as_deref(), Some("controller-mi"));
+                assert!(target.endpoint.is_none());
+                assert!(matches!(
+                    target.auth,
+                    cloud_backup::AuthMode::ManagedIdentity
+                ));
+            }
+
+            let journal = d.ops.name(&op, "journal.json");
+            let acknowledgement = d.ops.name(&op, "delivery.json");
+            for (path, code) in [
+                (
+                    acknowledgement.as_str(),
+                    "credential_delivery_unacknowledged",
+                ),
+                (name.as_str(), "seed_key_provenance_unproven"),
+                (CONTROL, "readiness_unproven"),
+                (journal.as_str(), "actuator_fence_stale"),
+            ] {
+                let prior = memory.raw(path).unwrap();
+                let error = crate::server::tenant_provisioning::ready::installed(
+                    &d,
+                    &op,
+                    &writer,
+                    &validator,
+                    None,
+                    |target| {
+                        assert_eq!(target.container, expected.container);
+                        if path == journal {
+                            let held = fence(&d);
+                            let stopped = crate::server::tenant_provisioning::ActuatorStopped::proven_for_test(
+                                &held.attempt, held.epoch,
+                            );
+                            d.ops.claim(&op, "other", Some(&stopped)).unwrap();
+                        } else if path == CONTROL {
+                            request_cancel(&d.ops, &d.objects, &intent, NOW).unwrap();
+                        } else {
+                            memory.remove(path);
+                        }
+                        Ok(cloud_backup::Sets::new(
+                            memory.clone(), memory.clone(), true, target.prefix.clone(),
+                        ))
+                    },
+                )
+                .unwrap_err();
+                assert_eq!(error.code, code);
+                assert_eq!(memory.raw(&projection).unwrap(), published);
+                if path == CONTROL {
+                    assert_eq!(refused(&writer, &validator), "operation_not_provisionable");
+                }
+                if path != journal {
+                    memory.set_raw(path, &prior);
+                }
+            }
+        }
+
+        /// An acknowledged validator without a delivered installer, and a
+        /// key-only encrypted create even once delivered, derive no store.
+        #[test]
+        fn installed_ready_refuses_an_undelivered_installer_or_a_key_only_create() {
+            let op = Operations::operation_id(CLI_ACTOR, "contoso");
+            let writer = format!(
+                "{}/{}",
+                WRITER.rsplit_once('/').unwrap().0,
+                aca::bound_app_name(&op, "writer").unwrap()
+            );
+            {
+                let dir = seed_tests::private_dir();
+                let memory = Arc::new(Memory::default());
+                let d = open(&memory, dir.path());
+                let intent = reserved_with(&d, "contoso", |p| bound_installer(p, &op)).intent;
+                seed_reserved_installer(&d, None, CLI_ACTOR, &intent).unwrap();
+                issue_validator(&d, &intent);
+                let delivery = d.ops.delivery(&op).unwrap().unwrap();
+                d.ops
+                    .acknowledge_delivery(&op, delivery.generation, &delivery.credential_id)
+                    .unwrap();
+                assert_eq!(
+                    installed_refused(&d, &memory, &writer, &delivery.credential_id),
+                    "seed_key_provenance_unproven"
+                );
+            }
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let intent = staged(&d).intent;
+            assert_eq!(
+                run(&d, &arm([status(404), status(201)])).unwrap(),
+                Delivery::Dispatched
+            );
+            issue_validator(&d, &intent);
+            let delivery = d.ops.delivery(&op).unwrap().unwrap();
+            d.ops
+                .acknowledge_delivery(&op, delivery.generation, &delivery.credential_id)
+                .unwrap();
+            assert_eq!(
+                installed_refused(&d, &memory, WRITER, &delivery.credential_id),
+                "ready_installer_unbound"
+            );
+        }
+
         #[test]
         fn installer_cannot_adopt_a_bound_initial_authority() {
             let dir = seed_tests::private_dir();
@@ -4128,6 +4413,7 @@ mod linux {
             let routed = || d.objects.read().unwrap().0.record_for(&tenant).is_some();
             let captured = RefCell::new(None::<String>);
             let rewrite = std::cell::Cell::new(None::<&str>);
+            let during_manifest = std::cell::Cell::new(None);
             let ready = |validation: Option<&ValidatorSigner>, listing: (u16, Value)| {
                 let generation = std::cell::Cell::new(0);
                 ready_create(
@@ -4165,6 +4451,34 @@ mod linux {
                         .map_err(|_| aca::unknown())
                     },
                     |_| {
+                        match during_manifest.take() {
+                            Some("cancel") => {
+                                request_cancel(&d.ops, &d.objects, intent, t).unwrap()
+                            }
+                            Some("rewrite") => {
+                                memory.set_raw(CONTROL, &memory.raw(CONTROL).unwrap())
+                            }
+                            Some("withdraw") => {
+                                publisher.publish(&tenant, None, || t).unwrap();
+                            }
+                            Some("renew") => {
+                                publisher
+                                    .renew_pending(
+                                        &tenant,
+                                        &projection::Pending {
+                                            operation_id: op.clone(),
+                                            audience: AUDIENCE.into(),
+                                            lineage: receipt.lineage,
+                                            validator: validator.clone(),
+                                        },
+                                        || t,
+                                        |_| Ok(()),
+                                    )
+                                    .unwrap();
+                            }
+                            Some(_) => unreachable!(),
+                            None => {}
+                        }
                         if let Some(name) = rewrite.take() {
                             let key = format!("{}{name}", store.prefix());
                             memory.set_raw(&key, &memory.raw(&key).unwrap());
@@ -4269,8 +4583,18 @@ mod linux {
                 assert!(!routed());
             }
 
+            for change in ["cancel", "rewrite", "withdraw"] {
+                let original = memory.raw(CONTROL).unwrap();
+                during_manifest.set(Some(change));
+                let late = ready(Some(&auto.signer), listing(Some(observation.clone())));
+                assert!(during_manifest.get().is_none() && !routed());
+                assert_eq!(late.unwrap_err().code, "readiness_unproven", "{change}");
+                memory.set_raw(CONTROL, &original);
+            }
+            during_manifest.set(Some("renew"));
             let (proof, route) =
                 ready(Some(&auto.signer), listing(Some(observation.clone()))).unwrap();
+            assert!(during_manifest.get().is_none());
             assert_eq!(route.writer, format!("https://{fqdn}"));
             assert_eq!(route.lineage, receipt.lineage);
             assert_eq!(proof.operation_id, op);

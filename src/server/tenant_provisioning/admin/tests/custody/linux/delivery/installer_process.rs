@@ -383,26 +383,44 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
     assert!(state.record_for(tenant).is_none());
     let validator = d.ops.delivery(op).unwrap().unwrap().credential_id;
     let grant = validator_bound(&d.ops, &state, &intent, &validator, lineage, wall_ms()).unwrap();
-    let signer = d
-        .custody()
-        .unwrap()
-        .validator(&d.ops, tenant)
-        .unwrap()
-        .signer;
     let readback = arm([found(&app)]);
     assert_eq!(
         deliver(&d, "contoso", &fence(&d), &readback, None, None, connect).unwrap(),
         Delivery::NamesPresent
     );
-    let provenance = seed::custody::delivery::provenance(&d.ops, d.handoff().unwrap(), op, app_id)
+    let binding = seed::custody::delivery::ready_binding(&d, op, app_id, &validator, None).unwrap();
+    let signer = d
+        .custody()
         .unwrap()
-        .unwrap();
+        .recorded_validator(&d.ops, tenant)
+        .unwrap()
+        .signer;
+    assert_eq!(binding.loaded.intent, intent);
+    assert_eq!(
+        binding.archive,
+        Target {
+            client_id: None,
+            ..archive
+        }
+    );
+    assert_eq!(
+        binding.control,
+        Target {
+            client_id: None,
+            ..control
+        }
+    );
+    let sets = connect(&binding.archive).unwrap();
+    let provenance = binding.provenance;
     assert!(!provenance.settled_install);
     assert!(provenance.completion() == Some((expected.as_slice(), lineage)));
-    let (store, prefix) = connect(&control).unwrap().coordination();
+    let (store, prefix) = connect(&binding.control).unwrap().coordination();
     let object = trust["control_projection"]["store"]["object"]
         .as_str()
         .unwrap();
+    assert_eq!(object, seed::custody::runtime::CONTROL_OBJECT);
+    assert_eq!(trust["s_ctl_ms"], seed::custody::runtime::S_CTL_MS);
+    assert_eq!(trust["audience"], seed::custody::runtime::audience(tenant));
     let publisher = projection::Publisher::new(
         d.objects.clone(),
         store.clone(),
@@ -429,6 +447,7 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
     let mut moved = mapping.clone();
     moved["properties"]["nfsAzureFile"]["shareName"] = json!("/tenantsmb/other");
     let inventory_calls = Cell::new(0);
+    let reject_authentication = Cell::new(false);
     let prove_writer = |storage: &Value, clock: Option<&projection::ClockProof>| {
         ready_create(
             &d.ops,
@@ -466,7 +485,12 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
             |record| sets.installed_manifest(record),
             clock,
             Some(&signer),
-            |url, token| Ok(listing(url, token).status().as_u16()),
+            |url, token| {
+                if reject_authentication.take() {
+                    return Ok(401);
+                }
+                Ok(listing(url, token).status().as_u16())
+            },
             Some(&provenance),
             |url, token| {
                 let response = listing(url, token);
@@ -500,11 +524,19 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
     assert_eq!(guard_after.etag, guard_before.etag);
     assert_eq!(guard_after.bytes, guard_before.bytes);
     assert_eq!(guards.check_transfer(), Err(guard::Refusal::Reserved));
-    // Readiness publishes a Pending validation admission before inventory.
+    // Readiness renews the existing Pending admission before inventory.
     let published = store.get(&format!("{prefix}{object}"), 64 * 1024).unwrap();
     let pending: projection::Projection = serde_json::from_slice(&published.bytes).unwrap();
     assert_eq!(pending.pending_operation(), Some(op.as_str()));
     assert_eq!(pending.source_generation(), state.generation());
+
+    reject_authentication.set(true);
+    assert_eq!(
+        prove_writer(&mapping, None).unwrap_err().code,
+        "validator_unauthenticated"
+    );
+    assert!(!reject_authentication.get());
+    assert_eq!(inventory_calls.get(), 1);
 
     let (causal, route) = prove_writer(&mapping, None).unwrap();
     assert!(causal.authenticated && !causal.clocked);
@@ -610,7 +642,16 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
         .unwrap()
         .settled_install
     );
+    // The original reservation alone cannot resurrect a withdrawn projection.
     publisher.publish(tenant, None, wall_ms).unwrap();
+    let path = format!("{prefix}{object}");
+    let withdrawn = store.get(&path, 64 * 1024).unwrap();
+    assert_eq!(
+        prove_writer(&mapping, None).unwrap_err().code,
+        "projection_pending_changed"
+    );
+    assert_eq!(store.get(&path, 64 * 1024).unwrap().etag, withdrawn.etag);
+    assert_eq!(inventory_calls.get(), 3);
     let deadline = Instant::now() + Duration::from_secs(5);
     while ready().status() != 503 {
         assert!(

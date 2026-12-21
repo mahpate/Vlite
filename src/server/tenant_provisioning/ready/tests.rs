@@ -2,6 +2,40 @@ use super::*;
 use crate::server::principal_envelope::tests as env;
 use archive_target::tests::bound;
 
+/// `ready` configures either the operator's files or, exactly, the
+/// generated installer's retained binding; nothing else parses.
+#[test]
+fn ready_config_is_files_or_exactly_installed() {
+    let parse = |value: Value| serde_json::from_value::<Config>(value);
+    let duplicate = r#"{"gateway_trust_file":"first","gateway_trust_file":"second","authority_target_file":"authority.json"}"#;
+    assert!(serde_json::from_str::<Config>(duplicate).is_err());
+    assert!(matches!(parse(json!("installed")), Ok(Config::Installed)));
+    let files = parse(json!({"gateway_trust_file": "trust.json",
+        "authority_target_file": "authority.json"}));
+    assert!(matches!(
+        files,
+        Ok(Config::Files(Files {
+            authority_key: None,
+            ..
+        }))
+    ));
+    for wrong in [
+        json!("Installed"),
+        json!(" installed"),
+        json!("files"),
+        json!(""),
+        json!(null),
+        json!(true),
+        json!(0),
+        json!(["installed"]),
+        json!(["trust.json", "authority.json", null, null]),
+        json!({"installed": true}),
+        json!({"gateway_trust_file": "trust.json"}),
+    ] {
+        assert!(parse(wrong.clone()).is_err(), "{wrong}");
+    }
+}
+
 const AUDIENCE: &str = "https://contoso-writer.example";
 
 /// The record-bound archive and control projection of

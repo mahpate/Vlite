@@ -51,9 +51,10 @@ pub(in crate::server) struct Deployments {
     /// The control target a serving process was opened over, whose
     /// managed identity `deliver-writer-key` authenticates to ARM as.
     control: Option<control_state::Source>,
-    /// The `ready` route's control target and bound files, from the
-    /// `--tenant-deployments-file`'s optional `ready` object.
-    ready: Option<(control_state::Source, super::ready::Files)>,
+    /// The `ready` route's control target and readiness source, from the
+    /// `--tenant-deployments-file`'s optional `ready` (bound files, or
+    /// `"installed"`: a generated installer's retained binding).
+    ready: Option<(control_state::Source, super::ready::Config)>,
     /// The immutable seed handoffs beside the operation records,
     /// `{ops_prefix}-seed-handoff/{operation_id}/`; `None` when that name
     /// is not a valid handoff prefix (every seed publication then refuses).
@@ -101,10 +102,10 @@ impl Deployments {
         })
     }
 
-    /// Serves `ready` from `files` over the control target `control`.
-    fn with_ready(self, control: control_state::Source, files: super::ready::Files) -> Self {
+    /// Serves `ready` from `config` over the control target `control`.
+    fn with_ready(self, control: control_state::Source, config: super::ready::Config) -> Self {
         Self {
-            ready: Some((control, files)),
+            ready: Some((control, config)),
             ..self
         }
     }
@@ -376,16 +377,17 @@ impl Service {
 
 /// A validated `--tenant-deployments-file`: the control-state source the
 /// routes work on (`{target_file, object, shared_key_file?}`, the
-/// `control-state` CLI's inputs), and optionally the files the `ready`
-/// route reads (`ready: {gateway_trust_file, authority_target_file,
-/// authority_shared_key_file?}`, the `ready` CLI's). Nothing is contacted
-/// yet.
+/// `control-state` CLI's inputs), and optionally what the `ready` route
+/// proves over: the files it reads (`ready: {gateway_trust_file,
+/// authority_target_file, authority_shared_key_file?}`, the `ready` CLI's)
+/// or exactly `ready: "installed"`, a generated encrypted installer's
+/// retained binding. Nothing is contacted yet.
 pub struct TenantDeploymentsConfig {
     source: control_state::Source,
     auto_seed_installer: bool,
     refresh_pending_installers: bool,
     installer_delivery_approvals: BTreeMap<String, String>,
-    ready: Option<super::ready::Files>,
+    ready: Option<super::ready::Config>,
 }
 
 fn runtime_invalid(detail: impl std::fmt::Display) -> String {
@@ -413,7 +415,7 @@ struct ConfigFile {
     #[serde(default)]
     shared_key_file: Option<PathBuf>,
     #[serde(default)]
-    ready: Option<super::ready::Files>,
+    ready: Option<super::ready::Config>,
 }
 
 impl TenantDeploymentsConfig {
@@ -476,7 +478,7 @@ impl TenantDeploymentsConfig {
         let deployments = Deployments::connect(&self.source)
             .map_err(|error| format!("{}: {}", error.code, error.message))?;
         let deployments = match self.ready {
-            Some(files) => deployments.with_ready(self.source.clone(), files),
+            Some(config) => deployments.with_ready(self.source.clone(), config),
             None => deployments,
         };
         Ok(TenantDeployments(Arc::new(Deployments {
@@ -2008,7 +2010,9 @@ pub(super) struct ReadyRequest {
 /// proves its bound writer's readiness and reports the proof, with its
 /// activation refused until serving freshness is proven. The same work as
 /// `tenant-deployment ready`, over the files the server's
-/// `--tenant-deployments-file` names under `ready`.
+/// `--tenant-deployments-file` names under `ready`; under `"installed"`,
+/// over the stores a generated encrypted installer's retained binding
+/// names, reached as the controller's identity ([`super::ready::installed`]).
 pub(super) async fn operation_ready(
     State(service): State<Service>,
     Path(operation): Path<String>,
@@ -2021,7 +2025,7 @@ pub(super) async fn operation_ready(
     let deployments = configured(&service)?;
     super::ready::request_valid(&operation, &input.writer_app, &input.validator)
         .map_err(invalid)?;
-    let Some((control, files)) = deployments.ready.clone() else {
+    let Some((control, config)) = deployments.ready.clone() else {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "tenant_deployments_ready_not_configured",
@@ -2035,17 +2039,27 @@ pub(super) async fn operation_ready(
                 cloud_recovery::target_client_id(&control.target_file).map_err(|error| {
                     ApiError::new(StatusCode::SERVICE_UNAVAILABLE, error.code, error.message)
                 })?;
-            super::ready::ready(
-                &deployments.ops,
-                &control,
-                &operation,
-                &input.writer_app,
-                &input.validator,
-                &files,
-                client_id,
-                deployments.handoff.as_ref(),
-                deployments.custody().ok().as_ref(),
-            )
+            match &config {
+                super::ready::Config::Files(files) => super::ready::ready(
+                    &deployments.ops,
+                    &control,
+                    &operation,
+                    &input.writer_app,
+                    &input.validator,
+                    files,
+                    client_id,
+                    deployments.handoff.as_ref(),
+                    deployments.custody().ok().as_ref(),
+                ),
+                super::ready::Config::Installed => super::ready::installed(
+                    &deployments,
+                    &operation,
+                    &input.writer_app,
+                    &input.validator,
+                    client_id,
+                    |target| cloud_backup::azure::connect(target, None),
+                ),
+            }
         })
         .await?
     };
@@ -4664,7 +4678,10 @@ mod tests {
             json!({"account": "contosoctl", "container": "control", "prefix": "ctl/"}).to_string(),
         )
         .unwrap();
-        let deployments = f.deployments().with_ready(control.clone(), files.clone());
+        let deployments = f.deployments().with_ready(
+            control.clone(),
+            super::super::ready::Config::Files(files.clone()),
+        );
         let expected = super::super::ready::ready(
             &deployments.ops,
             &control,
@@ -4682,10 +4699,30 @@ mod tests {
             .clone()
             .with_tenant_deployments(Arc::new(deployments));
         f.app = crate::server::configured_routes(f.service.clone());
-        let (status, body) = f.call("POST", &path, Some(input)).await;
+        let (status, body) = f.call("POST", &path, Some(input.clone())).await;
         assert_eq!(status, expected.status, "{body}");
         assert_eq!(body["error"]["code"], expected.code, "{body}");
         assert_ne!(status, StatusCode::OK);
+
+        // `"ready":"installed"` names no files: only a generated encrypted
+        // installer's create may derive its stores, so this plain create is
+        // refused before any is contacted, and a request still names none.
+        let deployments = f
+            .deployments()
+            .with_ready(control, super::super::ready::Config::Installed);
+        f.service = f
+            .service
+            .clone()
+            .with_tenant_deployments(Arc::new(deployments));
+        f.app = crate::server::configured_routes(f.service.clone());
+        let (status, body) = f.call("POST", &path, Some(input.clone())).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "ready_installer_unbound", "{body}");
+        let mut named = input;
+        named["authority_target_file"] = json!("authority.json");
+        let (status, body) = f.call("POST", &path, Some(named)).await;
+        assert!(status.is_client_error(), "{status} {body}");
+        assert_ne!(body["error"]["code"], "ready_installer_unbound", "{body}");
     }
 
     #[tokio::test]
@@ -7770,11 +7807,25 @@ mod tests {
         ready["ready"] = json!({"gateway_trust_file": "trust.json",
             "authority_target_file": "authority.json"});
         std::fs::write(&config, ready.to_string()).unwrap();
+        assert!(matches!(
+            TenantDeploymentsConfig::read(&config).unwrap().ready,
+            Some(super::super::ready::Config::Files(_))
+        ));
+        // The one alternative: readiness from a generated installer's
+        // retained binding, with no operator store or trust files.
+        ready["ready"] = json!("installed");
+        std::fs::write(&config, ready.to_string()).unwrap();
+        assert!(matches!(
+            TenantDeploymentsConfig::read(&config).unwrap().ready,
+            Some(super::super::ready::Config::Installed)
+        ));
+        ready["ready"] = Value::Null;
+        std::fs::write(&config, ready.to_string()).unwrap();
         assert!(
             TenantDeploymentsConfig::read(&config)
                 .unwrap()
                 .ready
-                .is_some()
+                .is_none()
         );
         for change in [
             json!({"unknown": true}),
@@ -7793,6 +7844,15 @@ mod tests {
             json!({"object": "owner.json"}),
             json!({"ready": {"gateway_trust_file": "trust.json"}}),
             json!({"ready": {"gateway_trust_file": "t", "authority_target_file": "a", "writer_app": "w"}}),
+            json!({"ready": "Installed"}),
+            json!({"ready": "installed "}),
+            json!({"ready": "files"}),
+            json!({"ready": ""}),
+            json!({"ready": true}),
+            json!({"ready": 1}),
+            json!({"ready": ["installed"]}),
+            json!({"ready": {"installed": true}}),
+            json!({"ready": {}}),
         ] {
             let mut value = base.clone();
             for (name, field) in change.as_object().unwrap() {

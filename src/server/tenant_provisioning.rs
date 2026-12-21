@@ -2308,10 +2308,9 @@ pub(super) struct ValidatorSigner {
     pub(super) signer: crate::server::principal_envelope::Signer,
     /// The envelope lifetime, at most the writer's `max_lifetime_ms`.
     pub(super) lifetime_ms: u64,
-    /// An operator-configured signer the writer must accept, so a rejection
-    /// refuses. The automatic one may not yet be in the writer's bundle
-    /// (provisioning cannot author it): a rejection then leaves the proof
-    /// unauthenticated rather than refusing; only a 200 authenticates.
+    /// An operator-configured signer the writer must accept. Files mode
+    /// may observe an automatic key before it reaches the writer; installed
+    /// readiness always requires successful authentication.
     pub(super) required: bool,
 }
 
@@ -2902,17 +2901,30 @@ fn ready_create(
         (true, Some(p)) if p.binds(&intent.operation_id, writer_app_id, &seed) => Some(p),
         _ => return Err(seed::custody::delivery::provenance_unproven()),
     };
-    let installed = provenance.is_some_and(|p| p.completion().is_some());
+    let installer = provenance.filter(|p| p.completion().is_some());
     let validate = |snapshot: &Snapshot| {
+        if let Some(p) = installer {
+            p.check_ready_claim(ops, snapshot, intent)?;
+        }
         let grant = validator_bound(ops, snapshot, intent, validator, seed.lineage, wall())?;
-        if installed {
+        if installer.is_some() {
             seed::custody::delivery::check_installer_grant(snapshot, intent, &grant)?;
         }
         Ok::<_, ApiError>(grant)
     };
-    let grant = validate(&publisher.source().read()?.0)?;
+    let (initial, source_etag) = publisher.source().read()?;
+    let grant = validate(&initial)?;
+    let check = |state: &Snapshot| {
+        let current = validate(state)?;
+        if installer.is_some()
+            && credentials::Principal::of(&current) != credentials::Principal::of(&grant)
+        {
+            return Err(proof_refused());
+        }
+        Ok(())
+    };
     let archive = || seed::install::archive_witness(authority, intent, seed.lineage);
-    let before = installed.then(archive).transpose()?;
+    let before = installer.is_some().then(archive).transpose()?;
     if let Some(validation) = validation
         && validation.signer.metadata().active_kid != ValidatorSigner::kid_for(&intent.tenant_id)
     {
@@ -2927,11 +2939,21 @@ fn ready_create(
         lineage: seed.lineage,
         validator: validator.to_owned(),
     };
-    let projection_generation = publisher
-        .publish_checked(&intent.tenant_id, Some(&pending), &wall, |state| {
-            validate(state).map(drop)
-        })?
-        .source_generation();
+    let installed = installer.is_some_and(|p| p.installed_readiness());
+    let mut projection = if installed {
+        publisher.renew_pending(&intent.tenant_id, &pending, &wall, check)?
+    } else {
+        publisher.publish_checked(&intent.tenant_id, Some(&pending), &wall, check)?
+    };
+    let projection_generation = projection.source_generation();
+    let mut confirm = || {
+        check(&initial)?;
+        publisher.confirm_pending(&mut projection)?;
+        if source_etag.trim().is_empty() || publisher.source().read()?.1 != source_etag {
+            return Err(proof_refused());
+        }
+        Ok(())
+    };
     let mut launched = provenance.is_none();
     let served = Served::fetch(
         writer_app_id,
@@ -2956,6 +2978,7 @@ fn ready_create(
                 "observing the seed install completion needs the tenant's validator signer",
             )
         })?;
+        confirm()?;
         served.observe_install(
             validation,
             &grant,
@@ -2966,6 +2989,7 @@ fn ready_create(
             lineage,
             get_listing,
         )?;
+        confirm()?;
     }
     let authenticated = match validation {
         None => false,
@@ -2978,7 +3002,7 @@ fn ready_create(
             get_authenticated,
         ) {
             Ok(()) => true,
-            Err(error) if validation.required => return Err(error),
+            Err(error) if installed || validation.required => return Err(error),
             Err(_) => false,
         },
     };
@@ -3024,10 +3048,11 @@ fn ready_create(
         authenticated,
     };
     let proof = prove(ops, authority, intent, &readiness, clock)?;
-    if let Some(before) = before
-        && archive()? != before
-    {
-        return Err(proof_refused());
+    if let Some(before) = before {
+        if archive()? != before {
+            return Err(proof_refused());
+        }
+        confirm()?;
     }
     Ok((proof, readiness.route))
 }
