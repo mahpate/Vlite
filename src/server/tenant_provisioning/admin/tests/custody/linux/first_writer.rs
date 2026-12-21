@@ -129,9 +129,13 @@ fn issue(rest: &mut Fixture, mut d: Deployments, name: &str) -> (Intent, Value) 
         .unwrap();
     let op = &Operations::operation_id("admin_token", name);
     let input = request_for("admin_token", name, |p| bound_installer(p, op));
-    let (status, created) =
-        rt.block_on(rest.call("POST", "/v1/admin/tenant-deployments", Some(input)));
+    let (status, created) = rt.block_on(rest.call(
+        "POST",
+        "/v1/admin/tenant-deployments?reader_trust=true",
+        Some(input),
+    ));
     assert_eq!(status, StatusCode::ACCEPTED, "{created}");
+    assert!(created["reader_trust"].is_object());
     let intent = d.ops.load(op).unwrap().intent;
     let quote = rt.block_on(rest.status(op));
     let (status, issued) = rt.block_on(rest.action(
@@ -550,6 +554,21 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
     assert_eq!(transferred["bootstrap"]["epoch"], 2);
     assert_eq!(transferred, execute(&input));
     let d = reopen();
+    let mut readers = input.clone();
+    readers["step"]["kind"] = json!("reader_plan");
+    readers["step"]["reader"] = json!({
+        "request_id":"abcdef01-2345-4678-8abc-0123456789ab",
+        "identity":{
+            "resource_id":"/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-1/providers/Microsoft.ManagedIdentity/userAssignedIdentities/reader-a",
+            "client_id":"11111111-2222-4333-8444-55555555abcd"
+        },
+        "environment_default_domain":"blue-1.westus2.azurecontainerapps.io",
+        "min_replicas":1,"max_replicas":3,"capacity_bytes":1073741824
+    });
+    let plan = |request: &Value| {
+        bootstrap_writer::execute(&d, None, op, request.to_string().as_bytes(), connect)
+    };
+    assert!(plan(&readers).is_err(), "no plan before the writer claims");
     let policy: crate::server::backup_policy::Policy =
         serde_json::from_value(input["policy"].clone()).unwrap();
     let sets = connect(&policy.target).unwrap();
@@ -607,14 +626,91 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
     assert_eq!(d.objects.read().unwrap().1, control_version);
     assert!(!seed::custody::delivery::recorded(&d.ops, op).unwrap());
     assert!(d.ops.terminal(op).unwrap().is_none());
-    strict_followers(&reopened, target, before, &key);
+    let planned = plan(&readers).unwrap();
+    let signer = dir.path().join(format!("tenant-validator-{tenant}.key"));
+    let retained = dir.path().join("retained-signer");
+    fs::rename(&signer, &retained).unwrap();
+    assert_eq!(
+        plan(&readers).unwrap_err().code,
+        "validator_signer_custody_unproven"
+    );
+    assert!(!signer.exists());
+    fs::rename(retained, signer).unwrap();
+    assert_eq!(planned, plan(&readers).unwrap());
+    let prepared = &planned["bootstrap"];
+    assert_eq!(prepared["stage"], "reader_plan");
+    let reader_op = prepared["reader_operation_id"].as_str().unwrap();
+    assert!(d.ops.read_intent(reader_op).unwrap().is_none());
+    assert!(
+        !dir.path()
+            .join(format!("tenant-reader-token-{tenant}.key"))
+            .exists()
+    );
+    assert_eq!(d.ops.journal(op).unwrap(), journal);
+    let mut wrong = readers.clone();
+    wrong["step"]["reader"]["identity"]["client_id"] = json!(target.client_id);
+    assert!(plan(&wrong).is_err());
+    let mut stale = readers.clone();
+    stale["step"]["acknowledgement"]["expected_epoch"] = json!("2");
+    assert!(plan(&stale).is_err());
+    let routed = Arc::new(d);
+    rest.app = crate::server::configured_routes(
+        rest.service.clone().with_tenant_deployments(routed.clone()),
+    );
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (status, accepted) = rt.block_on(rest.call(
+        "POST",
+        &format!("/v1/admin/tenant-deployments/{tenant}/readers"),
+        Some(prepared["submission"].clone()),
+    ));
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(accepted["operation"]["operation_id"], reader_op);
+    let d = &*routed;
+    let replan = |value: &Value| {
+        bootstrap_writer::execute(d, None, op, value.to_string().as_bytes(), connect)
+    };
+    assert_eq!(replan(&readers).unwrap(), planned);
+    let mut changed = readers.clone();
+    changed["step"]["reader"]["max_replicas"] = json!(2);
+    assert_eq!(
+        replan(&changed).unwrap_err().code,
+        "operation_request_conflict"
+    );
+    let loaded = d.ops.load(reader_op).unwrap();
+    let dispatch = || {
+        let stored = archive_target::for_reader(&d.ops, &loaded.intent)?;
+        let class = reader_inputs::classify(&d.objects.read()?.0, tenant);
+        reader_inputs::dispatch(class, &loaded, &stored, Some(&reopened), Some(0))
+    };
+    assert_eq!(
+        dispatch().err().unwrap().code,
+        "reader_approval_unavailable"
+    );
+    let draft = serde_json::from_value(prepared["approval_draft"].clone()).unwrap();
+    assert!(archive_target::approve_readers(&d.ops, &draft).unwrap().1);
+    let (resolved, verified) = dispatch().unwrap();
+    assert_eq!((resolved.min_replicas, resolved.max_replicas), (1, 3));
+    assert!(resolved.key_secret_ref.is_some());
+    assert_eq!(
+        resolved.endpoint,
+        format!(
+            "https://{}.internal.blue-1.westus2.azurecontainerapps.io",
+            aca::bound_app_name(reader_op, "reader").unwrap()
+        )
+    );
+    assert_eq!(verified.unwrap().target().source_revision, before.revision);
+    assert!(d.ops.journal(reader_op).unwrap().steps.is_empty());
+    strict_followers(&reopened, &resolved, before, &key);
     assert_eq!(reopened.read_authority().unwrap().unwrap(), serving);
     assert_eq!(d.objects.read().unwrap().1, control_version);
 }
 
 fn strict_followers(
     sets: &Sets,
-    mut target: Target,
+    resolved: &reader_inputs::Resolved,
     transferred: crate::server::authority::Record,
     key: &crate::EncryptionKey,
 ) {
@@ -624,12 +720,21 @@ fn strict_followers(
     };
     use tower::ServiceExt;
     let scratch = seed_tests::private_dir();
-    target.client_id = Some("bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee".into());
-    let bytes = serde_json::to_vec(&target).unwrap();
+    let file = |name: &str| {
+        &resolved
+            .secrets
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap()
+            .bytes
+    };
+    let bytes = file("archive-target-g1");
+    let target: Target = serde_json::from_slice(bytes).unwrap();
+    let config: ReaderApplyConfig = serde_json::from_slice(file("reader-config-g1")).unwrap();
     let verified = enrollment::verify(
         sets,
         &target.prefix,
-        &bytes,
+        bytes,
         enrollment::Expect {
             lifecycle: Some(transferred),
             route_binding_generation: 0,
@@ -637,39 +742,26 @@ fn strict_followers(
     )
     .unwrap();
     let anchor = verified.target();
+    assert_eq!(config.enrollment_target.as_ref(), Some(anchor));
     assert_eq!((anchor.epoch, anchor.selected_head.sequence), (2, 0));
     let target_file = scratch.path().join("reader-target.json");
     fs::write(&target_file, bytes).unwrap();
-    let enroll = |name: &str, enrollment_target, encryption_key| {
-        ReaderApply::enroll_for_installer(
-            sets.clone(),
-            ReaderApplyConfig {
-                target_file: target_file.clone(),
-                shared_key_file: None,
-                follower_dir: scratch.path().join(name),
-                capacity_bytes: crate::server::cloud_backup::MAX_DATABASE_BYTES,
-                staleness_bound_ms: 10_000,
-                poll_interval_ms: 100,
-                isolated_pins: true,
-                enrollment_target,
-                encryption_key: Some(encryption_key),
-            },
-            name,
-            "reader--local",
-        )
+    let enroll = |name: &str, strict: bool, encryption_key| {
+        let mut projected: ReaderApplyConfig =
+            serde_json::from_slice(file("reader-config-g1")).unwrap();
+        projected.target_file = target_file.clone();
+        projected.follower_dir = scratch.path().join(name);
+        projected.encryption_key = Some(encryption_key);
+        if !strict {
+            projected.enrollment_target = None;
+        }
+        ReaderApply::enroll_for_installer(sets.clone(), projected, name, "reader--local")
     };
     assert_eq!(
-        enroll("legacy", None, key.clone()).err().unwrap().code,
+        enroll("legacy", false, key.clone()).err().unwrap().code,
         "reader_enrollment_required"
     );
-    assert!(
-        enroll(
-            "wrong",
-            Some(anchor.clone()),
-            crate::EncryptionKey::from_bytes([7; 32])
-        )
-        .is_err()
-    );
+    assert!(enroll("wrong", true, crate::EncryptionKey::from_bytes([7; 32])).is_err());
     assert!(
         !scratch
             .path()
@@ -680,7 +772,7 @@ fn strict_followers(
     assert!(pins().is_empty());
     let names = ["reader-one", "reader-two"];
     let readers = names.map(|name| {
-        let apply = enroll(name, Some(anchor.clone()), key.clone()).unwrap();
+        let apply = enroll(name, true, key.clone()).unwrap();
         let slot = scratch.path().join(name).join("reader-a/database.vlite");
         assert!(crate::Database::open_read_only(&slot).is_err());
         let db = crate::Database::open_read_only_encrypted(&slot, key).unwrap();
@@ -715,6 +807,13 @@ fn strict_followers(
         assert_eq!(reply.headers()["x-vlite-epoch"], "2");
         assert_eq!(reply.headers()["x-vlite-applied-sequence"], "1");
         assert_eq!(reply.headers()["x-vlite-lineage"], anchor.lineage);
+        let bytes = rt
+            .block_on(axum::body::to_bytes(reply.into_body(), 4096))
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap()["vector"],
+            json!([0.5, 0.5, 0.5])
+        );
     }
     verified.reverify(sets).unwrap();
 }

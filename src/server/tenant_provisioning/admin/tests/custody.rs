@@ -1557,6 +1557,51 @@ mod linux {
     mod first_writer;
 
     #[test]
+    fn cancelling_a_seed_blocks_stale_bootstrap_before_the_control_write() {
+        let dir = seed_tests::private_dir();
+        let memory = Arc::new(Memory::default());
+        let d = open(&memory, dir.path());
+        let op = Operations::operation_id(CLI_ACTOR, "contoso");
+        let create = reserved_with(&d, "contoso", |p| bound_installer(p, &op)).intent;
+        seed_writer(&d, None, CLI_ACTOR, "contoso", None).unwrap();
+        let fence = seed_fence(&d.ops, &op).unwrap();
+        let action = Action {
+            resource: "seed-bootstrap".into(),
+            operation: "seed-bootstrap".into(),
+            request_digest: sha256_hex(b"first writer"),
+            destructive: false,
+        };
+        let stale = d.ops.clone();
+        let id = op.clone();
+        let before = memory.raw(CONTROL).unwrap();
+        memory.fault(
+            Op::Put,
+            &d.ops.name(&op, "journal.json"),
+            Fault::After,
+            0,
+            1,
+        );
+        assert!(request_cancel(&d.ops, &d.objects, &create, NOW).is_err());
+        assert_eq!(memory.raw(CONTROL).unwrap(), before);
+        assert!(d.ops.record_fenced(&op, &fence, &action).is_err());
+        memory.fault(Op::Put, CONTROL, Fault::Before, 0, 1);
+        assert!(request_cancel(&d.ops, &d.objects, &create, NOW).is_err());
+        assert_eq!(memory.raw(CONTROL).unwrap(), before);
+        assert!(d.ops.record_fenced(&op, &fence, &action).is_err());
+        memory.hook(Op::Put, CONTROL, move || {
+            assert!(stale.record_fenced(&id, &fence, &action).is_err());
+        });
+        request_cancel(&d.ops, &d.objects, &create, NOW).unwrap();
+        request_cancel(&d.ops, &d.objects, &create, NOW).unwrap();
+        assert_eq!(d.ops.journal(&op).unwrap().steps.len(), 1);
+        let current = d.objects.read().unwrap().0;
+        assert_eq!(
+            d.ops.seal(&create, &current, NOW).unwrap().outcome(),
+            &TerminalOutcome::Cancelled
+        );
+    }
+
+    #[test]
     fn a_disposable_seed_reservation_cannot_also_authorize_a_legacy_install_or_release() {
         let dir = seed_tests::private_dir();
         let memory = Arc::new(Memory::default());
@@ -1599,8 +1644,7 @@ mod linux {
                 .code,
             "cleanup_pending"
         );
-        // A cancellation that had already checked the journal might
-        // still win the control CAS. Even then sealing must not release.
+        // A cancellation recorded by an older controller must not release.
         let state = d
             .objects
             .read()

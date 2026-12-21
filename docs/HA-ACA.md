@@ -2263,7 +2263,10 @@ encrypted `disposable-v1` launch on ACA yet. Do not use this to onboard a
 customer. The command writes Blob state, not ARM resources.
 
 Start with an unrouted, reserved, linked encrypted Create with a generated
-installer, published seed and acknowledged live read-only credential. Stop
+installer, published seed and acknowledged live read-only credential. Request
+`?reader_trust=true` on Create to retain the reader verification bundle.
+If cancellation wins the journal update first, bootstrap is excluded even
+if the control write fails. Retry the same cancellation to finish it. Stop
 the admin server to release its lock. Use the **same** private Linux admin
 directory, control object and operation ID, not a second Create or Transfer.
 The control target must identify a dedicated managed identity distinct from
@@ -2312,6 +2315,31 @@ staged files and receipts. On an interrupted response retry the same step
 with the same inputs. Do not recreate missing evidence or repeat publication
 after transfer. A claimed seed without a head requires investigation; a
 successor that already claimed is not an unclaimed transfer replay.
+
+Once the successor claims and publishes its first encrypted baseline, the
+same command can prepare reader inputs while the Create is still unrouted.
+Keep the reviewed acknowledgement and replace `step` with:
+
+```json
+{
+  "kind": "reader_plan",
+  "acknowledgement": {"report_id":"<reviewed-id>","expected_epoch":"1","expected_revision":"<reviewed-revision>"},
+  "reader": {
+    "request_id": "<new-idempotency-key>",
+    "identity": {"resource_id":"<reader-UAMI-resource-id>","client_id":"<reader-client-id>"},
+    "environment_default_domain": "<environment-label>.westus2.azurecontainerapps.io",
+    "min_replicas": 1, "max_replicas": 3, "capacity_bytes": 1073741824
+  }
+}
+```
+
+Use a distinct reader identity and the actual environment domain. The
+replica bounds and reader capacity above are examples. The result does not
+deploy, issue a token or grant approval. POST `bootstrap.submission` unchanged
+to `/v1/admin/tenant-deployments/<tenant-id>/readers` as the original Create
+principal. Review `bootstrap.approval_draft` separately before using
+`approve-readers`. Submission and approval alone do not activate the writer,
+launch readers or change the writer-only routing policy.
 
 ### Transfer a managed target's writer (DD-009, command line only)
 

@@ -19,6 +19,10 @@ const POLICY: &str = "archive-policy.json";
 
 pub(in crate::server::tenant_provisioning) const CONTROL_OBJECT: &str = "control/projection.json";
 pub(in crate::server::tenant_provisioning) const S_CTL_MS: u64 = 10_000;
+pub(in crate::server::tenant_provisioning) const POLL_MS: u64 = 1_000;
+pub(in crate::server::tenant_provisioning) const SKEW_MS: u64 = 1_000;
+pub(in crate::server::tenant_provisioning) const MAX_LIFETIME_MS: u64 = 60_000;
+pub(in crate::server::tenant_provisioning) const PROPAGATION_MS: u64 = 5_000;
 
 pub(in crate::server::tenant_provisioning) fn audience(tenant: &str) -> String {
     format!("backend-{tenant}")
@@ -75,6 +79,24 @@ impl Directory {
         ops: &Operations,
         writer: &BoundWriter,
     ) -> Result<[FileProjection; 5], ApiError> {
+        self.runtime_files(ops, writer, true)
+    }
+
+    /// Planning may use existing custody, never establish or repair it.
+    pub(super) fn recorded_files(
+        &self,
+        ops: &Operations,
+        writer: &BoundWriter,
+    ) -> Result<[FileProjection; 5], ApiError> {
+        self.runtime_files(ops, writer, false)
+    }
+
+    fn runtime_files(
+        &self,
+        ops: &Operations,
+        writer: &BoundWriter,
+        provision: bool,
+    ) -> Result<[FileProjection; 5], ApiError> {
         let invalid = || {
             refused(
                 "one verified tenant-gateway-public.json is required in the locked admin directory",
@@ -103,12 +125,17 @@ impl Directory {
             audience: &audience(writer.tenant()),
             control_object: CONTROL_OBJECT,
             s_ctl_ms: S_CTL_MS,
-            poll_interval_ms: 1_000,
-            skew_ms: 1_000,
-            max_lifetime_ms: 60_000,
-            readiness_propagation_ms: 5_000,
+            poll_interval_ms: POLL_MS,
+            skew_ms: SKEW_MS,
+            max_lifetime_ms: MAX_LIFETIME_MS,
+            readiness_propagation_ms: PROPAGATION_MS,
         };
-        let files = writer.generate(&trust, &self.validator(ops, writer.tenant())?)?;
+        let signer = if provision {
+            self.validator(ops, writer.tenant())?
+        } else {
+            self.recorded_validator(ops, writer.tenant())?
+        };
+        let files = writer.generate(&trust, &signer)?;
         // Either the paired submission or a concurrent first delivery can
         // render first. Only the same public bundle may win both paths.
         let bundle = files
@@ -117,7 +144,9 @@ impl Directory {
             .ok_or_else(|| refused("missing public verification bundle"))?;
         let name = ops.name(&writer.operation, READER_TRUST);
         let record = trust_record(&writer.operation, writer.tenant(), &bundle.bytes)?;
-        if !ops.create(&name, &record)? && ops.get(&name)?.ok_or_else(indeterminate)?.0 != record {
+        if !(provision && ops.create(&name, &record)?)
+            && ops.get(&name)?.ok_or_else(indeterminate)?.0 != record
+        {
             return Err(trust_mismatch());
         }
         Ok(files)

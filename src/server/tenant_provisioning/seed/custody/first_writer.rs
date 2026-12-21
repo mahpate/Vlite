@@ -36,7 +36,9 @@ pub(in crate::server::tenant_provisioning) fn check_fence(
     observed: Option<&str>,
 ) -> Result<(), ApiError> {
     if matches!(action.operation.as_str(), BOOTSTRAP | TRANSFER)
-        && (epoch.is_none()
+        && (journal.closed
+            || journal.bootstrap_excluded
+            || epoch.is_none()
             || journal.attempt.as_deref() != Some(admin::SEED_ATTEMPT)
             || observed.is_some_and(|value| !is_hex(value, 64))
             || action.resource != action.operation
@@ -96,10 +98,24 @@ pub(in crate::server::tenant_provisioning) struct Request<'a> {
     pub policy: &'a Admitted,
 }
 
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(in crate::server::tenant_provisioning) enum BootstrapStep {
+    Publish {},
+    Transfer {
+        acknowledgement: TransferAcknowledgement,
+    },
+    ReaderPlan {
+        acknowledgement: TransferAcknowledgement,
+        reader: reader_inputs::FirstReader,
+    },
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(in crate::server::tenant_provisioning) enum Outcome {
     Published(Box<LossReport>),
     Transferred(Transferred),
+    Plan(Value),
 }
 
 impl From<&LossReport> for TransferAcknowledgement {
@@ -137,12 +153,36 @@ impl Request<'_> {
         delivery::check_installer_grant(state, intent, &grant)
     }
 
+    #[cfg(all(test, target_os = "linux"))]
     pub(in crate::server::tenant_provisioning) fn run_over(
         &self,
         d: &Deployments,
         ack: Option<&TransferAcknowledgement>,
         connect: impl FnOnce(&Target) -> Result<Sets, ApiError>,
     ) -> Result<Outcome, ApiError> {
+        let step = match ack {
+            Some(ack) => BootstrapStep::Transfer {
+                acknowledgement: ack.clone(),
+            },
+            None => BootstrapStep::Publish {},
+        };
+        self.execute(d, &step, connect)
+    }
+
+    pub(in crate::server::tenant_provisioning) fn execute(
+        &self,
+        d: &Deployments,
+        step: &BootstrapStep,
+        connect: impl FnOnce(&Target) -> Result<Sets, ApiError>,
+    ) -> Result<Outcome, ApiError> {
+        let ack = match step {
+            BootstrapStep::Publish {} => None,
+            BootstrapStep::Transfer { acknowledgement }
+            | BootstrapStep::ReaderPlan {
+                acknowledgement, ..
+            } => Some(acknowledgement),
+        };
+        let planning = matches!(step, BootstrapStep::ReaderPlan { .. });
         let intent = self.intent;
         let op = &intent.operation_id;
         let tenant = &intent.tenant_id;
@@ -208,7 +248,7 @@ impl Request<'_> {
             policy: &self.policy.capture()?,
             installation: &install::installation_id(intent),
             scope: tenant,
-            staging: &custody.seeds()?,
+            staging: &custody.path.join("tenant-seeds"),
             seed_id: op,
             config: &SeedConfig::from_loaded(&loaded)?,
         };
@@ -420,8 +460,20 @@ impl Request<'_> {
             Ok(())
         };
         confirm()?;
-        let decision = ops.record_fenced(op, &fence, &transfer)?;
-        let done = if matches!(decision, Decision::Settled(3)) {
+        if planning
+            && (journal.bootstrap_excluded
+                || !matches!(
+                    journal.steps.get(2).map(|s| &s.outcome),
+                    Some(StepOutcome::Settled { .. })
+                ))
+        {
+            return Err(mismatch());
+        }
+        let done = if planning
+            || matches!(
+                ops.record_fenced(op, &fence, &transfer)?,
+                Decision::Settled(3)
+            ) {
             let Stage::Landed { epoch, receipt, .. } = prior else {
                 return Err(mismatch());
             };
@@ -476,8 +528,44 @@ impl Request<'_> {
             || record.head.is_some()
             || record.writer_profile != Some(WriterProfile::DisposableV1)
             || !matches!(guards.current()?, Some(g) if g.state == guard::State::WriteEnabled && g.operation_id == *op && g.tenant == *tenant)
-            || authority.read()?.record != *record
         {
+            return Err(mismatch());
+        }
+        if let BootstrapStep::ReaderPlan { reader, .. } = step {
+            let live = &before.record;
+            if live.epoch != record.epoch
+                || live.scope_id != target.scope_id
+                || live.lineage != target.lineage
+                || live.installation_id != target.installation_id
+                || live.base != record.base
+                || live.binding.is_some()
+                || live.writer_profile != record.writer_profile
+                || live.phase != authority::Phase::Serving
+                || live.writer_id.is_none()
+                || live.head.is_none()
+            {
+                return Err(mismatch());
+            }
+            sets.installed_manifest(live)?;
+            let files = custody.recorded_files(ops, &bound)?;
+            let bundle = files
+                .iter()
+                .find(|file| file.filename == runtime::VERIFY)
+                .ok_or_else(mismatch)?;
+            let keys = serde_json::from_slice(&bundle.bytes).map_err(|_| mismatch())?;
+            let plan = reader.plan(ops, intent, &target, keys, &sets, &record)?;
+            confirm()?;
+            if ops.journal(op)? != journal
+                || custody.recorded_files(ops, &bound)? != files
+                || !matches!(phase()?, Stage::Landed { receipt, record: current, .. } if receipt == sealed && current == record)
+                || !matches!(guards.current()?, Some(g) if g.state == guard::State::WriteEnabled && g.operation_id == *op && g.tenant == *tenant)
+                || authority.read()? != before
+            {
+                return Err(mismatch());
+            }
+            return Ok(Outcome::Plan(plan));
+        }
+        if authority.read()?.record != *record {
             return Err(mismatch());
         }
         ops.settle_fenced(op, &fence, 3, &sealed)?;

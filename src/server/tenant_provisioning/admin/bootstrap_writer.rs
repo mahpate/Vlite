@@ -4,7 +4,7 @@ use crate::server::{
     backup_policy::{Admitted, Policy},
     cloud_backup::{AuthMode, Sets, Target, azure},
 };
-use seed::custody::first_writer::{Outcome, Request};
+use seed::custody::first_writer::{BootstrapStep as Step, Outcome, Request};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -15,15 +15,6 @@ struct Input {
     policy: Policy,
     ack_irreversible: bool,
     step: Step,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum Step {
-    Publish {},
-    Transfer {
-        acknowledgement: TransferAcknowledgement,
-    },
 }
 
 // The store and the controller identity come from the same file read.
@@ -92,14 +83,15 @@ pub(super) fn execute(
         validator: &input.validator,
         policy: &policy,
     };
-    let (action, ack) = match &input.step {
-        Step::Publish {} => ("bootstrap-writer-publish", None),
-        Step::Transfer { acknowledgement } => ("bootstrap-writer-transfer", Some(acknowledgement)),
+    let action = match &input.step {
+        Step::Publish {} => "bootstrap-writer-publish",
+        Step::Transfer { .. } => "bootstrap-writer-transfer",
+        Step::ReaderPlan { .. } => "bootstrap-writer-reader-plan",
     };
     if !audit_event(log, action_event(CLI_ACTOR, operation, action)) {
         return Err(internal("cannot audit the bootstrap-writer request"));
     }
-    let outcome = request.run_over(d, ack, connect)?;
+    let outcome = request.execute(d, &input.step, connect)?;
     let result = match outcome {
         Outcome::Published(report) => json!({
             "stage": "published", "report": report,
@@ -111,6 +103,7 @@ pub(super) fn execute(
             "receipt": done.receipt,
             "next_step": "retain custody pending qualified encrypted writer startup; no writer was deployed",
         }),
+        Outcome::Plan(plan) => plan,
     };
     Ok(json!({"operation_id": operation, "tenant_id": intent.tenant_id, "bootstrap": result}))
 }

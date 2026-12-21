@@ -384,6 +384,10 @@ pub(super) struct Journal {
     /// Set by the sealing CAS once no step is uncertain; no further action
     /// may be recorded (so none can be dispatched) after it.
     pub(super) closed: bool,
+    /// A linked Create cancellation excludes bootstrap in the same journal
+    /// CAS that selects the first writer, before revoking the validator.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    bootstrap_excluded: bool,
     /// DD-009 slice E (decision 23(e), ruling D1): the transfer suffix's
     /// state (`suffix_journal::SuffixState`). The suffix's own claim sets it
     /// and nothing clears it: from then on the operation is owned in
@@ -1153,6 +1157,7 @@ impl Operations {
                     fence: 0,
                     steps: Vec::new(),
                     closed: false,
+                    bootstrap_excluded: false,
                     suffix: None,
                 },
                 None,
@@ -1887,14 +1892,6 @@ pub(super) fn request_cancel(
     // ITEM-013: read before the CAS; the journal only grows, and the
     // update step is recorded before it is sent, after the withdrawal.
     let (endpoint, dispatched) = match intent.kind() {
-        Kind::Create
-            if seed::custody::first_writer::started(&ops.journal(&intent.operation_id)?) =>
-        {
-            return Err(conflict(
-                "cleanup_pending",
-                "the first writer bootstrap is irreversible; retain its reservation and reconcile it",
-            ));
-        }
         Kind::SetReaders => {
             aca::reader_cancel_facts(&ops.journal(&intent.operation_id)?, &intent.payload)
         }
@@ -1928,13 +1925,34 @@ pub(super) fn request_cancel(
         },
         |current| {
             if !withdrawable || holds(current, intent).is_some() {
-                return current.request_cancel_readers(
+                let cancelled = current.request_cancel_readers(
                     &intent.tenant_id,
                     &intent.operation_id,
                     now,
                     endpoint.as_deref(),
                     dispatched,
-                );
+                )?;
+                if matches!(&intent.payload, Payload::Create { archive_target: Some(target), .. }
+                    if target.deployment_id.is_some())
+                {
+                    // Persist the choice even if the control write is lost.
+                    // A retry can finish cancellation but cannot start E1.
+                    ops.update_journal(&intent.operation_id, |journal| {
+                        if seed::custody::first_writer::started(journal) {
+                            return Err(conflict(
+                                "cleanup_pending",
+                                "the first writer bootstrap is irreversible; retain its reservation and reconcile it",
+                            ));
+                        }
+                        if journal.bootstrap_excluded || journal.closed {
+                            return Ok((None, ()));
+                        }
+                        let mut next = journal.clone();
+                        next.bootstrap_excluded = true;
+                        Ok((Some(next), ()))
+                    })?;
+                }
+                return Ok(cancelled);
             }
             // Read after `current`: a slot is released only after its
             // holder sealed, so no terminal means this never held it.

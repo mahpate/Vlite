@@ -541,6 +541,7 @@ fn all_retained_suffix_records_are_classified_and_create_cannot_hide_in_ancillar
         fence: 0,
         steps: vec![],
         closed: false,
+        bootstrap_excluded: false,
         suffix: None,
     };
     let name = lab.operations().name(&id, "journal.json");

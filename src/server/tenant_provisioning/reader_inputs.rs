@@ -32,6 +32,9 @@ use crate::server::reader_apply::EnrollmentTarget;
 use crate::server::reader_apply::enrollment::{self, Expect, VerifiedEnrollment};
 use crate::server::unique_json::UniqueJson;
 
+mod first;
+pub(super) use first::FirstReader;
+
 pub(super) struct Legacy(());
 
 pub(super) enum ReaderClass {
@@ -88,7 +91,7 @@ pub(super) fn dispatch(
     coordination: Option<&cloud_backup::Sets>,
     route_binding_generation: Option<u64>,
 ) -> Result<(Resolved, Option<VerifiedEnrollment>), ApiError> {
-    match class {
+    let (resolved, enrollment) = match class {
         ReaderClass::Legacy(legacy) => {
             let resolved = resolve(
                 legacy,
@@ -97,15 +100,7 @@ pub(super) fn dispatch(
                 Some(&stored.archive),
                 stored.approval.as_ref(),
             )?;
-            if resolved.key_secret_ref.is_some() != stored.encrypted
-                || (stored.encrypted
-                    && resolved.projection_deployment_id.as_ref() != Some(&stored.deployment_id))
-            {
-                return Err(mismatch(
-                    "the reader's encryption and deployment must match its writer",
-                ));
-            }
-            Ok((resolved, None))
+            (resolved, None)
         }
         ReaderClass::Managed => {
             let port = coordination.ok_or_else(|| {
@@ -150,16 +145,25 @@ pub(super) fn dispatch(
                 stored.approval.as_ref(),
                 &verified,
             )?;
-            Ok((resolved, Some(verified)))
+            (resolved, Some(verified))
         }
+    };
+    if resolved.key_secret_ref.is_some() != stored.encrypted
+        || (stored.encrypted
+            && resolved.projection_deployment_id.as_ref() != Some(&stored.deployment_id))
+    {
+        return Err(mismatch(
+            "the reader's encryption and deployment must match its writer",
+        ));
     }
+    Ok((resolved, enrollment))
 }
 
 fn retained_archive_target(profile: &[u8]) -> Result<Vec<u8>, ApiError> {
     let doc: ProfileDoc = document(
         profile,
         MAX_PROFILE_BYTES,
-        &[PROFILE_SCHEMA],
+        &[PROFILE_SCHEMA, INTERNAL_SCHEMA],
         profile_invalid,
     )?;
     let mut applies = doc
@@ -519,10 +523,9 @@ fn resolve_profile(
             "the tenant's writer identities are not known as user-assigned identities, so the reader identity cannot be shown distinct",
         ));
     }
-    let bound = archive
-        .control_projection
-        .as_ref()
-        .ok_or_else(projection_unbound)?;
+    if archive.control_projection.is_none() {
+        return Err(projection_unbound());
+    }
     // Approval before interpretation: unapproved content is not read.
     let approval = approval.ok_or_else(|| {
         ApiError::new(
@@ -537,6 +540,62 @@ fn resolve_profile(
     {
         return Err(unapproved());
     }
+    let resolved = interpret(
+        profile_bytes,
+        scaling_bytes,
+        archive,
+        verified,
+        key_operation,
+        writer_apps,
+        (*min_replicas, *max_replicas),
+    )?;
+    if approval.reader_app_id != resolved.reader.resource
+        || approval.environment_id != resolved.environment_id
+        || approval.endpoint != resolved.endpoint
+        || approval.audience != resolved.audience
+        || approval.token_secret_ref != resolved.token_secret_ref
+        || approval.key_secret_ref != resolved.key_secret_ref
+        || !approval
+            .identity
+            .resource_id
+            .eq_ignore_ascii_case(&resolved.identity.resource_id)
+        || approval.identity.client_id != resolved.identity.client_id
+    {
+        return Err(unapproved());
+    }
+    if approval.delivery != resolved.delivery_digests() {
+        return Err(conflict(
+            "reader_delivery_unapproved",
+            "the reader's declared secret projections differ from the controller's approval",
+        ));
+    }
+    Ok(resolved)
+}
+
+impl Resolved {
+    fn delivery_digests(&self) -> BTreeMap<String, String> {
+        self.secrets
+            .iter()
+            .map(|secret| (secret.name.clone(), secret.sha256.clone()))
+            .collect()
+    }
+}
+
+// Only for a locally generated draft or an already approved retained pair.
+fn interpret(
+    profile_bytes: &[u8],
+    scaling_bytes: &[u8],
+    archive: &Archive,
+    verified: Option<&VerifiedEnrollment>,
+    key_operation: &str,
+    writer_apps: &[String],
+    replicas: (u32, u32),
+) -> Result<Resolved, ApiError> {
+    let tenant_id = &archive.tenant_id;
+    let bound = archive
+        .control_projection
+        .as_ref()
+        .ok_or_else(projection_unbound)?;
     if writer_apps.is_empty()
         || !writer_apps.iter().all(|writer| {
             // ARM names compare case-insensitively; the grammar is strict.
@@ -592,8 +651,7 @@ fn resolve_profile(
         ));
     }
     if scaling.reader_app_id != doc.reader_app_id
-        || scaling.min_replicas != *min_replicas
-        || scaling.max_replicas != *max_replicas
+        || (scaling.min_replicas, scaling.max_replicas) != replicas
     {
         return Err(mismatch(
             "the scaling rule, the reader profile and the intent must name the same app and replica bounds",
@@ -690,8 +748,7 @@ fn resolve_profile(
         }
     }
     if let Some(reference) = &process.key_secret_ref
-        && (verified.is_some()
-            || !process.token_file
+        && (!process.token_file
             || process.binding.is_none()
             || *reference != key_reference(key_operation, tenant_id, &doc.reader_app_id)?
             || *reference == process.token_secret_ref
@@ -701,7 +758,7 @@ fn resolve_profile(
                 .any(|(name, _)| name == reference))
     {
         return Err(role_unsafe(
-            "the reader database key requires an operation-bound legacy reader with its own startup token file",
+            "the reader database key requires an operation-bound reader with its own startup token file",
         ));
     }
     if delivery
@@ -714,35 +771,10 @@ fn resolve_profile(
         ));
     }
     let secrets = delivered(&delivery, &files)?;
-    let digests: BTreeMap<String, String> = secrets
-        .iter()
-        .map(|secret| (secret.name.clone(), secret.sha256.clone()))
-        .collect();
-
-    if approval.reader_app_id != doc.reader_app_id
-        || approval.environment_id != doc.environment_id
-        || approval.endpoint != doc.endpoint
-        || approval.audience != doc.audience
-        || approval.token_secret_ref != process.token_secret_ref
-        || approval.key_secret_ref != process.key_secret_ref
-        || !approval
-            .identity
-            .resource_id
-            .eq_ignore_ascii_case(&identity.resource_id)
-        || approval.identity.client_id != identity.client_id
-    {
-        return Err(unapproved());
-    }
-    if approval.delivery != digests {
-        return Err(conflict(
-            "reader_delivery_unapproved",
-            "the reader's declared secret projections differ from the controller's approval",
-        ));
-    }
     Ok(Resolved {
         tenant_id: tenant_id.clone(),
-        reader_profile: reader_profile.clone(),
-        scaling_rule: scaling_rule.clone(),
+        reader_profile: sha256_hex(profile_bytes),
+        scaling_rule: sha256_hex(scaling_bytes),
         reader,
         profile: profile.clone(),
         environment_id: doc.environment_id,
@@ -1226,7 +1258,7 @@ const READER_PORT: u16 = 8080;
 /// secret value is an input, so none can be emitted.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Spec {
-    /// Set only for a new encrypted legacy reader. No key bytes enter a profile.
+    /// Set only for a new encrypted reader. No key bytes enter a profile.
     pub(super) encrypted_operation: Option<String>,
     pub(super) tenant_id: String,
     pub(super) reader_app_id: String,
@@ -1534,12 +1566,16 @@ pub(super) fn generate_dd009(
     spec: &Spec,
     verified: &VerifiedEnrollment,
 ) -> Result<Generated, ApiError> {
-    if spec.encrypted_operation.is_some() {
-        return Err(enrollment_unproven());
-    }
-    let mut generated = generate(spec)?;
+    with_enrollment(generate(spec)?, &spec.archive.prefix, verified)
+}
+
+fn with_enrollment(
+    mut generated: Generated,
+    prefix: &str,
+    verified: &VerifiedEnrollment,
+) -> Result<Generated, ApiError> {
     let bytes = retained_archive_target(&generated.profile)?;
-    if spec.archive.prefix != verified.target().authority_prefix
+    if prefix != verified.target().authority_prefix
         || sha256_hex(&bytes) != verified.target().archive_target_sha256
     {
         return Err(enrollment_unproven());
@@ -3147,6 +3183,79 @@ mod tests {
         let verified =
             enrollment::verify(&env.sets, &spec.archive.prefix, &bytes, Expect::default()).unwrap();
         (env, spec, verified)
+    }
+
+    #[test]
+    fn managed_dispatch_cannot_downgrade_an_encrypted_writer_to_keyless_readers() {
+        let (env, spec, verified) = authenticated();
+        let generated = generate_dd009(&spec, &verified).unwrap();
+        let case = generated_case(&generated);
+        let stored = archive_target::Reader {
+            deployment_id: "t1".into(),
+            encrypted: true,
+            create_operation: "c".repeat(32),
+            create_request_digest: "d".repeat(64),
+            target_generation: 1,
+            archive: spec.archive,
+            writer_apps: case.writers.clone(),
+            approval: Some(case.approval()),
+        };
+        let result = dispatch(
+            ReaderClass::Managed,
+            &case.loaded(),
+            &stored,
+            Some(&env.sets),
+            Some(verified.target().memory_binding_generation),
+        );
+        assert_eq!(result.err().unwrap().code, "reader_input_binding_mismatch");
+    }
+
+    #[test]
+    fn managed_encrypted_reader_requires_its_operation_and_deployment_even_with_valid_receipts() {
+        let (env, mut spec, verified) = authenticated();
+        let op = "a".repeat(32);
+        let name = aca::bound_app_name(&op, "reader").unwrap();
+        spec.reader_app_id = format!("{SUB}/containerApps/{name}");
+        spec.encrypted_operation = Some(op.clone());
+        spec.control_object = seed::custody::runtime::CONTROL_OBJECT.into();
+        spec.token_secret_ref = "backend-token-g1".into();
+        spec.projection_deployment_id = Some("tenant-a".into());
+        let pair = generate_dd009(&spec, &verified).unwrap();
+        let case = generated_case(&pair);
+        let mut loaded = case.loaded();
+        loaded.intent.operation_id.clone_from(&op);
+        let mut approval = case.approval();
+        approval.key_secret_ref = Some(key_reference(&op, TENANT, &spec.reader_app_id).unwrap());
+        let mut stored = archive_target::Reader {
+            deployment_id: "tenant-a".into(),
+            encrypted: true,
+            create_operation: "c".repeat(32),
+            create_request_digest: "d".repeat(64),
+            target_generation: 1,
+            archive: spec.archive,
+            writer_apps: case.writers.clone(),
+            approval: Some(approval),
+        };
+        let run = |loaded: &Loaded, stored: &archive_target::Reader| {
+            dispatch(
+                ReaderClass::Managed,
+                loaded,
+                stored,
+                Some(&env.sets),
+                Some(verified.target().memory_binding_generation),
+            )
+        };
+        let (resolved, witness) = run(&loaded, &stored).unwrap();
+        assert_eq!(resolved.reader_create_operation, Some(op));
+        assert_eq!(witness.unwrap().target(), verified.target());
+        loaded.intent.operation_id = "b".repeat(32);
+        assert!(run(&loaded, &stored).is_err());
+        loaded.intent.operation_id = "a".repeat(32);
+        stored.deployment_id = "tenant-b".into();
+        assert_eq!(
+            run(&loaded, &stored).err().unwrap().code,
+            "reader_input_binding_mismatch"
+        );
     }
 
     #[test]

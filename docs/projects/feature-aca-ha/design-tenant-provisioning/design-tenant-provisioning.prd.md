@@ -1953,14 +1953,25 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   another transfer. Refuse missing custody, stale acknowledgement, competing
   installation and unfenced settlement. `tests/ha_tenant_installer.py` uses
   fresh loopback Azurite control and archive stores across lock reacquisitions.
+- **Cancellation:** the same journal CAS serializes exclusion and bootstrap
+  selection. If cancellation wins, a lost journal acknowledgement or failed
+  control write can be retried without permitting a stale first writer.
+- **Reader inputs:** `reader_plan` requires the original acknowledgement,
+  held Create, recorded signer and trust bundle, serving E2 and verified
+  claim and first-head receipts. It returns a writer-only reader submission
+  and a separate approval draft, not authority to launch. Managed encrypted
+  readers must retain the operation-bound key reference and deployment.
 - **Connected Linux rehearsal:** the same REST tenant's original key opens
   the transferred image with fixture capacity. Its metered writer claims E2,
   refuses service until the first baseline, archives a PUT before success
-  and restores it independently. Two strict followers verify the actual
-  claim and first-head receipts and serve the write on independent encrypted
-  copies with distinct pins. No directory entry is published. This does not
+  and restores it independently. After writer shutdown the rehearsal submits
+  the generated reader request via REST, checks refusal without approval,
+  stores approval separately and resolves the projected configuration.
+  Two strict followers verify the actual claim and first-head receipts and
+  serve the write on independent encrypted copies with distinct pins.
+  No directory entry is published. This does not
   exercise managed identity, network routing or platform storage on ACA.
-- **Boundary:** the CLI stops with the original reservation held and the
+- **Boundary:** transfer stops with the original reservation held and the
   unclaimed E2 base. Neither the generated Azure Files launch nor its
   approval authorizes a disposable successor. No public encrypted startup,
   automatic failover, qualification, activation or reader dispatch is implied.
