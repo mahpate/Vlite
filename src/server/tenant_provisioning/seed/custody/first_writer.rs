@@ -219,7 +219,7 @@ fn digest(value: &impl Serialize) -> Result<String, ApiError> {
 fn approval_mismatch() -> ApiError {
     conflict(
         "successor_approval_mismatch",
-        "review the current writer plan for this unclaimed transfer",
+        "the recorded configuration must match the writer reviewed before this claim",
     )
 }
 
@@ -536,7 +536,7 @@ impl Request<'_> {
             let (binding, receipt) = if settled || profiled {
                 (
                     bound_target()?,
-                    bootstrap::confirmed_seed(&input, seed, &original)?,
+                    bootstrap::confirmed_seed(&input, seed, &original)?.0,
                 )
             } else {
                 check()?;
@@ -596,7 +596,7 @@ impl Request<'_> {
             return Err(mismatch());
         };
         let binding = bound_target()?;
-        let receipt = bootstrap::confirmed_seed(&input, seed, &original)?;
+        let (receipt, header) = bootstrap::confirmed_seed(&input, seed, &original)?;
         let version = owner()?;
         if *observed != digest(&(&receipt, &version, ack))? {
             return Err(mismatch());
@@ -695,7 +695,7 @@ impl Request<'_> {
         else {
             return Err(mismatch());
         };
-        if bootstrap::confirmed_seed(&input, seed, &original)? != receipt {
+        if bootstrap::confirmed_seed(&input, seed, &original)?.0 != receipt {
             return Err(mismatch());
         }
         confirm()?;
@@ -743,6 +743,60 @@ impl Request<'_> {
                 }
                 Ok(())
             };
+            let plan = runtime::successor::plan(intent, &profile, &bound, policy, &files)?;
+            if plan["app_resource_id"] != target.app_resource_id
+                || plan["projection_sha256"]["archive-policy.json"] != input.policy.sha256
+            {
+                return Err(mismatch());
+            }
+            // Approval names the sealed Recovering record, not the mutable
+            // Serving head. After claim only the verified attempt supplies its ETag.
+            let review = |source_etag: &str| -> Result<WriterApproval, ApiError> {
+                Ok(WriterApproval {
+                    app_resource_id: target.app_resource_id.clone(),
+                    config_digest: plan["config_digest"].as_str().ok_or_else(mismatch)?.into(),
+                    receipt: sealed.clone(),
+                    binding_sha256: digest(&(
+                        "vlite.seed-successor-review/1",
+                        op,
+                        &target,
+                        &transfer.request_digest,
+                        &done.phase_two_id,
+                        &sealed,
+                        &guard,
+                        source_etag,
+                        record.as_ref(),
+                        original.writer_binding(),
+                        &plan["schema"],
+                        &plan["body"],
+                        &plan["projection_sha256"],
+                    ))?,
+                })
+            };
+            let name = ops.name(op, APPROVAL);
+            let held = match step {
+                BootstrapStep::CapacityRequirements { .. }
+                | BootstrapStep::MeasureImage { .. }
+                | BootstrapStep::ReaderPlan { .. } => {
+                    let approval = ops.get(&name)?.ok_or_else(|| {
+                        conflict(
+                            "successor_approval_missing",
+                            "the writer configuration approval recorded before claim is required",
+                        )
+                    })?;
+                    if approval.1.trim().is_empty() {
+                        return Err(approval_mismatch());
+                    }
+                    Some(approval)
+                }
+                _ => None,
+            };
+            let check_approval = || {
+                if held.is_some() && ops.get(&name)? != held {
+                    return Err(approval_mismatch());
+                }
+                Ok(())
+            };
             let plan = match step {
                 BootstrapStep::WriterPlan { .. }
                 | BootstrapStep::ApproveWriter { .. }
@@ -750,32 +804,7 @@ impl Request<'_> {
                 | BootstrapStep::MeasureImage { .. }
                     if live == record.as_ref() && live.phase == authority::Phase::Recovering =>
                 {
-                    let plan = runtime::successor::plan(intent, &profile, &bound, policy, &files)?;
-                    if plan["app_resource_id"] != target.app_resource_id
-                        || plan["projection_sha256"]["archive-policy.json"] != input.policy.sha256
-                    {
-                        return Err(mismatch());
-                    }
-                    let draft = WriterApproval {
-                        app_resource_id: target.app_resource_id.clone(),
-                        config_digest: plan["config_digest"].as_str().ok_or_else(mismatch)?.into(),
-                        receipt: sealed.clone(),
-                        binding_sha256: digest(&(
-                            "vlite.seed-successor-review/1",
-                            op,
-                            &target,
-                            &transfer.request_digest,
-                            &done.phase_two_id,
-                            &sealed,
-                            &guard,
-                            &before.etag,
-                            live,
-                            original.writer_binding(),
-                            &plan["schema"],
-                            &plan["body"],
-                            &plan["projection_sha256"],
-                        ))?,
-                    };
+                    let draft = review(&before.etag)?;
                     if let BootstrapStep::ApproveWriter { approval, .. } = step {
                         if *approval != draft {
                             return Err(approval_mismatch());
@@ -785,21 +814,8 @@ impl Request<'_> {
                         recheck()?;
                         return Ok(Outcome::ConfigurationApproved);
                     }
-                    if matches!(
-                        step,
-                        BootstrapStep::CapacityRequirements { .. }
-                            | BootstrapStep::MeasureImage { .. }
-                    ) {
-                        // Only the exact approval of this very review, read
-                        // twice around the archive reads; never recorded here.
-                        let name = ops.name(op, APPROVAL);
-                        let held = ops.get(&name)?.ok_or_else(|| {
-                            conflict(
-                                "successor_approval_missing",
-                                "approve the current writer configuration before sizing it",
-                            )
-                        })?;
-                        if held.0 != draft.bytes(intent)? || held.1.trim().is_empty() {
+                    if let Some(held) = &held {
+                        if held.0 != draft.bytes(intent)? {
                             return Err(approval_mismatch());
                         }
                         let key = resolve_key(input.config, &original)?.ok_or_else(mismatch)?;
@@ -834,15 +850,9 @@ impl Request<'_> {
                             "headroom_bytes":sized["headroom_bytes"],
                             "next_step":"retain custody; measure and qualify the encrypted writer against these requirements; no writer was deployed",
                         });
-                        let check_approval = || {
-                            if ops.get(&name)?.as_ref() != Some(&held) {
-                                return Err(approval_mismatch());
-                            }
-                            Ok(())
-                        };
-                        check_approval()?;
                         if let Some((work_dir, budget)) = scratch {
                             recheck()?;
+                            check_approval()?;
                             let exercise =
                                 crate::server::writer_authority::measure_encrypted_image(
                                     &sets,
@@ -853,7 +863,6 @@ impl Request<'_> {
                                     unix_ms(),
                                 )
                                 .map_err(measurement_failed)?;
-                            check_approval()?;
                             json!({
                                 "stage":"image_measured", "qualified":false, "deployable":false,
                                 "requirements":requirements, "exercise":exercise,
@@ -883,17 +892,36 @@ impl Request<'_> {
                     {
                         return Err(mismatch());
                     }
-                    sets.installed_manifest(live)?;
                     let bundle = files
                         .iter()
                         .find(|file| file.filename == runtime::VERIFY)
                         .ok_or_else(mismatch)?;
                     let keys = serde_json::from_slice(&bundle.bytes).map_err(|_| mismatch())?;
-                    reader.plan(ops, intent, &target, keys, &sets, &record)?
+                    let (reader_plan, verified) =
+                        reader.plan(ops, intent, &target, keys, &sets, &record)?;
+                    let draft = review(&verified.target().source_etag)?;
+                    if verified.writer_target() != &bound.archive
+                        || verified.binding().authority_etag != before.etag
+                        || held.as_ref().ok_or_else(approval_mismatch)?.0 != draft.bytes(intent)?
+                    {
+                        return Err(approval_mismatch());
+                    }
+                    let installed = sets.installed_archive(live)?;
+                    let captured = &installed.manifest.manifest.policy;
+                    // The writer timestamps the policy when it configures
+                    // its new runtime; the reviewed document has no timestamp.
+                    let mut reviewed = input.policy.clone();
+                    reviewed.revision_unix_ms = captured.revision_unix_ms;
+                    if captured.revision_unix_ms.is_none() || *captured != reviewed {
+                        return Err(approval_mismatch());
+                    }
+                    installed.check_initial_follower(&header, reader.capacity_bytes)?;
+                    reader_plan
                 }
                 _ => return Err(mismatch()),
             };
             recheck()?;
+            check_approval()?;
             return Ok(Outcome::Plan(plan));
         }
         if authority.read()?.record != *record {

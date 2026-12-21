@@ -11,7 +11,7 @@ pub(in crate::server::tenant_provisioning) struct FirstReader {
     environment_default_domain: String,
     min_replicas: u32,
     max_replicas: u32,
-    capacity_bytes: u64,
+    pub(in crate::server::tenant_provisioning) capacity_bytes: u64,
 }
 
 impl FirstReader {
@@ -23,7 +23,7 @@ impl FirstReader {
         public_keys: Value,
         sets: &cloud_backup::Sets,
         landed: &Record,
-    ) -> Result<Value, ApiError> {
+    ) -> Result<(Value, VerifiedEnrollment), ApiError> {
         let invalid = || {
             profile_invalid(
                 "the encrypted reader needs the original linked writer and a distinct reader identity",
@@ -171,11 +171,12 @@ impl FirstReader {
         }
         let text = |bytes| String::from_utf8(bytes).map_err(|_| invalid());
         verified.reverify(sets)?;
-        Ok(json!({
+        let plan = json!({
             "stage":"reader_plan", "reader_operation_id":op,
             "submission":{"idempotency_key":self.request_id, "request":request,
                 "contents":[text(pair.profile)?,text(pair.scaling)?]},
             "approval_draft":{"deployment_id":target.target_id,"generation":original.generation,"approval":approval}
-        }))
+        });
+        Ok((plan, verified))
     }
 }

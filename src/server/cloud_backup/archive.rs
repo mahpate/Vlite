@@ -89,6 +89,31 @@ fn segment_overhead(header: &[u8]) -> u64 {
     (header.len() as u64).saturating_add(84)
 }
 
+fn check_follower_capacity<'a>(
+    mut bytes: u64,
+    checkpoints: impl Iterator<Item = &'a Checkpoint>,
+    header: &[u8],
+    capacity_bytes: u64,
+) -> Result<(), ApiError> {
+    let overhead = segment_overhead(header);
+    for checkpoint in checkpoints {
+        let frames = checkpoint
+            .segment_bytes
+            .checked_sub(overhead)
+            .ok_or_else(|| corrupt("an archived segment is shorter than its header"))?;
+        bytes = bytes
+            .checked_add(frames)
+            .ok_or_else(|| corrupt("the follower size overflowed"))?;
+    }
+    if bytes > capacity_bytes {
+        return Err(conflict(
+            "reader_capacity_exceeded",
+            "the follower exceeds its capacity ceiling",
+        ));
+    }
+    Ok(())
+}
+
 fn check_follow_space(
     follower: &ReplicaFollower,
     path: &[Checkpoint],
@@ -106,21 +131,7 @@ fn check_follow_space(
         if sha_hex(&header.raw) != header_sha256 {
             return Err(corrupt("the follower header differs from the archive"));
         }
-        let overhead = segment_overhead(&header.raw);
-        let mut projected = db.end;
-        for checkpoint in path {
-            let frames = checkpoint
-                .segment_bytes
-                .checked_sub(overhead)
-                .ok_or_else(|| corrupt("an archived segment is shorter than its header"))?;
-            projected = projected.saturating_add(frames);
-        }
-        if projected > capacity_bytes {
-            return Err(conflict(
-                "reader_capacity_exceeded",
-                "the follower exceeds its capacity ceiling",
-            ));
-        }
+        check_follower_capacity(db.end, path.iter(), &header.raw, capacity_bytes)?;
     }
     let dir = follower.path().parent().unwrap_or(FilePath::new("."));
     check_restore_space(free_bytes(dir), restore_space_needed(needed, 0))
@@ -383,6 +394,33 @@ impl RestorePlan {
 }
 
 impl HaArchive {
+    /// An initial follower must fit the entire installed head. The seed's
+    /// authenticated header is reusable only for this unchanged log.
+    pub(in crate::server) fn check_initial_follower(
+        &self,
+        header: &[u8],
+        capacity_bytes: u64,
+    ) -> Result<(), ApiError> {
+        let manifest = &self.manifest.manifest;
+        let database = self
+            .manifest
+            .entries(&self.set_id, &manifest.installation_id)?
+            .0;
+        if database.bytes != manifest.database.bytes
+            || manifest.database.header_sha256.as_ref() != Some(&sha_hex(header))
+        {
+            return Err(corrupt(
+                "the installed database size or encrypted header differs",
+            ));
+        }
+        check_follower_capacity(
+            database.bytes,
+            self.checkpoints().iter().map(|entry| &entry.checkpoint),
+            header,
+            capacity_bytes,
+        )
+    }
+
     /// What restoring exactly this opened head needs, from its authenticated
     /// metadata only (DD-009 S2, decision 24).
     fn restore_plan(&self) -> Result<RestorePlan, ApiError> {
@@ -660,10 +698,10 @@ impl Sets {
 
     /// Unlike a restore, a serving observation must name the current writer,
     /// not merely a valid archive at the same epoch.
-    pub(in crate::server) fn installed_manifest(
+    pub(in crate::server) fn installed_archive(
         &self,
         record: &AuthorityRecord,
-    ) -> Result<String, ApiError> {
+    ) -> Result<HaArchive, ApiError> {
         record.validate()?;
         if record.phase != Phase::Serving {
             return Err(AuthorityError::Invalid.into());
@@ -674,7 +712,14 @@ impl Sets {
         if !archive.manifest.manifest.encrypted {
             return Err(corrupt("the installed writer archive is not encrypted"));
         }
-        Ok(archive.head.manifest_sha256)
+        Ok(archive)
+    }
+
+    pub(in crate::server) fn installed_manifest(
+        &self,
+        record: &AuthorityRecord,
+    ) -> Result<String, ApiError> {
+        Ok(self.installed_archive(record)?.head.manifest_sha256)
     }
 
     /// DD-009 S2 (decision 24): what restoring exactly `head` needs, from
@@ -2055,6 +2100,25 @@ mod tests {
         let record = &env.observed.record;
         let check = |record: &AuthorityRecord| env.sets.installed_manifest(record);
         assert_eq!(check(record).unwrap(), env.archive.head.manifest_sha256);
+        let installed = env.sets.installed_archive(record).unwrap();
+        let bytes = std::fs::metadata(env.dir.path().join("snapshot.vlite"))
+            .unwrap()
+            .len();
+        installed
+            .check_initial_follower(&env.segment.header, bytes)
+            .unwrap();
+        assert_eq!(
+            installed
+                .check_initial_follower(&env.segment.header, bytes - 1)
+                .unwrap_err()
+                .code,
+            "reader_capacity_exceeded"
+        );
+        assert!(
+            installed
+                .check_initial_follower(b"another log", bytes)
+                .is_err()
+        );
         let mut foreign = record.clone();
         let writer = foreign.writer_id.as_mut().unwrap();
         writer.replace_range(..1, if writer.starts_with('0') { "1" } else { "0" });
@@ -2336,6 +2400,18 @@ mod tests {
         let latest = env.authority.read().unwrap().record.head.unwrap();
         let plan = env.sets.restore_plan(&latest).unwrap();
         assert!(plan.segments > 0);
+        let installed = env.sets.open_archive_ha_at(&latest).unwrap();
+        let exact = std::fs::metadata(&source).unwrap().len();
+        installed
+            .check_initial_follower(&segment.header, exact)
+            .unwrap();
+        assert_eq!(
+            installed
+                .check_initial_follower(&segment.header, exact - 1)
+                .unwrap_err()
+                .code,
+            "reader_capacity_exceeded"
+        );
         // Decision 24(e): the key-aware plan agrees with the download's
         // profile check from the same metadata.
         assert_eq!(

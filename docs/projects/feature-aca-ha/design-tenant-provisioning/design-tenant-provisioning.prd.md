@@ -2013,10 +2013,17 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   image, keys and policy against the restore. Configure the archive on the
   claimed paths, stores and ledger, and confirm the first encrypted head
   before binding. A failed publication leaves the listener closed. This
-  path uses fixture capacity; it does not qualify encrypted CLI startup.
+  path uses test-only capacity; it does not qualify encrypted CLI startup.
 - **Reader inputs:** `reader_plan` requires the original acknowledgement,
   held Create, recorded signer and trust bundle, serving E2 and verified
-  claim and first-head receipts. It returns a writer-only reader submission
+  claim and first-head receipts. Reconstruct the exact writer review from
+  the sealed transfer and the claim's source ETag, verify the writer target
+  and installed policy, and require the approval bytes and version to stay
+  unchanged during planning. The authenticated seed header must match the
+  installed log. Check the baseline plus actual checkpoint frame bytes
+  against the per-reader ceiling, excluding repeated segment envelopes.
+  Same-claim progress preserves the plan while the head still fits.
+  It returns a writer-only reader submission
   and a separate approval draft, not authority to launch. Managed encrypted
   readers must retain the operation-bound key reference and deployment.
   After ARM identity verification, custody re-resolves the approved inputs

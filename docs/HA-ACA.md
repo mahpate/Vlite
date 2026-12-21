@@ -2487,7 +2487,21 @@ Keep the reviewed acknowledgement and replace `step` with:
 ```
 
 Use a distinct reader identity and the actual environment domain. The
-replica bounds and reader capacity above are examples. The result does not
+replica bounds and reader capacity above are examples. Planning checks
+the writer's claim against the configuration approved **before** startup,
+including the transfer's original authority version, writer identity and
+archive policy. A missing or changed approval stops planning; this step
+cannot create or repair it. Ordinary checkpoints by the same writer do
+not require another writer review.
+
+Each reader must fit the current encrypted baseline plus the log frames
+appended by its checkpoints. Repeated segment headers and digests do not
+count toward `capacity_bytes`. An exact fit leaves no room for growth;
+allow headroom for later writes. `reader_capacity_exceeded` means the
+current head already exceeds that limit. This check does not replace the
+reader's own checks for free space during staging and replay.
+
+The result does not
 deploy, issue a token or grant approval. POST `bootstrap.submission` unchanged
 to `/v1/admin/tenant-deployments/<tenant-id>/readers` as the original Create
 principal. Review `bootstrap.approval_draft` separately before using

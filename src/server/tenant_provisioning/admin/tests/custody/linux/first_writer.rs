@@ -1238,6 +1238,56 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             assert!(!seed::custody::delivery::recorded(&d.ops, op).unwrap());
             assert!(d.ops.terminal(op).unwrap().is_none());
             let planned = plan(&readers).unwrap();
+            let review_name = d.ops.name(op, "successor-approval.json");
+            let (saved, _) = d.ops.get(&review_name).unwrap().unwrap();
+            d.ops.store.delete(&review_name).unwrap();
+            assert_eq!(
+                plan(&readers).unwrap_err().code,
+                "successor_approval_missing"
+            );
+            assert!(d.ops.get(&review_name).unwrap().is_none());
+            let mut foreign: Value = serde_json::from_slice(&saved).unwrap();
+            foreign["approval"]["binding_sha256"] = json!(sha256_hex(b"another claim source"));
+            assert!(
+                d.ops
+                    .create(&review_name, &serde_json::to_vec(&foreign).unwrap())
+                    .unwrap()
+            );
+            assert_eq!(
+                plan(&readers).unwrap_err().code,
+                "successor_approval_mismatch"
+            );
+            d.ops.store.delete(&review_name).unwrap();
+            assert!(d.ops.create(&review_name, &saved).unwrap());
+            let current = serving.record.head.as_ref().unwrap();
+            let copy = tempfile::tempdir().unwrap();
+            let measured = crate::server::writer_authority::measure_encrypted_image(
+                &reopened,
+                &serving,
+                &key,
+                copy.path(),
+                128 << 20,
+                now(),
+            )
+            .unwrap();
+            let exact = measured["restored_bytes"].as_u64().unwrap();
+            assert!(exact > measured["database_bytes"].as_u64().unwrap());
+            let mut small = readers.clone();
+            small["step"]["reader"]["capacity_bytes"] = json!(exact - 1);
+            assert_eq!(plan(&small).unwrap_err().code, "reader_capacity_exceeded");
+            small["step"]["reader"]["capacity_bytes"] = json!(exact);
+            assert!(
+                plan(&small).is_ok(),
+                "checkpoint envelopes are not follower bytes"
+            );
+            assert_eq!(plan(&readers).unwrap(), planned);
+            assert_eq!(reopened.read_authority().unwrap().unwrap(), serving);
+            assert!(
+                reopened
+                    .reader_pin_snapshot(&current.set_id)
+                    .unwrap()
+                    .is_empty()
+            );
             fs::rename(&signer, &retained).unwrap();
             assert_eq!(
                 plan(&readers).unwrap_err().code,
@@ -1323,6 +1373,11 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             expected.head = next.head.clone();
             expected.revision.clone_from(&next.revision);
             assert_eq!(next, expected);
+            assert_eq!(
+                plan(&readers).unwrap(),
+                planned,
+                "same writer after checkpoints"
+            );
             assert_eq!(guards.current().unwrap().as_ref(), Some(&guard));
             assert_eq!(d.objects.read().unwrap().1, control_version);
             advanced = Some(next);

@@ -517,12 +517,13 @@ pub(super) fn check_fresh(
 }
 
 /// Observe the already published seed even after its head became the
-/// successor's base. No claim, guard transition, upload or local repair.
+/// successor's base. Return its authenticated log header for sizing the
+/// first followers. No claim, guard transition, upload or local repair.
 pub(super) fn confirmed_seed(
     input: &Publish<'_>,
     seed: &SeedReceipt,
     source: &dyn SeedKeySource,
-) -> Result<PublishReceipt, ApiError> {
+) -> Result<(PublishReceipt, Vec<u8>), ApiError> {
     preflight(input)?;
     let receipt = read_publication(input)?;
     if receipt.schema != "vlite.tenant-seed-publish-receipt/1"
@@ -542,11 +543,13 @@ pub(super) fn confirmed_seed(
         Some(&key),
         Some((MAX_BYTES, unverified)),
     )?;
+    let header = crate::format::read_log_header(&mut std::io::Cursor::new(&bytes), Some(&key))?.raw;
     let archive = input.sets.open_archive_ha_at(&receipt.head)?;
     let manifest = &archive.manifest.manifest;
     let identity = &archive.manifest.authority;
     if local != *seed
         || !manifest.encrypted
+        || manifest.database.header_sha256.as_ref() != Some(&sha256_hex(&header))
         || &manifest.policy != input.policy
         || identity.epoch != receipt.epoch
         || identity.writer_id != receipt.writer_id
@@ -567,7 +570,7 @@ pub(super) fn confirmed_seed(
     {
         return Err(mismatch());
     }
-    Ok(receipt)
+    Ok((receipt, header))
 }
 
 fn publication_path(input: &Publish<'_>) -> PathBuf {
