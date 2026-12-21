@@ -1924,12 +1924,9 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   - A fresh linked create with a generated installer may not put its archive or control prefix under `tenants/` outside its own namespace. Admin `accept` checks this before custody, key allocation or any write.
   - `check_reader_trust` requires both prefixes inside the namespace on every `reader_trust=true` request, including a replay of a create first accepted without trust.
   - Refusal is 409 `archive_target_namespace_mismatch` and retains nothing. Storage accounts are not compared.
-- **Unchanged.**
-  - Prefixes outside `tenants/` on the unpaired path, unlinked and key-only creates, and unencrypted creates are admitted as before.
-  - Stored intents, digests, recovery, inspection and plain replays are unchanged.
-  - Not closed:
-    - two deployments can still share one prefix outside `tenants/` without trust;
-    - creates stored earlier with a foreign namespace still seed and deliver, though they can no longer opt into paired trust.
+- **Static layouts.** For a linked generated installer with either prefix outside `tenants/`, compare both paths against retained create intents in the same operations store. Reject equal or nested prefixes on the same account and container across archive, control and coordination roles (409 `archive_target_conflict`). Missing derived bindings do not release original intents. Orphaned or inconsistent records refuse admission.
+  - Check before retention and again after the immutable intent and binding, before any writer storage receipt. With strongly consistent listing the later intent's second scan must see the earlier one; both can refuse. Keep incomplete reservations. Completed replays verify existing ownership rather than rescanning or minting keys.
+  - No new claims, migration or digest change. Unlinked, key-only and unencrypted admission is unchanged. Historical foreign namespaces can still seed and deliver but cannot opt into paired trust.
 - **Test order.** These two tests were written first and failed:
   - `generated_installer_refuses_another_deployments_namespace_before_retention`: tenant-d with `tenants/tenant-a/` was accepted.
   - `paired_trust_requires_both_prefixes_in_the_deployment_namespace`: a legacy create replayed with `reader_trust=true` returned 202.

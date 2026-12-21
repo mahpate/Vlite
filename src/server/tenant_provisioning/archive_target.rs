@@ -143,6 +143,32 @@ impl ArchiveTarget {
                 .any(|name| containers(archive).contains(name));
         target.validate().is_ok() && !shared
     }
+
+    /// A container's Blob namespace is independent of its declared role.
+    /// Validated prefixes end in '/', so starts_with compares whole segments.
+    fn blob_roots(&self) -> Vec<String> {
+        let mut roots = Vec::with_capacity(4);
+        let mut add = |account: &str, data: &str, coordination: Option<&str>, prefix: &str| {
+            for container in std::iter::once(data).chain(coordination) {
+                roots.push(format!("{account}/{container}/{prefix}"));
+            }
+        };
+        add(
+            &self.account,
+            &self.container,
+            self.coordination_container.as_deref(),
+            &self.prefix,
+        );
+        if let Some(control) = &self.control_projection {
+            add(
+                &control.account,
+                &control.container,
+                control.coordination_container.as_deref(),
+                &control.prefix,
+            );
+        }
+        roots
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -291,6 +317,82 @@ pub(super) fn check_namespace(target: &ArchiveTarget, paired: bool) -> Result<()
             "a linked generated installer's tenants/ prefixes must be under its own tenants/<deployment_id>/"
         },
     ))
+}
+
+/// Only the legacy static layout lacks an exclusive deployment segment.
+/// Scan before retention and again before the storage receipt. The later
+/// of two immutable intent writes must see the earlier in its second scan
+/// (strongly consistent listing). Both may refuse, never both proceed.
+pub(super) fn check_static(
+    ops: &Operations,
+    target: &ArchiveTarget,
+    own: Option<&Intent>,
+) -> Result<(), ApiError> {
+    if target.deployment_id.is_none()
+        || (target.prefix.starts_with("tenants/")
+            && target
+                .control_projection
+                .as_ref()
+                .is_none_or(|c| c.prefix.starts_with("tenants/")))
+    {
+        return Ok(());
+    }
+    let roots = target.blob_roots();
+    // An interrupted bind can be completed by replay. Reserve from the
+    // intent even if its binding is absent, and reject orphaned bindings.
+    // List bindings first: each must already have a durable intent.
+    let mut bindings: BTreeSet<_> = ops
+        .store
+        .list(&format!("{}/archive-targets/", ops.prefix))
+        .map_err(|_| unavailable())?
+        .into_iter()
+        .collect();
+    let page = ops.ids(None, OPERATION_LIST_MAX_OBJECTS)?;
+    if page.next_after.is_some() {
+        return Err(unavailable());
+    }
+    let mut seen = own.is_none();
+    for id in page.ids {
+        let intent = ops.read_intent(&id)?.ok_or_else(state_invalid)?;
+        if !is_hex(&intent.tenant_id, 32)
+            || sha256_hex(&serde_json::to_vec(&intent.payload).map_err(|_| state_invalid())?)
+                != intent.request_digest
+        {
+            return Err(state_invalid());
+        }
+        let Some((other, expected)) = expected(&intent) else {
+            continue;
+        };
+        if !other.valid() {
+            return Err(state_invalid());
+        }
+        let path = name(ops, &intent.tenant_id, other.generation);
+        let bound = bindings.remove(&path);
+        if bound && ops.get(&path)?.ok_or_else(unbound)?.0 != expected {
+            return Err(mismatch());
+        }
+        if Some(&intent) == own {
+            seen = bound;
+            continue;
+        }
+        if other.blob_roots().iter().any(|other| {
+            roots
+                .iter()
+                .any(|root| root.starts_with(other) || other.starts_with(root))
+        }) {
+            return Err(conflict(
+                "archive_target_conflict",
+                "the installer's archive or control prefix overlaps another tenant binding",
+            ));
+        }
+    }
+    if !bindings.is_empty() {
+        return Err(mismatch());
+    }
+    if !seen {
+        return Err(unbound());
+    }
+    Ok(())
 }
 
 /// Every identity an owned container app's body declares must be one of

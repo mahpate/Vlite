@@ -116,6 +116,13 @@ pub(in super::super) fn bind(
     if ops.get(&receipt)?.is_some() || ops.read_journal(&intent.operation_id)?.1.is_some() {
         return verify(ops, profile, intent);
     }
+    if let Payload::Create {
+        archive_target: Some(target),
+        ..
+    } = &intent.payload
+    {
+        archive_target::check_static(ops, target, Some(intent))?;
+    }
     let expected = owner(intent);
     let claims = names(ops, profile)?;
     for name in &claims {

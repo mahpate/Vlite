@@ -1737,12 +1737,24 @@ its own `tenants/<DeploymentId>/`. Native admission compares that exact,
 case-sensitive segment before retaining a new create. It refuses another
 deployment's namespace, a lookalike such as `tenants/<DeploymentId>x/` or a
 differently cased alias with 409 `archive_target_namespace_mismatch`. Deeper
-prefixes and separate storage accounts are allowed. A prefix outside
-`tenants/` is still accepted for compatibility, but this check does not
-isolate it.
+prefixes and separate storage accounts are allowed.
 
-On `writer_storage_conflict`, load the operations before retrying. A known
-conflict stops a new request before recording it, but concurrent requests
+For an unpaired linked installer with a legacy prefix outside `tenants/`,
+the controller also checks retained create intents and archive bindings in
+the same operations store. `archive_target_conflict` (409) means an archive
+or control path equals, contains or falls under an existing path in the
+same account and container, including coordination containers. For example,
+`backups/one/` conflicts with `backups/one/data/` but not `backups/one-more/`.
+An incomplete create still reserves its paths. This scan requires strongly
+consistent listing and runs before retention and again before the storage
+receipt, not during normal serving or a completed replay. If both racing
+intents are visible, both can be refused. The check does not migrate old
+aliases, change unlinked creates or protect against other controllers
+using a different operations prefix. Prefer deployment-specific prefixes.
+
+On `writer_storage_conflict` or `archive_target_conflict`, load the operations
+before retrying. A known conflict stops a new request before recording it,
+but concurrent requests
 or uncertain writes can leave an intent, original private key or partial
 reservation. Retry only the identical request with its original key.
 Before the first journal entry, that retry can finish an incomplete pair.

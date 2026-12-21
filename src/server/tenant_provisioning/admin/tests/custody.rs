@@ -1283,6 +1283,190 @@ mod linux {
         submit(&unlinked).unwrap();
     }
 
+    #[test]
+    fn static_installer_prefixes_cannot_overlap_another_tenants_blob_storage() {
+        let dir = seed_tests::private_dir();
+        let memory = Arc::new(Memory::default());
+        let d = open(&memory, dir.path());
+        let submit = |input: Value| {
+            accept(
+                &d,
+                CLI_ACTOR,
+                Kind::Create,
+                None,
+                serde_json::from_value(input).unwrap(),
+                NOW,
+            )
+        };
+        let first = || installer_at(CLI_ACTOR, "one", "backups/one/", "static/one/");
+        let original = submit(first()).unwrap().intent;
+        let before = memory.names();
+        for (archive, control, container, coordination) in [
+            ("backups/one/", "static/two/", "sets", "another"),
+            (
+                "backups/one/data/",
+                "static/two/",
+                "another",
+                "coordination",
+            ),
+            ("backups/", "static/two/", "coordination", "another"),
+            ("backups/two/", "static/one/", "sets", "coordination"),
+            ("backups/two/", "static/", "sets", "coordination"),
+            (
+                "static/one/",
+                "other/two/",
+                "control-coordination",
+                "another",
+            ),
+        ] {
+            let mut input = installer_at(CLI_ACTOR, "two", archive, control);
+            let target = &mut input["request"]["archive_target"];
+            target["container"] = json!(container);
+            target["coordination_container"] = json!(coordination);
+            if container == "control-coordination" {
+                target["control_projection"]["account"] = json!("elsewhere");
+            }
+            let err = submit(input).unwrap_err();
+            assert_eq!(
+                (err.status, err.code),
+                (StatusCode::CONFLICT, "archive_target_conflict")
+            );
+            assert_eq!(memory.names(), before);
+            assert!(!key_path(dir.path(), "two").exists());
+        }
+        let mut other = installer_at(CLI_ACTOR, "two", "backups/one/", "static/one/");
+        other["request"]["archive_target"]["account"] = json!("elsewhere");
+        other["request"]["archive_target"]["control_projection"]["account"] = json!("elsewhere");
+        submit(other).unwrap();
+        submit(installer_at(
+            CLI_ACTOR,
+            "three",
+            "backups/one-more/",
+            "static/one-more/",
+        ))
+        .unwrap();
+        assert_eq!(submit(first()).unwrap().intent, original);
+    }
+
+    #[test]
+    fn a_racing_static_installer_cannot_seed_or_replay_past_the_winning_binding() {
+        use crate::server::cloud_backup::fake::Op;
+        let dir = seed_tests::private_dir();
+        let memory = Arc::new(Memory::default());
+        let d = Arc::new(open(&memory, dir.path()));
+        let submit = |d: &Deployments, key, archive| {
+            let input = installer_at(CLI_ACTOR, key, archive, &format!("static/{key}/"));
+            accept(
+                d,
+                CLI_ACTOR,
+                Kind::Create,
+                None,
+                serde_json::from_value(input).unwrap(),
+                NOW,
+            )
+        };
+        let other = d.clone();
+        memory.hook(Op::Put, "/intent.json", move || {
+            submit(&other, "winner", "archive/first/").unwrap();
+        });
+        for _ in 0..2 {
+            assert_eq!(
+                submit(&d, "loser", "archive/").unwrap_err().code,
+                "archive_target_conflict"
+            );
+            assert!(submit(&d, "winner", "archive/first/").unwrap().duplicate);
+        }
+        assert_eq!(
+            view(&d, "loser").unwrap_err().code,
+            "writer_storage_conflict"
+        );
+        assert_eq!(
+            seed_writer(&d, None, CLI_ACTOR, "loser", None)
+                .unwrap_err()
+                .code,
+            "writer_storage_conflict"
+        );
+        assert!(view(&d, "winner").is_ok());
+        assert!(!dir.path().join("tenant-seeds").exists());
+    }
+
+    #[test]
+    fn static_installer_checks_the_original_intent_even_if_the_binding_was_lost() {
+        use crate::server::cloud_backup::fake::{Fault, Op};
+        let dir = seed_tests::private_dir();
+        let memory = Arc::new(Memory::default());
+        let d = open(&memory, dir.path());
+        let submit = |key| {
+            let input = installer_at(CLI_ACTOR, key, "backups/data/", "static/control/");
+            accept(
+                &d,
+                CLI_ACTOR,
+                Kind::Create,
+                None,
+                serde_json::from_value(input).unwrap(),
+                NOW,
+            )
+        };
+        let first = submit("one").unwrap().intent;
+        let binding = format!("{PREFIX}/archive-targets/{}/g1.json", first.tenant_id);
+        let original = memory.raw(&binding).unwrap();
+        memory.remove(&binding);
+        let before = memory.names();
+        assert_eq!(submit("two").unwrap_err().code, "archive_target_conflict");
+        assert_eq!(memory.names(), before);
+        assert!(!key_path(dir.path(), "two").exists());
+        let path = d.ops.name(&first.operation_id, "intent.json");
+        let mut damaged = first.clone();
+        let Payload::Create { archive_target, .. } = &mut damaged.payload else {
+            unreachable!();
+        };
+        *archive_target = None;
+        memory.set_raw(&path, &serde_json::to_vec(&damaged).unwrap());
+        assert_eq!(submit("two").unwrap_err().code, "operation_state_invalid");
+        memory.set_raw(&path, &serde_json::to_vec(&first).unwrap());
+        assert_eq!(submit("one").unwrap().intent, first);
+        assert_eq!(memory.raw(&binding).unwrap(), original);
+        memory.fault(Op::List, "/operations/", Fault::Refuse, 0, 1);
+        assert_eq!(
+            submit("two").unwrap_err().code,
+            "operation_store_unavailable"
+        );
+        memory.remove(&path);
+        assert_eq!(submit("two").unwrap_err().code, "archive_target_mismatch");
+        assert!(!key_path(dir.path(), "two").exists());
+    }
+
+    #[test]
+    fn static_installer_rechecks_incomplete_storage_but_not_a_receipted_replay() {
+        use crate::server::cloud_backup::fake::{Fault, Op};
+        let dir = seed_tests::private_dir();
+        let memory = Arc::new(Memory::default());
+        let d = open(&memory, dir.path());
+        let submit = || {
+            let input = installer_at(CLI_ACTOR, "one", "backups/data/", "static/control/");
+            accept(
+                &d,
+                CLI_ACTOR,
+                Kind::Create,
+                None,
+                serde_json::from_value(input).unwrap(),
+                NOW,
+            )
+        };
+        memory.fault(Op::List, "/operations/", Fault::Refuse, 1, 2);
+        for _ in 0..2 {
+            assert_eq!(submit().unwrap_err().code, "operation_store_unavailable");
+            assert_eq!(view(&d, "one").unwrap_err().code, "writer_storage_conflict");
+        }
+        let original = fs::read(key_path(dir.path(), "one")).unwrap();
+        memory.fault(Op::Put, "/writer-storage.json", Fault::After, 0, 1);
+        assert!(submit().unwrap().duplicate);
+        memory.fault(Op::List, "/operations/", Fault::Refuse, 0, 1);
+        assert!(submit().unwrap().duplicate);
+        assert!(view(&d, "one").is_ok());
+        assert_eq!(fs::read(key_path(dir.path(), "one")).unwrap(), original);
+    }
+
     /// ITEM-010: paired trust, like the paired onboarding helper, needs both
     /// prefixes inside exactly `tenants/<deployment_id>/`. Nothing is
     /// retained on refusal, and a create accepted without trust cannot opt

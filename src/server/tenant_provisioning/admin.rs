@@ -728,6 +728,7 @@ fn accept(
                 && profile.installer_body(&op).is_some()
             {
                 super::archive_target::check_namespace(target, false)?;
+                super::archive_target::check_static(&deployments.ops, target, None)?;
             }
             custody = Some(deployments.custody()?);
             if let Some(profile) = new_profile {

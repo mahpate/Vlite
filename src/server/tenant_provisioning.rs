@@ -1003,21 +1003,26 @@ impl Operations {
         })
     }
 
-    /// The intent and its verified retained content, from the ID alone.
-    pub(super) fn load(&self, operation_id: &str) -> Result<Loaded, ApiError> {
-        let (bytes, _) = self
-            .get(&self.name(operation_id, "intent.json"))?
-            .ok_or_else(|| {
-                ApiError::new(
-                    StatusCode::NOT_FOUND,
-                    "operation_not_found",
-                    "no such operation",
-                )
-            })?;
+    fn read_intent(&self, operation_id: &str) -> Result<Option<Intent>, ApiError> {
+        let Some((bytes, _)) = self.get(&self.name(operation_id, "intent.json"))? else {
+            return Ok(None);
+        };
         let intent: Intent = Self::parse(&bytes)?;
         if intent.schema != SCHEMA || intent.operation_id != operation_id {
             return Err(state_invalid());
         }
+        Ok(Some(intent))
+    }
+
+    /// The intent and its verified retained content, from the ID alone.
+    pub(super) fn load(&self, operation_id: &str) -> Result<Loaded, ApiError> {
+        let intent = self.read_intent(operation_id)?.ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "operation_not_found",
+                "no such operation",
+            )
+        })?;
         let mut contents = BTreeMap::new();
         for digest in &intent.contents {
             let content = self
@@ -1050,7 +1055,7 @@ impl Operations {
         let root = format!("{}/operations/", self.prefix);
         let mut marker = cursor.and_then(|cursor| cursor.marker.clone());
         let mut after = cursor.map(|cursor| cursor.after.as_str());
-        let mut ids = Vec::with_capacity(count.saturating_add(1));
+        let mut ids = Vec::with_capacity(count.min(OPERATION_LIST_OBJECTS));
         let mut last_name: Option<String> = None;
         let mut markers = BTreeSet::new();
         if let Some(marker) = &marker {
