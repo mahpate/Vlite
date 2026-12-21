@@ -143,6 +143,10 @@ impl Fixture {
     /// baseline under `key` (`vlite.cloud-backup-ha-encrypted-manifest/1`,
     /// as a keyed writer publishes it), transferred to E=2.
     fn encrypted(key: &crate::EncryptionKey) -> Self {
+        Self::encrypted_base(key, false)
+    }
+
+    fn encrypted_base(key: &crate::EncryptionKey, checkpoint: bool) -> Self {
         use crate::server::{
             cloud_backup::{
                 HA_ENCRYPTED_MANIFEST_SCHEMA, HaIdentity, HaManifest, Manifest, ROLE_BUNDLE,
@@ -226,6 +230,34 @@ impl Fixture {
             )
             .unwrap();
         env.set_id = manifest.manifest.set_id;
+        if checkpoint {
+            let archive = env.sets.open_archive_ha(&store, &claim).unwrap();
+            let mut db = crate::Database::open_encrypted(&source, key).unwrap();
+            db.put(2, &[0.0, 1.0, 0.0], b"two").unwrap();
+            let segment = db
+                .export_log(
+                    archive.next_base(),
+                    crate::server::cloud_backup::archive::MAX_SEGMENT_BYTES,
+                )
+                .unwrap();
+            db.close().unwrap();
+            env.sets
+                .append_checkpoint_ha_with_key(
+                    &archive,
+                    &segment,
+                    &|chain| {
+                        let mut checkpoint = bundle.clone();
+                        checkpoint.database_sha256 = chain.into();
+                        Ok(serde_json::to_vec(&checkpoint).unwrap())
+                    },
+                    now(),
+                    &fake::open,
+                    &store,
+                    &claim,
+                    Some(key),
+                )
+                .unwrap();
+        }
         let observed = store.read().unwrap();
         store
             .prepare_transfer(&observed, 1, &observed.record.revision)
@@ -871,6 +903,91 @@ fn a_keyless_plan_refuses_an_encrypted_base_from_its_metadata() {
     assert_eq!(error.code, "cloud_set_corrupt");
     refused(&restore_error(error), "writer_authority_base_mismatch");
     assert_eq!(env.pins(), 0);
+}
+
+#[test]
+fn encrypted_permitted_restore_checks_space_and_replays_the_exact_transferred_head() {
+    use crate::server::cloud_backup::FREE_BYTES;
+    let key = crate::EncryptionKey::from_bytes([7; 32]);
+    let wrong = crate::EncryptionKey::from_bytes([8; 32]);
+    for checkpoint in [false, true] {
+        let fixture = Fixture::encrypted_base(&key, checkpoint);
+        let observed = fixture.store.read().unwrap();
+        let record = &observed.record;
+        let base = record.base.as_ref().unwrap();
+        let sets = &fixture.env.sets;
+        let plan = sets.restore_plan_with_key(base, Some(&key)).unwrap();
+        assert_eq!(plan.segments > 0, checkpoint);
+        let restore = |nonce: u8, supplied: Option<&crate::EncryptionKey>, free| {
+            let download = tempfile::tempdir().unwrap();
+            let permit = RestorePermit::new(
+                AttemptNonce::new([nonce; 16]),
+                record.epoch,
+                base.clone(),
+                plan,
+                Reservation {
+                    id: format!("restore-{nonce}"),
+                    sample_revision: 1,
+                    peak: Peak {
+                        additional_bytes: plan.needed(),
+                        inodes: 2,
+                    },
+                },
+                download.path().to_path_buf(),
+            )
+            .unwrap();
+            let old = FREE_BYTES.with(|bytes| bytes.replace(Some(free)));
+            let result = restore_permitted(sets, record, base, permit, "image restore", supplied);
+            FREE_BYTES.with(|bytes| bytes.set(old));
+            assert_eq!(fixture.env.pins(), 0);
+            assert_eq!(fixture.store.read().unwrap(), observed);
+            (download, result)
+        };
+        let exact = Some(plan.needed());
+        let (download, result) = restore(1, Some(&key), exact);
+        let (path, lineage) = result.unwrap();
+        assert_eq!(path, download.path().join("database.vlite"));
+        assert_eq!(format!("{lineage:016x}"), record.lineage);
+        assert_eq!(
+            hash_file(&path).unwrap(),
+            hash_file(&fixture.env.dir.path().join("encrypted.vlite")).unwrap()
+        );
+        assert!(crate::Database::open_read_only(&path).is_err());
+        let db = crate::Database::open_read_only_encrypted(&path, &key).unwrap();
+        assert_eq!(db.sequence, base.sequence);
+        assert_eq!(db.get(1).unwrap().unwrap().payload, b"one");
+        if checkpoint {
+            assert_eq!(db.get(2).unwrap().unwrap().payload, b"two");
+        }
+        for (nonce, free) in [(2, None), (3, Some(plan.needed() - 1))] {
+            let (dir, result) = restore(nonce, Some(&key), free);
+            refused(&result.unwrap_err(), "writer_image_space_insufficient");
+            assert!(tree(dir.path()).is_empty());
+        }
+        let (dir, result) = restore(4, None, exact);
+        refused(&result.unwrap_err(), "writer_authority_base_mismatch");
+        assert!(tree(dir.path()).is_empty());
+        let (dir, result) = restore(5, Some(&wrong), exact);
+        refused(&result.unwrap_err(), "writer_authority_base_mismatch");
+        let baseline = hash_file(&fixture.env.dir.path().join("encrypted-snapshot.vlite")).unwrap();
+        assert_eq!(
+            hash_file(&dir.path().join("database.vlite")).unwrap(),
+            baseline
+        );
+        if checkpoint {
+            // Lose the space measurement after download admission, before replay.
+            let object = format!("{PREFIX}sets/{}/objects/{}", base.set_id, baseline.0);
+            fixture.env.data.hook(Op::Get, &object, || {
+                FREE_BYTES.with(|bytes| bytes.set(Some(None)));
+            });
+            let (dir, result) = restore(6, Some(&key), exact);
+            refused(&result.unwrap_err(), "writer_image_space_insufficient");
+            assert_eq!(
+                hash_file(&dir.path().join("database.vlite")).unwrap(),
+                baseline
+            );
+        }
+    }
 }
 
 /// Decision 26 I-2: an epoch's attempt objects are named under the

@@ -357,7 +357,7 @@ pub(in crate::server) struct HaArchive {
 }
 
 /// The authenticated sizes an exact-base restore works with
-/// ([`Sets::restore_plan`]).
+/// ([`Sets::restore_plan_with_key`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::server) struct RestorePlan {
     pub database: u64,
@@ -672,11 +672,12 @@ impl Sets {
     /// DD-009 S2 (decision 24): what restoring exactly `head` needs, from
     /// its authenticated metadata only (record, manifest and HA index), with
     /// no pin and no payload read.
+    #[cfg(test)]
     pub(in crate::server) fn restore_plan(&self, head: &HeadRef) -> Result<RestorePlan, ApiError> {
         self.open_archive_ha_at(head)?.restore_plan()
     }
 
-    /// [`Self::restore_plan`] for a restore that holds `key` (`None`:
+    /// Plan an exact-base restore that holds `key` (`None`:
     /// keyless). The same opened manifest first refuses an encryption
     /// profile the restore's download would refuse (`require_key`), so the
     /// refusal comes before any capacity, pin or payload effect (decision
@@ -1315,19 +1316,7 @@ impl Sets {
         dir: &FilePath,
         head: &HeadRef,
     ) -> Result<Option<Replayed>, ApiError> {
-        self.restore_ha_head_in(fetched, dir, head, work::Space::Legacy)
-    }
-
-    /// [`Sets::restore_ha_head`], and a permitted restore's replay with its
-    /// strict space check (S6 slice B2).
-    pub(super) fn restore_ha_head_in(
-        &self,
-        fetched: &Fetched,
-        dir: &FilePath,
-        head: &HeadRef,
-        space: work::Space<'_>,
-    ) -> Result<Option<Replayed>, ApiError> {
-        self.restore_ha_head_in_with_key(fetched, dir, head, space, None)
+        self.restore_ha_head_with_key(fetched, dir, head, None)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]

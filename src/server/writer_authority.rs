@@ -739,9 +739,12 @@ fn restore_permitted(
     base: &HeadRef,
     permit: super::cloud_backup::work::RestorePermit,
     pin_reason: &str,
+    key: Option<&crate::EncryptionKey>,
 ) -> Result<(PathBuf, u64), String> {
-    restore_pinned(sets, record, base, pin_reason, None, |pin| {
-        let (fetched, _) = sets.restore_permitted(permit, pin).map_err(restore_error)?;
+    restore_pinned(sets, record, base, pin_reason, key, |pin| {
+        let (fetched, _) = sets
+            .restore_permitted(permit, pin, key)
+            .map_err(restore_error)?;
         check_fetched(&fetched, record, base)?;
         Ok(fetched)
     })

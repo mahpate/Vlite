@@ -521,6 +521,7 @@ impl Sets {
         &self,
         permit: RestorePermit,
         pin_id: &str,
+        key: Option<&EncryptionKey>,
     ) -> Result<(Fetched, Option<Replayed>), ApiError> {
         let RestorePermit {
             attempt,
@@ -531,7 +532,7 @@ impl Sets {
             destination,
         } = permit;
         empty_directory(&destination)?;
-        if self.restore_plan(&base)? != plan {
+        if self.restore_plan_with_key(&base, key)? != plan {
             return Err(corrupt(
                 "the permitted base's metadata no longer matches its restore plan",
             ));
@@ -548,14 +549,16 @@ impl Sets {
             base: &base,
             plan: &plan,
         };
-        let fetched = self.fetch_in(
+        let fetched = self.fetch_in_with_key(
             &base.set_id,
             pin_id,
             &destination,
             MAX_DATABASE_BYTES,
             space,
+            key,
         )?;
-        let replayed = self.restore_ha_head_in(&fetched, &destination, &base, space)?;
+        let replayed =
+            self.restore_ha_head_in_with_key(&fetched, &destination, &base, space, key)?;
         Ok((fetched, replayed))
     }
 }

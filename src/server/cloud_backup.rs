@@ -2336,20 +2336,7 @@ impl Sets {
         dir: &FilePath,
         capacity_bytes: u64,
     ) -> Result<Fetched, ApiError> {
-        self.fetch_in(id, pin_id, dir, capacity_bytes, work::Space::Legacy)
-    }
-
-    /// The one download body: [`Sets::fetch_with`], and a permitted
-    /// restore's download with its strict space check (S6 slice B2).
-    fn fetch_in(
-        &self,
-        id: &str,
-        pin_id: &str,
-        dir: &FilePath,
-        capacity_bytes: u64,
-        space: work::Space<'_>,
-    ) -> Result<Fetched, ApiError> {
-        self.fetch_in_with_key(id, pin_id, dir, capacity_bytes, space, None)
+        self.fetch_with_key(id, pin_id, dir, capacity_bytes, None)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]

@@ -1379,7 +1379,7 @@ fn restore(
         destination.to_path_buf(),
     )
     .unwrap();
-    let restored = sets.restore_permitted(permit, &pin.id);
+    let restored = sets.restore_permitted(permit, &pin.id, None);
     let events = a.events.take();
     assert!(
         !events

@@ -289,8 +289,7 @@ impl WriterAuthority {
                 "a disposable writer does not support --authority-binding",
             ));
         }
-        // The restore permit's replay is keyless: an encrypted database's
-        // disposable image is not qualified.
+        // The measured disposable-v1 profile does not qualify encrypted images.
         if self.encryption_key.is_some() {
             return Err(base_refusal(
                 "writer_authority_base_unverified",
@@ -341,13 +340,13 @@ impl WriterAuthority {
         // exact base's metadata (no pin, no payload) and the same
         // observation. Slice C: the plan must lie inside the capacity file's
         // measured restore envelope, whose constant peak is reserved below.
-        // Decision 24(e): the plan is keyless, as the permit's download and
-        // replay are, so an encrypted base is refused here, from the same
+        // Decision 24(e): precheck admits only keyless starts. Like the
+        // permit's download, refuse an encrypted base here, from the same
         // authenticated metadata, before the nonce, announcement, member,
         // reservation, history, allocation, pin or payload.
         let plan = self
             .sets
-            .restore_plan_with_key(&base, None)
+            .restore_plan_with_key(&base, self.encryption_key.as_ref())
             .map_err(restore_error)?;
         let peak = capacity.restore_peak(&plan).map_err(|_| {
             let error = image::space_error(format!(
@@ -533,6 +532,7 @@ impl WriterAuthority {
                 base,
                 permit,
                 "writer image restore",
+                self.encryption_key.as_ref(),
             )
             .map_err(|error| image::full_volume(&watch, error))
         };
