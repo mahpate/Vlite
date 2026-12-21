@@ -456,15 +456,15 @@ pub(super) fn configured_service(
         .transpose()?;
     if service.archive_before_ack
         && (archive_policy.is_none()
-            || service.writer_fence.is_disposable()
+            || service.writer_fence.is_disposable() != service.writer_attempt.is_some()
             || options.auto_maintenance_interval.is_some()
             || options.grpc_enabled)
     {
         return Err(std::io::Error::other(
-            "invalid_arguments: --archive-before-ack needs a legacy REST writer with a private archive policy and no automatic index maintenance",
+            "invalid_arguments: --archive-before-ack needs a REST writer with its claimed archive configuration and no automatic index maintenance",
         ));
     }
-    if archive_policy.is_some() {
+    if let Some(policy) = &archive_policy {
         if control.directory.is_some() || service.serve.mode != super::ServeMode::Writer {
             return Err(std::io::Error::other(
                 "invalid_arguments: archive policy requires a writer without a managed admin directory",
@@ -482,10 +482,17 @@ pub(super) fn configured_service(
         // shared, so every spool and upload it accounts for is the
         // attempt's.
         let runtime = match &service.writer_attempt {
-            Some(work) => {
-                super::backup_policy::Runtime::open_attempt(directory.clone(), work.attempt())?
-                    .with_attempt_work(work.clone())
-            }
+            Some(attempt) if service.archive_before_ack => attempt.open_synchronous(
+                &service.writer_fence,
+                options.database_path.as_deref(),
+                directory,
+                policy,
+            )?,
+            Some(attempt) => super::backup_policy::Runtime::open_attempt(
+                directory.clone(),
+                attempt.work.attempt(),
+            )?
+            .with_attempt_work(attempt.work.clone()),
             None => {
                 if !directory.try_exists()? {
                     super::cloud_backup::create_private_subdir(directory)?;

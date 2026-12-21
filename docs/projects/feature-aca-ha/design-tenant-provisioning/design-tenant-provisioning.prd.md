@@ -1976,6 +1976,11 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   and evidence before and after recording; a stale record never establishes
   deployment authority. No legacy approval, deployment intent, capacity
   qualification, credential delivery or installation receipt is inferred.
+- **Internal synchronous startup:** before claiming, check the encrypted
+  image, keys and policy against the restore. Configure the archive on the
+  claimed paths, stores and ledger, and confirm the first encrypted head
+  before binding. A failed publication leaves the listener closed. This
+  path uses fixture capacity; it does not qualify encrypted CLI startup.
 - **Reader inputs:** `reader_plan` requires the original acknowledgement,
   held Create, recorded signer and trust bundle, serving E2 and verified
   claim and first-head receipts. It returns a writer-only reader submission

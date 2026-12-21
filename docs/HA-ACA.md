@@ -216,8 +216,14 @@ blocked. A confirmed snapshot restores the budget, but a later acknowledged
 write is absent from a restore of that snapshot. This is asynchronous
 archiving with test capacity, not the archive-before-ack guarantee.
 
-A separate internal rehearsal uses full durability and archive-before-ack
-with the attempt's own archive workspace and write budget. Both grouped
+A separate internal rehearsal uses full durability and archive-before-ack.
+Before claiming the epoch, the writer checks the open database's ciphertext
+against the restore receipt, verifies both startup keys against the database
+and checks the original archive policy. Server configuration requires the
+claimed database and backup-state paths, policy and work ledger. It reuses
+the restore's authenticated stores and confirms the first encrypted snapshot
+before binding the listener. If publication fails, no listener opens.
+Both grouped
 and individual writes wait for the confirmed checkpoint and an empty
 unarchived backlog. A failed upload or loss of local confirmation stops
 the writer and returns `write_outcome_unknown`. A manual transfer after

@@ -2157,7 +2157,11 @@ mod flow {
         authority.prepare_image(&fixture.root).unwrap();
         let (_, backup_state) = authority.image_paths().unwrap();
         let service = enroll(authority).unwrap();
-        let work = service.writer_attempt.clone().expect("the attempt's port");
+        let work = &service
+            .writer_attempt
+            .as_ref()
+            .expect("the attempt's port")
+            .work;
         assert_eq!(Some(work.attempt().clone()), service.writer_fence.attempt());
         let journal = || image::journal::read(&fixture.attempt(&nonce).join("work")).unwrap();
         assert_eq!(journal(), image::journal::OpenState::default());
@@ -3849,7 +3853,12 @@ mod flow {
             )
             .unwrap();
         let (meta, data) = (fixture.env.meta.clone(), fixture.env.data.clone());
-        let work = service.writer_attempt.clone().expect("a claimed attempt");
+        let work = service
+            .writer_attempt
+            .as_ref()
+            .expect("a claimed attempt")
+            .work
+            .clone();
         let runtime = Runtime::open_attempt_with(
             backup_state.to_path_buf(),
             work.attempt(),
@@ -4045,19 +4054,14 @@ mod flow {
     const VECTOR: &str = r#"{"vector":[1.0,0.5,-1.0]}"#;
 
     // Fixture capacity exercises the runtime, not production admission.
-    async fn encrypted_writer(
-        archive_before_ack: bool,
-        grouped: bool,
-    ) -> (Fixture, Service, axum::Router, crate::EncryptionKey) {
-        use crate::server::{admin::AdminState, backup_policy::Handle};
+    async fn encrypted_restore() -> (Fixture, WriterAuthority, crate::EncryptionKey) {
         let key = crate::EncryptionKey::from_bytes([7; 32]);
         let fixture = Fixture::encrypted_base(&key, true);
         let mut authority = fixture.authority(BUDGET);
         authority.set_encryption_key(Some(key.clone()));
         let root = fixture.root.clone();
         let capacity = fixture.capacity.clone();
-        let supplied = key.clone();
-        let (mut service, database, backup_state) = tokio::task::spawn_blocking(move || {
+        let authority = tokio::task::spawn_blocking(move || {
             measurable_restores();
             let capacity = CapacityFile::load(&capacity).unwrap();
             let root = image::validate_root(&root).unwrap();
@@ -4079,8 +4083,23 @@ mod flow {
                 .restore_attempt(root, volume, observed, base)
                 .unwrap();
             authority.image = Some(image);
-            let (database, backup_state) = authority.image_paths().unwrap();
-            let mut db = crate::Database::open_encrypted(&database, &supplied).unwrap();
+            authority
+        })
+        .await
+        .unwrap();
+        (fixture, authority, key)
+    }
+
+    async fn encrypted_claim(
+        archive_before_ack: bool,
+        grouped: bool,
+    ) -> (Fixture, Service, PathBuf, PathBuf, crate::EncryptionKey) {
+        let (fixture, authority, key) = encrypted_restore().await;
+        let (database, backup_state) = authority.image_paths().unwrap();
+        let supplied = key.clone();
+        let path = database.clone();
+        let service = tokio::task::spawn_blocking(move || {
+            let mut db = crate::Database::open_encrypted(&path, &supplied).unwrap();
             db.set_durability(crate::Durability::Full).unwrap();
             let mut service = Service::try_new_with_encryption_key(db, supplied).unwrap();
             if archive_before_ack {
@@ -4089,12 +4108,11 @@ mod flow {
             if grouped {
                 service = service.with_group_commit(Default::default()).unwrap();
             }
-            let service = service
+            service
                 .with_serve_mode(ServeMode::Writer)
                 .unwrap()
                 .with_writer_authority(authority)
-                .unwrap();
-            (service, database, backup_state)
+                .unwrap()
         })
         .await
         .unwrap();
@@ -4104,6 +4122,73 @@ mod flow {
             std::fs::read(database.parent().unwrap().join("receipt.json")).unwrap()
         );
         assert!(fixture.record().head.is_none());
+        (fixture, service, database, backup_state, key)
+    }
+
+    #[tokio::test]
+    async fn synchronous_start_rejects_a_substituted_key_or_policy_before_claim() {
+        for change in ["key", "authority_key", "policy", "image"] {
+            let (fixture, mut authority, key) = encrypted_restore().await;
+            let (database, _) = authority.image_paths().unwrap();
+            let nonce = authority.image.as_ref().unwrap().nonce.hex();
+            if change == "image" {
+                // Same key, lineage and sequence, but a different second commit.
+                std::fs::copy(
+                    fixture.env.dir.path().join("encrypted-snapshot.vlite"),
+                    &database,
+                )
+                .unwrap();
+                let mut db = crate::Database::open_encrypted(&database, &key).unwrap();
+                db.put(99, &[1.0, 2.0, 3.0], b"unarchived").unwrap();
+                assert_eq!(db.sequence, 2);
+                db.close().unwrap();
+            }
+            let mut db = crate::Database::open_encrypted(&database, &key).unwrap();
+            db.set_durability(crate::Durability::Full).unwrap();
+            let mut supplied = key;
+            match change {
+                "key" => supplied = crate::EncryptionKey::from_bytes([8; 32]),
+                "authority_key" => {
+                    authority.set_encryption_key(Some(crate::EncryptionKey::from_bytes([8; 32])))
+                }
+                "policy" => authority.policy.as_mut().unwrap().interval_secs += 1,
+                "image" => {}
+                _ => unreachable!(),
+            }
+            let error = Service::try_new_with_encryption_key(db, supplied)
+                .unwrap()
+                .with_archive_before_ack()
+                .unwrap()
+                .with_serve_mode(ServeMode::Writer)
+                .unwrap()
+                .with_writer_authority(authority)
+                .err()
+                .expect("a different startup must not consume the epoch");
+            refused(&error, "writer_authority_base_mismatch");
+            assert_eq!(fixture.puts(), 0);
+            assert!(fixture.env.meta.raw(CLAIM).is_none());
+            assert!(
+                fixture
+                    .env
+                    .meta
+                    .raw(&membership(&fixture).capacity_name(&nonce))
+                    .is_none()
+            );
+            quarantined(
+                database.parent().unwrap(),
+                "writer_authority_base_mismatch",
+                "restored",
+            );
+        }
+    }
+
+    async fn encrypted_writer(
+        archive_before_ack: bool,
+        grouped: bool,
+    ) -> (Fixture, Service, axum::Router, crate::EncryptionKey) {
+        use crate::server::{admin::AdminState, backup_policy::Handle};
+        let (fixture, mut service, database, backup_state, key) =
+            encrypted_claim(archive_before_ack, grouped).await;
         let runtime = archive_runtime(&fixture, &service, &database, &backup_state);
         let state = AdminState::default();
         state.cloud.set(runtime.clone()).ok().unwrap();
@@ -4111,6 +4196,108 @@ mod flow {
         service.ops.configure_cloud(runtime, Handle::new(&service));
         let router = crate::server::configured_routes(service.clone());
         (fixture, service, router, key)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn synchronous_start_requires_the_claimed_policy_and_paths_before_the_first_head() {
+        use crate::server::admin::configured_service;
+        let (fixture, service, database, state, _) = encrypted_claim(true, false).await;
+        for change in [
+            "database",
+            "other_database",
+            "state",
+            "policy",
+            "identity",
+            "work",
+            "grpc",
+            "maintenance",
+        ] {
+            let mut options = archive_options(&fixture, &database, &state);
+            let mut candidate = service.clone();
+            match change {
+                "database" => options.database_path = None,
+                "other_database" => {
+                    options.database_path = Some(database.with_file_name("other.vlite"))
+                }
+                "state" => options.archive_runtime_directory = Some(state.with_file_name("other")),
+                "policy" | "identity" => {
+                    let mut policy = fixture.policy(BUDGET);
+                    if change == "policy" {
+                        policy.interval_secs += 1;
+                    } else {
+                        policy.target.auth = crate::server::cloud_backup::AuthMode::ManagedIdentity;
+                        policy.target.endpoint = None;
+                        policy.target.client_id =
+                            Some("01234567-89ab-cdef-0123-456789abcdef".into());
+                    }
+                    policy.validate().unwrap();
+                    std::fs::write(
+                        options.archive_policy_file.as_ref().unwrap(),
+                        serde_json::to_vec(&policy).unwrap(),
+                    )
+                    .unwrap();
+                }
+                "work" => candidate.writer_attempt = None,
+                "grpc" => options.grpc_enabled = true,
+                "maintenance" => options.auto_maintenance_interval = Some(Duration::from_secs(60)),
+                _ => unreachable!(),
+            }
+            let error = tokio::task::spawn_blocking(move || {
+                configured_service(candidate, options, None).map(|_| ())
+            })
+            .await
+            .unwrap()
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("--archive-before-ack"),
+                "{change}: {error}"
+            );
+            assert!(!state.exists() && !state.with_file_name("other").exists());
+            assert!(fixture.record().head.is_none());
+        }
+        let options = archive_options(&fixture, &database, &state);
+        let (router, initial) =
+            crate::server::configure_then_bind(service.clone(), options, || async {
+                Ok(fixture.record())
+            })
+            .await
+            .unwrap();
+        let head = initial.head.as_ref().unwrap();
+        assert_eq!((head.epoch, head.sequence), (2, 2));
+        assert_eq!(
+            fixture.env.sets.installed_manifest(&initial).unwrap(),
+            head.manifest_sha256
+        );
+        assert!(service.writer_fence.ready());
+        assert_eq!(call(&router, "GET", "/ready", "").await.0, StatusCode::OK);
+        assert_eq!(
+            call(&router, "PUT", "/v1/vectors/3", VECTOR).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(fixture.record().head.unwrap().sequence, 3);
+        assert_eq!(fixture.ledger()["reservations"], json!([]));
+        service.close().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn synchronous_start_returns_no_router_if_the_encrypted_baseline_fails() {
+        let (fixture, service, database, state, _) = encrypted_claim(true, false).await;
+        let options = archive_options(&fixture, &database, &state);
+        fixture
+            .env
+            .data
+            .fault(Op::Put, "/objects/", Fault::Refuse, 0, 1);
+        let error =
+            crate::server::configure_then_bind::<(), _>(service.clone(), options, || async {
+                panic!("bound before the encrypted baseline")
+            })
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        refused(&error.to_string(), "cloud_store_failed");
+        assert!(fixture.record().head.is_none());
+        assert!(state.join("state.json").is_file());
+        service.close().await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4384,7 +4571,12 @@ mod flow {
             !service.writer_fence.ready(),
             "latched until the first baseline"
         );
-        let work = service.writer_attempt.clone().expect("a claimed attempt");
+        let work = service
+            .writer_attempt
+            .as_ref()
+            .expect("a claimed attempt")
+            .work
+            .clone();
         let claimed = store.read().unwrap().record;
         let writer = claimed.writer_id.clone().expect("the claim");
         assert_eq!(claimed.epoch, 2);
@@ -5010,7 +5202,11 @@ mod flow {
         })
         .await
         .unwrap();
-        let work = service.writer_attempt.clone().expect("the claimed attempt");
+        let work = &service
+            .writer_attempt
+            .as_ref()
+            .expect("the claimed attempt")
+            .work;
         assert_eq!(
             Some(work.attempt().barrier_site(None)),
             service.writer_fence.barrier_site()

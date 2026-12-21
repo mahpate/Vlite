@@ -223,6 +223,7 @@ pub(super) struct PreparedImage {
     site: Site,
     lineage: u64,
     sequence: u64,
+    keyed_policy: Option<Policy>,
     /// Slice C2c: the attempt's published registration, which its claim
     /// request extends.
     history: history::History,
@@ -485,6 +486,7 @@ impl WriterAuthority {
                     site,
                     lineage,
                     sequence: base.sequence,
+                    keyed_policy: self.encryption_key.as_ref().and(self.policy.clone()),
                     history,
                     work: Some(WorkParts {
                         context,
@@ -631,6 +633,99 @@ impl Drop for Injectable<'_> {
     }
 }
 
+/// Keep the same stores the keyed restore authenticated. Reconnecting from a
+/// second policy read could select a different identity after the claim.
+pub(in crate::server) struct ClaimedAttempt {
+    pub(in crate::server) work: Arc<dyn AttemptWork>,
+    database: PathBuf,
+    backup_state: PathBuf,
+    policy: Policy,
+    sets: super::Sets,
+}
+
+impl ClaimedAttempt {
+    pub(in crate::server) fn open_synchronous(
+        &self,
+        fence: &WriterFence,
+        database: Option<&Path>,
+        directory: &Path,
+        policy: &Policy,
+    ) -> std::io::Result<super::super::backup_policy::Runtime> {
+        if database != Some(self.database.as_path())
+            || directory != self.backup_state
+            || policy != &self.policy
+            || fence.attempt().as_ref() != Some(self.work.attempt())
+        {
+            return Err(std::io::Error::other(
+                "invalid_arguments: --archive-before-ack requires the claimed image, backup state and policy",
+            ));
+        }
+        let sets = self.sets.clone();
+        let expected = self.policy.target.clone();
+        super::super::backup_policy::Runtime::open_attempt_with(
+            self.backup_state.clone(),
+            self.work.attempt(),
+            Box::new(move |target| {
+                if target != &expected {
+                    return Err(ApiError::new(
+                        axum::http::StatusCode::CONFLICT,
+                        "writer_authority_target_mismatch",
+                        "the archive target must match the claimed writer identity and stores",
+                    ));
+                }
+                Ok(sets.clone())
+            }),
+        )
+        .map(|runtime| runtime.with_attempt_work(self.work.clone()))
+    }
+}
+
+impl PreparedImage {
+    fn check_synchronous(
+        &self,
+        service: &Service,
+        key: Option<&crate::EncryptionKey>,
+        policy: &Policy,
+        target: &Target,
+    ) -> Result<(), String> {
+        if self.keyed_policy.as_ref() != Some(policy) || &policy.target != target {
+            return Err(mismatch(
+                "the encrypted restore's archive policy or target changed",
+            ));
+        }
+        let owner = service.database.try_read().map_err(|_| {
+            "internal_error: cannot inspect the encrypted startup database".to_owned()
+        })?;
+        let db = owner
+            .as_ref()
+            .ok_or_else(|| mismatch("the restored database is absent"))?;
+        let (Some(cipher), Some(key), Some(supplied)) = (&db.cipher, key, &service.encryption_key)
+        else {
+            return Err(mismatch(
+                "synchronous archive requires the encrypted restore",
+            ));
+        };
+        for candidate in [key, supplied] {
+            crate::crypto::Cipher::open(candidate, &cipher.descriptor)
+                .map_err(|_| mismatch("the startup key does not open the restored image"))?;
+        }
+        // Lineage and sequence alone do not identify the restored ciphertext.
+        let (sha, bytes) = db
+            .maintenance_image()
+            .map_err(|_| mismatch("cannot verify the opened encrypted image"))?;
+        if !self
+            .attempt
+            .restored_image()
+            .is_some_and(|restored| restored.database_sha256 == sha && restored.bytes == bytes)
+        {
+            return Err(mismatch(
+                "the opened encrypted image differs from the restore",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Section 9 steps 7 to 11 and CR-S3-1 on the opened restored database:
 /// claims once against the observation the restore used and installs the
 /// disposable fence and its engine meter. Any failure quarantines the
@@ -645,22 +740,35 @@ pub(super) fn claim(
         store,
         target,
         policy,
+        sets,
+        encryption_key,
         ..
     } = authority;
-    let claimed = claim_steps(
-        &service,
-        store,
-        &target,
-        policy.as_ref(),
-        &mut image,
-        sequence,
-    )
-    .and_then(|(fence, attempt)| {
-        service
-            .with_writer_fence(fence)
-            .map(|service| service.with_writer_attempt(attempt))
-            .map_err(|_| "internal_error: cannot install writer authority".to_owned())
-    });
+    let Some(policy) = policy else {
+        return Err(image.attempt.quarantine(NEEDS_POLICY.into(), now()));
+    };
+    if service.archive_before_ack
+        && let Err(error) =
+            image.check_synchronous(&service, encryption_key.as_ref(), &policy, &target)
+    {
+        return Err(image.attempt.quarantine(error, now()));
+    }
+    let claimed = claim_steps(&service, store, &target, &policy, &mut image, sequence).and_then(
+        |(fence, work)| {
+            service
+                .with_writer_fence(fence)
+                .map(|service| {
+                    service.with_writer_attempt(ClaimedAttempt {
+                        work,
+                        database: image.attempt.database(),
+                        backup_state: image.attempt.backup_state(),
+                        policy,
+                        sets,
+                    })
+                })
+                .map_err(|_| "internal_error: cannot install writer authority".to_owned())
+        },
+    );
     match claimed {
         Ok(service) => {
             image.claimed = true;
@@ -674,7 +782,7 @@ fn claim_steps(
     service: &Service,
     store: AuthorityStore,
     target: &Target,
-    policy: Option<&Policy>,
+    policy: &Policy,
     image: &mut PreparedImage,
     sequence: Option<u64>,
 ) -> Result<(WriterFence, Arc<dyn AttemptWork>), String> {
@@ -732,7 +840,7 @@ fn claim_steps(
         attempt: image.nonce,
     };
     let admission::Profile::Disposable { identity, budget } =
-        admission::bind(Some(identity), policy)?
+        admission::bind(Some(identity), Some(policy))?
     else {
         return Err("internal_error: a DD-009 disposable writer was bound as legacy".into());
     };

@@ -315,7 +315,7 @@ pub struct Service {
     /// built with. Its archive runtime opens only on that attempt's fresh
     /// backup-state (`Runtime::open_attempt`), with that port. Unset for
     /// every other server.
-    writer_attempt: Option<Arc<dyn cloud_backup::work::AttemptWork>>,
+    writer_attempt: Option<Arc<writer_authority::ClaimedAttempt>>,
     /// feature-aca-ha ITEM-010/014: when set, the backend trusts only a
     /// signed gateway principal envelope checked against its own fresh
     /// control state; standalone servers leave it unset.
@@ -656,6 +656,7 @@ impl Service {
     #[doc(hidden)]
     pub fn with_archive_before_ack(mut self) -> std::io::Result<Self> {
         if self.encryption_key.is_none()
+            || self.writer_attempt.is_some()
             || self.group_commit.is_some()
             || Arc::strong_count(&self.database) != 1
             || !self
@@ -663,7 +664,7 @@ impl Service {
                 .read()
                 .map_err(|_| std::io::Error::other("database owner failed"))?
                 .as_ref()
-                .is_some_and(|db| db.durability() == crate::Durability::Full)
+                .is_some_and(|db| db.is_encrypted() && db.durability() == crate::Durability::Full)
         {
             return Err(std::io::Error::other(
                 "configure archive acknowledgement with encryption and full durability before cloning or grouping",
@@ -711,9 +712,9 @@ impl Service {
     /// built with, for its archive runtime (`admin::configured_service`).
     pub(in crate::server) fn with_writer_attempt(
         mut self,
-        work: Arc<dyn cloud_backup::work::AttemptWork>,
+        attempt: writer_authority::ClaimedAttempt,
     ) -> Self {
-        self.writer_attempt = Some(work);
+        self.writer_attempt = Some(Arc::new(attempt));
         self
     }
 

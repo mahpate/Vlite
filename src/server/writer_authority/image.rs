@@ -609,6 +609,10 @@ impl Attempt {
         self.image.stage
     }
 
+    pub(super) fn restored_image(&self) -> Option<&Restored> {
+        self.image.restored.as_ref()
+    }
+
     fn write_image(&self) -> Result<(), String> {
         write_replace(&self.dir, IMAGE_FILE, &witness::encode(&self.image)?)
             .map_err(|error| io_refusal("write image.json", error))
