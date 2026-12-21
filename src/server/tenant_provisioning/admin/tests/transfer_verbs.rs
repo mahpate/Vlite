@@ -644,7 +644,7 @@ fn before_dispatch(control: &Arc<Memory>, fire: impl FnOnce() + Send + 'static) 
 /// Runs `fire` once with the transfer's phase-two record bytes, just before
 /// that record is written while it stands at `phase` (`reconciling`: T
 /// settled, the record about to be sealed `TransferPrepared`).
-fn on_phase_two_write(
+pub(super) fn on_phase_two_write(
     control: &Arc<Memory>,
     phase: &'static str,
     fire: impl FnOnce(Vec<u8>) + Send + 'static,

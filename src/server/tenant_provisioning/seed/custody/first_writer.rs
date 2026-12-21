@@ -1,0 +1,509 @@
+//! First writer handoff under the encrypted create's original reservation.
+use super::*;
+use crate::server::{
+    authority::WriterProfile,
+    backup_policy::Admitted,
+    cloud_backup::{Sets, Target},
+    failover::{
+        self, LossReport,
+        operations::phase_two::lifecycle::{self, Stage, TransferRun, Transferred},
+    },
+    serve_mode::unix_ms,
+};
+use bootstrap::{Publish, PublishReceipt};
+
+const BOOTSTRAP: &str = "seed-bootstrap";
+const TRANSFER: &str = "seed-bootstrap-transfer";
+
+pub(in crate::server::tenant_provisioning) fn started(journal: &Journal) -> bool {
+    journal
+        .steps
+        .iter()
+        .any(|step| step.action.operation == BOOTSTRAP)
+}
+
+fn mismatch() -> ApiError {
+    conflict(
+        "seed_bootstrap_mismatch",
+        "the first writer requires the original reserved create, seed, validator and archive policy",
+    )
+}
+
+pub(in crate::server::tenant_provisioning) fn check_fence(
+    journal: &Journal,
+    action: &Action,
+    epoch: Option<u64>,
+    observed: Option<&str>,
+) -> Result<(), ApiError> {
+    if matches!(action.operation.as_str(), BOOTSTRAP | TRANSFER)
+        && (epoch.is_none()
+            || journal.attempt.as_deref() != Some(admin::SEED_ATTEMPT)
+            || observed.is_some_and(|value| !is_hex(value, 64))
+            || action.resource != action.operation
+            || action.destructive != (action.operation == TRANSFER))
+    {
+        return Err(mismatch());
+    }
+    Ok(())
+}
+
+pub(in crate::server::tenant_provisioning) fn check_action(
+    journal: &Journal,
+    action: &Action,
+) -> Result<(), ApiError> {
+    if !matches!(action.operation.as_str(), BOOTSTRAP | TRANSFER) {
+        return if started(journal) {
+            Err(install::unauthorized())
+        } else {
+            Ok(())
+        };
+    }
+    let seed = recorded_seed(journal).ok_or_else(mismatch)?;
+    let first = &journal.steps[0];
+    if seed.lineage == 0
+        || !is_hex(&seed.digest, 64)
+        || first.sequence != 1
+        || first.attempt != admin::SEED_ATTEMPT
+        || first.arm_operation.is_some()
+        || first.action != seed_action(&seed.digest)
+        || !matches!(&first.outcome, StepOutcome::Settled { observed } if observed == &seed_observed(&seed))
+    {
+        return Err(mismatch());
+    }
+    match (action.operation.as_str(), journal.steps.as_slice()) {
+        (BOOTSTRAP, [_]) => Ok(()),
+        (TRANSFER, [_, step])
+            if step.sequence == 2
+                && step.attempt == admin::SEED_ATTEMPT
+                && step.arm_operation.is_none()
+                && step.action.operation == BOOTSTRAP
+                && step.action.resource == BOOTSTRAP
+                && !step.action.destructive
+                && matches!(&step.outcome, StepOutcome::Settled { observed } if is_hex(observed, 64)) =>
+        {
+            Ok(())
+        }
+        _ => Err(mismatch()),
+    }
+}
+
+/// Explicit opt-in to the offline handoff, not approval to run the
+/// retained installer's Azure Files launch as a disposable writer.
+pub(in crate::server::tenant_provisioning) struct Request<'a> {
+    pub intent: &'a Intent,
+    pub generation: u64,
+    pub validator: &'a str,
+    pub policy: &'a Admitted,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::server::tenant_provisioning) enum Outcome {
+    Published(Box<LossReport>),
+    Transferred(Transferred),
+}
+
+impl From<&LossReport> for TransferAcknowledgement {
+    fn from(report: &LossReport) -> Self {
+        Self {
+            report_id: report.report_id.clone(),
+            expected_epoch: report.epoch.into(),
+            expected_revision: report.revision.clone(),
+        }
+    }
+}
+
+fn digest(value: &impl Serialize) -> Result<String, ApiError> {
+    Ok(sha256_hex(&serde_json::to_vec(value).map_err(internal)?))
+}
+
+impl Request<'_> {
+    fn check_slot(
+        &self,
+        ops: &Operations,
+        state: &Snapshot,
+        seed: &SeedReceipt,
+    ) -> Result<(), ApiError> {
+        let intent = self.intent;
+        if !admin::reserved_create(state, intent)
+            || state
+                .lifecycle(&intent.tenant_id)
+                .map(|slot| slot.generation)
+                != Some(self.generation)
+            || ops.delivered(&intent.operation_id)?.credential_id != self.validator
+        {
+            return Err(mismatch());
+        }
+        let grant = validator_bound(ops, state, intent, self.validator, seed.lineage, unix_ms())?;
+        delivery::check_installer_grant(state, intent, &grant)
+    }
+
+    pub(in crate::server::tenant_provisioning) fn run_over(
+        &self,
+        d: &Deployments,
+        ack: Option<&TransferAcknowledgement>,
+        connect: impl FnOnce(&Target) -> Result<Sets, ApiError>,
+    ) -> Result<Outcome, ApiError> {
+        let intent = self.intent;
+        let op = &intent.operation_id;
+        let tenant = &intent.tenant_id;
+        let Payload::Create {
+            archive_target: Some(archive),
+            ..
+        } = &intent.payload
+        else {
+            return Err(mismatch());
+        };
+        let deployment = archive.deployment_id.as_deref().ok_or_else(mismatch)?;
+        let lock = d.seed_lock(op)?;
+        let _guard = lock.lock().map_err(internal)?;
+        let ops = d.ops();
+        let (loaded, profile, _) = archive_target::linked_writer(ops, deployment)?;
+        if loaded.intent != *intent {
+            return Err(mismatch());
+        }
+        profile.require_bound_creates(op)?;
+        let body = profile.installer_body(op).ok_or_else(mismatch)?;
+        let bound = delivery::bound_installer(ops, &loaded, &profile, body)?;
+        let policy = &self.policy.policy;
+        if policy.disposable_writer.is_none()
+            || policy.target != bound.archive
+            || policy.validate().is_err()
+        {
+            return Err(mismatch());
+        }
+        let envs = delivery::environments(body);
+        let [environment] = envs.as_slice() else {
+            return Err(mismatch());
+        };
+        let fence = admin::seed_fence(ops, op)?;
+        let handoff = published(ops, d.handoff()?, op)?;
+        let seed = &handoff.receipt;
+        let custody = d.custody()?;
+        let check = || {
+            let (current, state) = candidate_seed(ops, d.objects(), intent)?;
+            self.check_slot(ops, &state, seed)?;
+            if current != seed.seed()
+                || delivery::recorded(ops, op)?
+                || !install::seeded(&ops.journal(op)?, &handoff, &fence)
+                || published(ops, d.handoff()?, op)? != handoff
+            {
+                return Err(mismatch());
+            }
+            storage::verify(ops, &profile, intent)?;
+            ops.holds(op, &fence)?;
+            custody.original(ops, &loaded, &profile, None)
+        };
+        let original = check()?;
+        let sets = connect(&bound.archive)?;
+        let (store, prefix) = sets.coordination();
+        if prefix != bound.archive.prefix {
+            return Err(mismatch());
+        }
+        let authority = AuthorityStore::new(store.clone(), prefix.clone());
+        let guards = Guards::of(&authority);
+        let input = Publish {
+            authority: &authority,
+            sets: &sets,
+            guards: &guards,
+            policy: &self.policy.capture()?,
+            installation: &install::installation_id(intent),
+            scope: tenant,
+            staging: &custody.seeds()?,
+            seed_id: op,
+            config: &SeedConfig::from_loaded(&loaded)?,
+        };
+        let seed_digest = bootstrap::seed_digest(&input, seed)?;
+        let target = TargetBinding {
+            target_id: deployment.to_owned(),
+            app_resource_id: handoff.destination.writer.clone(),
+            environment_resource_id: (*environment).to_owned(),
+            installation_id: input.installation.to_owned(),
+            scope_id: tenant.clone(),
+            lineage: cloud_backup::lineage_hex(seed.lineage),
+            authority_store_id: lifecycle::store_id(&bound.archive).map_err(|_| mismatch())?,
+            authority_prefix: prefix,
+            route_receipt_digest: d9_readers::wp_b1::not_activated_route_receipt_digest(
+                &seed_digest,
+            ),
+            lifecycle_generation: self.generation.into(),
+        };
+        if !target.valid() {
+            return Err(mismatch());
+        }
+        let action = Action {
+            resource: BOOTSTRAP.into(),
+            operation: BOOTSTRAP.into(),
+            request_digest: digest(&(
+                "vlite.seed-bootstrap/1",
+                &intent.request_digest,
+                &target,
+                input.policy,
+                &handoff,
+                self.validator,
+                fence.epoch,
+            ))?,
+            destructive: false,
+        };
+        let journal = ops.journal(op)?;
+        let bootstrap = journal.steps.get(1);
+        if bootstrap.is_some_and(|s| {
+            s.action != action
+                || s.sequence != 2
+                || s.attempt != fence.attempt
+                || s.arm_operation.is_some()
+        }) {
+            return Err(mismatch());
+        }
+        let marked =
+            |state: &Snapshot| state.writer_profile(tenant) == Some(WriterProfile::DisposableV1);
+        let phase = || {
+            let (objects, root) = transfer::journal(ops);
+            lifecycle::stage(objects, &root, &intent.principal, op, &target)
+        };
+        let bound_target = || {
+            let binding = ops.binding(op)?.ok_or_else(mismatch)?;
+            if binding.target != target
+                || binding.guard_bound.is_some()
+                || binding.request_digest != intent.request_digest
+                || binding.tenant != *tenant
+                || !marked(&d.objects().read()?.0)
+            {
+                return Err(mismatch());
+            }
+            Ok(binding)
+        };
+        let owner = || {
+            let (id, version) =
+                Sets::read_owner(&*store, authority.prefix())?.ok_or_else(mismatch)?;
+            if id != input.installation || version.trim().is_empty() {
+                return Err(mismatch());
+            }
+            Ok(version)
+        };
+        let Some(ack) = ack else {
+            if journal.steps.len() > 2 || guards.current()?.is_some() || phase()? != Stage::Absent {
+                return Err(mismatch());
+            }
+            let existing = sets.read_authority()?;
+            let binding = ops.binding(op)?;
+            let profiled = marked(&d.objects().read()?.0);
+            if bootstrap.is_none() && (binding.is_some() || profiled || existing.is_some())
+                || existing.as_ref().is_some_and(|a| {
+                    binding.is_none() || a.record.epoch != 1 || a.record.binding.is_some()
+                })
+            {
+                return Err(mismatch());
+            }
+            if existing.is_none() {
+                if profiled {
+                    return Err(mismatch());
+                }
+                bootstrap::check_fresh(&input, seed, &original)?;
+            }
+            let settled = matches!(
+                ops.record_fenced(op, &fence, &action)?,
+                Decision::Settled(2)
+            );
+            // Marking follows durable receipt publication. Even a lost
+            // journal settlement cannot justify repairing either artifact.
+            let (binding, receipt) = if settled || profiled {
+                (
+                    bound_target()?,
+                    bootstrap::confirmed_seed(&input, seed, &original)?,
+                )
+            } else {
+                check()?;
+                let binding = match binding {
+                    Some(held) => held,
+                    None => ops.bind_target(d.objects(), &guards, tenant, op, &target)?,
+                };
+                if binding.guard_bound.is_some()
+                    || binding.request_digest != intent.request_digest
+                    || binding.tenant != *tenant
+                    || binding.target != target
+                {
+                    return Err(mismatch());
+                }
+                (
+                    binding,
+                    bootstrap::publish_encrypted(&input, seed, &original)?,
+                )
+            };
+            let observed = authority.read()?;
+            let report = seed_report(&observed, &target, &receipt)?;
+            let version = owner()?;
+            let confirm = || {
+                check()?;
+                if ops.binding(op)?.as_ref() != Some(&binding)
+                    || owner()? != version
+                    || guards.current()?.is_some()
+                    || authority.read()? != observed
+                {
+                    return Err(mismatch());
+                }
+                Ok(())
+            };
+            if !settled && !profiled {
+                lifecycle_cas_guarded(
+                    d.objects(),
+                    unix_ms(),
+                    marked,
+                    |state| {
+                        self.check_slot(ops, state, seed)?;
+                        state.mark_writer_profile(tenant, op, WriterProfile::DisposableV1)
+                    },
+                    confirm,
+                )?;
+            }
+            confirm()?;
+            bound_target()?;
+            let expected = TransferAcknowledgement::from(&report);
+            let witness = digest(&(&receipt, &version, &expected))?;
+            ops.settle_fenced(op, &fence, 2, &witness)?;
+            return Ok(Outcome::Published(Box::new(report)));
+        };
+
+        // Acknowledgement is a distinct request. A retry after T uses
+        // only the recorded publication; it must never claim the seed again.
+        let Some(StepOutcome::Settled { observed }) = bootstrap.map(|s| &s.outcome) else {
+            return Err(mismatch());
+        };
+        let binding = bound_target()?;
+        let receipt = bootstrap::confirmed_seed(&input, seed, &original)?;
+        let version = owner()?;
+        if *observed != digest(&(&receipt, &version, ack))? {
+            return Err(mismatch());
+        }
+        let transfer = Action {
+            resource: TRANSFER.into(),
+            operation: TRANSFER.into(),
+            request_digest: digest(&(
+                "vlite.seed-bootstrap-transfer/1",
+                &action.request_digest,
+                observed,
+                ack,
+            ))?,
+            destructive: true,
+        };
+        let prior = phase()?;
+        if prior != Stage::Absent && guards.current()?.is_none() {
+            return Err(mismatch());
+        }
+        let before = authority.read()?;
+        if !prior.dispatched() {
+            let report = seed_report(&before, &target, &receipt)?;
+            if TransferAcknowledgement::from(&report) != *ack {
+                return Err(mismatch());
+            }
+        }
+        match journal.steps.as_slice() {
+            [_, _] if prior == Stage::Absent && guards.current()?.is_none() => {}
+            [_, _, step]
+                if step.action == transfer
+                    && step.sequence == 3
+                    && step.attempt == fence.attempt
+                    && step.arm_operation.is_none() =>
+            {
+                if let StepOutcome::Settled { observed } = &step.outcome
+                    && !matches!(&prior, Stage::Landed { receipt, .. } if receipt == observed)
+                {
+                    return Err(mismatch());
+                }
+            }
+            _ => return Err(mismatch()),
+        }
+        let confirm = || {
+            check()?;
+            if bound_target()? != binding || owner()? != version {
+                return Err(mismatch());
+            }
+            Ok(())
+        };
+        confirm()?;
+        let decision = ops.record_fenced(op, &fence, &transfer)?;
+        let done = if matches!(decision, Decision::Settled(3)) {
+            let Stage::Landed { epoch, receipt, .. } = prior else {
+                return Err(mismatch());
+            };
+            Transferred {
+                phase_two_id: lifecycle::phase_two_id(&intent.principal, op, &target)?,
+                epoch,
+                receipt,
+                fence: fence.clone(),
+            }
+        } else {
+            lifecycle::transfer(TransferRun {
+                slots: d.slots(),
+                operations: ops.clone(),
+                journal: transfer::journal(ops),
+                authority: store.clone(),
+                store_id: target.authority_store_id.clone(),
+                tenant: tenant.clone(),
+                operation_id: op.clone(),
+                principal: intent.principal.clone(),
+                attempt: fence.attempt.clone(),
+                target: target.clone(),
+                acknowledgement: ack.clone(),
+            })?
+        };
+        let Stage::Landed {
+            epoch: 2,
+            headless: false,
+            receipt: sealed,
+            record,
+        } = phase()?
+        else {
+            return Err(mismatch());
+        };
+        if bootstrap::confirmed_seed(&input, seed, &original)? != receipt {
+            return Err(mismatch());
+        }
+        confirm()?;
+        guards.check_owner_after_transfer(
+            ops,
+            &guard::OwnerTransfer {
+                tenant,
+                operation_id: op,
+                fence: &fence,
+                target: authority.prefix(),
+            },
+        )?;
+        if done.epoch != 2
+            || done.fence != fence
+            || done.receipt != sealed
+            || record.base.as_ref() != Some(&receipt.head)
+            || record.writer_id.is_some()
+            || record.head.is_some()
+            || record.writer_profile != Some(WriterProfile::DisposableV1)
+            || !matches!(guards.current()?, Some(g) if g.state == guard::State::WriteEnabled && g.operation_id == *op && g.tenant == *tenant)
+            || authority.read()?.record != *record
+        {
+            return Err(mismatch());
+        }
+        ops.settle_fenced(op, &fence, 3, &sealed)?;
+        Ok(Outcome::Transferred(done))
+    }
+}
+
+fn seed_report(
+    observed: &authority::Observed,
+    target: &TargetBinding,
+    receipt: &PublishReceipt,
+) -> Result<LossReport, ApiError> {
+    let record = &observed.record;
+    if receipt.epoch != 1
+        || record.epoch != 1
+        || record.phase != authority::Phase::Serving
+        || record.writer_profile != Some(WriterProfile::DisposableV1)
+        || record.binding.is_some()
+        || record.scope_id != target.scope_id
+        || record.installation_id != target.installation_id
+        || record.lineage != target.lineage
+        || record.writer_id.as_ref() != Some(&receipt.writer_id)
+        || record.head.as_ref() != Some(&receipt.head)
+        || record.base.is_some()
+    {
+        return Err(mismatch());
+    }
+    failover::report_from(observed, None, None).map_err(|_| mismatch())
+}

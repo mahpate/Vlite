@@ -1,0 +1,571 @@
+use super::*;
+use crate::server::{
+    authority::WriterProfile,
+    backup_policy::Admitted,
+    cloud_backup::{Sets, Target},
+    failover::Loss,
+};
+use seed::custody::first_writer::{Outcome, Request};
+
+#[test]
+fn bootstrap_writer_is_an_explicit_file_only_operator_command() {
+    let dir = seed_tests::private_dir();
+    let file = dir.path().join("request.json");
+    fs::write(&file, b"{}").unwrap();
+    let op = Operations::operation_id("admin_token", "contoso");
+    let args = [
+        "bootstrap-writer",
+        "--operation",
+        &op,
+        "--request-file",
+        file.to_str().unwrap(),
+        "--target-file",
+        "control.json",
+        "--object",
+        "state.json",
+        "--admin-dir",
+        dir.path().to_str().unwrap(),
+    ]
+    .map(OsString::from);
+    assert!(parse_command(&args).is_ok());
+    for flag in [
+        "--authority-target-file",
+        "--aca-job",
+        "--shared-key-file",
+        "--deployment",
+    ] {
+        let mut extra = args.to_vec();
+        extra.extend([OsString::from(flag), OsString::from("other")]);
+        assert!(parse_command(&extra).is_err());
+    }
+    assert!(parse_command(&args[0..3]).is_err());
+    let mut bad = args.clone();
+    bad[2] = "not-an-operation".into();
+    assert!(parse_command(&bad).is_err());
+    assert!(USAGE.contains("| bootstrap-writer --operation <id> --request-file <file> |"));
+}
+
+#[test]
+fn bootstrap_writer_never_promotes_emulator_or_ambient_control_to_managed_access() {
+    let dir = seed_tests::private_dir();
+    let source = control_state::Source {
+        target_file: dir.path().join("control.json"),
+        object: "state.json".into(),
+        shared_key_file: None,
+    };
+    let mut target = json!({"account":"devstoreaccount1","container":"control","prefix":"ops/",
+        "endpoint":"http://127.0.0.1:10000/devstoreaccount1","auth":"emulator_shared_key"});
+    let check = |value: &Value| {
+        fs::write(&source.target_file, value.to_string()).unwrap();
+        bootstrap_writer::connect(&source)
+    };
+    assert!(check(&target).is_err());
+    target.as_object_mut().unwrap().remove("auth");
+    target.as_object_mut().unwrap().remove("endpoint");
+    assert!(check(&target).is_err());
+    target["client_id"] = json!("00000000-0000-0000-0000-000000000000");
+    assert!(check(&target).is_err());
+    target["client_id"] = json!(linked(1).writer_identities[0].client_id);
+    let (_, client) = check(&target).unwrap();
+    assert!(bootstrap_writer::archive(&serde_json::from_value(target).unwrap(), &client).is_err());
+}
+
+#[test]
+fn bootstrap_cannot_follow_a_legacy_installer_or_take_an_unfenced_step() {
+    let dir = seed_tests::private_dir();
+    let memory = Arc::new(Memory::default());
+    let d = open(&memory, dir.path());
+    let op = &Operations::operation_id(CLI_ACTOR, "contoso");
+    reserved_with(&d, "contoso", |p| bound_installer(p, op));
+    seed_writer(&d, None, CLI_ACTOR, "contoso", None).unwrap();
+    let manifest = seed::published(&d.ops, d.handoff().unwrap(), op).unwrap();
+    let fence = seed_fence(&d.ops, op).unwrap();
+    let action = Action {
+        resource: "seed-bootstrap".into(),
+        operation: "seed-bootstrap".into(),
+        request_digest: sha256_hex(b"first writer"),
+        destructive: false,
+    };
+    assert!(d.ops.record(op, &fence.attempt, &action).is_err());
+    for wrong in [
+        Action {
+            resource: "another".into(),
+            ..action.clone()
+        },
+        Action {
+            destructive: true,
+            ..action.clone()
+        },
+    ] {
+        assert!(d.ops.record_fenced(op, &fence, &wrong).is_err());
+    }
+    let loaded = d.ops.load(op).unwrap();
+    let profile = aca::Profile::resolve(&loaded).unwrap();
+    let writer = profile
+        .resources()
+        .iter()
+        .find(|r| r.app && r.ownership == aca::Ownership::Owned)
+        .unwrap();
+    assert_eq!(
+        seed::install::authorize(&d.ops, &fence, op, &writer.resource, &manifest.receipt).unwrap(),
+        Decision::Dispatch(2)
+    );
+    d.ops.settle_fenced(op, &fence, 2, "installed").unwrap();
+    let journal = d.ops.journal(op).unwrap();
+    assert!(d.ops.record_fenced(op, &fence, &action).is_err());
+    assert_eq!(d.ops.journal(op).unwrap(), journal);
+}
+
+fn issue(rest: &mut Fixture, mut d: Deployments, name: &str) -> (Intent, Value) {
+    d.auto_seed_installer = true;
+    let d = Arc::new(d);
+    rest.app =
+        crate::server::configured_routes(rest.service.clone().with_tenant_deployments(d.clone()));
+    let admin = d.locked_admin.as_ref().unwrap().0.clone();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .on_thread_start(move || model_overlay(&admin))
+        .enable_all()
+        .build()
+        .unwrap();
+    let op = &Operations::operation_id("admin_token", name);
+    let input = request_for("admin_token", name, |p| bound_installer(p, op));
+    let (status, created) =
+        rt.block_on(rest.call("POST", "/v1/admin/tenant-deployments", Some(input)));
+    assert_eq!(status, StatusCode::ACCEPTED, "{created}");
+    let intent = d.ops.load(op).unwrap().intent;
+    let quote = rt.block_on(rest.status(op));
+    let (status, issued) = rt.block_on(rest.action(
+        &quote,
+        "issue-credentials",
+        "issue",
+        json!({
+            "grant":{"name":"validator","operations":["read"],"expires_unix_ms":now()+DAY}
+        }),
+    ));
+    assert_eq!(status, StatusCode::OK, "{}", issued["error"]);
+    let validator = id_of(issued["token"].as_str().unwrap());
+    let mut input = json!({
+        "request_digest": quote["request_digest"],
+        "expected_lifecycle_generation": quote["lifecycle_generation"],
+        "validator":validator,"ack_irreversible":true,"step":{"kind":"publish"},
+        "policy":{
+            "target":{"account":"contosoarchive","container":"sets","coordination_container":"coordination",
+                "prefix":format!("tenants/{name}/"),"client_id":linked(1).writer_identities[0].client_id},
+            "enabled":true,"drill_every":0,"archive":{"enabled":true},
+            "disposable_writer":{"max_unarchived_commits":8,"max_unarchived_bytes":1048576}
+        }
+    });
+    let refuse = |value: &Value| {
+        bootstrap_writer::execute(&d, None, op, value.to_string().as_bytes(), |_| {
+            panic!("unexpected archive connection")
+        })
+        .unwrap_err()
+    };
+    assert_eq!(refuse(&input).code, "credential_delivery_unacknowledged");
+    let quote = rt.block_on(rest.status(op));
+    let (status, accepted) = rt.block_on(rest.action(
+        &quote,
+        "acknowledge-delivery",
+        "ack",
+        json!({"delivery_generation":1,"credential_id":validator}),
+    ));
+    assert_eq!(status, StatusCode::OK, "{}", accepted["error"]);
+    let before = d.ops.journal(op).unwrap();
+    for (field, wrong) in [
+        ("ack_irreversible", json!(false)),
+        ("request_digest", json!(sha256_hex(b"another"))),
+        ("step", json!({"kind":"publish","acknowledgement":{}})),
+        ("step", json!({"kind":"transfer"})),
+        (
+            "step",
+            json!({"kind":"transfer","acknowledgement":{"expected_epoch":1,"expected_revision":"r","report_id":"x"}}),
+        ),
+    ] {
+        let previous = std::mem::replace(&mut input[field], wrong);
+        assert_eq!(refuse(&input).code, "operation_request_invalid");
+        input[field] = previous;
+    }
+    assert_eq!(d.ops.journal(op).unwrap(), before);
+    rest.app = Router::new();
+    (intent, input)
+}
+
+#[test]
+fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
+    let dir = seed_tests::private_dir();
+    let mut rest = fixture_with(false, Some(TOKEN));
+    let admin = open(&rest.memory, dir.path());
+    let (intent, input) = issue(&mut rest, admin, "contoso");
+    let d = open(&rest.memory, dir.path());
+    let op = &intent.operation_id;
+    let tenant = &intent.tenant_id;
+    let fence = seed_fence(&d.ops, op).unwrap();
+    let handoff = seed::published(&d.ops, d.handoff().unwrap(), op).unwrap();
+    let key = dir.path().join(format!("tenant-seed-{op}.key"));
+    let original = fs::read(&key).unwrap();
+    let generation = rest.snapshot().lifecycle(tenant).unwrap().generation;
+    let validator = input["validator"].as_str().unwrap();
+    let policy = Admitted {
+        revision: None,
+        policy: serde_json::from_value(input["policy"].clone()).unwrap(),
+    };
+    let request = Request {
+        intent: &intent,
+        generation,
+        validator,
+        policy: &policy,
+    };
+    let meta = Arc::new(Memory::default());
+    let data = Arc::new(Memory::default());
+    let connect = |target: &Target| {
+        assert_eq!(target, &policy.policy.target);
+        Ok(Sets::new(
+            meta.clone(),
+            data.clone(),
+            false,
+            target.prefix.clone(),
+        ))
+    };
+    let run = |ack| request.run_over(&d, ack, connect);
+    let execute = |value: &Value| {
+        bootstrap_writer::execute(&d, None, op, value.to_string().as_bytes(), connect)
+    };
+    let mut other = Admitted {
+        policy: policy.policy.clone(),
+        revision: policy.revision,
+    };
+    other.policy.target.client_id = None;
+    assert!(
+        Request {
+            policy: &other,
+            ..request
+        }
+        .run_over(&d, None, connect)
+        .is_err()
+    );
+    assert!(
+        Request {
+            generation: generation + 1,
+            ..request
+        }
+        .run_over(&d, None, connect)
+        .is_err()
+    );
+    assert!(meta.names().is_empty() && data.names().is_empty());
+    assert_eq!(d.ops.journal(op).unwrap().steps.len(), 1);
+    let stale_origin = format!("{}seed-origins/v1/stale", policy.policy.target.prefix);
+    meta.set_raw(&stale_origin, b"prior approval");
+    assert!(execute(&input).is_err());
+    assert_eq!(
+        d.ops.journal(op).unwrap().steps.len(),
+        1,
+        "refuse a used prefix before irreversible selection"
+    );
+    assert!(d.ops.binding(op).unwrap().is_none());
+    meta.remove(&stale_origin);
+    let sets = connect(&policy.policy.target).unwrap();
+    let record = || sets.read_authority().unwrap().unwrap();
+    rest.memory.fault(
+        Op::Put,
+        &d.ops.name(op, "journal.json"),
+        Fault::Refuse,
+        1,
+        1,
+    );
+    assert!(execute(&input).is_err());
+    let published = record();
+    assert_eq!(published.record.epoch, 1);
+    assert_eq!(
+        d.ops.journal(op).unwrap().steps[1].outcome,
+        StepOutcome::Uncertain {}
+    );
+    let binding = d.ops.name(op, "binding.json");
+    let held = rest.memory.raw(&binding).unwrap();
+    rest.memory.remove(&binding);
+    assert!(
+        execute(&input).is_err(),
+        "publication already implies a bound target"
+    );
+    assert!(rest.memory.raw(&binding).is_none());
+    rest.memory.set_raw(&binding, &held);
+    let Outcome::Published(report) = run(None).unwrap() else {
+        panic!()
+    };
+    assert_eq!(report.loss, Loss::Unknown);
+    assert_eq!(report.epoch, 1);
+    assert_eq!(
+        report.archived.as_ref().unwrap().chain_sha256,
+        handoff.receipt.database_digest
+    );
+    let first = record();
+    assert_eq!(first, published);
+    let result = execute(&input).unwrap();
+    assert_eq!(result["bootstrap"]["report"], json!(report));
+    assert_eq!(
+        result["bootstrap"]["acknowledgement"]["expected_epoch"],
+        "1"
+    );
+    assert!(
+        status(&d, op).unwrap()["next_step"]
+            .as_str()
+            .unwrap()
+            .contains("loss report")
+    );
+    let journal = d.ops.journal(op).unwrap();
+    assert_eq!(run(None).unwrap(), Outcome::Published(report.clone()));
+    let publication = dir
+        .path()
+        .join("tenant-seeds")
+        .join(format!("{op}.seed-publish-receipt.json"));
+    let saved = publication.with_extension("saved");
+    fs::rename(&publication, &saved).unwrap();
+    assert!(
+        run(None).is_err(),
+        "a settled step cannot recreate a lost receipt"
+    );
+    assert!(!publication.exists());
+    fs::rename(&saved, &publication).unwrap();
+    let changed = Admitted {
+        policy: policy.policy.clone(),
+        revision: Some(7),
+    };
+    assert!(
+        Request {
+            policy: &changed,
+            ..request
+        }
+        .run_over(&d, None, connect)
+        .is_err()
+    );
+    assert!(
+        Request {
+            validator: "different",
+            ..request
+        }
+        .run_over(&d, None, connect)
+        .is_err()
+    );
+    assert_eq!(record(), first);
+    assert_eq!(d.ops.journal(op).unwrap(), journal);
+    let ack = TransferAcknowledgement {
+        report_id: report.report_id.clone(),
+        expected_epoch: report.epoch.into(),
+        expected_revision: report.revision.clone(),
+    };
+    assert_eq!(result["bootstrap"]["acknowledgement"], json!(ack));
+    let object = format!(
+        "{}sets/{}/objects/{}",
+        policy.policy.target.prefix,
+        report.archived.as_ref().unwrap().set_id,
+        handoff.receipt.database_digest
+    );
+    let bytes = data.raw(&object).unwrap();
+    data.remove(&object);
+    assert!(run(None).is_err() && run(Some(&ack)).is_err());
+    assert!(data.raw(&object).is_none());
+    data.set_raw(&object, &bytes);
+    let mut stale = ack.clone();
+    stale.report_id = sha256_hex(b"stale");
+    assert!(run(Some(&stale)).is_err());
+    assert_eq!(record(), first);
+    assert_eq!(d.ops.journal(op).unwrap(), journal);
+    let backup = key.with_extension("held");
+    fs::rename(&key, &backup).unwrap();
+    assert_eq!(
+        run(Some(&ack)).unwrap_err().code,
+        "seed_key_custody_unproven"
+    );
+    assert!(!key.exists());
+    fs::rename(&backup, &key).unwrap();
+    let storage = d.ops.name(op, "writer-storage.json");
+    let held = rest.memory.raw(&storage).unwrap();
+    rest.memory.remove(&storage);
+    assert!(run(Some(&ack)).is_err());
+    assert!(rest.memory.raw(&storage).is_none());
+    rest.memory.set_raw(&storage, &held);
+    assert_eq!(d.ops.journal(op).unwrap(), journal);
+    // The lifecycle driver holds the guard before accepting phase two.
+    // The first attempt can die with neither; the second with only the hold.
+    meta.fault(Op::Put, guard::OBJECT, Fault::Refuse, 0, 1);
+    assert!(run(Some(&ack)).is_err());
+    assert!(
+        Guards::new(meta.clone(), &policy.policy.target.prefix)
+            .current()
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(record(), first);
+    rest.memory
+        .fault(Op::Put, "failover-operations/", Fault::Refuse, 0, 1);
+    assert!(run(Some(&ack)).is_err());
+    assert_eq!(
+        Guards::new(meta.clone(), &policy.policy.target.prefix)
+            .current()
+            .unwrap()
+            .unwrap()
+            .state,
+        guard::State::Held
+    );
+    assert_eq!(record().record, first.record);
+    assert!(run(Some(&stale)).is_err());
+    let control = rest.memory.clone();
+    transfer_verbs::on_phase_two_write(&rest.memory, "reconciling", move |_| {
+        control.fault(Op::Put, "failover-operations/", Fault::Refuse, 0, 1);
+    });
+    assert!(run(Some(&ack)).is_err());
+    let dispatched = record();
+    assert_eq!(dispatched.record.epoch, 2);
+    assert_eq!(
+        d.ops.journal(op).unwrap().steps[2].outcome,
+        StepOutcome::Uncertain {}
+    );
+    assert!(run(Some(&stale)).is_err());
+    assert_eq!(record(), dispatched);
+    // Lose the Create journal settlement after the phase-two seal. A
+    // retry must observe that same transfer, not advance another epoch.
+    rest.memory.fault(
+        Op::Put,
+        &d.ops.name(op, "journal.json"),
+        Fault::Refuse,
+        0,
+        1,
+    );
+    assert!(run(Some(&ack)).is_err());
+    let landed = record();
+    assert_eq!(landed.record.epoch, 2);
+    assert_eq!(landed.record, dispatched.record);
+    assert_eq!(
+        d.ops.journal(op).unwrap().steps[2].outcome,
+        StepOutcome::Uncertain {}
+    );
+    assert!(run(Some(&stale)).is_err());
+    let Outcome::Transferred(done) = run(Some(&ack)).unwrap() else {
+        panic!()
+    };
+    assert_eq!(done.epoch, 2);
+    assert_eq!(done.fence, fence);
+    let second = record();
+    assert_eq!(second, landed);
+    assert_eq!(second.record.base, first.record.head);
+    assert_eq!(second.record.epoch, 2);
+    assert!(second.record.writer_id.is_none() && second.record.head.is_none());
+    let state = rest.snapshot();
+    assert_eq!(
+        state.writer_profile(tenant),
+        Some(WriterProfile::DisposableV1)
+    );
+    assert_eq!(state.lifecycle(tenant).unwrap().generation, generation);
+    assert!(matches!(
+        holds(&state, &intent),
+        Some(Slot::Reserved {
+            kind: Kind::Create,
+            receipt: None,
+            ..
+        })
+    ));
+    assert!(state.record_for(tenant).is_none());
+    let guard = Guards::new(meta.clone(), &policy.policy.target.prefix)
+        .current()
+        .unwrap()
+        .unwrap();
+    assert_eq!(guard.operation_id, *op);
+    assert_eq!(guard.state, guard::State::WriteEnabled);
+    let settled = d.ops.journal(op).unwrap();
+    let mut command = input.clone();
+    command["step"] = json!({"kind":"transfer","acknowledgement":ack});
+    let result = execute(&command).unwrap();
+    assert_eq!(result["bootstrap"]["receipt"], done.receipt);
+    assert_eq!(result["bootstrap"]["phase_two_id"], done.phase_two_id);
+    assert!(
+        status(&d, op).unwrap()["next_step"]
+            .as_str()
+            .unwrap()
+            .contains("retain custody")
+    );
+    assert_eq!(settled.steps.len(), 3);
+    assert_eq!(run(Some(&ack)).unwrap(), Outcome::Transferred(done));
+    assert!(run(Some(&stale)).is_err());
+    assert!(run(None).is_err());
+    assert_eq!(record(), second);
+    assert_eq!(d.ops.journal(op).unwrap(), settled);
+    assert_eq!(d.ops.delivered(op).unwrap().credential_id, validator);
+    assert_eq!(fs::read(key).unwrap(), original);
+    assert!(!seed::custody::delivery::recorded(&d.ops, op).unwrap());
+    assert!(d.ops.terminal(op).unwrap().is_none());
+    let owner = format!("{}owner.json", policy.policy.target.prefix);
+    meta.set_raw(&owner, &meta.raw(&owner).unwrap());
+    assert!(run(Some(&ack)).is_err(), "owner ETag must remain pinned");
+    assert_eq!(record(), second);
+    assert_eq!(d.ops.journal(op).unwrap(), settled);
+}
+
+#[test]
+#[ignore = "tests/ha_tenant_installer.py supplies isolated loopback Blob containers"]
+fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
+    use crate::server::cloud_backup::azure;
+    use delivery::installer_process::local;
+    let emulator_key = std::env::var("VLITE_AZURITE_ACCOUNT_KEY").unwrap();
+    let connect = |target: &Target| {
+        azure::connect_with(
+            &local(target.clone()),
+            Some(
+                base64::prelude::BASE64_STANDARD
+                    .decode(&emulator_key)
+                    .unwrap(),
+            ),
+            azure::IdentitySource::Imds,
+        )
+    };
+    let control: Target = serde_json::from_value(json!({
+        "account":"controlaccount","container":"control-projection",
+        "coordination_container":"control-coordination","prefix":"bootstrap/"
+    }))
+    .unwrap();
+    let dir = seed_tests::private_dir();
+    let reopen = || {
+        let (store, prefix) = connect(&control).unwrap().coordination();
+        let (object, operations) = Deployments::names(&prefix, "state.json");
+        lock_admin(Deployments::new(store, &object, &operations), dir.path())
+    };
+    let mut rest = fixture_with(false, Some(TOKEN));
+    let admin = reopen();
+    admin.objects.create(rest.snapshot(), NOW).unwrap();
+    let (intent, mut input) = issue(&mut rest, admin, "bootstrap");
+    let op = &intent.operation_id;
+    let tenant = &intent.tenant_id;
+    let execute = |value: &Value| {
+        let d = reopen();
+        let log = audit::Log::open(dir.path()).unwrap();
+        bootstrap_writer::execute(&d, Some(&log), op, value.to_string().as_bytes(), connect)
+            .unwrap()
+    };
+    let published = execute(&input);
+    assert_eq!(published, execute(&input));
+    assert_eq!(published["bootstrap"]["report"]["loss"]["kind"], "unknown");
+    assert_eq!(published["bootstrap"]["report"]["scope_id"], *tenant);
+    input["step"] =
+        json!({"kind":"transfer","acknowledgement":published["bootstrap"]["acknowledgement"]});
+    let transferred = execute(&input);
+    assert_eq!(transferred["bootstrap"]["epoch"], 2);
+    assert_eq!(transferred, execute(&input));
+    let d = reopen();
+    let policy: crate::server::backup_policy::Policy =
+        serde_json::from_value(input["policy"].clone()).unwrap();
+    let sets = connect(&policy.target).unwrap();
+    let before = sets.read_authority().unwrap().unwrap().record;
+    assert_eq!(before.scope_id, *tenant);
+    assert_eq!(before.epoch, 2);
+    assert!(before.writer_id.is_none() && before.head.is_none());
+    assert_eq!(
+        json!(before.base),
+        published["bootstrap"]["report"]["archived"]
+    );
+    let state = d.objects.read().unwrap().0;
+    assert!(reserved_create(&state, &intent));
+    assert_eq!(
+        state.writer_profile(tenant),
+        Some(WriterProfile::DisposableV1)
+    );
+    assert_eq!(d.ops.journal(op).unwrap().steps.len(), 3);
+    assert!(d.ops.terminal(op).unwrap().is_none());
+}

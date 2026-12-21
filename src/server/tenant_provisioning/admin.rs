@@ -26,6 +26,8 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::{Mutex, Weak};
 
+mod bootstrap_writer;
+
 type SeedLocks = Mutex<BTreeMap<String, Weak<Mutex<()>>>>;
 const PENDING_BATCH: usize = 8;
 const PENDING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
@@ -82,7 +84,7 @@ impl Deployments {
         }
     }
 
-    fn seed_lock(&self, operation: &str) -> Result<Arc<Mutex<()>>, ApiError> {
+    pub(super) fn seed_lock(&self, operation: &str) -> Result<Arc<Mutex<()>>, ApiError> {
         let mut locks = self.seed_locks.lock().map_err(crate::server::internal)?;
         locks.retain(|_, lock| lock.strong_count() > 0);
         if let Some(lock) = locks.get(operation).and_then(Weak::upgrade) {
@@ -1165,6 +1167,15 @@ fn render(
         status["request_digest"] = json!(intent.request_digest);
         if phase == "reserved" && !activated && journal.attempt.as_deref() == Some(SEED_ATTEMPT) {
             status["next_step"] = json!(match delivery {
+                _ if seed::custody::first_writer::started(journal) =>
+                    match (journal.steps.len(), uncertain) {
+                        (2, 0) =>
+                            "review the bootstrap-writer loss report and explicitly acknowledge the transfer",
+                        (3, 0) =>
+                            "first writer transfer recorded; retain custody pending qualified startup and activation",
+                        _ =>
+                            "reconcile bootstrap-writer with the original request; do not dispatch a legacy installer",
+                    },
                 None =>
                     "verify seed publication, then issue a read-only validator with collection read access",
                 Some(d) if !d.acknowledged =>
@@ -2150,7 +2161,7 @@ pub(super) async fn operation_deliver_writer_key(
 
 // -------------------------------------------------------------------- CLI
 
-const USAGE: &str = "vlite-server tenant-deployment <create|readers|migrate|retire> --request-file <file> [--tenant <id>] | transfer-report --tenant <id> | transfer --tenant <id> --request-file <file> | campaign-binding --tenant <id> | transfer-stage --operation <id> | d9-accept --tenant <id> --request <n> | app-names --key <key> --labels <label,...> [--principal <actor>] | seed-install --operation <id> | status --operation <id> | ready --operation <id> --writer-app <container app resource id> --gateway-trust-file <file> --validator <credential id> --authority-target-file <file> [--authority-shared-key-file <file>] [--validator-signer-file <file>] | archive-target --deployment <id> | deliver-writer-key --deployment <id> | seed-writer --deployment <id> | approve-readers --request-file <file> | work [--operation <id>] [--aca-job <job resource id>] | <resume|cancel|acknowledge-delivery|replace-credentials|rollback|release> --operation <id> --request-file <file> (issue-credentials and replace-credentials only over the admin HTTPS API); transfer-report, transfer, campaign-binding, transfer-stage, d9-accept, and the work and cancel of a transfer also take --authority-target-file <file> [--authority-shared-key-file <file>] naming the target's coordination store; the work of a transfer also takes the flags of a staged suffix run, all together: --suffix-attempt <id> --suffix-fence <n> --campaign-binding-file <file> --evidence-target-file <file> [--evidence-shared-key-file <file>] --c4-foundation-file <file> --c4-live-file <file> --successor-route-file <file>; in a drv job (DD-009 W6), transfer, transfer-stage and the work of a transfer take --request <n> (one digit) with --tenant <id> --evidence-target-file <file> [--evidence-shared-key-file <file>] in place of --request-file or --operation, and read request <n> from that store; the staged work of a transfer takes --suffix-request <n> with the same flags in place of --operation and the suffix flags, and reads its stage, campaign binding, C4 pair and successor route through request <n>; d9-accept also takes --evidence-target-file <file> [--evidence-shared-key-file <file>], reads request <n> (one digit) from that store, and prints one line first, vlite.dd009-d9-accepted/1 or vlite.dd009-d9-refused/1; app-names is offline and prints the operation ID of a create under that key (by default the command line's own) with the operation-bound names its profile must give each labelled owned app and its seed key reference; seed-install is the fixed verb of the generated installer init container only: it verifies the delivered bundle with VLITE_ENCRYPTION_KEY_HEX and places its seed create-only at the writer's /data/vectors.vlite (Linux only; no admin directory); deliver-writer-key creates the deployment's linked writer once with its retained seed key as an ACA secret (and, when its profile carries the generated seed installer, the published seed as an install bundle secret), only through an operation-bound adapter inside a live-proven isolation boundary, and an unknown outcome is only read back; seed-writer seeds the deployment's linked encrypted create under the locked admin directory and publishes it to the writer destination its profile configures, which deliver-writer-key requires first (while a server holds the admin directory, both run in process through its admin routes POST /v1/admin/tenant-deployment-operations/<operation>/seed-writer and /deliver-writer-key instead); ready publishes only the create's pending validation admission, proves its bound writer's readiness (an encrypted create's only on the key deliver-writer-key delivered for its published seed) and prints the proof with its activation refused until a clock proof exists; every other verb also takes --target-file <file> --object <name> --admin-dir <dir> [--shared-key-file <file>]";
+const USAGE: &str = "vlite-server tenant-deployment <create|readers|migrate|retire> --request-file <file> [--tenant <id>] | transfer-report --tenant <id> | transfer --tenant <id> --request-file <file> | campaign-binding --tenant <id> | transfer-stage --operation <id> | d9-accept --tenant <id> --request <n> | app-names --key <key> --labels <label,...> [--principal <actor>] | seed-install --operation <id> | status --operation <id> | ready --operation <id> --writer-app <container app resource id> --gateway-trust-file <file> --validator <credential id> --authority-target-file <file> [--authority-shared-key-file <file>] [--validator-signer-file <file>] | archive-target --deployment <id> | deliver-writer-key --deployment <id> | seed-writer --deployment <id> | bootstrap-writer --operation <id> --request-file <file> | approve-readers --request-file <file> | work [--operation <id>] [--aca-job <job resource id>] | <resume|cancel|acknowledge-delivery|replace-credentials|rollback|release> --operation <id> --request-file <file> (issue-credentials and replace-credentials only over the admin HTTPS API); transfer-report, transfer, campaign-binding, transfer-stage, d9-accept, and the work and cancel of a transfer also take --authority-target-file <file> [--authority-shared-key-file <file>] naming the target's coordination store; the work of a transfer also takes the flags of a staged suffix run, all together: --suffix-attempt <id> --suffix-fence <n> --campaign-binding-file <file> --evidence-target-file <file> [--evidence-shared-key-file <file>] --c4-foundation-file <file> --c4-live-file <file> --successor-route-file <file>; in a drv job (DD-009 W6), transfer, transfer-stage and the work of a transfer take --request <n> (one digit) with --tenant <id> --evidence-target-file <file> [--evidence-shared-key-file <file>] in place of --request-file or --operation, and read request <n> from that store; the staged work of a transfer takes --suffix-request <n> with the same flags in place of --operation and the suffix flags, and reads its stage, campaign binding, C4 pair and successor route through request <n>; d9-accept also takes --evidence-target-file <file> [--evidence-shared-key-file <file>], reads request <n> (one digit) from that store, and prints one line first, vlite.dd009-d9-accepted/1 or vlite.dd009-d9-refused/1; app-names is offline and prints the operation ID of a create under that key (by default the command line's own) with the operation-bound names its profile must give each labelled owned app and its seed key reference; seed-install is the fixed verb of the generated installer init container only: it verifies the delivered bundle with VLITE_ENCRYPTION_KEY_HEX and places its seed create-only at the writer's /data/vectors.vlite (Linux only; no admin directory); bootstrap-writer irreversibly selects a disposable rehearsal, not a deployment (managed control identity only, no --shared-key-file); deliver-writer-key creates the deployment's linked writer once with its retained seed key as an ACA secret (and, when its profile carries the generated seed installer, the published seed as an install bundle secret), only through an operation-bound adapter inside a live-proven isolation boundary, and an unknown outcome is only read back; seed-writer seeds the deployment's linked encrypted create under the locked admin directory and publishes it to the writer destination its profile configures, which deliver-writer-key requires first (while a server holds the admin directory, both run in process through its admin routes POST /v1/admin/tenant-deployment-operations/<operation>/seed-writer and /deliver-writer-key instead); ready publishes only the create's pending validation admission, proves its bound writer's readiness (an encrypted create's only on the key deliver-writer-key delivered for its published seed) and prints the proof with its activation refused until a clock proof exists; every other verb also takes --target-file <file> --object <name> --admin-dir <dir> [--shared-key-file <file>]";
 
 /// DD-009 E7 item 0 amendment 3 P3: the flags of a staged suffix run of
 /// one transfer's `work`, with CR-I8-2's `--successor-route-file`. All but
@@ -2340,6 +2351,12 @@ pub(super) enum Command {
     /// destination ([`super::seed::seed_writer`]); audited when published.
     SeedWriter {
         deployment: String,
+    },
+    /// Offline, irreversible selection of the encrypted disposable path.
+    BootstrapWriter {
+        operation: String,
+        request: Vec<u8>,
+        controller: Option<String>,
     },
     /// The administrator's create-only approval of one exact reader input
     /// pair for an HA deployment's linked create and generation
@@ -3082,7 +3099,7 @@ fn linked_writer(
 }
 
 /// The actuator attempt under which the locked admin seeds a create.
-const SEED_ATTEMPT: &str = "admin-seed";
+pub(super) const SEED_ATTEMPT: &str = "admin-seed";
 
 pub(super) fn seed_fence(ops: &Operations, op: &str) -> Result<Fence, ApiError> {
     let journal = ops.journal(op)?;
@@ -3214,12 +3231,15 @@ fn installer_reader_trust(deployments: &Deployments, intent: &Intent) -> Result<
 }
 
 pub(super) fn pending_create(snapshot: &Snapshot, intent: &Intent) -> bool {
+    reserved_create(snapshot, intent) && snapshot.writer_profile(&intent.tenant_id).is_none()
+}
+
+pub(super) fn reserved_create(snapshot: &Snapshot, intent: &Intent) -> bool {
     matches!(holds(snapshot, intent), Some(Slot::Reserved {
         kind: Kind::Create, request_digest, cancellation_requested: false,
         receipt: None, expected_route: None, ..
     }) if request_digest == &intent.request_digest)
         && snapshot.record_for(&intent.tenant_id).is_none()
-        && snapshot.writer_profile(&intent.tenant_id).is_none()
 }
 
 /// `seed-writer`: the deployment's linked encrypted create seeded under the
@@ -3481,6 +3501,17 @@ pub(super) fn run_to(
         ),
         Command::SeedWriter { deployment } => {
             seed_writer(deployments, log, CLI_ACTOR, &deployment, None)
+        }
+        Command::BootstrapWriter {
+            operation,
+            request,
+            controller,
+        } => {
+            let client = controller
+                .ok_or_else(|| invalid("bootstrap-writer requires a managed control identity"))?;
+            bootstrap_writer::execute(deployments, log, &operation, &request, |archive| {
+                bootstrap_writer::archive(archive, &client)
+            })
         }
         Command::ApproveReaders { request } => {
             let (view, new) =
@@ -3967,8 +3998,14 @@ fn command_to(
     };
     let log = audit::Log::open(&directory).map_err(io("audit log"))?;
     let store = tenants::Store::load(&directory).map_err(io("tenants"))?;
-    let deployments = Deployments::connect(&source)
-        .map_err(|error| format!("{}: {}", error.code, error.message))?;
+    let deployments = if let Command::BootstrapWriter { controller, .. } = &mut command {
+        let (deployments, client) = bootstrap_writer::connect(&source)?;
+        *controller = Some(client);
+        deployments
+    } else {
+        Deployments::connect(&source)
+            .map_err(|error| format!("{}: {}", error.code, error.message))?
+    };
     let deployments = if matches!(
         command,
         Command::Submit {
@@ -3977,6 +4014,7 @@ fn command_to(
         } | Command::ArchiveTarget { .. }
             | Command::DeliverWriterKey { .. }
             | Command::SeedWriter { .. }
+            | Command::BootstrapWriter { .. }
     ) {
         Deployments {
             locked_admin: Some((directory, lock)),
@@ -4016,7 +4054,7 @@ pub(super) fn parse_command(
         "retire" => Some(Kind::Retire),
         "status" | "ready" | "archive-target" | "deliver-writer-key" | "seed-writer"
         | "approve-readers" | "work" | "transfer-report" | "transfer" | "campaign-binding"
-        | "transfer-stage" => None,
+        | "transfer-stage" | "bootstrap-writer" => None,
         other if Verb::parse(other).is_some() => None,
         _ => return Err(usage("the verb is not recognized")),
     };
@@ -4050,6 +4088,10 @@ pub(super) fn parse_command(
         None if verb == "archive-target" => allowed.push("--deployment"),
         None if verb == "deliver-writer-key" => allowed.push("--deployment"),
         None if verb == "seed-writer" => allowed.push("--deployment"),
+        None if verb == "bootstrap-writer" => {
+            allowed.retain(|flag| *flag != "--shared-key-file");
+            allowed.extend(["--operation", "--request-file"]);
+        }
         None if verb == "approve-readers" => allowed.push("--request-file"),
         None if verb == "work" => allowed.extend(
             [
@@ -4275,6 +4317,17 @@ pub(super) fn parse_command(
         None if verb == "seed-writer" => Command::SeedWriter {
             deployment: utf8("--deployment", required("--deployment")?)?,
         },
+        None if verb == "bootstrap-writer" => {
+            let operation = utf8("--operation", required("--operation")?)?;
+            if !is_hex(&operation, 32) {
+                return Err(usage("--operation must be 32 lowercase hex characters"));
+            }
+            Command::BootstrapWriter {
+                operation,
+                request: read_request(&PathBuf::from(required("--request-file")?))?,
+                controller: None,
+            }
+        }
         None if verb == "approve-readers" => Command::ApproveReaders {
             request: read_request(&PathBuf::from(required("--request-file")?))?,
         },

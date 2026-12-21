@@ -153,7 +153,7 @@ fn mismatch() -> ApiError {
 }
 
 /// The `environmentId`/`managedEnvironmentId` values `app` declares.
-fn environments(app: &Value) -> Vec<&str> {
+pub(super) fn environments(app: &Value) -> Vec<&str> {
     ["environmentId", "managedEnvironmentId"]
         .iter()
         .filter_map(|k| app.get("properties")?.get(*k))
@@ -687,7 +687,7 @@ pub(in crate::server::tenant_provisioning) fn reader_trust(
     serde_json::from_slice(&bundle.bytes).map_err(|_| launch())
 }
 
-fn bound_installer(
+pub(super) fn bound_installer(
     ops: &Operations,
     loaded: &Loaded,
     profile: &aca::Profile,
@@ -927,7 +927,9 @@ pub(in crate::server::tenant_provisioning) fn pending_validator(
 ) -> Result<projection::Pending, ApiError> {
     let ops = deployments.ops();
     let (seed, snapshot) = candidate_seed(ops, deployments.objects(), intent)?;
-    if snapshot.writer_profile(&intent.tenant_id).is_some() {
+    if snapshot.writer_profile(&intent.tenant_id).is_some()
+        || first_writer::started(&ops.journal(&intent.operation_id)?)
+    {
         return Err(launch());
     }
     let pending = projection::Pending {

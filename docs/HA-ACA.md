@@ -1310,6 +1310,7 @@ None establishes production readiness.
 | `status` | Read-only view of the records (below). | No |
 | `work` | Automatically selects only creates. Named reader changes and transfers have separate gates. A create needs its reservation, profile, archive binding and preflight evidence before a new claim. A provisioned tenant is still unrouted. | No |
 | `seed-writer`, `deliver-writer-key` | Separate encrypted-create path. The former claims and publishes the seed; the latter can dispatch a bound writer create inside a proven isolation boundary. Neither proves installation or activates a route. | No |
+| `bootstrap-writer` | [Irreversible first-writer rehearsal](#rehearse-the-first-encrypted-writer) on the original encrypted Create. Publishes the offline seed, then requires a separate loss acknowledgement to transfer it. No app or route. | No |
 | `resume` | Records the action as an idempotent no-op; it never runs a cloud step. A `present` reader change answers 409 `pin_scope_unproven`. | No |
 | `cancel` | Requests cancellation before activation. Sealing and release require settled actions and completed cleanup (`cleanup_pending` otherwise). An activated create needs retirement. Withdraws an unreserved reader change or retirement so it can never reserve; an unreserved `create` or `migrate` answers `transition_unavailable`. | No |
 | `readers`, `retire` | Recorded as intents (`accepted`, `observed.reserved: false`). Named present-fleet work has separate gates; production retirement is not available. | No |
@@ -2254,11 +2255,69 @@ tests do not prove that the projected `client_id` belongs to
 `WorkerIdentityId`, the identity's RBAC grants (none are rendered), or how ACA
 runs the Job.
 
+### Rehearse the first encrypted writer
+
+**Only for an isolated test tenant.** The first recorded bootstrap step
+precludes legacy installation, cancellation and release. There is no supported
+encrypted `disposable-v1` launch on ACA yet. Do not use this to onboard a
+customer. The command writes Blob state, not ARM resources.
+
+Start with an unrouted, reserved, linked encrypted Create with a generated
+installer, published seed and acknowledged live read-only credential. Stop
+the admin server to release its lock. Use the **same** private Linux admin
+directory, control object and operation ID, not a second Create or Transfer.
+The control target must identify a dedicated managed identity distinct from
+the writer's, on the default Azure endpoint. No shared key or alternate
+authority target is accepted.
+
+```sh
+vlite-server tenant-deployment bootstrap-writer --operation <create-id> \
+  --request-file bootstrap.json --target-file control.json \
+  --object gateway/control-state.json --admin-dir /data/admin
+```
+
+Use the Create status's digest and lifecycle generation, the credential ID
+(never its token), and the exact retained archive target including the writer
+client ID. Example test limits below are not qualified capacity:
+
+```json
+{
+  "request_digest": "<create-digest>",
+  "expected_lifecycle_generation": 1,
+  "validator": "<credential-id>",
+  "policy": {
+    "target": {"account":"<account>","container":"sets","coordination_container":"coordination","prefix":"tenants/<deployment>/","client_id":"<writer-client-id>"},
+    "enabled": true, "drill_every": 0, "archive": {"enabled":true},
+    "disposable_writer": {"max_unarchived_commits":8,"max_unarchived_bytes":1048576}
+  },
+  "ack_irreversible": true,
+  "step": {"kind":"publish"}
+}
+```
+
+`published` means the encrypted epoch-1 seed is archived, not that an app is
+serving. Review `bootstrap.report` independently. Loss is **unknown**, not
+zero, without a source observation. `ack_irreversible` selects the path; it
+does not accept loss. Only after approval replace `step` with the following,
+using the returned `bootstrap.acknowledgement` values, and run the command
+again. The epoch is a decimal **string**.
+
+```json
+{"kind":"transfer","acknowledgement":{"report_id":"<reviewed-id>","expected_epoch":"1","expected_revision":"<reviewed-revision>"}}
+```
+
+`transferred` returns the phase-two ID and receipt. The original Create
+still holds its reservation; epoch 2 has a base but no writer. Retain the key,
+staged files and receipts. On an interrupted response retry the same step
+with the same inputs. Do not recreate missing evidence or repeat publication
+after transfer. A claimed seed without a head requires investigation; a
+successor that already claimed is not an unclaimed transfer replay.
+
 ### Transfer a managed target's writer (DD-009, command line only)
 
 A managed DD-009 target is one whose authority record carries the
-`disposable-v1` marker. For such a target these verbs are the only way to
-move the writer authority to its next epoch (T). `failover report` and
+`disposable-v1` marker. Outside the first-writer rehearsal above, use these
+verbs to move the writer authority to its next epoch (T). `failover report` and
 `execute` and the automatic supervisor refuse it (`failover_managed_target`).
 **Not ACA-qualified.** The verbs stop at T: nothing here starts, stops or
 deploys a writer or routes the tenant. The steps after T are not available

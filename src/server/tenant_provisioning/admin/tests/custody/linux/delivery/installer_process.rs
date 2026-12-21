@@ -91,7 +91,7 @@ impl Drop for Container {
 
 // Keep both container pairs and prefixes from the accepted profile. Only
 // transport and the account change for the disposable loopback instance.
-fn local(mut target: Target) -> Target {
+pub(in super::super) fn local(mut target: Target) -> Target {
     let endpoint = std::env::var("VLITE_AZURITE_BLOB_ENDPOINT").unwrap();
     let url = reqwest::Url::parse(&endpoint).unwrap();
     assert_eq!(url.scheme(), "http");

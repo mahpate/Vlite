@@ -116,6 +116,10 @@ mod linux {
     }
 
     fn open(memory: &Arc<Memory>, path: &Path) -> Deployments {
+        lock_admin(Deployments::new(memory.clone(), CONTROL, PREFIX), path)
+    }
+
+    fn lock_admin(deployments: Deployments, path: &Path) -> Deployments {
         model_overlay(path);
         let public = path.join("tenant-gateway-public.json");
         if !public.exists() {
@@ -132,7 +136,7 @@ mod linux {
         let lock = ControlStateLock::acquire(lock).unwrap();
         Deployments {
             locked_admin: Some((path.into(), lock)),
-            ..Deployments::new(memory.clone(), CONTROL, PREFIX)
+            ..deployments
         }
     }
 
@@ -1548,6 +1552,68 @@ mod linux {
         assert_eq!(replay["duplicate"], true);
         assert_eq!(replay["operation"], first["operation"]);
         assert_eq!(replay["reader_trust"], first["reader_trust"]);
+    }
+
+    mod first_writer;
+
+    #[test]
+    fn a_disposable_seed_reservation_cannot_also_authorize_a_legacy_install_or_release() {
+        let dir = seed_tests::private_dir();
+        let memory = Arc::new(Memory::default());
+        let d = open(&memory, dir.path());
+        let op = Operations::operation_id(CLI_ACTOR, "contoso");
+        let create = reserved_with(&d, "contoso", |p| bound_installer(p, &op)).intent;
+        seed_writer(&d, None, CLI_ACTOR, "contoso", None).unwrap();
+        let manifest = seed::published(&d.ops, d.handoff().unwrap(), &op).unwrap();
+        let fence = seed_fence(&d.ops, &op).unwrap();
+        let action = Action {
+            resource: "seed-bootstrap".into(),
+            operation: "seed-bootstrap".into(),
+            request_digest: sha256_hex(b"first writer"),
+            destructive: false,
+        };
+        assert_eq!(
+            d.ops.record_fenced(&op, &fence, &action).unwrap(),
+            Decision::Dispatch(2)
+        );
+        let witness = sha256_hex(b"published");
+        assert!(d.ops.settle(&op, &fence.attempt, 2, &witness).is_err());
+        assert!(d.ops.settle_fenced(&op, &fence, 2, "published").is_err());
+        d.ops.settle_fenced(&op, &fence, 2, &witness).unwrap();
+        let journal = d.ops.journal(&op).unwrap();
+        let app = aca::Profile::resolve(&d.ops.load(&op).unwrap()).unwrap();
+        let writer = app
+            .resources()
+            .iter()
+            .find(|r| r.app && r.ownership == aca::Ownership::Owned)
+            .unwrap();
+        assert_eq!(
+            seed::install::authorize(&d.ops, &fence, &op, &writer.resource, &manifest.receipt)
+                .unwrap_err()
+                .code,
+            "seed_install_unauthorized"
+        );
+        assert_eq!(
+            request_cancel(&d.ops, &d.objects, &create, NOW)
+                .unwrap_err()
+                .code,
+            "cleanup_pending"
+        );
+        // A cancellation that had already checked the journal might
+        // still win the control CAS. Even then sealing must not release.
+        let state = d
+            .objects
+            .read()
+            .unwrap()
+            .0
+            .request_cancel_readers(&create.tenant_id, &op, NOW, None, false)
+            .unwrap();
+        assert_eq!(
+            d.ops.seal(&create, &state, NOW).unwrap_err().code,
+            "cleanup_pending"
+        );
+        assert_eq!(d.ops.journal(&op).unwrap(), journal);
+        assert!(d.ops.terminal(&op).unwrap().is_none());
     }
 
     #[test]
@@ -4287,7 +4353,7 @@ mod linux {
             }
         }
 
-        mod installer_process;
+        pub(super) mod installer_process;
 
         fn dashboard_plans() -> Vec<Value> {
             let executable = std::env::var("VLITE_INSTALLER_SERVER").unwrap();

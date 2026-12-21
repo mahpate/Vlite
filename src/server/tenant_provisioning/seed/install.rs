@@ -126,14 +126,8 @@ fn install_action(operation_id: &str, writer: &str, receipt: &SeedReceipt) -> Ac
     }
 }
 
-/// A failed bootstrap can leave its exact authorization behind without
-/// consuming the delivery intent. No other action can be resumed this way.
-pub(in crate::server::tenant_provisioning) fn can_dispatch(
-    journal: &Journal,
-    manifest: &HandoffManifest,
-    fence: &Fence,
-) -> bool {
-    let [seed, rest @ ..] = journal.steps.as_slice() else {
+pub(super) fn seeded(journal: &Journal, manifest: &HandoffManifest, fence: &Fence) -> bool {
+    let Some(seed) = journal.steps.first() else {
         return false;
     };
     let receipt = &manifest.receipt;
@@ -146,14 +140,24 @@ pub(in crate::server::tenant_provisioning) fn can_dispatch(
         && seed.arm_operation.is_none()
         && seed.action == seed_action(&receipt.database_digest)
         && matches!(&seed.outcome, StepOutcome::Settled { observed } if observed == &seed_observed(&receipt.seed()))
-        && match rest {
+}
+
+/// A failed bootstrap can leave its exact authorization behind without
+/// consuming the delivery intent. No other action can be resumed this way.
+pub(in crate::server::tenant_provisioning) fn can_dispatch(
+    journal: &Journal,
+    manifest: &HandoffManifest,
+    fence: &Fence,
+) -> bool {
+    seeded(journal, manifest, fence)
+        && match &journal.steps[1..] {
             [] => true,
             [step] if step.sequence == 2 && step.arm_operation.is_none() => {
                 unresolved(
                     journal,
                     &manifest.operation_id,
                     &manifest.destination.writer,
-                    receipt,
+                    &manifest.receipt,
                 ) == Some(2)
             }
             _ => false,
@@ -192,7 +196,7 @@ fn authorization(
     ))
 }
 
-fn unauthorized() -> ApiError {
+pub(super) fn unauthorized() -> ApiError {
     conflict(
         "seed_install_unauthorized",
         "no install of this operation's journaled seed into this writer is recorded under its claim; nothing is sent",

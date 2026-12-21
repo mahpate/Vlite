@@ -189,7 +189,7 @@ fn display(path: &FilePath) -> String {
     }
 }
 
-fn read_target(path: &FilePath) -> Result<Target, RecoveryError> {
+pub(super) fn read_target(path: &FilePath) -> Result<Target, RecoveryError> {
     let invalid = |message: String| refused("invalid_target", message);
     let meta = std::fs::metadata(path)
         .map_err(|e| invalid(format!("cannot read the target file: {e}")))?;

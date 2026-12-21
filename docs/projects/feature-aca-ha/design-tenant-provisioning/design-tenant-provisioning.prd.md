@@ -1933,6 +1933,31 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   - Together they cover cross-deployment and case aliases, look-alike prefixes such as `tenants/tenant-dx/`, unchanged storage after refusal, and success and replay.
 - **Verification.** Local HTTPS/Azurite run `8ae8690a4f8c` on `061401f1` allocated two tenants with distinct encrypted seeds, keys and lineages. Direct REST attempts to reuse the first tenant's archive or control namespace, with and without `reader_trust=true`, all returned 409 `archive_target_namespace_mismatch`. Reusing its share returned 409 `writer_storage_conflict`. The control bytes, four operation views, keys and seeds stayed unchanged. Neither tenant was routed; this was not an ACA deployment.
 
+### ITEM-010 first encrypted writer under the original Create (partial)
+
+- **Problem:** a second Transfer cannot acquire a tenant already reserved by
+  Create. Releasing Create would discard the authority for the original
+  credential and seed. A settled bootstrap also used to allow a subsequent
+  legacy installer dispatch.
+- **Operator rehearsal:** `tenant-deployment bootstrap-writer` journals
+  `seed-bootstrap` and `seed-bootstrap-transfer` under the original
+  `admin-seed` fence. The first choice excludes legacy delivery and release.
+  It binds the retained installer identity, storage, policy, acknowledged
+  read-only validator and never-activated target, verifies the original
+  encrypted handoff, publishes E1 and marks the control twin. Only a second
+  request acknowledging the exact loss report may invoke decision 23's
+  phase-two driver. No new intent, key, reservation or HTTPS transfer.
+- **Replay:** reject prior history before selection. Verify settled evidence
+  rather than recreating it, including the owner ETag and archived payload.
+  Reconcile a lost journal settlement, guard hold or phase-two seal without
+  another transfer. Refuse missing custody, stale acknowledgement, competing
+  installation and unfenced settlement. `tests/ha_tenant_installer.py` uses
+  fresh loopback Azurite control and archive stores across lock reacquisitions.
+- **Boundary:** the CLI stops with the original reservation held and the
+  unclaimed E2 base. Neither the generated Azure Files launch nor its
+  approval authorizes a disposable successor. No public encrypted startup,
+  automatic failover, qualification, activation or reader dispatch is implied.
+
 ### ITEM-010 candidate credential publication (offline)
 
 - **Scope:** section 3.4 step 7 and the "OD-004/credential schema" blocker in the EPIC-004 notes. This is offline code and tests only. There is no Azure call, production caller, route, worker loop, or gate or threshold change.

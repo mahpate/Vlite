@@ -12,10 +12,12 @@ ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "deploy/azure-container-apps/ha/standalone-fixture/local-topology.py"
 UBUNTU = "ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391"
 AZURITE = "mcr.microsoft.com/azure-storage/azurite@sha256:c26024d62bf4a5b88a40968afd217234c00e1fc9a4790dc6105d1ca7979f6eec"
-DELIVERY = "server::tenant_provisioning::admin::tests::custody::linux::delivery::"
+CUSTODY = "server::tenant_provisioning::admin::tests::custody::linux::"
+DELIVERY = CUSTODY + "delivery::"
 CASES = [
     DELIVERY + "generated_dashboard_profiles_reach_installer_delivery",
     DELIVERY + "installer_process::dashboard_installer_starts_a_pending_encrypted_writer",
+    CUSTODY + "first_writer::encrypted_create_reopens_its_original_slot_and_archive_on_azurite",
 ]
 
 
@@ -41,7 +43,7 @@ def main():
             raise RuntimeError("Azurite must use a private loopback port")
         endpoint = f"http://{address}/{fixture['ACCOUNT']}"
         fixture["wait_for"]("Azurite", lambda: fixture["container"](endpoint, "archive") == 201, 40)
-        for name in ("coordination", "control-projection", "control-coordination"):
+        for name in ("sets", "coordination", "control-projection", "control-coordination"):
             if fixture["container"](endpoint, name) != 201:
                 raise RuntimeError(f"could not create fresh {name} container")
         with tempfile.TemporaryDirectory(prefix="vlite-installer-") as temp:

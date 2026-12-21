@@ -282,7 +282,7 @@ fn publish(
     )
 }
 
-fn seed_digest(input: &Publish<'_>, seed: &SeedReceipt) -> Result<String, ApiError> {
+pub(super) fn seed_digest(input: &Publish<'_>, seed: &SeedReceipt) -> Result<String, ApiError> {
     let (_, path) = paths(input.staging, input.seed_id)?;
     let bytes = read_regular_within(&path, MAX_BYTES)?.ok_or_else(mismatch)?;
     if serde_json::from_slice::<SeedReceipt>(&bytes).as_ref().ok() != Some(seed) {
@@ -489,10 +489,104 @@ fn recover(
     Ok(receipt)
 }
 
+/// Refuse an unusable seed or a previously used prefix before the Create
+/// irrevocably selects this path. Publication repeats these checks.
+pub(super) fn check_fresh(
+    input: &Publish<'_>,
+    seed: &SeedReceipt,
+    source: &dyn SeedKeySource,
+) -> Result<(), ApiError> {
+    preflight(input)?;
+    if present(&publication_path(input))? {
+        return Err(mismatch());
+    }
+    super::no_readers_authorization::pristine_history(input)
+        .map_err(super::no_readers_authorization::api)?;
+    let key = resolve_key(input.config, source)?.ok_or_else(unverified)?;
+    let (local, _) = verified(
+        input.staging,
+        input.seed_id,
+        input.config,
+        Some(&key),
+        Some((MAX_BYTES, unverified)),
+    )?;
+    if local != *seed {
+        return Err(unverified());
+    }
+    Ok(())
+}
+
+/// Observe the already published seed even after its head became the
+/// successor's base. No claim, guard transition, upload or local repair.
+pub(super) fn confirmed_seed(
+    input: &Publish<'_>,
+    seed: &SeedReceipt,
+    source: &dyn SeedKeySource,
+) -> Result<PublishReceipt, ApiError> {
+    preflight(input)?;
+    let receipt = read_publication(input)?;
+    if receipt.schema != "vlite.tenant-seed-publish-receipt/1"
+        || receipt.epoch != 1
+        || receipt.head.epoch != receipt.epoch
+        || receipt.seed_receipt_digest != seed_digest(input, seed)?
+        || receipt.head.chain_sha256 != seed.database_digest
+        || receipt.head.index_sha256.is_some()
+    {
+        return Err(mismatch());
+    }
+    let key = resolve_key(input.config, source)?.ok_or_else(unverified)?;
+    let (local, bytes) = verified(
+        input.staging,
+        input.seed_id,
+        input.config,
+        Some(&key),
+        Some((MAX_BYTES, unverified)),
+    )?;
+    let archive = input.sets.open_archive_ha_at(&receipt.head)?;
+    let manifest = &archive.manifest.manifest;
+    let identity = &archive.manifest.authority;
+    if local != *seed
+        || !manifest.encrypted
+        || &manifest.policy != input.policy
+        || identity.epoch != receipt.epoch
+        || identity.writer_id != receipt.writer_id
+        || identity.scope_id != input.scope
+        || identity.lineage != cloud::lineage_hex(seed.lineage)
+        || manifest.installation_id != input.installation
+    {
+        return Err(mismatch());
+    }
+    let bundle = seed_bundle(input, seed, manifest.created_unix_ms)?;
+    input
+        .sets
+        .confirm_upload(manifest, &Upload::bytes(cloud::ROLE_DATABASE, bytes))?;
+    input.sets.confirm_upload(manifest, &bundle)?;
+    preflight(input)?;
+    if read_publication(input)? != receipt
+        || seed_digest(input, seed)? != receipt.seed_receipt_digest
+    {
+        return Err(mismatch());
+    }
+    Ok(receipt)
+}
+
 fn publication_path(input: &Publish<'_>) -> PathBuf {
     input
         .staging
         .join(format!("{}.seed-publish-receipt.json", input.seed_id))
+}
+
+fn read_publication(input: &Publish<'_>) -> Result<PublishReceipt, ApiError> {
+    let bytes = read_regular_within(&publication_path(input), 64 * 1024)
+        .map_err(|error| {
+            if error.code == "seed_artifact_unverified" {
+                mismatch()
+            } else {
+                error
+            }
+        })?
+        .ok_or_else(mismatch)?;
+    serde_json::from_slice(&bytes).map_err(|_| mismatch())
 }
 
 fn write_receipt(input: &Publish<'_>, receipt: &PublishReceipt) -> Result<(), ApiError> {
@@ -506,16 +600,7 @@ fn write_receipt(input: &Publish<'_>, receipt: &PublishReceipt) -> Result<(), Ap
     {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            let bytes = read_regular_within(&path, 64 * 1024)
-                .map_err(|error| {
-                    if error.code == "seed_artifact_unverified" {
-                        mismatch()
-                    } else {
-                        error
-                    }
-                })?
-                .ok_or_else(mismatch)?;
-            let found: PublishReceipt = serde_json::from_slice(&bytes).map_err(|_| mismatch())?;
+            let found = read_publication(input)?;
             return if found == *receipt {
                 Ok(())
             } else {

@@ -1357,6 +1357,7 @@ impl Operations {
                 return Err(ended());
             }
             owned(journal, attempt, epoch)?;
+            seed::custody::first_writer::check_fence(journal, action, epoch, None)?;
             if let Some(step) = journal
                 .steps
                 .iter()
@@ -1374,6 +1375,9 @@ impl Operations {
             if let Some(step) = journal.steps.iter().rev().find(|s| s.action == *action) {
                 return Ok((None, Decision::Settled(step.sequence)));
             }
+            // Select the first writer once, in the same CAS as the action.
+            // A stale installer cannot append after bootstrap (or vice versa).
+            seed::custody::first_writer::check_action(journal, action)?;
             // A bound name is created at most once per operation: a stale or
             // changed profile (or a create after a delete) must never PUT a
             // name that a different request already addressed.
@@ -1511,6 +1515,12 @@ impl Operations {
                 .iter()
                 .position(|step| step.sequence == sequence)
                 .ok_or_else(step_conflict)?;
+            seed::custody::first_writer::check_fence(
+                journal,
+                &journal.steps[index].action,
+                epoch,
+                Some(observed),
+            )?;
             match &journal.steps[index].outcome {
                 StepOutcome::Settled { observed: same } if same == observed => Ok((None, ())),
                 StepOutcome::Settled { .. } => Err(step_conflict()),
@@ -1650,8 +1660,16 @@ impl Operations {
             // operation created is deleted. A writer key delivery's create
             // (key-only or a generated installer's), once its intent may
             // exist, may have created a live writer no action of this
-            // operation can delete: never `Cancelled`, whatever its step
-            // settled to (or an earlier binary's intent without one).
+            // operation can delete. An offline bootstrap can likewise
+            // own a live authority even when its step is settled.
+            if outcome == TerminalOutcome::Cancelled
+                && seed::custody::first_writer::started(journal)
+            {
+                return Err(conflict(
+                    "cleanup_pending",
+                    "the encrypted seed bootstrap retains the create reservation and authority",
+                ));
+            }
             if outcome == TerminalOutcome::Cancelled
                 && seed::custody::delivery::recorded(self, &intent.operation_id)?
             {
@@ -1869,6 +1887,14 @@ pub(super) fn request_cancel(
     // ITEM-013: read before the CAS; the journal only grows, and the
     // update step is recorded before it is sent, after the withdrawal.
     let (endpoint, dispatched) = match intent.kind() {
+        Kind::Create
+            if seed::custody::first_writer::started(&ops.journal(&intent.operation_id)?) =>
+        {
+            return Err(conflict(
+                "cleanup_pending",
+                "the first writer bootstrap is irreversible; retain its reservation and reconcile it",
+            ));
+        }
         Kind::SetReaders => {
             aca::reader_cancel_facts(&ops.journal(&intent.operation_id)?, &intent.payload)
         }
