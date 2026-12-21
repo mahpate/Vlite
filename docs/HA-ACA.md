@@ -2513,7 +2513,9 @@ report combines the five reviewed files with `writer-image-capacity.json`
 from the attempt that claimed this transfer, not the newest attempt.
 The file must cover the original encrypted seed restore, including the
 recovery bundle. Its restore peak plus overhead must fit the budget, and
-the budget cannot exceed the reviewed Consumption replica's allowance.
+the budget **plus the free-space reserve** must fit the reviewed
+Consumption replica's allowance. Free space reported by the host can
+exceed the replica's limit.
 The later claim sample is checked after release of that reservation;
 it does not establish how much space was free before the restore.
 `seed_successor_capacity_unproven` means its membership, capacity or

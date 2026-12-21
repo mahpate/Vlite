@@ -2032,8 +2032,10 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   Require its exact transfer observation, tenant context, executable and
   admissible claim-time sample. Check the file's envelope against the
   authenticated E1 restore, not the advancing E2 head. The peak and overhead
-  must fit its budget within the approved app size, without counting the
-  released reservation again at claim time. This is an expected mount report, not a
+  must fit its budget. The budget plus free-space reserve must fit the
+  approved app size even if the node reports more available space. Do not
+  count the released restore reservation again at claim time.
+  This is an expected mount report, not a
   capacity qualification, a probe or an activation receipt.
   It returns a writer-only reader submission
   and a separate approval draft, not authority to launch. Managed encrypted

@@ -1359,13 +1359,18 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             let allowance = sized["bootstrap"]["writer"]["emptydir_allowance_bytes"]
                 .as_u64()
                 .unwrap();
-            for (field, value) in [
-                ("/restore_envelope/max_bundle_bytes", 0),
-                ("/budget_bytes", allowance + 1),
-                ("/budget_bytes", restore["floor_bytes"].as_u64().unwrap()),
+            let floor = restore["floor_bytes"].as_u64().unwrap();
+            for (field, value, reserve, fits) in [
+                ("/restore_envelope/max_bundle_bytes", 0, 0, false),
+                ("/budget_bytes", allowance + 1, 0, false),
+                ("/budget_bytes", floor, 0, false),
+                ("/budget_bytes", allowance - 1, 1, true),
+                ("/budget_bytes", allowance, 1, false),
+                ("/budget_bytes", allowance, u64::MAX, false),
             ] {
                 let mut document: Value = serde_json::from_slice(file.bytes()).unwrap();
                 *document.pointer_mut(field).unwrap() = json!(value);
+                document["free_reserve_bytes"] = json!(reserve);
                 let bytes = serde_json::to_vec(&document).unwrap();
                 let changed = image::capacity::CapacityFile::parse(&bytes).unwrap();
                 let mut linked = original.clone();
@@ -1376,6 +1381,9 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
                 let mut evidence = record.clone();
                 evidence.capacity_file = base64::prelude::BASE64_STANDARD.encode(bytes);
                 evidence.sample.budget = changed.budget_bytes;
+                evidence.sample.free_reserve = reserve;
+                // Node-wide free space must not mask the smaller ACA allowance.
+                evidence.sample.available_bytes = u64::MAX;
                 evidence.sample.measurement = Some(changed.measurement());
                 evidence.capacity_file_sha256 = changed.file_sha256;
                 replace(&member_name, &linked);
@@ -1385,8 +1393,8 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
                 assert_eq!(members.capacity(&current).unwrap().unwrap(), evidence);
                 assert_eq!(
                     plan(&readers).err().map(|e| e.code),
-                    Some("seed_successor_capacity_unproven"),
-                    "{field}={value}"
+                    (!fits).then_some("seed_successor_capacity_unproven"),
+                    "{field}={value}, reserve={reserve}"
                 );
             }
             replace(&member_name, &member);

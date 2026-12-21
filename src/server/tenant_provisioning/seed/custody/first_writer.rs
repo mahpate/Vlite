@@ -275,7 +275,10 @@ fn claimed_capacity(
     // The sample follows release of the restore reservation. Check that
     // the original peak could fit, but don't charge it to this sample again.
     let peak = file.restore_peak(restore).map_err(|_| unproven())?;
-    if file.budget_bytes > allowance
+    if file
+        .budget_bytes
+        .checked_add(file.free_reserve_bytes)
+        .is_none_or(|required| required > allowance)
         || peak
             .additional_bytes
             .checked_add(file.overhead_bytes)
