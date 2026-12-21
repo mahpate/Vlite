@@ -1,3 +1,4 @@
+use super::probe::ArchiveReads;
 use super::*;
 use crate::server::tenant_provisioning::archive_target;
 
@@ -652,6 +653,138 @@ fn probe_sweep_rejects_rewritten_pins_and_authority_even_with_identical_bytes() 
         assert!(called);
         assert_eq!(result.is_ok(), expect_success, "{rewrite:?}, {delay}");
     }
+}
+
+/// Same-prefix substitutions of the approved archive: another account, data
+/// or coordination container (or none), tenant, create or target generation.
+pub(in crate::server::tenant_provisioning) fn archive_substitutions(b: &Binding) -> Vec<Binding> {
+    let edits: [fn(&mut Binding); 9] = [
+        |b| b.archive.account.push('x'),
+        |b| b.archive.container.push_str("-x"),
+        |b| b.archive.coordination_container = Some("substitute".into()),
+        |b| b.archive.coordination_container = None,
+        |b| b.tenant.push('x'),
+        |b| b.archive.tenant_id.push('x'),
+        |b| b.create_operation.push('x'),
+        |b| b.create_request_digest.push('x'),
+        |b| b.target_generation += 1,
+    ];
+    edits
+        .into_iter()
+        .map(|edit| {
+            let mut substituted = b.clone();
+            edit(&mut substituted);
+            assert_eq!(substituted.archive.prefix, b.archive.prefix);
+            substituted
+        })
+        .collect()
+}
+
+const CONTROLLER: &str = "99999999-8888-4777-8666-555555555555";
+const AZURITE: &str = "http://127.0.0.1:10000/devstoreaccount1";
+
+#[test]
+fn active_reads_open_only_the_approved_archive_with_the_controller_identity() {
+    use crate::server::cloud_backup::{AuthMode, Target};
+    let b = binding();
+    assert_eq!(
+        probe::approved(&b, Some(CONTROLLER.into())),
+        Target {
+            account: "contosoarchive".into(),
+            container: "sets".into(),
+            coordination_container: Some("coordination".into()),
+            prefix: "tenants/contoso/".into(),
+            endpoint: None,
+            auth: AuthMode::ManagedIdentity,
+            client_id: Some(CONTROLLER.into()),
+        }
+    );
+    assert!(ArchiveReads::connect(&b, Some("not-a-managed-identity".into())).is_err());
+    let mut same = b.clone();
+    same.archive.coordination_container = Some(b.archive.container.clone());
+    assert!(ArchiveReads::connect(&same, None).is_err());
+    assert!(ArchiveReads::loopback(&same, AZURITE, vec![7; 64]).is_err());
+    let fleet = FleetReads(|r: &Request| Ok(recorded(r, platform())));
+    for reads in [
+        ArchiveReads::connect(&b, Some(CONTROLLER.into())).unwrap(),
+        ArchiveReads::connect(&b, None).unwrap(),
+        ArchiveReads::loopback(&b, AZURITE, vec![7; 64]).unwrap(),
+    ] {
+        assert_eq!(reads.bound(&b).unwrap().coordination().1, b.archive.prefix);
+        // Collection accepts the archive and generation the source read.
+        let actual = ServingReads(|r: &Request, _: &PlatformFleet| {
+            let state = serving(APP, "rev-7");
+            Ok(recorded(
+                r,
+                reads.serving((state.authority, state.replicas)),
+            ))
+        });
+        assert!(collect_fleet(&scope(), APP, &fleet, &actual).is_ok());
+    }
+}
+
+#[test]
+fn active_reads_refuse_a_same_prefix_archive_or_generation_substitution() {
+    let b = binding();
+    for (index, substituted) in archive_substitutions(&b).iter().enumerate() {
+        for (reads, request) in [
+            (ArchiveReads::connect(substituted, None).unwrap(), &b),
+            (
+                ArchiveReads::loopback(substituted, AZURITE, vec![7; 64]).unwrap(),
+                &b,
+            ),
+            (ArchiveReads::connect(&b, None).unwrap(), substituted),
+            (
+                ArchiveReads::loopback(&b, AZURITE, vec![7; 64]).unwrap(),
+                substituted,
+            ),
+        ] {
+            assert!(reads.bound(request).is_err(), "substitution {index}");
+        }
+    }
+}
+
+#[test]
+fn loopback_reads_reach_only_azurite_at_the_approved_containers_and_prefix() {
+    use std::io::{BufRead, BufReader, Write};
+    let b = binding();
+    for endpoint in [
+        "https://127.0.0.1:10000/devstoreaccount1",
+        "http://localhost:10000/devstoreaccount1",
+        "http://10.0.0.1:10000/devstoreaccount1",
+        "http://127.0.0.1:10000/contosoarchive",
+        "http://127.0.0.1:10000/devstoreaccount1?comp=list",
+    ] {
+        assert!(
+            ArchiveReads::loopback(&b, endpoint, vec![7; 64]).is_err(),
+            "{endpoint}"
+        );
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}/devstoreaccount1", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let head: Vec<String> = BufReader::new(&stream)
+            .lines()
+            .map(Result::unwrap)
+            .take_while(|line| !line.is_empty())
+            .collect();
+        (&stream)
+            .write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+            .unwrap();
+        head
+    });
+    let reads = ArchiveReads::loopback(&b, &endpoint, vec![7; 64]).unwrap();
+    assert!(reads.bound(&b).unwrap().read_authority().unwrap().is_none());
+    let head = server.join().unwrap();
+    assert_eq!(
+        head[0],
+        "GET /devstoreaccount1/coordination/tenants/contoso/authority.json HTTP/1.1"
+    );
+    assert!(head.iter().any(|line| {
+        line.to_ascii_lowercase()
+            .starts_with("authorization: sharedkey devstoreaccount1:")
+    }));
 }
 
 #[test]

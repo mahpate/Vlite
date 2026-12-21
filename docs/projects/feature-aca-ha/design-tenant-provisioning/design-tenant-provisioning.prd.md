@@ -7732,3 +7732,24 @@ loopback TLS listener. A change to public ingress before dispatch or after
 the last response, and cancellation during discovery, all refuse. The
 simulated management, permissions, selection, clock and leases do not
 prove Azure reachability, effective rights, freshness or safe activation.
+
+**EPIC-005 ITEM-012 / OD-002: binding-bound Active archive reads (partial).**
+`probe_active` no longer accepts any `Sets` whose prefix happens to match.
+It reads authority and pins through a private `ArchiveReads` source in
+`aca/evidence/probe.rs`. The source is opened from the accepted binding's
+account at its default managed-identity endpoint, its data and effective
+coordination containers, prefix and target generation. The caller supplies
+only the controller's own `client_id` selection. The source retains the
+entire accepted binding. A different tenant, create operation or digest,
+account, data or coordination container (including a shared one), or
+target generation refuses `reader_evidence_unproven` even at the same prefix
+before any ARM, Blob or reader request. A passing sweep returns the
+`ServingState` for the archive and generation it read, not a caller label.
+Pending diagnostics (`probe_fleet`) are unchanged. Only a test-only
+constructor moves the binding to loopback Azurite (`devstoreaccount1`),
+keeping the containers and prefix. Portable tests cover the target, each
+substitution in both directions, refused loopback endpoints and the actual
+request path. The installer rehearsal refuses every substitution with no
+reader GET or ARM call and collects the actual serving state. No production
+caller exists. The controller identity's Blob rights and live leases are
+unproven, and production remains closed.

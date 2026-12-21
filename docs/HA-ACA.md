@@ -1083,9 +1083,21 @@ seconds, shortened by the remaining credential and freshness budgets.
 Only a non-cacheable HTTP 200 with a complete format-5 collections listing
 of at most 64 KiB counts. Larger listings block this diagnostic.
 
+The controller reads the authority and pins for an Active sweep only from
+the accepted binding's archive. That means its account at the default
+endpoint, its data and effective coordination containers, its prefix and
+its target generation. The controller uses its own managed identity
+selection, not the reader identity or the Reader-only ARM observer. A
+source opened for another tenant, create operation, account, container
+or generation is refused before any ARM or reader request, even at the
+same prefix. A passing sweep reports the
+archive and generation it actually read.
+
 The installed test uses one loopback HTTPS origin with a private test CA,
 two encrypted in-process readers and an activated
-copy of the controller state with a **test-only clock proof**. Wrong
+copy of the controller state with a **test-only clock proof**. Its Azurite
+source changes only the endpoint, account and shared key; the approved
+containers and prefix stay the same. Wrong
 inventory or replies from only one reader leave the endpoint unpublished.
 Reaching both in a new sweep completes the same operation without another
 app create. The route remains `writer_only`. Two separate non-root Docker

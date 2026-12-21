@@ -3,9 +3,9 @@ use super::*;
 use crate::server::authority::AuthorityStore;
 use crate::server::cloud_backup::{AuthMode, Target, azure};
 use crate::server::tenant_provisioning::aca::evidence::{
-    self, Access, ArchiveScope, Binding, EffectiveAccess, Permission, PlatformFleet, Request,
-    ServingState, Subject,
+    self, Access, Binding, EffectiveAccess, Permission, PlatformFleet, Request, Subject,
     https::{Transport, fixture::Site},
+    probe::ArchiveReads,
     tests::{FleetReads, Permissions, ServingReads, recorded},
 };
 use crate::server::tenant_provisioning::{
@@ -104,6 +104,17 @@ fn local(mut target: Target) -> Target {
     target.auth = AuthMode::EmulatorSharedKey;
     target.client_id = None;
     target
+}
+
+// Active diagnostics open the accepted binding's own archive; the loopback
+// instance again changes only transport, account and authentication.
+fn azurite(binding: &Binding) -> Result<ArchiveReads, ApiError> {
+    let key = std::env::var("VLITE_AZURITE_ACCOUNT_KEY").unwrap();
+    ArchiveReads::loopback(
+        binding,
+        &std::env::var("VLITE_AZURITE_BLOB_ENDPOINT").unwrap(),
+        base64::prelude::BASE64_STANDARD.decode(key).unwrap(),
+    )
 }
 
 #[test]
@@ -856,6 +867,23 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
         )
         .unwrap()
         .value;
+        // The same prefix in another account, data or coordination container,
+        // or for another generation is refused before any ARM or reader read.
+        for substituted in evidence::tests::archive_substitutions(&binding) {
+            observations.store(0, Ordering::SeqCst);
+            let refused = arm::record_reader_origins(&resolved, 0, false, None, |arm| {
+                Request::new(&binding).unwrap().probe_active(
+                    &fleet,
+                    &azurite(&substituted).unwrap(),
+                    &installed.ops,
+                    &installed.objects,
+                    &signer,
+                    &Transport::loopback(arm, &site, &host),
+                )
+            });
+            assert_eq!(refused.err().unwrap().code, "reader_evidence_unproven");
+            assert_eq!(observations.load(Ordering::SeqCst), 0);
+        }
         for (race, checks, expected_calls) in [
             ("route", 0, 0),
             ("cancelled", 0, 0),
@@ -922,7 +950,7 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
                 |arm| {
                     Request::new(&binding).unwrap().probe_active(
                         &fleet,
-                        &sets,
+                        &azurite(&binding).unwrap(),
                         &isolated.ops,
                         &isolated.objects,
                         &signer,
@@ -963,35 +991,21 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
             let ops = installed.ops.clone();
             let objects = installed.objects.clone();
             let signer = signer.clone();
-            let sets = sets.clone();
             let resolved = resolved.clone();
             let checks = origin_checks.clone();
             ServingReads(move |request: &Request, fleet: &PlatformFleet| {
-                let (authority, replicas) =
+                let state =
                     arm::record_reader_origins(&resolved, checks.get(), false, None, |arm| {
                         request.probe_active(
                             fleet,
-                            &sets,
+                            &azurite(&request.binding)?,
                             &ops,
                             &objects,
                             &signer,
                             &Transport::loopback(arm, &site, &host),
                         )
                     })?;
-                Ok(recorded(
-                    request,
-                    ServingState {
-                        archive: ArchiveScope {
-                            account: "tenantarchive".into(),
-                            container: "archive".into(),
-                            coordination_container: Some("coordination".into()),
-                            prefix: "tenants/contoso/".into(),
-                        },
-                        target_generation: 1,
-                        authority,
-                        replicas,
-                    },
-                ))
+                Ok(recorded(request, state))
             })
         };
         let evidence = worker::ReaderEvidence::collect(

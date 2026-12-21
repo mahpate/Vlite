@@ -454,7 +454,7 @@ fn expected_permissions(binding: &Binding) -> BTreeSet<Permission> {
 pub(in crate::server::tenant_provisioning) mod tests;
 
 pub(in crate::server::tenant_provisioning) mod https;
-mod probe;
+pub(in crate::server::tenant_provisioning) mod probe;
 pub(in crate::server::tenant_provisioning) mod providers;
 
 /// Only an authenticated effective-permission read can mint a usable scope.

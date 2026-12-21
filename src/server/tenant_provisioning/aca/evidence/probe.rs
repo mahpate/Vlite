@@ -2,7 +2,106 @@
 use super::*;
 use crate::server::{cloud_backup, reader_apply, reader_staleness as stamp};
 use axum::http::{HeaderMap, StatusCode};
-use cloud_backup::ReaderPin;
+use cloud_backup::{AuthMode, ReaderPin, Target, azure};
+
+/// The tenant archive an Active probe reads, opened only from the accepted
+/// binding: its account, data and effective coordination containers, prefix
+/// and target generation. A caller cannot supply the store.
+pub(in crate::server::tenant_provisioning) struct ArchiveReads {
+    sets: Sets,
+    binding: Binding,
+}
+
+impl ArchiveReads {
+    /// `client_id` is the controller's own identity selection, as for its
+    /// other tenant-archive access; never the reader's or the Reader-only ARM
+    /// observer's. Only the account's default endpoint is accepted.
+    pub(in crate::server::tenant_provisioning) fn connect(
+        binding: &Binding,
+        client_id: Option<String>,
+    ) -> Result<Self, ApiError> {
+        let target = approved(binding, client_id);
+        let sets = azure::connect(&target, None).map_err(|_| unproven())?;
+        Ok(Self {
+            sets,
+            binding: binding.clone(),
+        })
+    }
+
+    /// Test only: the approved containers and prefix through a loopback
+    /// Azurite. Only the transport, its account and authentication change.
+    #[cfg(test)]
+    pub(in crate::server::tenant_provisioning) fn loopback(
+        binding: &Binding,
+        endpoint: &str,
+        key: Vec<u8>,
+    ) -> Result<Self, ApiError> {
+        let target = approved(binding, None);
+        let url = reqwest::Url::parse(endpoint).map_err(|_| unproven())?;
+        if target.validate().is_err()
+            || url.scheme() != "http"
+            || url.host_str() != Some("127.0.0.1")
+            || url.path() != "/devstoreaccount1"
+        {
+            return Err(unproven());
+        }
+        let emulator = Target {
+            account: "devstoreaccount1".into(),
+            endpoint: Some(endpoint.into()),
+            auth: AuthMode::EmulatorSharedKey,
+            ..target
+        };
+        let sets = azure::connect_with(&emulator, Some(key), azure::IdentitySource::Imds)
+            .map_err(|_| unproven())?;
+        Ok(Self {
+            sets,
+            binding: binding.clone(),
+        })
+    }
+
+    /// Refuses, before any read or signature, a source opened for anything
+    /// but this binding's archive and target generation.
+    pub(super) fn bound(&self, binding: &Binding) -> Result<&Sets, ApiError> {
+        if self.binding != *binding {
+            return Err(unproven());
+        }
+        Ok(&self.sets)
+    }
+
+    /// The archive and generation actually read, not a caller's label.
+    pub(super) fn serving(
+        &self,
+        (authority, replicas): (authority::Record, Vec<ReplicaStatus>),
+    ) -> ServingState {
+        let archive = &self.binding.archive;
+        ServingState {
+            archive: ArchiveScope {
+                account: archive.account.clone(),
+                container: archive.container.clone(),
+                coordination_container: archive.coordination_container.clone(),
+                prefix: archive.prefix.clone(),
+            },
+            target_generation: self.binding.target_generation,
+            authority,
+            replicas,
+        }
+    }
+}
+
+/// The approved archive as a managed-identity target at the account's
+/// default endpoint; [`azure::connect`] validates it.
+pub(super) fn approved(binding: &Binding, client_id: Option<String>) -> Target {
+    let archive = &binding.archive;
+    Target {
+        account: archive.account.clone(),
+        container: archive.container.clone(),
+        coordination_container: archive.coordination_container.clone(),
+        prefix: archive.prefix.clone(),
+        endpoint: None,
+        auth: AuthMode::ManagedIdentity,
+        client_id,
+    }
+}
 
 fn remaining(
     started: Duration,
@@ -58,15 +157,18 @@ impl Request {
     /// Inspect an installed reader while its writer-only route is reserved
     /// for this change. Only the ARM-confirmed HTTPS transport receives the
     /// diagnostic envelope; a caller cannot redirect it through a callback.
+    /// Authority and pins are read only through `reads` opened for this
+    /// binding's archive and target generation.
     pub(in crate::server::tenant_provisioning) fn probe_active(
         &self,
         fleet: &PlatformFleet,
-        sets: &Sets,
+        reads: &ArchiveReads,
         ops: &Operations,
         objects: &Objects,
         signer: &ValidatorSigner,
         transport: &https::Transport<'_>,
-    ) -> Result<(authority::Record, Vec<ReplicaStatus>), ApiError> {
+    ) -> Result<ServingState, ApiError> {
+        let sets = reads.bound(&self.binding)?;
         let started = monotonic().ok_or_else(unproven)?;
         let b = &self.binding;
         let (snapshot, etag) = objects.read()?;
@@ -160,7 +262,7 @@ impl Request {
         }
         current()?;
         within_bounds(&result.1, Some(started))?;
-        Ok(result)
+        Ok(reads.serving(result))
     }
 
     /// One bounded sweep. A duplicate reply cannot cover a missing replica;
