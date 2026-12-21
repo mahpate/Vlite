@@ -1893,6 +1893,7 @@ fn reader_create(
             body: resolved.profile.bodies().get(app).unwrap(),
             files: &resolved.secrets,
             key_ref: resolved.key_secret_ref.as_deref(),
+            enrollment: None,
         })
     };
     let record = d.ops.name(&create.operation_id, DELIVERY);

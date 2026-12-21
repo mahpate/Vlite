@@ -892,14 +892,17 @@ mod tests {
     }
 
     impl Arm for FakeArm {
-        fn stage_reader_secrets(
+        fn stage_reader_secrets<'a>(
             &self,
             app: &str,
             _: &str,
             _: &str,
             _: &[super::super::reader_inputs::SecretFile],
             _: &super::super::reader_inputs::Identity,
-            _: &dyn Fn() -> Result<(), ApiError>,
+            _: &dyn Fn() -> Result<
+                Option<super::super::reader_inputs::CredentialEnrollment<'a>>,
+                ApiError,
+            >,
         ) -> Result<(), ApiError> {
             self.0.lock().unwrap().staged_readers.push(app.to_owned());
             Ok(())

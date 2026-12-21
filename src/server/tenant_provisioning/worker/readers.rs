@@ -351,15 +351,28 @@ pub(super) fn run(
         // The identity GET can outlive the attempt. Do not acquire credentials
         // for a withdrawn change or one another executor has advanced.
         let recheck = || {
-            let (current, owner, _, generation) =
+            let (current, owner, class, generation) =
                 startable(objects, ops, loaded, attempt).map_err(|(_, error)| error)?;
-            if owner != fence || current != journal || generation != binding_generation {
+            if owner != fence
+                || current != journal
+                || generation != binding_generation
+                || matches!(class, reader_inputs::ReaderClass::Managed) != verified.is_some()
+            {
                 return Err(conflict(
                     "operation_not_provisionable",
                     "the reader change moved during identity verification",
                 ));
             }
-            scope.check(intent, &fence)
+            scope.check(intent, &fence)?;
+            Ok(verified
+                .as_ref()
+                .map(|verified| reader_inputs::CredentialEnrollment {
+                    port: evidence
+                        .coordination
+                        .as_deref()
+                        .expect("verified through this port"),
+                    verified,
+                }))
         };
         arm.stage_reader_secrets(
             app,

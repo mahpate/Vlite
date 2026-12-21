@@ -231,14 +231,17 @@ pub(super) trait Arm {
     /// unless the body declares exactly `identity`. Encrypted readers
     /// check the live identity mapping and recheck the operation before
     /// opening custody.
-    fn stage_reader_secrets(
+    fn stage_reader_secrets<'a>(
         &self,
         _app: &str,
         _tenant: &str,
         _token_ref: &str,
         _secrets: &[super::reader_inputs::SecretFile],
         _identity: &super::reader_inputs::Identity,
-        _recheck: &dyn Fn() -> Result<(), ApiError>,
+        _recheck: &dyn Fn() -> Result<
+            Option<super::reader_inputs::CredentialEnrollment<'a>>,
+            ApiError,
+        >,
     ) -> Result<(), ApiError> {
         Ok(())
     }

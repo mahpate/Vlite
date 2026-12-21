@@ -84,6 +84,42 @@ pub(super) fn dispatch_change(
     )
 }
 
+/// Borrowed for one credential request. Neither the profile nor the ARM
+/// adapter selects the coordination store or supplies a route generation.
+#[derive(Clone, Copy)]
+pub(super) struct CredentialEnrollment<'a> {
+    pub(super) port: &'a cloud_backup::Sets,
+    pub(super) verified: &'a VerifiedEnrollment,
+}
+
+pub(super) fn resolve_credentials(
+    class: ReaderClass,
+    loaded: &Loaded,
+    stored: &archive_target::Reader,
+    generation: Option<u64>,
+    evidence: Option<CredentialEnrollment<'_>>,
+) -> Result<Resolved, ApiError> {
+    if matches!(class, ReaderClass::Managed) != evidence.is_some() {
+        return Err(enrollment_unproven());
+    }
+    let (resolved, current) = dispatch(
+        class,
+        loaded,
+        stored,
+        evidence.map(|proof| proof.port),
+        generation,
+    )?;
+    if current.as_ref().map(VerifiedEnrollment::binding)
+        != evidence.map(|proof| proof.verified.binding())
+    {
+        return Err(conflict(
+            "reader_enrollment_stale",
+            "the reader enrollment changed before credential acquisition",
+        ));
+    }
+    Ok(resolved)
+}
+
 pub(super) fn dispatch(
     class: ReaderClass,
     loaded: &Loaded,
@@ -3247,7 +3283,30 @@ mod tests {
         };
         let (resolved, witness) = run(&loaded, &stored).unwrap();
         assert_eq!(resolved.reader_create_operation, Some(op));
-        assert_eq!(witness.unwrap().target(), verified.target());
+        let witness = witness.unwrap();
+        assert_eq!(witness.target(), verified.target());
+        let evidence = CredentialEnrollment {
+            port: &env.sets,
+            verified: &witness,
+        };
+        let stage = |generation, proof| {
+            resolve_credentials(ReaderClass::Managed, &loaded, &stored, generation, proof)
+        };
+        let generation = witness.target().memory_binding_generation;
+        assert_eq!(
+            stage(Some(generation), Some(evidence)).unwrap().secrets,
+            resolved.secrets
+        );
+        assert!(stage(None, Some(evidence)).is_err());
+        assert!(stage(Some(generation + 1), Some(evidence)).is_err());
+        assert!(stage(Some(generation), None).is_err());
+        let authority = format!("{}authority.json", stored.archive.prefix);
+        env.meta
+            .set_raw(&authority, &env.meta.raw(&authority).unwrap());
+        assert_eq!(
+            stage(Some(generation), Some(evidence)).err().unwrap().code,
+            "reader_enrollment_stale"
+        );
         loaded.intent.operation_id = "b".repeat(32);
         assert!(run(&loaded, &stored).is_err());
         loaded.intent.operation_id = "a".repeat(32);

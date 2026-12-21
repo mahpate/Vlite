@@ -73,8 +73,16 @@ impl Directory {
                 let loaded = ops.load(request.operation)?;
                 let intent = &loaded.intent;
                 let stored = archive_target::for_reader(ops, intent)?;
-                let class = reader_inputs::classify(&objects.read()?.0, request.tenant);
-                let (resolved, _) = reader_inputs::dispatch(class, &loaded, &stored, None, None)?;
+                let (snapshot, _) = objects.read()?;
+                let resolved = reader_inputs::resolve_credentials(
+                    reader_inputs::classify(&snapshot, request.tenant),
+                    &loaded,
+                    &stored,
+                    snapshot
+                        .record_for(request.tenant)
+                        .map(|route| route.binding_generation),
+                    request.enrollment,
+                )?;
                 if intent.tenant_id != request.tenant
                     || resolved.reader.resource != request.app
                     || resolved.key_secret_ref.as_deref() != Some(reference)

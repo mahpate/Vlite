@@ -1965,6 +1965,10 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   claim and first-head receipts. It returns a writer-only reader submission
   and a separate approval draft, not authority to launch. Managed encrypted
   readers must retain the operation-bound key reference and deployment.
+  After ARM identity verification, custody re-resolves the approved inputs
+  using the worker's borrowed coordination store and a fresh route binding
+  generation. The authority and receipt versions must match the worker's
+  observation. This does not replace proof of a settled writer installation.
 - **Connected Linux rehearsal:** the same REST tenant's original key opens
   the transferred image with fixture capacity. Its metered writer claims E2,
   refuses service until the first baseline, archives a PUT before success

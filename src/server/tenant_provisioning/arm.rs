@@ -150,6 +150,7 @@ pub(super) struct ReaderRequest<'a> {
     pub(super) body: &'a Value,
     pub(super) files: &'a [super::reader_inputs::SecretFile],
     pub(super) key_ref: Option<&'a str>,
+    pub(super) enrollment: Option<super::reader_inputs::CredentialEnrollment<'a>>,
 }
 
 use super::seed::custody::reader_token::ReaderCredentials;
@@ -1076,14 +1077,17 @@ impl Arm for ArmClient {
     ///
     /// For a new encrypted reader, verify the declared identity on Azure
     /// before asking custody for the original key or startup token.
-    fn stage_reader_secrets(
+    fn stage_reader_secrets<'a>(
         &self,
         app: &str,
         tenant: &str,
         token_ref: &str,
         secrets: &[super::reader_inputs::SecretFile],
         identity: &super::reader_inputs::Identity,
-        recheck: &dyn Fn() -> Result<(), ApiError>,
+        recheck: &dyn Fn() -> Result<
+            Option<super::reader_inputs::CredentialEnrollment<'a>>,
+            ApiError,
+        >,
     ) -> Result<(), ApiError> {
         self.staged
             .lock()
@@ -1144,10 +1148,12 @@ impl Arm for ArmClient {
         if names != want {
             return Err(reader_source_refused());
         }
-        if key_ref.is_some() {
+        let enrollment = if key_ref.is_some() {
             staged.subject = Some(self.associated(identity, body)?);
-            recheck()?;
-        }
+            recheck()?
+        } else {
+            None
+        };
         let credentials = tokens(ReaderRequest {
             operation,
             tenant,
@@ -1155,6 +1161,7 @@ impl Arm for ArmClient {
             body,
             files: secrets,
             key_ref: key_ref.as_deref(),
+            enrollment,
         })?;
         staged
             .values
@@ -7169,7 +7176,7 @@ mod tests {
         TestClock::install(&mut arm, START);
         assert_eq!(
             arm.stage_reader_secrets(&id, "t-1", "reader-token", &reader_files(), &mi(), &|| Ok(
-                ()
+                None
             ))
             .unwrap_err()
             .code,
@@ -7618,10 +7625,10 @@ mod tests {
         );
         let arm = reader_adapter(&base, &id, Some(READER_TOKEN));
         let files = reader_files();
-        arm.stage_reader_secrets(&id, "t-1", "reader-token", &files, &mi(), &|| Ok(()))
+        arm.stage_reader_secrets(&id, "t-1", "reader-token", &files, &mi(), &|| Ok(None))
             .unwrap();
         // Restaging replaces the one entry.
-        arm.stage_reader_secrets(&id, "t-1", "reader-token", &files, &mi(), &|| Ok(()))
+        arm.stage_reader_secrets(&id, "t-1", "reader-token", &files, &mi(), &|| Ok(None))
             .unwrap();
         assert_eq!(arm.staged.lock().unwrap().len(), 1);
         let mut foreign = call(&id, reader_create());
@@ -7701,7 +7708,7 @@ mod tests {
                 .unwrap();
             arm.reader_tokens = Some(Arc::new(|_| panic!("opened reader credentials")));
             let error = arm
-                .stage_reader_secrets(&id, tenant, "backend-token-g3", &files, &mi(), &|| Ok(()))
+                .stage_reader_secrets(&id, tenant, "backend-token-g3", &files, &mi(), &|| Ok(None))
                 .unwrap_err();
             assert_eq!(error.code, "identity_association_unproven", "{why}");
             assert!(arm.staged.lock().unwrap().is_empty());
@@ -7831,7 +7838,7 @@ mod tests {
         ];
         for (at, (arm, app_id, token_ref, files)) in cases.into_iter().enumerate() {
             let error = arm
-                .stage_reader_secrets(&app_id, "t-1", token_ref, &files, &mi(), &|| Ok(()))
+                .stage_reader_secrets(&app_id, "t-1", token_ref, &files, &mi(), &|| Ok(None))
                 .unwrap_err();
             assert_eq!(
                 (error.status, error.code),
@@ -7859,7 +7866,7 @@ mod tests {
         }));
         let arm = arm.with_bound_creates(BOUND_OP).unwrap();
         assert_eq!(
-            arm.stage_reader_secrets(&id, "t-1", "reader-token", &files, &mi(), &|| Ok(()))
+            arm.stage_reader_secrets(&id, "t-1", "reader-token", &files, &mi(), &|| Ok(None))
                 .unwrap_err()
                 .code,
             "reader_token_custody_unproven"
@@ -7927,9 +7934,11 @@ mod tests {
             arm.reader_tokens = Some(unacquired.clone());
             let arm = arm.with_bound_creates(BOUND_OP).unwrap();
             assert_eq!(
-                arm.stage_reader_secrets(&id, "t-1", "reader-token", &files, &identity, &|| Ok(()))
-                    .unwrap_err()
-                    .code,
+                arm.stage_reader_secrets(&id, "t-1", "reader-token", &files, &identity, &|| Ok(
+                    None
+                ))
+                .unwrap_err()
+                .code,
                 "reader_secret_source_unproven",
                 "identity case {at}"
             );
@@ -7937,7 +7946,7 @@ mod tests {
         }
         // Staged, an update is still unfenced.
         let arm = reader_adapter(&base, &id, Some(READER_TOKEN));
-        arm.stage_reader_secrets(&id, "t-1", "reader-token", &files, &mi(), &|| Ok(()))
+        arm.stage_reader_secrets(&id, "t-1", "reader-token", &files, &mi(), &|| Ok(None))
             .unwrap();
         let update = Verb::Update {
             config_digest: digest::config_digest(&reader_body()),
@@ -7956,7 +7965,7 @@ mod tests {
                 "reader-token",
                 &files[1..],
                 &mi(),
-                &|| Ok(())
+                &|| Ok(None)
             )
             .is_err()
         );
