@@ -121,17 +121,144 @@ fn azurite(binding: &Binding) -> Result<ArchiveReads, ApiError> {
 #[ignore = "requires Linux pwsh, Docker, VLITE_INSTALLER_SERVER, VLITE_INSTALLER_RUNTIME, CONTAINER_APP_REPLICA_NAME and a fresh four-container Azurite"]
 fn dashboard_installer_starts_a_pending_encrypted_writer() {
     let dir = seed_tests::private_dir();
-    let memory = Arc::new(Memory::default());
-    let mut d = open(&memory, dir.path());
     let plans = dashboard_plans();
-    let plan = &plans[1];
-    assert!(plan["Principal"].as_str().unwrap().starts_with("user:"));
-    let intent = seed_dashboard(&d, plan);
+    let plan = &plans[3];
+    assert_eq!(plan["Principal"], "admin_token");
+    // The authenticated admin routes allocate the tenant, its read-only
+    // validator and the reader operation; nothing here fabricates them.
+    let mut rest = fixture_with(false, Some(TOKEN));
+    let memory = rest.memory.clone();
+    let mut routed = open(&memory, dir.path());
+    routed.auto_seed_installer = true;
+    let routed = Arc::new(routed);
+    rest.app = crate::server::configured_routes(
+        rest.service.clone().with_tenant_deployments(routed.clone()),
+    );
+    let admin = dir.path().to_owned();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .on_thread_start(move || model_overlay(&admin))
+        .enable_all()
+        .build()
+        .unwrap();
+    let local_tenants = || {
+        let store = rest.service.admin.tenants.as_ref().unwrap();
+        serde_json::to_value(store.snapshot().unwrap()).unwrap()
+    };
+    let tenants_before = local_tenants();
+    let unrelated = rest.snapshot().record_for(ROUTED).cloned();
+    assert!(unrelated.is_some());
+    let path = "/v1/admin/tenant-deployments?reader_trust=true";
+    let input = &plan["Submission"];
+    let (first, retry) = rt.block_on(async {
+        tokio::join!(
+            rest.call("POST", path, Some(input.clone())),
+            rest.call("POST", path, Some(input.clone()))
+        )
+    });
+    assert_eq!(first.0, StatusCode::ACCEPTED, "{}", first.1);
+    assert_eq!(retry.0, StatusCode::ACCEPTED, "{}", retry.1);
+    assert_ne!(first.1["duplicate"], retry.1["duplicate"]);
+    assert_eq!(first.1["reader_trust"], retry.1["reader_trust"]);
+    let created = &first.1["operation"];
+    assert_eq!(
+        created["operation_id"],
+        retry.1["operation"]["operation_id"]
+    );
+    assert_eq!(created["operation_id"], plan["OperationId"]);
+    let intent = routed
+        .ops
+        .load(created["operation_id"].as_str().unwrap())
+        .unwrap()
+        .intent;
+    assert_eq!(intent.principal, "admin_token");
+    assert_eq!(created["tenant_id"], intent.tenant_id);
+    assert_eq!(created["request_digest"], intent.request_digest);
     let op = &intent.operation_id;
     let tenant = &intent.tenant_id;
-    let trust_bundle = installer_reader_trust(&d, &intent).unwrap();
-    let reader_intent = reader_submission(&d, &intent, &trust_bundle.to_string());
-    assert!(pending_create(&d.objects.read().unwrap().0, &intent));
+    let seeded = routed.ops.journal(op).unwrap();
+    assert_eq!(seeded.attempt.as_deref(), Some(SEED_ATTEMPT));
+    assert_eq!(seeded.steps.len(), 1);
+    assert!(routed.ops.delivery(op).unwrap().is_none());
+    let (added, kept): (Vec<Value>, Vec<Value>) = local_tenants()
+        .as_array()
+        .unwrap()
+        .iter()
+        .cloned()
+        .partition(|t| t["id"] == *tenant);
+    assert_eq!(added.len(), 1);
+    assert_eq!(Value::from(kept), tenants_before);
+    let unrouted = || {
+        let state = rest.snapshot();
+        assert!(state.record_for(tenant).is_none());
+        assert_eq!(state.record_for(ROUTED), unrelated.as_ref());
+        assert!(state.lifecycle(ROUTED).is_none());
+        assert_eq!(rt.block_on(rest.status(op))["observed"]["routed"], false);
+    };
+    unrouted();
+    // Read-only, as the pending writer's validator; never format the reply.
+    let grant = json!({"grant": {
+        "name": "initial",
+        "operations": ["read"],
+        "expires_unix_ms": wall_ms() + 30 * DAY,
+    }});
+    let quoted = rt.block_on(rest.status(op));
+    let issue = || {
+        rt.block_on(rest.action(
+            &quoted,
+            "issue-credentials",
+            "validator-issue",
+            grant.clone(),
+        ))
+    };
+    let issued = issue();
+    assert_eq!(issued.0, StatusCode::OK, "{}", issued.1["error"]);
+    let token = issued.1["token"].as_str().unwrap();
+    let credential = id_of(token).to_owned();
+    assert_eq!(
+        issued.1["delivery"],
+        json!({"generation": 1, "credential_id": credential, "acknowledged": false, "revoked": []})
+    );
+    rest.assert_nowhere(secret_of(token));
+    for entry in fs::read_dir(dir.path()).unwrap() {
+        if let Ok(bytes) = fs::read(entry.unwrap().path()) {
+            assert!(!String::from_utf8_lossy(&bytes).contains(secret_of(token)));
+        }
+    }
+    let replay = issue();
+    assert_eq!(replay.0, StatusCode::OK, "{}", replay.1["error"]);
+    assert!(replay.1.get("token").is_none());
+    assert_eq!(replay.1["delivery"], issued.1["delivery"]);
+    drop(issued);
+    unrouted();
+    let quoted = rt.block_on(rest.status(op));
+    let delivery = json!({"delivery_generation": 1, "credential_id": credential});
+    let acknowledge = || {
+        rt.block_on(rest.action(
+            &quoted,
+            "acknowledge-delivery",
+            "validator-ack",
+            delivery.clone(),
+        ))
+    };
+    let accepted = acknowledge();
+    assert_eq!(accepted.0, StatusCode::OK, "{}", accepted.1);
+    assert_eq!(acknowledge(), accepted);
+    assert!(accepted.1.get("token").is_none());
+    assert_eq!(accepted.1["delivery"]["acknowledged"], true);
+    assert_eq!(accepted.1["operation"]["phase"], "reserved");
+    assert_eq!(routed.ops.delivered(op).unwrap().credential_id, credential);
+    unrouted();
+    let trust_bundle = first.1["reader_trust"].clone();
+    assert_eq!(
+        installer_reader_trust(&routed, &intent).unwrap(),
+        trust_bundle
+    );
+    let reader_intent = reader_submission(&rest, &rt, &routed, &intent, &trust_bundle.to_string());
+    unrouted();
+    assert!(pending_create(&routed.objects.read().unwrap().0, &intent));
+    rest.app = Router::new();
+    drop(rt);
+    let mut d = Arc::try_unwrap(routed).ok().unwrap();
     let key = std::env::var("VLITE_AZURITE_ACCOUNT_KEY").unwrap();
     let connect = |target: &Target| {
         azure::connect_with(
@@ -143,10 +270,6 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
     let mut transport = arm([status(404), status(201)]);
     let mapping = nfs_mapping(plan);
     transport.storage = Some(mapping.clone());
-    let delivery = d.ops.delivery(op).unwrap().unwrap();
-    d.ops
-        .acknowledge_delivery(op, delivery.generation, &delivery.credential_id)
-        .unwrap();
     d.installer_delivery_approvals
         .insert(op.clone(), intent.request_digest.clone());
     d.refresh_next(&mut String::new(), |d, i| {
@@ -382,6 +505,7 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
     assert_eq!(served.generation, state.generation());
     assert!(state.record_for(tenant).is_none());
     let validator = d.ops.delivery(op).unwrap().unwrap().credential_id;
+    assert_eq!(validator, credential);
     let grant = validator_bound(&d.ops, &state, &intent, &validator, lineage, wall_ms()).unwrap();
     let readback = arm([found(&app)]);
     assert_eq!(
@@ -1435,6 +1559,11 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
             .is_none()
     );
     assert!(d.objects.read().unwrap().0.record_for(tenant).is_none());
+    for objects in [&d.objects, &installed.objects] {
+        let state = objects.read().unwrap().0;
+        assert_eq!(state.record_for(ROUTED), unrelated.as_ref());
+        assert!(state.lifecycle(ROUTED).is_none());
+    }
     drop(second);
     drop(server);
     // The delivery fixture's active route must not admit even a restart
@@ -1472,7 +1601,13 @@ fn assert_succeeded(d: &Deployments, intent: &Intent, route: &Route) {
     );
 }
 
-fn reader_submission(d: &Deployments, create: &Intent, bundle: &str) -> Intent {
+fn reader_submission(
+    rest: &Fixture,
+    rt: &tokio::runtime::Runtime,
+    d: &Deployments,
+    create: &Intent,
+    bundle: &str,
+) -> Intent {
     const REQUEST: &str = "abcdef01-2345-4678-8abc-0123456789ab";
     let tenant = &create.tenant_id;
     let actor = &create.principal;
@@ -1513,24 +1648,44 @@ fn reader_submission(d: &Deployments, create: &Intent, bundle: &str) -> Intent {
         .map(|field| plan[field].as_str().unwrap().as_bytes().to_vec());
     let doc: Value = serde_json::from_slice(&content[0]).unwrap();
     let app = plan["ReaderAppId"].as_str().unwrap();
+    let path = plan["Path"].as_str().unwrap();
     assert_eq!(
-        plan["Path"],
+        path,
         format!("/v1/admin/tenant-deployments/{tenant}/readers")
     );
-    let submission: Submission = serde_json::from_value(plan["Submission"].clone()).unwrap();
-    assert_eq!(submission.idempotency_key, REQUEST);
-    let intent = accept(
-        d,
-        actor,
-        Kind::SetReaders,
-        Some(tenant),
-        submission,
-        wall_ms(),
-    )
-    .unwrap()
-    .intent;
+    let input = &plan["Submission"];
+    assert_eq!(input["idempotency_key"], REQUEST);
+    let (first, retry) = rt.block_on(async {
+        tokio::join!(
+            rest.call("POST", path, Some(input.clone())),
+            rest.call("POST", path, Some(input.clone()))
+        )
+    });
+    assert_eq!(first.0, StatusCode::ACCEPTED, "{}", first.1);
+    assert_eq!(retry.0, StatusCode::ACCEPTED, "{}", retry.1);
+    assert_ne!(first.1["duplicate"], retry.1["duplicate"]);
+    let submitted = &first.1["operation"];
+    assert_eq!(
+        submitted["operation_id"],
+        retry.1["operation"]["operation_id"]
+    );
+    assert_eq!(submitted["operation_id"], plan["OperationId"]);
+    assert_eq!(submitted["observed"]["routed"], false);
+    let intent = d
+        .ops
+        .load(submitted["operation_id"].as_str().unwrap())
+        .unwrap()
+        .intent;
+    assert_eq!(intent.principal, *actor);
+    assert_eq!(submitted["tenant_id"], *tenant);
+    // Submission alone approves nothing: the reader stays independently gated.
+    assert!(
+        archive_target::for_reader(&d.ops, &intent)
+            .unwrap()
+            .approval
+            .is_none()
+    );
     let op = &intent.operation_id;
-    assert_eq!(*op, plan["OperationId"]);
     let name = aca::bound_app_name(op, "reader").unwrap();
     let endpoint = format!("https://{name}.internal.blue-1.westus2.azurecontainerapps.io");
     assert_eq!(doc["schema"], "vlite.reader-profile/1-aca-internal");

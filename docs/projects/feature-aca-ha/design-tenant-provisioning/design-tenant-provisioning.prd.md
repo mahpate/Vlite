@@ -7808,3 +7808,21 @@ request path. The installer rehearsal refuses every substitution with no
 reader GET or ARM call and collects the actual serving state. No production
 caller exists. The controller identity's Blob rights and live leases are
 unproven, and production remains closed.
+
+**ITEM-010 / ITEM-012: REST-allocated installer rehearsal (partial).**
+The Docker/Azurite rehearsal in `installer_process.rs` no longer fabricates
+its tenant, validator or reader operation. The generated admin-token NFS
+plan creates the tenant through the authenticated `configured_routes`
+(`reader_trust=true`, auto-seeded installer). The read-only validator is
+issued and acknowledged through the generation-bound REST actions, and the
+reader operation is submitted by REST POST. Concurrent exact duplicates
+return one operation. The create records one seed and adds exactly one
+local tenant, and every later step uses the operation IDs the routes
+returned. Reader and installer approvals are still explicit and
+independent. Nothing routes before activation, and the existing shared
+routed tenant is unchanged throughout. The writer reuses the delivered
+validator, and its plaintext appears in no stored object or admin file.
+The user-principal profiles stay covered by
+`generated_dashboard_profiles_reach_installer_delivery`. This remains local:
+ARM is scripted and the test clock activates only the copied state.
+Production remains closed, and failover stays manual first.
