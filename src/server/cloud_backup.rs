@@ -1392,8 +1392,8 @@ impl Sets {
         }
     }
 
-    fn owner_key(&self) -> String {
-        format!("{}owner.json", self.prefix)
+    fn owner_key(prefix: &str) -> String {
+        format!("{prefix}owner.json")
     }
 
     /// The coordination store and the target prefix, for the control-state
@@ -1446,14 +1446,22 @@ impl Sets {
 
     /// The installation that owns the prefix, if any.
     pub(super) fn owner(&self) -> Result<Option<String>, ApiError> {
-        let key = self.owner_key();
-        match self.meta.get(&key, META_MAX) {
+        Ok(Self::read_owner(&*self.meta, &self.prefix)?.map(|(id, _)| id))
+    }
+
+    /// Read the marker and its version from the authority's coordination store.
+    pub(super) fn read_owner(
+        store: &dyn ObjectStore,
+        prefix: &str,
+    ) -> Result<Option<(String, String)>, ApiError> {
+        let key = Self::owner_key(prefix);
+        match store.get(&key, META_MAX) {
             Ok(blob) => {
                 let owner: Owner = decode(&key, &blob.bytes)?;
                 if owner.schema != OWNER_SCHEMA {
                     return Err(invalid(&key, "unsupported schema"));
                 }
-                Ok(Some(owner.installation_id))
+                Ok(Some((owner.installation_id, blob.etag)))
             }
             Err(StoreError::NotFound) => Ok(None),
             Err(e) => Err(e.into()),
@@ -1473,7 +1481,10 @@ impl Sets {
                         installation_id: installation.into(),
                         created_unix_ms: now,
                     })?;
-                    match self.meta.put(&self.owner_key(), &bytes, Cond::Create) {
+                    match self
+                        .meta
+                        .put(&Self::owner_key(&self.prefix), &bytes, Cond::Create)
+                    {
                         Ok(_) => return Ok(()),
                         Err(StoreError::Conflict | StoreError::Unknown(_)) => {}
                         Err(e) => return Err(e.into()),

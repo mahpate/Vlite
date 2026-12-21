@@ -56,6 +56,41 @@ const COMPLETION_SCHEMA: &str = "vlite.tenant-seed-install-completion/1";
 /// The journal action of an install authorization (one per operation).
 const INSTALL: &str = "seed-install";
 
+pub(in crate::server::tenant_provisioning) fn installation_id(intent: &Intent) -> String {
+    sha256_hex(
+        format!(
+            "vlite.seed-installation/1\0{}\0{}",
+            intent.operation_id, intent.request_digest
+        )
+        .as_bytes(),
+    )[..16]
+        .to_owned()
+}
+
+/// Snapshot both versioned objects. Neither an epoch nor a database lineage
+/// alone binds the archive to the operation that installed the writer.
+pub(in crate::server::tenant_provisioning) fn archive_witness(
+    store: &AuthorityStore,
+    create: &Intent,
+    lineage: u64,
+) -> Result<(authority::Observed, String), ApiError> {
+    let (owner, etag) = cloud_backup::Sets::read_owner(&*store.objects(), store.prefix())?
+        .ok_or_else(proof_refused)?;
+    let observed = store.read()?;
+    if etag.trim().is_empty()
+        || observed.etag.trim().is_empty()
+        || owner != installation_id(create)
+        || observed.record.installation_id != owner
+        || observed.record.scope_id != create.tenant_id
+        || observed.record.writer_profile.is_some()
+        || observed.record.phase != authority::Phase::Serving
+        || observed.record.lineage != cloud_backup::lineage_hex(lineage)
+    {
+        return Err(proof_refused());
+    }
+    Ok((observed, etag))
+}
+
 /// The fenced journal step that authorized an install: the attempt that
 /// recorded it, its sequence, and its request digest binding the writer and
 /// the journaled seed ([`request_digest`]).

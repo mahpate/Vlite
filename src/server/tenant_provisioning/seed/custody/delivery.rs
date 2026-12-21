@@ -604,20 +604,13 @@ pub(in crate::server::tenant_provisioning) fn deliver(
             runtime::S_CTL_MS,
         )
         .map_err(invalid)?;
-        let installation = sha256_hex(
-            format!(
-                "vlite.seed-installation/1\0{}\0{}",
-                intent.operation_id, intent.request_digest
-            )
-            .as_bytes(),
-        );
         establish_authority(
             ops,
             deployments.objects(),
             &sets,
             fence,
             intent,
-            &installation[..16],
+            &seed::install::installation_id(intent),
             &intent.tenant_id,
         )?;
         // The backend polls synchronously on startup. Publish only a pending

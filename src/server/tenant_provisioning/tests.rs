@@ -4197,8 +4197,8 @@ mod epic_004 {
                 Ok(answer(&intent.operation_id, projection.get()))
             },
             |_, _| Ok(Some(app(&ours(T), &sha(APP1.as_bytes()), &[false, true]))),
-            |head| {
-                assert_eq!(head.manifest_sha256, MANIFEST);
+            |record| {
+                assert_eq!(record.head.as_ref().unwrap().manifest_sha256, MANIFEST);
                 Ok(MANIFEST.into())
             },
             None,

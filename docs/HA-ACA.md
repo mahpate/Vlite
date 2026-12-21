@@ -1328,6 +1328,14 @@ must match the approved launch. A revision counts as serving if it is flagged
 active or still has replicas. Missing inventory or unexpected mounts
 prevent a readiness proof.
 
+For a generated encrypted installer, both writer readiness and Active
+reader checks verify the archive's `owner.json` and `authority.json`
+against the original create operation, request digest, tenant and database
+lineage. The serving manifest must be encrypted and name that installation,
+tenant, lineage, writer and epoch. A missing owner is never recreated by
+these checks. A change to either object's ETag, even a rewrite of identical
+bytes, invalidates the observation. Retry with fresh evidence.
+
 On success, `ready` prints the proof and the route it would activate. Activation is
 reported as refused (`serving_freshness_unproven`) until a clocked
 serving-freshness proof exists, so `ready` never activates a route.

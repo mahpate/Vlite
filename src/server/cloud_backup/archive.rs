@@ -650,6 +650,25 @@ impl Sets {
         })
     }
 
+    /// Unlike a restore, a serving observation must name the current writer,
+    /// not merely a valid archive at the same epoch.
+    pub(in crate::server) fn installed_manifest(
+        &self,
+        record: &AuthorityRecord,
+    ) -> Result<String, ApiError> {
+        record.validate()?;
+        if record.phase != Phase::Serving {
+            return Err(AuthorityError::Invalid.into());
+        }
+        let head = record.head.as_ref().ok_or(AuthorityError::Invalid)?;
+        let archive = self.open_archive_ha_at(head)?;
+        archive.manifest.check_authority(record)?;
+        if !archive.manifest.manifest.encrypted {
+            return Err(corrupt("the installed writer archive is not encrypted"));
+        }
+        Ok(archive.head.manifest_sha256)
+    }
+
     /// DD-009 S2 (decision 24): what restoring exactly `head` needs, from
     /// its authenticated metadata only (record, manifest and HA index), with
     /// no pin and no payload read.
@@ -2030,6 +2049,29 @@ mod tests {
         assert!(verify(&stale, head).is_err());
         assert!(env.sets.reader_pins().unwrap().is_empty());
         assert!(scratch.path().read_dir().unwrap().next().is_none());
+    }
+
+    #[test]
+    fn serving_manifest_requires_the_observed_writer_and_encrypted_profile() {
+        let key = EncryptionKey::from_bytes([7; 32]);
+        let env = setup_profile(Some(&key));
+        let record = &env.observed.record;
+        let check = |record: &AuthorityRecord| env.sets.installed_manifest(record);
+        assert_eq!(check(record).unwrap(), env.archive.head.manifest_sha256);
+        let mut foreign = record.clone();
+        let writer = foreign.writer_id.as_mut().unwrap();
+        writer.replace_range(..1, if writer.starts_with('0') { "1" } else { "0" });
+        assert!(check(&foreign).is_err());
+        let mut other = record.clone();
+        other.scope_id = "other".into();
+        assert!(check(&other).is_err());
+        let plain = setup();
+        assert!(
+            plain
+                .sets
+                .installed_manifest(&plain.observed.record)
+                .is_err()
+        );
     }
 
     #[test]

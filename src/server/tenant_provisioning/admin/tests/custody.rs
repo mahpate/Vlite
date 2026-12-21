@@ -2065,8 +2065,8 @@ mod linux {
                         assert_eq!(served_fqdn, fqdn);
                         Ok(Some(inventory.clone()))
                     },
-                    |head| {
-                        assert_eq!(head.manifest_sha256, manifest);
+                    |record| {
+                        assert_eq!(record.head.as_ref().unwrap().manifest_sha256, manifest);
                         Ok(manifest.clone())
                     },
                     None,
@@ -4127,6 +4127,7 @@ mod linux {
             .unwrap();
             let routed = || d.objects.read().unwrap().0.record_for(&tenant).is_some();
             let captured = RefCell::new(None::<String>);
+            let rewrite = std::cell::Cell::new(None::<&str>);
             let ready = |validation: Option<&ValidatorSigner>, listing: (u16, Value)| {
                 let generation = std::cell::Cell::new(0);
                 ready_create(
@@ -4163,7 +4164,13 @@ mod linux {
                         )
                         .map_err(|_| aca::unknown())
                     },
-                    |_| Ok(manifest.clone()),
+                    |_| {
+                        if let Some(name) = rewrite.take() {
+                            let key = format!("{}{name}", store.prefix());
+                            memory.set_raw(&key, &memory.raw(&key).unwrap());
+                        }
+                        Ok(manifest.clone())
+                    },
                     None,
                     validation,
                     |url, token| {
@@ -4186,6 +4193,36 @@ mod linux {
                 }
                 (200, body)
             };
+
+            // A matching epoch, head and database lineage do not establish which
+            // installation owns the prefix. Refuse before any signed request.
+            let authority_key = format!("{}authority.json", store.prefix());
+            let owner_key = format!("{}owner.json", store.prefix());
+            for (key, field, value) in [
+                (&authority_key, "scope_id", "other-install"),
+                (&authority_key, "installation_id", "other-install"),
+                (&authority_key, "writer_profile", "disposable-v1"),
+                (&owner_key, "installation_id", "other-install"),
+            ] {
+                let original = memory.raw(key).unwrap();
+                let mut wrong: Value = serde_json::from_slice(&original).unwrap();
+                wrong[field] = json!(value);
+                memory.set_raw(key, &serde_json::to_vec(&wrong).unwrap());
+                let result = ready(Some(&auto.signer), listing(Some(observation.clone())));
+                memory.set_raw(key, &original);
+                assert_eq!(
+                    result.unwrap_err().code,
+                    "readiness_unproven",
+                    "{key} {field}"
+                );
+                assert!(captured.borrow().is_none() && !routed());
+            }
+            let owner = memory.raw(&owner_key).unwrap();
+            memory.remove(&owner_key);
+            let missing = ready(Some(&auto.signer), listing(Some(observation.clone())));
+            assert_eq!(missing.unwrap_err().code, "readiness_unproven");
+            assert!(memory.raw(&owner_key).is_none() && captured.borrow().is_none() && !routed());
+            memory.set_raw(&owner_key, &owner);
 
             // Without a validator signer, or with another key, the install is
             // never observed; nor is a listing without this exact completion.
@@ -4221,6 +4258,14 @@ mod linux {
                 let error = ready(Some(&auto.signer), listed).unwrap_err();
                 assert_eq!(error.code, "seed_install_unobserved");
                 assert!(error.message.contains(why), "{}", error.message);
+                assert!(!routed());
+            }
+
+            for name in ["owner.json", "authority.json"] {
+                rewrite.set(Some(name));
+                let result = ready(Some(&auto.signer), listing(Some(observation.clone())));
+                assert!(rewrite.get().is_none());
+                assert_eq!(result.unwrap_err().code, "readiness_unproven", "{name}");
                 assert!(!routed());
             }
 

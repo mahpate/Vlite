@@ -343,7 +343,11 @@ pub(super) fn ready(
                 .read_against(id, provenance.as_ref().map(|p| (p, fqdn)))
                 .map_err(|_| aca::unknown())
         },
-        |head| {
+        |record| {
+            if provenance.as_ref().and_then(|p| p.completion()).is_some() {
+                return authority_sets.installed_manifest(record);
+            }
+            let head = record.head.as_ref().ok_or_else(proof_refused)?;
             Ok(authority_sets
                 .open_archive_ha_at(head)?
                 .head

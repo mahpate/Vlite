@@ -1015,6 +1015,7 @@ None of the three items is Done. ITEM-006 and ITEM-007 are partial; ITEM-008 is 
 - **ITEM-010: authority, readiness, delivery and activation** (`src/server/tenant_provisioning.rs`).
   - `record_seed` records the seed lineage and archive digest once. A different seed refuses `seed_mismatch`.
   - `establish_authority` holds the lifecycle guard and creates or reads `authority.json` bound to the seed lineage. A record of any other installation, scope or lineage refuses `authority_identity_mismatch` and is never reset, and the guard stays held. Otherwise it enables writes. The route stays absent throughout.
+  - **ITEM-010 / ITEM-012 (partial):** Generated installer readiness and Active reader diagnostics check both prefix owner and Serving authority against the create-derived installation (`vlite.seed-installation/1`), tenant scope and seed lineage. They require a non-disposable writer, an encrypted manifest matching the authority's identity, writer and epoch, and stable versions of both records. Local regressions reject a missing or foreign owner without repairing it, substituted authority and manifest identities, and same-byte rewrites, including a marker replacement during the final reader origin check. These are observations, not leases, activation or storage qualification.
   - `prove` refuses 503 `projection_freshness_unproven` without a `ClockProof`. With one, it refuses `readiness_unproven` unless all of these hold:
     - the authority is Serving at its epoch with a first checkpoint;
     - the lineage is the seed;

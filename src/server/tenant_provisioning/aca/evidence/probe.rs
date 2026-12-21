@@ -151,7 +151,7 @@ impl Request {
         mut get: impl FnMut(&str) -> Result<(StatusCode, HeaderMap), ApiError>,
     ) -> Result<(authority::Record, Vec<ReplicaStatus>), ApiError> {
         let challenge = self.challenge();
-        self.sweep(fleet, sets, &challenge, || get(&challenge))
+        self.sweep(fleet, sets, &challenge, None, || get(&challenge))
     }
 
     /// Inspect an installed reader while its writer-only route is reserved
@@ -217,6 +217,13 @@ impl Request {
             now,
         )?;
         seed::custody::delivery::check_installer_grant(&snapshot, &create, &grant)?;
+        let (coordination, prefix) = sets.coordination();
+        let store = authority::AuthorityStore::new(coordination, prefix);
+        let archive =
+            || seed::install::archive_witness(&store, &create, b.lineage).map_err(|_| unproven());
+        let before = archive()?;
+        sets.installed_manifest(&before.0.record)
+            .map_err(|_| unproven())?;
         let generation = snapshot.generation();
         let raw = self.challenge();
         let expected = projection::active_challenge(
@@ -250,13 +257,14 @@ impl Request {
             .signer
             .sign_reader_probe(&claims, &expected)
             .map_err(|_| unproven())?;
-        let result = self.sweep(fleet, sets, &expected, || {
+        let result = self.sweep(fleet, sets, &expected, Some(&before.0), || {
             current()?;
             transport.get(b, &raw, &token, current)
         })?;
         transport.origin(b)?;
         if installed_reader_anchor(ops, objects, &intent, raw_plan)? != anchor
             || plan(&ops.journal(&b.operation)?) != Some(raw_plan)
+            || archive()? != before
         {
             return Err(unproven());
         }
@@ -272,6 +280,7 @@ impl Request {
         fleet: &PlatformFleet,
         sets: &Sets,
         expected: &str,
+        installed: Option<&authority::Observed>,
         mut get: impl FnMut() -> Result<(StatusCode, HeaderMap), ApiError>,
     ) -> Result<(authority::Record, Vec<ReplicaStatus>), ApiError> {
         let started = monotonic().ok_or_else(unproven)?;
@@ -287,6 +296,7 @@ impl Request {
         let record = &before.record;
         let head = record.head.as_ref().ok_or_else(unproven)?;
         if before.etag.trim().is_empty()
+            || installed.is_some_and(|observed| *observed != before)
             || record.phase != authority::Phase::Serving
             || Some(record.epoch) != self.binding.epoch
             || record.lineage != cloud_backup::lineage_hex(self.binding.lineage)

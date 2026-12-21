@@ -2870,7 +2870,7 @@ fn ready_create(
     read_app: impl FnOnce(&str) -> Result<Option<Value>, String>,
     get_ready: impl FnOnce(&reqwest::Url) -> Result<Value, String>,
     read_writer: impl FnOnce(&str, &str) -> Result<Option<aca::Observed>, ApiError>,
-    archive_manifest: impl FnOnce(&authority::HeadRef) -> Result<String, ApiError>,
+    archive_manifest: impl FnOnce(&authority::Record) -> Result<String, ApiError>,
     clock: Option<&projection::ClockProof>,
     validation: Option<&ValidatorSigner>,
     get_authenticated: impl FnOnce(&reqwest::Url, &str) -> Result<u16, String>,
@@ -2902,14 +2902,17 @@ fn ready_create(
         (true, Some(p)) if p.binds(&intent.operation_id, writer_app_id, &seed) => Some(p),
         _ => return Err(seed::custody::delivery::provenance_unproven()),
     };
+    let installed = provenance.is_some_and(|p| p.completion().is_some());
     let validate = |snapshot: &Snapshot| {
         let grant = validator_bound(ops, snapshot, intent, validator, seed.lineage, wall())?;
-        if provenance.is_some_and(|p| p.completion().is_some()) {
+        if installed {
             seed::custody::delivery::check_installer_grant(snapshot, intent, &grant)?;
         }
         Ok::<_, ApiError>(grant)
     };
     let grant = validate(&publisher.source().read()?.0)?;
+    let archive = || seed::install::archive_witness(authority, intent, seed.lineage);
+    let before = installed.then(archive).transpose()?;
     if let Some(validation) = validation
         && validation.signer.metadata().active_kid != ValidatorSigner::kid_for(&intent.tenant_id)
     {
@@ -2994,8 +2997,10 @@ fn ready_create(
         return Err(proof_refused());
     }
     let record = authority.read()?.record;
-    let head = record.head.as_ref().ok_or_else(proof_refused)?;
-    let archive_manifest_sha256 = archive_manifest(head)?;
+    if record.head.is_none() {
+        return Err(proof_refused());
+    }
+    let archive_manifest_sha256 = archive_manifest(&record)?;
     let route = Route {
         tenant: intent.tenant_id.clone(),
         kind: control_state::Kind::Dedicated,
@@ -3019,6 +3024,11 @@ fn ready_create(
         authenticated,
     };
     let proof = prove(ops, authority, intent, &readiness, clock)?;
+    if let Some(before) = before
+        && archive()? != before
+    {
+        return Err(proof_refused());
+    }
     Ok((proof, readiness.route))
 }
 

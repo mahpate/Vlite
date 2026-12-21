@@ -463,7 +463,7 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
                 inventory_calls.set(inventory_calls.get() + 1);
                 result.map_err(|_| aca::unknown())
             },
-            |head| Ok(sets.open_archive_ha_at(head)?.head.manifest_sha256),
+            |record| sets.installed_manifest(record),
             clock,
             Some(&signer),
             |url, token| Ok(listing(url, token).status().as_u16()),
@@ -887,6 +887,7 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
         for (race, checks, expected_calls) in [
             ("route", 0, 0),
             ("cancelled", 0, 0),
+            ("foreign-owner", 0, 0),
             ("origin", 1, 0),
             ("during-origin", 1, 0),
             ("during-takeover", 1, 0),
@@ -894,6 +895,7 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
             ("second-origin", 2, 1),
             ("cancel", 2, 1),
             ("late-origin", 3, 2),
+            ("owner-rewrite", 3, 2),
             ("rewrite", 3, 2),
             ("takeover", 3, 2),
             ("delivery", 3, 2),
@@ -924,8 +926,38 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
                 cancel();
             }
             let takeover_id = reader_op.clone();
+            let owner_name = format!("{}owner.json", authority.prefix());
+            let coordination = authority.objects();
+            let original = coordination.get(&owner_name, 64 * 1024).unwrap();
+            let restore = if race == "foreign-owner" {
+                let mut wrong: Value = serde_json::from_slice(&original.bytes).unwrap();
+                wrong["installation_id"] = json!("other-install");
+                Some(
+                    coordination
+                        .put(
+                            &owner_name,
+                            &serde_json::to_vec(&wrong).unwrap(),
+                            cloud_backup::Cond::Match(&original.etag),
+                        )
+                        .unwrap(),
+                )
+            } else {
+                None
+            };
+            let owner_store = coordination.clone();
+            let marker = owner_name.clone();
             let change = move || match race {
                 "during-origin" | "cancel" => cancel(),
+                "owner-rewrite" => {
+                    let current = owner_store.get(&marker, 64 * 1024).unwrap();
+                    owner_store
+                        .put(
+                            &marker,
+                            &current.bytes,
+                            cloud_backup::Cond::Match(&current.etag),
+                        )
+                        .unwrap();
+                }
                 "rewrite" => copy.set_raw(CONTROL, &copy.raw(CONTROL).unwrap()),
                 "delivery" | "during-delivery" => {
                     copy.remove(&ops.name(&create_id, "delivery.json"));
@@ -958,6 +990,15 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
                     )
                 },
             );
+            if let Some(etag) = restore {
+                coordination
+                    .put(
+                        &owner_name,
+                        &original.bytes,
+                        cloud_backup::Cond::Match(&etag),
+                    )
+                    .unwrap();
+            }
             assert!(result.is_err(), "{race}");
             assert_eq!(
                 observations.load(Ordering::SeqCst),
