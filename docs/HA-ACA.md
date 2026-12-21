@@ -498,14 +498,22 @@ uses the serving head or an unclaimed recovering base, including any archived
 checkpoints. It needs archive reads and temporary reader-pin access. Before
 downloading, the scratch limit and available bytes must cover three copies
 of the database plus replay growth, the bundle and the restore margin.
+After pinning, before replay and at each sample, the command rechecks the
+private directory's allocated blocks plus the remaining payload against
+the limit. It also checks free bytes (including the restore margin) and
+free inodes for the remaining files. If they no longer fit, it returns
+`writer_image_space_insufficient` rather than reporting a successful exercise.
 The job authenticates the restored ciphertext, rereads the opened image and
 verifies two simultaneous snapshot copies. It removes its private scratch
 directory and releases its pin. If interrupted, inspect retained files and
 pins before retrying; never assume that age proves they are unused.
 
 `vlite.encrypted-image-exercise/1` reports the executable and filesystem,
-archive identity and sizes, and allocated file bytes and counts at each
-stage. These are **samples, not upper bounds**. The command never claims
+archive identity and sizes, and the caller's `scratch_limit_bytes`. Each
+sample includes `allocated_bytes` for files, `scratch_used_bytes` for the
+whole private directory including its own blocks, `files`, `available_bytes`
+and `available_inodes`. These are **samples, not upper bounds**. The
+command does not impose a filesystem quota. It never claims
 authority, installs an image, serves requests or publishes a snapshot. It
 does not measure a writer's journal, upload failures or ongoing growth,
 and does not substitute for approved capacity or ACA qualification.

@@ -843,10 +843,10 @@ pub(in crate::server) struct Measured {
 }
 
 #[derive(Clone, Copy)]
-struct Usage {
-    used: u64,
-    available_bytes: u64,
-    available_inodes: u64,
+pub(in crate::server::writer_authority) struct Usage {
+    pub used: u64,
+    pub available_bytes: u64,
+    pub available_inodes: u64,
 }
 
 #[cfg(any(test, feature = "ha-fault-barriers"))]
@@ -899,7 +899,7 @@ pub(in crate::server) fn inject_filesystem(root: &Path, name: Option<&str>) {
         .insert(injection_key(root), name.map(str::to_owned));
 }
 
-fn measure(root: &Path) -> Evidence<Usage> {
+pub(in crate::server::writer_authority) fn measure(root: &Path) -> Evidence<Usage> {
     #[cfg(any(test, feature = "ha-fault-barriers"))]
     if let Some(value) = MEASUREMENTS
         .lock()

@@ -1636,6 +1636,7 @@ fn measure_image_rehearses_the_encrypted_head_without_claiming_or_installing() {
         sha_hex(before.etag.as_bytes())
     );
     assert_eq!(measured["required_scratch_bytes"], budget);
+    assert_eq!(measured["scratch_limit_bytes"], budget);
     assert_eq!(measured["restored_bytes"], plan.database);
     assert_eq!(measured["spool_bytes"], plan.database);
     assert_eq!(
@@ -1652,6 +1653,17 @@ fn measure_image_rehearses_the_encrypted_head_without_claiming_or_installing() {
             .unwrap()
     };
     assert!(allocated(0) > 0 && allocated(1) > allocated(0) && allocated(2) > allocated(1));
+    for (index, sample) in measured["samples"].as_array().unwrap().iter().enumerate() {
+        let used = sample["scratch_used_bytes"].as_u64().unwrap();
+        let remaining = 2 - index as u64;
+        assert!(allocated(index) <= used);
+        assert!(used + remaining * plan.database <= budget);
+        assert!(
+            sample["available_bytes"].as_u64().unwrap()
+                >= remaining * plan.database + crate::server::cloud_backup::RESTORE_SPACE_MARGIN
+        );
+        assert!(sample["available_inodes"].as_u64().unwrap() >= remaining);
+    }
     assert!(
         measure(revision, budget, KeyEnv::default())
             .unwrap_err()
@@ -1734,6 +1746,57 @@ fn measure_image_refuses_changed_authority_unmeasurable_space_and_unreleased_pin
     image::inject_free_bytes(scratch.path(), None);
     assert!(measure().starts_with("writer_image_space_insufficient:"));
     image::inject_free_bytes(scratch.path(), Some(u64::MAX));
+    let exercise_dir = || {
+        let work = scratch.path().to_owned();
+        move || {
+            std::fs::read_dir(work)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path()
+        }
+    };
+    for measurement in [
+        None,
+        Some(image::capacity::Measured {
+            used: 134217728,
+            available_bytes: 1 << 30,
+            available_inodes: 10,
+        }),
+    ] {
+        let dir = exercise_dir();
+        e.ha.meta.hook(Op::Put, "reader-pins/", move || {
+            image::capacity::inject_measurement(&dir(), measurement);
+        });
+        assert!(measure().starts_with("writer_image_space_insufficient:"));
+        assert!(authority.sets.reader_pins().unwrap().is_empty());
+        assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0);
+    }
+    // The probe fits. During the download the remaining copies cease to
+    // fit the local budget, free space or inode count, respectively.
+    for (used, available_bytes, available_inodes) in [
+        (134217727, 1 << 30, 10),
+        (u64::MAX, 1 << 30, 10),
+        (0, 1, 10),
+        (0, 1 << 30, 1),
+    ] {
+        let dir = exercise_dir();
+        e.ha.data.hook(Op::Get, "/objects/", move || {
+            image::capacity::inject_measurement(
+                &dir(),
+                Some(image::capacity::Measured {
+                    used,
+                    available_bytes,
+                    available_inodes,
+                }),
+            );
+        });
+        assert!(measure().starts_with("writer_image_space_insufficient:"));
+        assert_eq!(authority.store.read().unwrap(), before);
+        assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0);
+        assert!(authority.sets.reader_pins().unwrap().is_empty());
+    }
     let meta = e.ha.meta.clone();
     e.ha.data.hook(Op::Get, "/objects/", move || {
         let name = "vlite/prod/authority.json";

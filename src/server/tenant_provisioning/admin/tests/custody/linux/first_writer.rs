@@ -744,6 +744,26 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
     );
     assert_eq!(fs::read_dir(unmeasurable.path()).unwrap().count(), 0);
     assert_eq!(stores(), before);
+    meta.fault(Op::Delete, "reader-pins/", Fault::Refuse, 0, 1);
+    let failure = execute(&measure).unwrap_err();
+    assert_eq!(failure.code, "seed_successor_measurement_failed");
+    let pins = sets.reader_pins().unwrap();
+    let [(set, pin)] = pins.as_slice() else {
+        panic!("expected the exercise pin to remain");
+    };
+    assert_eq!(set, &second.record.base.as_ref().unwrap().set_id);
+    assert!(failure.message.starts_with(&format!(
+        "maintenance_pin_release_failed: cannot release pin {} on {set}: ",
+        pin.id
+    )));
+    assert!(
+        !failure
+            .message
+            .contains(&scratch.path().display().to_string())
+    );
+    assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 0);
+    sets.release_reader(set, &pin.id).unwrap();
+    assert_eq!(stores(), before);
     let approval = rest.memory.clone();
     let (name, bytes) = (approval_name.clone(), saved.clone());
     meta.hook(Op::Put, "reader-pins/", move || {

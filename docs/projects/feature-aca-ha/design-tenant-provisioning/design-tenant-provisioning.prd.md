@@ -2002,9 +2002,11 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   approved sizing checks and uses the in-custody seed key and the same
   archive connection to restore the exact unclaimed base under a temporary
   reader pin. Require the restore floor plus one additional full spool
-  within the approved size's allowance. Verify both retained encrypted
-  spools, release the pin, remove private scratch and recheck approval,
-  reservation, guard and authority versions. Report the local platform,
+  within the approved size's allowance. Recheck actual allocated scratch
+  blocks against the limit with the remaining payload, and free space and
+  inodes before download, before replay and at each sample. Verify both
+  retained encrypted spools, release the pin, remove private scratch and
+  recheck approval, reservation, guard and authority versions. Report the local platform,
   executable and sampled allocations alongside the requirements. No
   deployment, qualification, capacity issuance or writer claim follows.
 - **Internal synchronous startup:** before claiming, check the encrypted

@@ -152,7 +152,12 @@ pub(in crate::server) fn measure_encrypted_image(
         let pin = sets
             .pin_reader(&head.set_id, "encrypted image exercise", now)
             .map_err(restore_error)?;
-        let measured = exercise(sets, record, head, &pin.id, key, dir, plan);
+        let scratch = Scratch {
+            dir,
+            budget,
+            payload: required - cloud::RESTORE_SPACE_MARGIN,
+        };
+        let measured = exercise(sets, record, head, &pin.id, key, scratch, plan);
         if let Err(error) = sets.release_reader(&head.set_id, &pin.id) {
             return Err(fail(
                 "maintenance_pin_release_failed",
@@ -172,6 +177,7 @@ pub(in crate::server) fn measure_encrypted_image(
         report["owner_etag_sha256"] = json!(sha_hex(initial_owner.1.as_bytes()));
         report["source"] = json!(source);
         report["required_scratch_bytes"] = json!(required);
+        report["scratch_limit_bytes"] = json!(budget);
         report["available_bytes"] = json!(volume.available_bytes);
         report["available_inodes"] = json!(volume.available_inodes);
         report["total_bytes"] = json!(volume.total_bytes);
@@ -182,15 +188,45 @@ pub(in crate::server) fn measure_encrypted_image(
     result
 }
 
+struct Scratch<'a> {
+    dir: &'a Path,
+    budget: u64,
+    payload: u64,
+}
+
+impl Scratch<'_> {
+    // The margin absorbs allocation rounding and directory blocks in the
+    // caller's budget. Keep it free on the filesystem even after both copies.
+    fn check(&self, remaining: u64, inodes: u64) -> Result<image::capacity::Usage, String> {
+        let usage = image::capacity::measure(self.dir)
+            .map_err(|e| image::capacity_refusal("measure exercise scratch", &e, true))?;
+        if usage
+            .used
+            .checked_add(remaining)
+            .is_none_or(|n| n > self.budget)
+            || remaining
+                .checked_add(cloud::RESTORE_SPACE_MARGIN)
+                .is_none_or(|n| n > usage.available_bytes)
+            || usage.available_inodes < inodes
+        {
+            return Err(restore_error(image::space_error(
+                "insufficient scratch for the remaining encrypted image exercise",
+            )));
+        }
+        Ok(usage)
+    }
+}
+
 fn exercise(
     sets: &Sets,
     record: &Record,
     head: &HeadRef,
     pin: &str,
     key: &crate::EncryptionKey,
-    dir: &Path,
+    scratch: Scratch<'_>,
     plan: RestorePlan,
 ) -> Result<Value, String> {
+    let dir = scratch.dir;
     let pinned = sets
         .pinned_record(&head.set_id, pin)
         .map_err(restore_error)?;
@@ -199,12 +235,12 @@ fn exercise(
     {
         return Err(mismatch("the pinned archive does not match the authority"));
     }
-    image::check_space(dir, plan.needed())?;
+    scratch.check(scratch.payload, 3)?;
     let fetched = sets
         .fetch_with_key(&head.set_id, pin, dir, plan.database, Some(key))
         .map_err(restore_error)?;
     check_fetched(&fetched, record, head)?;
-    image::check_space(dir, plan.needed().saturating_sub(plan.database))?;
+    scratch.check(scratch.payload - plan.database, 2)?;
     sets.restore_ha_head_with_key(&fetched, dir, head, Some(key))
         .map_err(restore_error)?;
     let path = &fetched.database;
@@ -224,15 +260,8 @@ fn exercise(
             "the opened encrypted image changed after verification",
         ));
     }
-    let mut samples = vec![sample(dir, "restored", 1)?];
+    let mut samples = vec![sample(&scratch, "restored", 1, bytes)?];
     for phase in ["first_spool", "retained_pair"] {
-        let remaining = 3 - samples.len() as u64;
-        image::check_space(dir, remaining * bytes + cloud::RESTORE_SPACE_MARGIN)?;
-        if image::probe::volume(dir)?.available_inodes < remaining {
-            return Err(restore_error(image::space_error(
-                "insufficient spool inodes",
-            )));
-        }
         ops::prepare_snapshot(&mut db).map_err(restore_error)?;
         let spool = Spool::new(dir, bytes).map_err(restore_error)?;
         let copied = ops::copy_retained(&mut db, &spool.path).map_err(restore_error)?;
@@ -241,7 +270,7 @@ fn exercise(
                 "the snapshot spool differs from the encrypted image",
             ));
         }
-        samples.push(sample(dir, phase, samples.len() + 1)?);
+        samples.push(sample(&scratch, phase, samples.len() + 1, bytes)?);
     }
     db.close()
         .map_err(|e| fail("maintenance_database_invalid", e))?;
@@ -265,7 +294,13 @@ fn exercise(
     }))
 }
 
-fn sample(dir: &Path, phase: &str, expected: usize) -> Result<Value, String> {
+fn sample(
+    scratch: &Scratch<'_>,
+    phase: &str,
+    expected: usize,
+    bytes: u64,
+) -> Result<Value, String> {
+    let dir = scratch.dir;
     let mut files = 0;
     for entry in std::fs::read_dir(dir).map_err(io("sample exercise directory"))? {
         let kind = entry
@@ -279,6 +314,17 @@ fn sample(dir: &Path, phase: &str, expected: usize) -> Result<Value, String> {
     if files != expected {
         return Err(mismatch("unexpected exercise file count"));
     }
-    let bytes = cloud::work::allocated_under(dir).map_err(io("measure allocated bytes"))?;
-    Ok(json!({"phase":phase, "allocated_bytes":bytes, "files":files}))
+    let remaining = 3 - files as u64;
+    let usage = scratch.check(remaining * bytes, remaining)?;
+    let allocated = cloud::work::allocated_under(dir).map_err(io("measure allocated bytes"))?;
+    if allocated > usage.used {
+        return Err(mismatch(
+            "exercise file allocation exceeds measured scratch usage",
+        ));
+    }
+    Ok(json!({
+        "phase":phase, "allocated_bytes":allocated, "files":files,
+        "scratch_used_bytes":usage.used, "available_bytes":usage.available_bytes,
+        "available_inodes":usage.available_inodes,
+    }))
 }

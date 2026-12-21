@@ -1591,6 +1591,10 @@ fn encrypted_ack_survives_immediate_hard_stop_and_manual_transfer_without_source
         assert_eq!(measured["restored_bytes"], ciphertext.len() as u64);
         assert_eq!(measured["spool_bytes"], measured["restored_bytes"]);
         assert_eq!(measured["samples"][2]["files"], 3);
+        let retained = &measured["samples"][2];
+        let used = retained["scratch_used_bytes"].as_u64().unwrap();
+        assert!(used >= retained["allocated_bytes"].as_u64().unwrap());
+        assert!(used <= measured["scratch_limit_bytes"].as_u64().unwrap());
         assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0);
         assert_eq!(show(), transferred);
     }
