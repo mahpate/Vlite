@@ -50,6 +50,12 @@ fn request_for(actor: &str, key: &str, edit: impl FnOnce(&mut Value)) -> Value {
     value["request"]["secret_versions"] = json!([reference]);
     let mut target = linked(1);
     target.deployment_id = Some(key.into());
+    // A linked generated installer stays in its own deployment namespace.
+    let namespace = format!("tenants/{key}/");
+    target.prefix.clone_from(&namespace);
+    if let Some(projection) = target.control_projection.as_mut() {
+        projection.prefix = namespace;
+    }
     value["request"]["archive_target"] = serde_json::to_value(target).unwrap();
     value
 }
@@ -1113,6 +1119,180 @@ mod linux {
         assert_eq!(status, StatusCode::CONFLICT);
         assert!(reply.get("reader_trust").is_none());
         assert!(!signing.exists());
+    }
+
+    /// [`request_for`]'s generated installer for deployment `key`, on its
+    /// own storage, naming the archive and control prefixes.
+    fn installer_at(actor: &str, key: &str, archive: &str, control: &str) -> Value {
+        let op = Operations::operation_id(actor, key);
+        let share = format!("s{}", &op[..12]);
+        let mut input = request_for(actor, key, |p| {
+            bound_installer(p, &op);
+            installer_share(p, &share, "account", &share, false);
+        });
+        input["request"]["name"] = json!(key);
+        let target = &mut input["request"]["archive_target"];
+        target["prefix"] = json!(archive);
+        target["control_projection"]["prefix"] = json!(control);
+        input
+    }
+
+    /// ITEM-010: a fresh linked generated installer may name `tenants/`
+    /// storage only inside its own `tenants/<deployment_id>/`. Another
+    /// deployment's namespace, a sibling lookalike or a case alias is
+    /// refused before any content, intent, link, storage claim or key.
+    #[test]
+    fn generated_installer_refuses_another_deployments_namespace_before_retention() {
+        let dir = seed_tests::private_dir();
+        let memory = Arc::new(Memory::default());
+        let d = open(&memory, dir.path());
+        let submit = |input: &Value| {
+            let input = serde_json::from_value(input.clone()).unwrap();
+            accept(&d, CLI_ACTOR, Kind::Create, None, input, NOW)
+        };
+        let at = |key, archive, control| installer_at(CLI_ACTOR, key, archive, control);
+        submit(&at(
+            "tenant-a",
+            "tenants/tenant-a/",
+            "tenants/tenant-a/control/",
+        ))
+        .unwrap();
+        let before = memory.names();
+        for (key, archive, control) in [
+            ("tenant-d", "tenants/tenant-a/", "tenants/tenant-d/"),
+            ("tenant-e", "tenants/tenant-e/", "tenants/tenant-a/control/"),
+            (
+                "tenant-d",
+                "tenants/tenant-a/tenant-d/",
+                "tenants/tenant-d/",
+            ),
+            ("tenant-d", "tenants/tenant-dx/", "tenants/tenant-d/"),
+            ("tenant-d", "tenants/tenant-d-evil/", "tenants/tenant-d/"),
+            ("tenant-d", "tenants/tenant-d/", "tenants/tenant/control/"),
+            ("tenant-d", "tenants/", "tenants/tenant-d/control/"),
+            ("tenant-d", "backups/tenant-d/", "tenants/tenant-a/control/"),
+            ("Tenant-A", "tenants/tenant-a/", "tenants/tenant-a/control/"),
+        ] {
+            let error = submit(&at(key, archive, control)).unwrap_err();
+            assert_eq!(
+                (error.status, error.code),
+                (StatusCode::CONFLICT, "archive_target_namespace_mismatch"),
+                "{key} {archive} {control}"
+            );
+            assert_eq!(memory.names(), before, "{key} {archive} {control}");
+            assert!(!key_path(dir.path(), key).exists());
+        }
+        // Its own namespace with nested suffixes, across storage accounts.
+        let mut own = at(
+            "tenant-d",
+            "tenants/tenant-d/archive/v1/",
+            "tenants/tenant-d/control/",
+        );
+        own["request"]["archive_target"]["control_projection"]["account"] = json!("tenantcontrol");
+        let accepted = submit(&own).unwrap();
+        assert!(!accepted.duplicate);
+        assert!(key_path(dir.path(), "tenant-d").exists());
+        let after = memory.names();
+        let replay = submit(&own).unwrap();
+        assert!(replay.duplicate);
+        assert_eq!(replay.intent, accepted.intent);
+        assert_eq!(memory.names(), after);
+        // Compatibility: a static non-tenant layout, a key-only create and
+        // an unlinked installer keep their existing admission.
+        submit(&at("legacy", "backups/legacy/", "static/control/")).unwrap();
+        let mut key_only = request_for(CLI_ACTOR, "key-only", |_| {});
+        key_only["request"]["archive_target"]["prefix"] = json!("tenants/tenant-a/");
+        submit(&key_only).unwrap();
+        let mut unlinked = at("unlinked", "tenants/tenant-a/", "tenants/tenant-a/control/");
+        let target = unlinked["request"]["archive_target"]
+            .as_object_mut()
+            .unwrap();
+        target.remove("deployment_id");
+        target.remove("control_projection");
+        submit(&unlinked).unwrap();
+    }
+
+    /// ITEM-010: paired trust, like the paired onboarding helper, needs both
+    /// prefixes inside exactly `tenants/<deployment_id>/`. Nothing is
+    /// retained on refusal, and a create accepted without trust cannot opt
+    /// in from a layout that the paired path refuses.
+    #[test]
+    fn paired_trust_requires_both_prefixes_in_the_deployment_namespace() {
+        let dir = seed_tests::private_dir();
+        let mut served = fixture_with(false, Some(TOKEN));
+        let mut d = open(&served.memory, dir.path());
+        d.auto_seed_installer = true;
+        let d = Arc::new(d);
+        served.app = crate::server::configured_routes(
+            served.service.clone().with_tenant_deployments(d.clone()),
+        );
+        let admin = dir.path().to_owned();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .on_thread_start(move || model_overlay(&admin))
+            .enable_all()
+            .build()
+            .unwrap();
+        let post = |path: &str, input: &Value| {
+            runtime.block_on(served.call("POST", path, Some(input.clone())))
+        };
+        let at = |key, archive, control| installer_at("admin_token", key, archive, control);
+        let seed_key = |key: &str| {
+            let op = Operations::operation_id("admin_token", key);
+            dir.path().join(format!("tenant-seed-{op}.key"))
+        };
+        let tenants = || {
+            let store = served.service.admin.tenants.as_ref().unwrap();
+            store.snapshot().unwrap().len()
+        };
+        let trusted = "/v1/admin/tenant-deployments?reader_trust=true";
+        let legacy = at("legacy", "backups/legacy/", "static/control/");
+        let (status, reply) = post("/v1/admin/tenant-deployments", &legacy);
+        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+        assert!(reply.get("reader_trust").is_none());
+        let before = served.memory.names();
+        let control = served.memory.raw(CONTROL);
+        let count = tenants();
+        for (key, archive, projection) in [
+            ("legacy", "backups/legacy/", "static/control/"),
+            ("tenant-d", "tenants/tenant-a/", "tenants/tenant-d/control/"),
+            ("tenant-e", "tenants/tenant-e/", "tenants/tenant-a/control/"),
+            ("tenant-d", "backups/tenant-d/", "tenants/tenant-d/control/"),
+            ("tenant-d", "tenants/tenant-d/", "static/control/"),
+            (
+                "tenant-d",
+                "tenants/tenant-dx/",
+                "tenants/tenant-d/control/",
+            ),
+            (
+                "tenant-d",
+                "tenants/tenant-d/",
+                "tenants/tenant-d-b/control/",
+            ),
+        ] {
+            let (status, reply) = post(trusted, &at(key, archive, projection));
+            assert_eq!(status, StatusCode::CONFLICT, "{key} {archive} {reply}");
+            assert_eq!(reply["error"]["code"], "archive_target_namespace_mismatch");
+            assert!(reply.get("reader_trust").is_none());
+            assert_eq!(served.memory.names(), before, "{key} {archive}");
+            assert_eq!(served.memory.raw(CONTROL), control);
+            assert_eq!(tenants(), count);
+            assert_eq!(seed_key(key).exists(), key == "legacy");
+        }
+        let mut own = at("tenant-d", "tenants/tenant-d/", "tenants/tenant-d/control/");
+        own["request"]["archive_target"]["control_projection"]["account"] = json!("tenantcontrol");
+        let (status, first) = post(trusted, &own);
+        assert_eq!(status, StatusCode::ACCEPTED, "{first}");
+        assert_eq!(first["duplicate"], false);
+        assert!(
+            first["reader_trust"]["keys"]
+                .as_array()
+                .is_some_and(|keys| !keys.is_empty())
+        );
+        let (status, replay) = post(trusted, &own);
+        assert_eq!(status, StatusCode::ACCEPTED, "{replay}");
+        assert_eq!(replay["duplicate"], true);
+        assert_eq!(replay["operation"], first["operation"]);
+        assert_eq!(replay["reader_trust"], first["reader_trust"]);
     }
 
     #[test]

@@ -1724,6 +1724,15 @@ make the same share available to another tenant. These are declarations,
 not a physical mount lock. Keep the installer's on-disk claim and the live
 mapping checks. Azure Files still fails production storage qualification.
 
+Keep each linked writer's `tenants/` archive and control prefixes under
+its own `tenants/<DeploymentId>/`. Native admission compares that exact,
+case-sensitive segment before retaining a new create. It refuses another
+deployment's namespace, a lookalike such as `tenants/<DeploymentId>x/` or a
+differently cased alias with 409 `archive_target_namespace_mismatch`. Deeper
+prefixes and separate storage accounts are allowed. A prefix outside
+`tenants/` is still accepted for compatibility, but this check does not
+isolate it.
+
 On `writer_storage_conflict`, load the operations before retrying. A known
 conflict stops a new request before recording it, but concurrent requests
 or uncertain writes can leave an intent, original private key or partial
@@ -1802,9 +1811,12 @@ above and start with no delivery approvals. Use PowerShell 7.4 or later.
 `$writer` is the parameter dictionary for `New-VLiteHaTenantInstallerProfile`,
 not its output. Use `Principal = 'admin_token'`, a trusted local `ServerPath`
 and a saved lowercase v4 `CreateKey`. Preallocate distinct archive and
-control storage under `tenants/<DeploymentId>/`. The helper inherits the
-writer's image, environment, location, storage targets and writer identity
-declarations. The reader needs its own identity, private HTTPS origin and
+control storage under `tenants/<DeploymentId>/`. Native `reader_trust=true`
+admission requires both prefixes there, even when it replays a create first
+accepted without it (409 `archive_target_namespace_mismatch`). The helper
+inherits the writer's image, environment, location, storage targets and
+writer identity declarations. The reader needs its own identity, private
+HTTPS origin and
 a **different** saved lowercase v4 UUID. Both identity client IDs must be
 nonzero lowercase GUIDs. The helper rejects an all-zero placeholder before
 contacting the controller. Native submission also rejects a zero writer

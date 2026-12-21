@@ -265,6 +265,34 @@ pub(super) fn check_submission(payload: &Payload, profile: &[u8]) -> Result<(), 
     identities(&aca::Profile::parse(profile)?, target)
 }
 
+/// ITEM-010: a linked generated installer keeps any `tenants/` archive or
+/// control prefix inside its own `tenants/<deployment_id>/`, compared by
+/// whole segment (the prefix grammar admits no normalization). Deeper
+/// prefixes and any storage account are allowed. `paired` reader trust
+/// requires both prefixes there; an unpaired create keeps legacy prefixes
+/// outside `tenants/`. Callers check before anything is retained.
+pub(super) fn check_namespace(target: &ArchiveTarget, paired: bool) -> Result<(), ApiError> {
+    let Some(deployment) = target.deployment_id.as_deref() else {
+        return Ok(());
+    };
+    let namespace = format!("tenants/{deployment}/");
+    let owned = |prefix: &str| {
+        prefix.starts_with(&namespace) || !(paired || prefix.starts_with("tenants/"))
+    };
+    let control = target.control_projection.as_deref();
+    if owned(&target.prefix) && control.is_none_or(|projection| owned(&projection.prefix)) {
+        return Ok(());
+    }
+    Err(conflict(
+        "archive_target_namespace_mismatch",
+        if paired {
+            "paired reader trust requires the archive and control prefixes under tenants/<deployment_id>/"
+        } else {
+            "a linked generated installer's tenants/ prefixes must be under its own tenants/<deployment_id>/"
+        },
+    ))
+}
+
 /// Every identity an owned container app's body declares must be one of
 /// the bound writer identities (resource IDs compared ASCII
 /// case-insensitively). A body declaring none is not compared.

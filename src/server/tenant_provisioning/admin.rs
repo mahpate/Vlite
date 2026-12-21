@@ -721,13 +721,17 @@ fn accept(
         &contents,
         now,
         |new_profile| {
+            let op = Operations::operation_id(actor, &submission.idempotency_key);
+            // ITEM-010: before custody, any key or storage claim.
+            if let (Some(profile), Payload::Create { archive_target, .. }) = (new_profile, &payload)
+                && let Some(target) = archive_target
+                && profile.installer_body(&op).is_some()
+            {
+                super::archive_target::check_namespace(target, false)?;
+            }
             custody = Some(deployments.custody()?);
             if let Some(profile) = new_profile {
-                seed::storage::available(
-                    &deployments.ops,
-                    profile,
-                    &Operations::operation_id(actor, &submission.idempotency_key),
-                )?;
+                seed::storage::available(&deployments.ops, profile, &op)?;
             }
             Ok(())
         },
@@ -3178,7 +3182,9 @@ fn check_reader_trust(
     {
         return Err(unavailable());
     }
-    profile.require_bound_creates(&op)
+    profile.require_bound_creates(&op)?;
+    // ITEM-010: also refuses opting a stored create in from another layout.
+    super::archive_target::check_namespace(target, true)
 }
 
 /// A reader requested before delivery needs the same tenant validator as

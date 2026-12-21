@@ -1917,6 +1917,25 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   - resolved 2026-11-25 (offline): one worker attempt drives the `Driver` through `ArmClient` on the loopback fake (`one_worker_attempt_provisions_a_writer_through_the_adapter`, since 2026-11-29 replaced by a refused-create and a resumed-create-handle round trip); live ARM through the adapter is still unverified (ITEM-019; `arm19a` exercised the platform with a standalone script, not `ArmClient`);
   - resolved 2026-11-24: the list GET uses the distinct path `/v1/admin/tenant-deployment-operations`, so the single-method OpenAPI contract check is unchanged.
 
+### ITEM-010 linked installer namespace admission (offline)
+
+- **Gap.** In local HTTPS/Azurite proof `3ae585b15c5e` (on `6fe2e500`), freshly created linked encrypted generated-installer tenants were accepted with another deployment's namespace: tenant-d with archive `tenants/tenant-a/` and tenant-e with control projection `tenants/tenant-a/control/` both got 202 and an encrypted seed under `POST ?reader_trust=true`. The paired PowerShell helper already requires `tenants/<deployment_id>/` for both.
+- **Change.** `archive_target::check_namespace` treats `tenants/<deployment_id>/` as a segment-bound namespace; nested suffixes are allowed.
+  - A fresh linked create with a generated installer may not put its archive or control prefix under `tenants/` outside its own namespace. Admin `accept` checks this before custody, key allocation or any write.
+  - `check_reader_trust` requires both prefixes inside the namespace on every `reader_trust=true` request, including a replay of a create first accepted without trust.
+  - Refusal is 409 `archive_target_namespace_mismatch` and retains nothing. Storage accounts are not compared.
+- **Unchanged.**
+  - Prefixes outside `tenants/` on the unpaired path, unlinked and key-only creates, and unencrypted creates are admitted as before.
+  - Stored intents, digests, recovery, inspection and plain replays are unchanged.
+  - Not closed:
+    - two deployments can still share one prefix outside `tenants/` without trust;
+    - creates stored earlier with a foreign namespace still seed and deliver, though they can no longer opt into paired trust.
+- **Test order.** These two tests were written first and failed:
+  - `generated_installer_refuses_another_deployments_namespace_before_retention`: tenant-d with `tenants/tenant-a/` was accepted.
+  - `paired_trust_requires_both_prefixes_in_the_deployment_namespace`: a legacy create replayed with `reader_trust=true` returned 202.
+  - Together they cover cross-deployment and case aliases, look-alike prefixes such as `tenants/tenant-dx/`, unchanged storage after refusal, and success and replay.
+- **Verification.** Custody tests: 86 passed, 0 failed, 2 ignored. `--lib tenant_provisioning`: 1561 passed, 0 failed, 7 ignored (live or emulator gated). No cloud, Azurite or new proof was run.
+
 ### ITEM-010 candidate credential publication (offline)
 
 - **Scope:** section 3.4 step 7 and the "OD-004/credential schema" blocker in the EPIC-004 notes. This is offline code and tests only. There is no Azure call, production caller, route, worker loop, or gate or threshold change.

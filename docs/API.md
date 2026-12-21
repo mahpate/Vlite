@@ -1803,6 +1803,18 @@ rather than generating new UUIDs or keys. A linked create's
 `operation.request_digest` identifies the request for independent review;
 it is not an approval.
 
+A fresh linked encrypted create with a
+[generated installer](HA-ACA.md#generated-encrypted-writer) must keep any
+`archive_target.prefix` or `control_projection.prefix` that starts with
+`tenants/` under its own `tenants/<deployment_id>/`, compared by whole path
+segment and case-sensitively. Deeper prefixes and separate storage accounts
+are allowed. `reader_trust=true` requires both prefixes there, including when
+it replays a create first accepted without it. Either refusal is 409
+`archive_target_namespace_mismatch` and retains nothing: no content, intent,
+link, storage claim, key or tenant. Other prefixes, unlinked, key-only and
+unencrypted creates, and stored operations and their ordinary replays are
+unchanged.
+
 Status (including list entries) reports `observed.release_pending: true`
 only when the cancellation is sealed but the operation still holds its own
 cancelled, unreceipted reservation. A fresh `cancel` using the current
