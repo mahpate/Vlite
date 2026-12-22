@@ -1128,6 +1128,19 @@ pub(super) mod tests {
             format!("{}authority.json", archive(&self.reader.tenant).prefix)
         }
 
+        /// `evidence` with a collected pin scope, whose lease is live.
+        fn collected_evidence(&self) -> Evidence {
+            let mut evidence = collected_with(
+                &self.w,
+                &self.reader,
+                &self.arm,
+                Rc::new(std::cell::Cell::new(aca::evidence::Completeness::Complete)),
+                Some(&self.port),
+            );
+            evidence.coordination = Some(self.port.clone());
+            evidence
+        }
+
         fn enrollment_name(&self) -> String {
             let key = sha256_hex(self.reader.app.to_ascii_lowercase().as_bytes());
             format!(
@@ -1271,6 +1284,136 @@ pub(super) mod tests {
                     .iter()
                     .any(|name| name.contains("/reader-materializations/"))
             );
+        }
+    }
+
+    /// Where an uninterrupted Managed run records the reader app's create.
+    fn managed_create_index() -> usize {
+        let f = Managed::new();
+        let done = attempt(
+            &f.w,
+            (&full(), &f.evidence()),
+            &f.arm,
+            &f.reader.id,
+            ATTEMPT,
+            &Adapted::default(),
+        );
+        assert_eq!(one(&done), (Outcome::Applied, None));
+        let steps = f.w.ops.journal(&f.reader.id).unwrap().steps;
+        steps
+            .iter()
+            .position(|step| step.action.resource == f.reader.app)
+            .unwrap()
+    }
+
+    /// Runs `f`'s attempt (its fault already armed) and checks the fresh
+    /// create recorded at `at` was refused locally with `code`: nothing
+    /// sent, the spent step settled with that code, the route unchanged,
+    /// and a retry reading only the settled refusal, never replaying it.
+    fn refused_before_send(f: &Managed, at: usize, code: &str) {
+        let (calls, route) = (f.arm.calls(), route_reader(&f.w, &f.reader.tenant));
+        let evidence = f.collected_evidence();
+        let run = || {
+            attempt(
+                &f.w,
+                (&full(), &evidence),
+                &f.arm,
+                &f.reader.id,
+                ATTEMPT,
+                &Adapted::default(),
+            )
+        };
+        let done = run();
+        assert_eq!(f.arm.calls(), calls, "{code}: a reader create was sent");
+        refused(&done, Outcome::Failed, code);
+        let journal = f.w.ops.journal(&f.reader.id).unwrap();
+        assert_eq!(journal.steps.len(), at + 1);
+        assert!(
+            journal.steps[at]
+                .action
+                .resource
+                .eq_ignore_ascii_case(&f.reader.app)
+        );
+        assert_eq!(journal.steps[at].action.operation, "create-app");
+        assert_eq!(
+            journal.steps[at].outcome,
+            StepOutcome::Settled {
+                observed: format!("failed:{code}")
+            }
+        );
+        assert_eq!(route_reader(&f.w, &f.reader.tenant), route);
+        assert!(f.w.ops.terminal(&f.reader.id).unwrap().is_none());
+        // Spent: never replayed, whatever refuses the retry.
+        assert!(run().error.is_some());
+        assert_eq!(f.arm.calls(), calls);
+        assert_eq!(f.w.ops.journal(&f.reader.id).unwrap(), journal);
+        assert_eq!(route_reader(&f.w, &f.reader.tenant), route);
+    }
+
+    /// The admitted authority moving while the fresh reader create is
+    /// recorded: the final pre-send check rereads it, so the spent create
+    /// is never sent, and a retry only reads the settled refusal.
+    #[test]
+    fn dd009_authority_moving_while_the_create_is_recorded_never_sends() {
+        let at = managed_create_index();
+        let f = Managed::new();
+        let (memory, id) = (f.w.memory.clone(), f.reader.id.clone());
+        let (meta, authority) = (f.meta.clone(), f.authority_name());
+        pause_at(
+            &f.w.memory,
+            Op::Put,
+            &f.w.ops.name(&f.reader.id, "journal.json"),
+            move || {
+                let journal = Operations::new(memory.clone(), PREFIX)
+                    .journal(&id)
+                    .unwrap();
+                if journal.steps.len() != at
+                    || journal
+                        .steps
+                        .iter()
+                        .any(|step| step.outcome == StepOutcome::Uncertain {})
+                {
+                    return true;
+                }
+                // Same authentic bytes, a different ETag.
+                meta.set_raw(&authority, &meta.raw(&authority).unwrap());
+                false
+            },
+        );
+        refused_before_send(&f, at, "reader_enrollment_stale");
+    }
+
+    /// The final pre-send authority read itself: the pin lease expiring
+    /// while it blocks, or the authority store failing it, refuses the
+    /// recorded create with its own sanitized code; nothing is sent.
+    #[test]
+    fn dd009_a_final_authority_read_outlived_by_the_lease_or_failing_never_sends() {
+        let at = managed_create_index();
+        for (case, code) in [
+            ("unavailable", "writer_authority_unavailable"),
+            ("expired", "reader_evidence_unproven"),
+        ] {
+            let f = Managed::new();
+            let (memory, id) = (f.w.memory.clone(), f.reader.id.clone());
+            let (meta, authority) = (f.meta.clone(), f.authority_name());
+            pause_at(&f.meta, Op::Get, &f.authority_name(), move || {
+                // Only the read after the create is recorded, unsettled.
+                let Ok(journal) = Operations::new(memory.clone(), PREFIX).journal(&id) else {
+                    return true;
+                };
+                if journal.steps.len() != at + 1
+                    || !matches!(journal.steps[at].outcome, StepOutcome::Uncertain {})
+                {
+                    return true;
+                }
+                match case {
+                    // Valid when checked before the read, expired after it.
+                    "expired" => aca::advance_clock_for_test(60_000),
+                    _ => meta.fault(Op::Get, &authority, Fault::Refuse, 0, 8),
+                }
+                false
+            });
+            refused_before_send(&f, at, code);
         }
     }
 
@@ -1736,14 +1879,30 @@ pub(super) mod tests {
         arm: &FakeArm,
         completeness: Rc<std::cell::Cell<aca::evidence::Completeness>>,
     ) -> Evidence {
+        collected_with(w, reader, arm, completeness, None)
+    }
+
+    /// `collected`, binding a Managed reader through its `coordination`.
+    fn collected_with(
+        w: &World,
+        reader: &Reader,
+        arm: &FakeArm,
+        completeness: Rc<std::cell::Cell<aca::evidence::Completeness>>,
+        coordination: Option<&crate::server::cloud_backup::Sets>,
+    ) -> Evidence {
         use aca::evidence::{self, PlatformFleet, Request};
         use evidence::tests::{
             FleetReads, Permissions, ServingReads, access, recorded, serving, subject,
         };
         let loaded = w.ops.load(&reader.id).unwrap();
-        let binding =
-            evidence::Binding::for_reader(&w.ops, &w.objects, &loaded.intent, ATTEMPT, None)
-                .unwrap();
+        let binding = evidence::Binding::for_reader(
+            &w.ops,
+            &w.objects,
+            &loaded.intent,
+            ATTEMPT,
+            coordination,
+        )
+        .unwrap();
         let fleet_arm = arm.clone();
         let state_arm = arm.clone();
         let fleet_app = reader.app.clone();

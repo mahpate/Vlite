@@ -85,6 +85,9 @@
     seed_artifact_unverified: "The stored seed could not be verified. Keep the existing files and ask the administrator to check the operation.",
     seed_handoff_unconfigured: "The server has no valid seed publication location. Check the operation before retrying the same request.",
     deployment_operation_mismatch: "The deployment belongs to a different Create operation. Check the binding and operation ID with the administrator.",
+    reader_trust_unavailable: "Paired reader trust is not available for this request: it needs a linked encrypted installer with a control projection, and the server no longer offers it once writer key delivery has started. The Create may already be recorded under its planned request UUID; select Load operations. Do not use a new request UUID or new keys to obtain trust; ask the administrator.",
+    reader_trust_mismatch: "The reader trust the server holds for this installer does not match its recorded keys, so no bundle was returned. Do not use a new request UUID or new keys. Give the operation ID to the administrator to reconcile the original operation and its inputs.",
+    archive_target_namespace_mismatch: "The binding's archive and control prefixes must lie under tenants/ followed by its own deployment_id and / (exact case, whole segment); paired reader trust needs both there. Nothing was recorded. Fix the binding and plan it again.",
     actuator_fence_unproven: "Another worker may still hold this operation. Check its status and do not start another deployment.",
     operation_not_found: "No operation with this ID is recorded on this server. Copy the ID from the list (Use this operation) and try again.",
     tenant_deployment_action_unknown: "This server does not offer that operation action. Nothing was recorded.",
@@ -497,6 +500,59 @@
     }
     return { requestId, operation };
   }
+  // Paired reader trust (ITEM-024/010): an opt-in on a planned encrypted create; the server pins and returns only the
+  // PUBLIC reader verification bundle.
+  const DEPLOY_READER_TRUST = "?reader_trust=true";
+  const READER_TRUST_CONFIRM = "Request paired reader trust: the server pins and returns the PUBLIC reader verification bundle (the operator key and this tenant's validator key). This creates no reader, approval, activation or deployment.";
+  const READER_TRUST_ZERO_CLIENT = "00000000-0000-0000-0000-000000000000";
+  const READER_TRUST_KID = /^[a-z0-9_-]{1,64}$/;
+  const READER_TRUST_KEY = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
+  function deploymentReaderTrustEligible(plan, archive) {
+    const refuse = (reason) => new Error(`Paired reader trust ${reason}; no request sent`);
+    if (!plan || !archive) throw refuse("needs a planned encrypted create: an archive target binding, its request UUID and the encrypted writer profile");
+    if (!archive.control_projection) throw refuse("needs the binding's control_projection");
+    const namespace = `tenants/${archive.deployment_id}/`;
+    if (!archive.prefix.startsWith(namespace) || !archive.control_projection.prefix.startsWith(namespace)) {
+      throw refuse(`needs the archive and control_projection prefixes under ${namespace} (exact case, whole segment)`);
+    }
+    if (archive.writer_identities.some((identity) => identity.client_id === READER_TRUST_ZERO_CLIENT)) {
+      throw refuse("needs each writer identity's real client_id, not the zero GUID");
+    }
+  }
+  // A matching terminal replay carries no bundle. A reserved Create must include both public keys.
+  function deploymentPairedReceipt(value, request) {
+    const exact = (item, keys) => object(item) && Object.keys(item).length === keys.length && keys.every((key) => Object.hasOwn(item, key));
+    const op = value?.operation;
+    const observed = op?.observed;
+    if (!object(op) || op.kind !== "create" || typeof op.tenant_id !== "string" || !OPERATION_ID.test(op.tenant_id)
+      || typeof op.request_digest !== "string" || !HEX64.test(op.request_digest) || !object(observed)) return null;
+    // The operation ID binds the principal and UUID, not the writer inputs. Compare the redacted receipt in request order.
+    const matches = (actual, expected) => {
+      if (Array.isArray(expected)) return Array.isArray(actual) && actual.length === expected.length && expected.every((v, i) => matches(actual[i], v));
+      if (!object(expected)) return actual === expected;
+      const keys = Object.keys(expected);
+      return exact(actual, keys) && keys.every((key) => matches(actual[key], expected[key]));
+    };
+    if (!matches(op.desired, { ...request, secret_versions: request.secret_versions.length })) return null;
+    if (observed.terminal === true) {
+      return exact(value, ["duplicate", "operation"]) && value.duplicate === true && ["cancelled", "succeeded"].includes(op.phase)
+        ? { bundle: null } : null;
+    }
+    if (!exact(value, ["duplicate", "operation", "reader_trust"]) || typeof value.duplicate !== "boolean"
+      || op.phase !== "reserved" || op.receipt_digest !== null
+      || observed.reserved !== true || observed.routed !== false || observed.terminal !== false
+      || observed.cancellation_requested !== false || observed.release_pending !== false || observed.uncertain_steps !== 0) return null;
+    const trust = value.reader_trust;
+    if (!exact(trust, ["schema_version", "delivery_generation", "keys"]) || trust.schema_version !== 1
+      || !Number.isSafeInteger(trust.delivery_generation) || trust.delivery_generation < 1
+      || !Array.isArray(trust.keys) || trust.keys.length !== 2) return null;
+    const keys = trust.keys.map((key) => (exact(key, ["kid", "public_key"]) && typeof key.kid === "string" && READER_TRUST_KID.test(key.kid)
+      && typeof key.public_key === "string" && READER_TRUST_KEY.test(key.public_key) ? { kid: key.kid, public_key: key.public_key } : null));
+    const [operator, validator] = keys;
+    if (!operator || !validator || operator.kid.startsWith("validator-") || validator.kid !== `validator-${op.tenant_id}`
+      || operator.public_key === validator.public_key) return null;
+    return { bundle: { schema_version: 1, delivery_generation: trust.delivery_generation, keys } };
+  }
   function deploymentCreateSubmission(form) {
     const name = tenantName(form?.name);
     const limit = maxVectors(form?.maxVectors ?? "");
@@ -507,14 +563,17 @@
     const secrets = deploymentLines(form?.secrets, "Secret versions");
     const archive = deploymentArchiveTarget(form?.archiveTarget);
     const plan = deploymentArchivePlan(form?.archiveRequestId, form?.principal, writer.text, archive, secrets);
+    const readerTrust = form?.readerTrust === true;
+    if (readerTrust) deploymentReaderTrustEligible(plan, archive);
     const request = {
       kind: "create", name, ...(limit === null ? {} : { max_vectors: limit }),
       writer_profile: writer.digest, initialization: initialization.digest, resources, secret_versions: secrets,
       ...(archive ? { archive_target: archive } : {}),
     };
     return {
-      path: DEPLOY_SUBMIT, request, contents: deploymentContents([writer, initialization]),
+      path: readerTrust ? `${DEPLOY_SUBMIT}${DEPLOY_READER_TRUST}` : DEPLOY_SUBMIT, request, contents: deploymentContents([writer, initialization]),
       ...(plan ? { plan } : {}),
+      ...(readerTrust ? { readerTrust } : {}),
       confirm: [
         `Record a request to create tenant "${name}" (vector limit ${limit === null ? "none" : limit})?`,
         "The server adds the tenant now under a new random ID, with no route, and reserves it for this request. Each new Create request adds another tenant record now, which counts toward the tenant limit and stays even if the request is later cancelled.",
@@ -526,6 +585,7 @@
             : "No reader control projection will be bound.",
           "If configured, the server can publish the encrypted seed for this installer. Retry the same request unchanged if publication is interrupted. The binding does not verify access or approve readers.",
         ] : []),
+        ...(readerTrust ? [READER_TRUST_CONFIRM] : []),
         contentLine("Writer profile", writer),
         contentLine("Initialization settings", initialization),
         `${plural(resources.length, "Azure resource", "Azure resources")} and ${plural(secrets.length, "secret version", "secret versions")} listed.`,
@@ -846,7 +906,7 @@
     "tenant_id_conflict", "tenant_deployment_action_unknown", "operation_not_found", "action_request_conflict",
     "operation_generation_stale", "retirement_required", "operation_terminal", "transition_unavailable",
     "irreversible_ack_required", "pin_scope_unproven", "readers_in_progress", "retirement_in_progress", "withdrawal_capacity",
-    "transfer_cli_only",
+    "transfer_cli_only", "reader_trust_unavailable", "reader_trust_mismatch", "archive_target_namespace_mismatch",
   ]);
   function deploymentRetryable(error) {
     const status = error?.status;
@@ -856,7 +916,7 @@
   // Form fields of the tenant deployment forms (cleared on sign-out) and where each form reports.
   const TD = (name) => `tenant-deployment-${name}`;
   const TD_PROFILES = ["writer", "init", "reader", "scaling"];
-  const TD_FIELDS = ["operation", "name", "max-vectors", "resources", "secrets", "archive-target", "archive-request-id", "readers-tenant", "readers-mode", "readers-min", "readers-max",
+  const TD_FIELDS = ["operation", "name", "max-vectors", "resources", "secrets", "archive-target", "archive-request-id", "reader-trust", "readers-tenant", "readers-mode", "readers-min", "readers-max",
     "readers-routing", "readers-request-id", "readers-origin", "retire-tenant", "retire-receipt", "retire-reason", "ready-app", "ready-validator",
     ...TD_PROFILES.flatMap((p) => [`${p}-file`, `${p}-text`])].map(TD);
   const TD_BUTTONS = ["check", "cancel", "create", "readers", "retire", "ready"].map(TD);
@@ -887,11 +947,18 @@
       "tenant-deployment-status", "tenant-deployment-list", "tenant-deployment-refresh", "tenant-deployment-next", "tenant-deployment-help", "tenant-deployment-result",
       ...TD_FIELDS, ...TD_BUTTONS, ...TD_NOTES, ...Object.values(TD_MESSAGES), ...TD_GRANT_FIELDS, ...TD_DELIVERY,
       "tenant-deployment-operation-status", "tenant-deployment-operation-facts", "tenant-deployment-operation-help",
-      TD("readers-present"), TD("readers-plan-help"),
+      TD("readers-present"), TD("readers-plan-help"), TD("reader-trust-bundle"),
     ];
     for (const name of controls) if (!$(name)) throw new Error(`admin markup is missing control #${name}`);
     const readersPresent = $(TD("readers-present")), readerRequestId = $(TD("readers-request-id")), readerPlanHelp = $(TD("readers-plan-help"));
     const readerOrigin = $(TD("readers-origin"));
+    // The last verified public reader bundle, shown as plain text only (never stored); cleared by any later create and on sign-out.
+    const readerTrust = $(TD("reader-trust")), readerTrustBundle = $(TD("reader-trust-bundle"));
+    const tdShowReaderTrust = (bundle) => {
+      readerTrustBundle.textContent = bundle ? JSON.stringify(bundle, null, 2) : "";
+      readerTrustBundle.hidden = !bundle;
+    };
+    tdShowReaderTrust(null);
     // Tenant deployments: the list is paged by operation ID and nothing loads until Load operations.
     // The forms below it only record requests (create, readers, retire) or a cancel; each asks for confirmation first.
     let tdAfter = null, tdPage = 0;
@@ -1135,27 +1202,38 @@
         tdShowReadersPlan();
       }
       for (const p of form === "tdCreate" ? ["writer", "init"] : form === "tdReaders" ? ["reader", "scaling"] : []) $(TD(`${p}-note`)).textContent = "";
+      if (form === "tdCreate") readerTrust.checked = false;
       delete tdPending[form];
     }
-    // Records one request. The key is reused only while the exact same request is retried after an unknown outcome.
+    // Records one request. The key is reused only while the exact same request (sent path included) is retried after an
+    // unknown outcome; a planned UUID is never resent with a different body or pairing choice.
     async function tdSubmit(mark, form, build) {
       need("tenantDeployments");
       const revision = tdReadersRevision, principal = tdPrincipal;
       const submission = await build();
       if (!current(mark)) return;
       const { request, contents, plan } = submission;
+      const paired = submission.readerTrust === true;
       const text = JSON.stringify([submission.path, request, contents]);
       const pending = tdPending[form];
       const retrying = pending?.text === text && pending.plan === plan?.operation && (!plan || pending.key === plan.requestId);
       const fingerprint = plan && sha256Hex(text);
       const checkPlan = () => {
+        if (form === "tdCreate" && paired !== (readerTrust.checked === true)) {
+          throw new Error("The paired reader trust choice changed while preparing this request. Review it and submit again; no request sent");
+        }
         if (!plan) return;
         if (form === "tdReaders" && (revision !== tdReadersRevision || principal !== tdPrincipal || readerRequestId.value !== plan.requestId || readerOrigin.value !== plan.origin)) {
           throw new Error("The reader plan changed while preparing this request. Review it and submit again; no request sent");
         }
-        if (tdSentPlans.has(plan.operation) && tdSentPlans.get(plan.operation) !== fingerprint) {
-          const earlier = tdPending[form]?.plan === plan.operation
-            ? "The earlier request's outcome is unknown." : "This planned UUID was already used.";
+        const sent = tdSentPlans.get(plan.operation);
+        if (sent && sent.fingerprint !== fingerprint) {
+          const unknown = tdPending[form]?.plan === plan.operation;
+          if (form === "tdCreate" && sent.paired !== paired) {
+            const choice = sent.paired ? "on" : "off";
+            throw new Error(`${unknown ? "The earlier request with this planned UUID has an unknown outcome. It was" : "This planned UUID was already"} sent with Request paired reader trust ${choice}. Set it back to ${choice} and select Record create request again to repeat that request unchanged; do not use a new request UUID; no request sent`);
+          }
+          const earlier = unknown ? "The earlier request's outcome is unknown." : "This planned UUID was already used.";
           throw new Error(`${earlier} Retry the original request unchanged or use a new request UUID and matching profile; no request sent`);
         }
       };
@@ -1165,7 +1243,7 @@
       if (!await ctx.confirm(`${submission.confirm}${note}`)) { if (current(mark)) show(TD_MESSAGES[form], "Nothing was sent."); return; }
       if (!current(mark)) return;
       checkPlan();
-      if (plan) tdSentPlans.set(plan.operation, fingerprint);
+      if (plan) tdSentPlans.set(plan.operation, { fingerprint, paired });
       const entry = { text, key, plan: plan?.operation };
       tdPending[form] = entry;
       show(TD_MESSAGES[form], "Sending…");
@@ -1190,6 +1268,18 @@
         if (tdPending[form] === entry) error.deployRetry = true;
         throw error;
       }
+      const receipt = paired ? deploymentPairedReceipt(value, request) : null;
+      if (paired && !receipt) {
+        throw new Error(tdPending[form] === entry
+          ? "The server's answer did not confirm the paired reader trust, so no bundle is shown. The tenant may already be recorded. Select Record create request again without changing the form: it repeats the same planned request UUID, so the tenant is created at most once. Do not use a new request UUID or new keys to obtain trust."
+          : "The server's answer did not confirm the paired reader trust, so no bundle is shown.");
+      }
+      const bundle = receipt?.bundle;
+      if (paired && !bundle) {
+        if (tdPending[form] === entry) delete tdPending[form];
+        const view = tdShowOperation(ack);
+        throw new Error(`This Create operation has already ended (${view.headline}), so the server returns no reader trust for it and no bundle is shown. Select Check status to see how it ended.`);
+      }
       if (tdPending[form] === entry) tdClearForm(form);
       const view = tdShowOperation(ack);
       show(TD_MESSAGES[form], [
@@ -1200,15 +1290,23 @@
         `Next step: ${typeof ack.next_step === "string" ? ack.next_step : "--"}`,
         `Operation ID: ${view.operation ?? "--"} (now in the operation box below, where Cancel withdraws it)`,
         `Tenant ID: ${view.tenant ?? "--"}`,
+        ...(bundle ? [
+          `Paired reader trust: the PUBLIC reader verification bundle (delivery generation ${bundle.delivery_generation}) is shown below as plain text for the reader profile. It created no reader, approval, activation or deployment.`,
+          "Verify the operator key independently with the administrator before using it. The page does not keep it.",
+        ] : []),
       ].join("\n"));
+      if (bundle) tdShowReaderTrust(bundle);
       await tdReload(mark);
     }
-    on(TD("create"), "tdCreate", (mark) => tdSubmit(mark, "tdCreate", async () => deploymentCreateSubmission({
-      name: $(TD("name")).value, maxVectors: $(TD("max-vectors")).value,
-      writer: await tdProfile("writer", "Writer profile"), initialization: await tdProfile("init", "Initialization settings"),
-      resources: $(TD("resources")).value, secrets: $(TD("secrets")).value, archiveTarget: $(TD("archive-target")).value,
-      archiveRequestId: $(TD("archive-request-id")).value, principal: tdPrincipal,
-    })), deploymentExplain);
+    on(TD("create"), "tdCreate", (mark) => tdSubmit(mark, "tdCreate", async () => {
+      tdShowReaderTrust(null);
+      return deploymentCreateSubmission({
+        name: $(TD("name")).value, maxVectors: $(TD("max-vectors")).value,
+        writer: await tdProfile("writer", "Writer profile"), initialization: await tdProfile("init", "Initialization settings"),
+        resources: $(TD("resources")).value, secrets: $(TD("secrets")).value, archiveTarget: $(TD("archive-target")).value,
+        archiveRequestId: $(TD("archive-request-id")).value, principal: tdPrincipal, readerTrust: readerTrust.checked === true,
+      });
+    }), deploymentExplain);
     on(TD("readers"), "tdReaders", (mark) => tdSubmit(mark, "tdReaders", async () => {
       const present = $(TD("readers-mode")).value === "present";
       return deploymentReadersSubmission({
@@ -1454,7 +1552,7 @@
       tdStatus("Tenant deployment operations not loaded.", "idle");
       cList("tenant-deployment-list", [], () => null);
       tdPending = {}; tdCancelPending = null; tdOp = null; tdCancelRefused = null;
-      tdShowToken(null); tdAckFor = tdReplaceFor = null;
+      tdShowToken(null); tdAckFor = tdReplaceFor = null; tdShowReaderTrust(null);
       $(TD("operation-status")).textContent = "No operation selected.";
       cList(TD("operation-facts"), [], () => null);
       for (const id of Object.values(TD_MESSAGES)) show(id, "");
@@ -1491,7 +1589,7 @@
     RELEASE_PENDING, RELEASE_LOST, RELEASE_REFUSED, deploymentPrincipal, deploymentApiScope, deploymentCancelOwner,
     deploymentCancelScope, DEPLOY_RETRY_AFTER_FIX, deliveryGrant, deliveryState, deliveryRequest, deliveryMask,
     deliveryBound, deliveryGrantText, DELIVERY_OPS, DELIVERY_HINTS, DELIVERY_UNKNOWN, TD_MESSAGES,
-        deploymentReadyRequest, deploymentReadyReport, READY_HINTS,
+    deploymentReadyRequest, deploymentReadyReport, READY_HINTS, deploymentPairedReceipt,
   };
   const api = { init, utils };
   if (typeof window !== "undefined") window.VLiteTenantDeployments = api;

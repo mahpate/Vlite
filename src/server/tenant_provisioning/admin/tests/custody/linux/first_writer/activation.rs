@@ -214,16 +214,16 @@ impl Dispatched {
 
         // Replay the real sequence-3 to sequence-4 transition only on a
         // private coordination copy. Never rewind the live writer's head.
-        let (meta, prefix) = port.coordination();
-        let authority = format!("{prefix}authority.json");
-        let overlay = Arc::new(Fork::snapshot(&*meta, &prefix));
+        let (meta, archive_prefix) = port.coordination();
+        let authority = format!("{archive_prefix}authority.json");
+        let overlay = Arc::new(Fork::snapshot(&*meta, &archive_prefix));
         let current = port.read_authority().unwrap().unwrap();
         assert_eq!(overlay.frozen[&authority].etag, current.etag);
         overlay.local.set_raw(&authority, &prior.bytes);
         let mut data: Target = serde_json::from_slice(self.file("archive-target-g1")).unwrap();
         assert!(data.coordination_container.take().is_some());
         let archive = local_sets(&data).unwrap().coordination().0;
-        let isolated = Sets::new(overlay.clone(), archive, false, prefix);
+        let isolated = Sets::new(overlay.clone(), archive, false, archive_prefix);
         let mut earlier = isolated.read_authority().unwrap().unwrap();
         assert_eq!(earlier.record.head.as_ref().unwrap().sequence, 3);
         assert_ne!(prior.etag, current.etag);
@@ -231,43 +231,63 @@ impl Dispatched {
         earlier.record.head.clone_from(&current.record.head);
         earlier.record.revision.clone_from(&current.record.revision);
         assert_eq!(earlier.record, current.record);
-        let control = Arc::downgrade(&self.fork);
         use crate::server::cloud_backup::fake::Op;
-        // The first control CAS reserves the route. Advance the authority
-        // during the second CAS, which withdraws its reader endpoint.
-        let withdraw = object.clone();
-        self.fork.local.hook(Op::Put, &object, move || {
-            control
-                .upgrade()
-                .unwrap()
-                .local
-                .hook(Op::Put, &withdraw, move || {
-                    overlay.local.remove(&authority);
-                });
-        });
         let racing = worker::ReaderEvidence {
             coordination: Some(Rc::new(isolated)),
             scope: evidence.scope.clone(),
             observe: Some(Box::new(|_| panic!("no origin confirmed yet"))),
         };
-        worker::exercise_reader_update(
-            &d.objects,
-            ops,
-            &racing,
-            &self.resolved,
-            &resolved,
-            op,
-            ATTEMPT,
+        // The second control CAS withdraws the endpoint. A move at the
+        // subsequent journal CAS spends the action, so use a separate copy.
+        let race = |fork: &Arc<Fork>, controller: &Deployments, during_record: bool| {
+            let control = Arc::downgrade(fork);
+            let withdraw = object.clone();
+            let record = ops.name(op, "journal.json");
+            let head = overlay.clone();
+            let name = authority.clone();
+            let advance = move || head.local.remove(&name);
+            fork.local.hook(Op::Put, &object, move || {
+                let local = control.upgrade().unwrap();
+                local.local.hook(Op::Put, &withdraw, move || {
+                    if during_record {
+                        control
+                            .upgrade()
+                            .unwrap()
+                            .local
+                            .hook(Op::Put, &record, advance);
+                    } else {
+                        advance();
+                    }
+                });
+            });
+            worker::exercise_reader_update(
+                (&controller.objects, &controller.ops),
+                &racing,
+                &self.resolved,
+                &resolved,
+                op,
+                ATTEMPT,
+                during_record,
+            );
+            assert_eq!(
+                racing
+                    .coordination
+                    .as_ref()
+                    .unwrap()
+                    .read_authority()
+                    .unwrap()
+                    .unwrap(),
+                current
+            );
+        };
+        let copy = Arc::new(Fork::snapshot(&*self.fork, "bootstrap/"));
+        race(
+            &copy,
+            &Deployments::new(copy.clone(), &object, &prefix),
+            true,
         );
-        assert_eq!(
-            racing
-                .coordination
-                .unwrap()
-                .read_authority()
-                .unwrap()
-                .unwrap(),
-            current
-        );
+        overlay.local.set_raw(&authority, &prior.bytes);
+        race(&self.fork, d, false);
         assert_eq!(port.read_authority().unwrap().unwrap(), current);
         let change = reader_inputs::Materialization::of(ops, op, &resolved);
         let [_, (name, bytes)] = change.objects();

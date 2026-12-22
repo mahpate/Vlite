@@ -133,8 +133,9 @@ pub(super) enum Poll {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum ArmError {
-    /// The reader permission check failed locally before sending the request.
-    ReaderEvidenceUnproven,
+    /// A reader pre-send check refused locally; nothing was sent. Carries
+    /// the sanitized refusal the spent step settles with.
+    ReaderCheck(ApiError),
     /// The platform refused the request; it took no effect.
     Refused(String),
     /// Whether the request took effect is unknown.
@@ -2853,11 +2854,24 @@ impl<'a> Driver<'a> {
         call: Call,
         scope: Option<&PinScope>,
     ) -> Result<Dispatched, ApiError> {
+        // A fresh Managed reader send also rereads the admitted authority
+        // after the record and any token refresh; a move refuses it. The
+        // pin lease is checked before that (an expired one still wins) and
+        // again after it, since the authority read can block.
+        let enrollment = scope.and(self.reader_admission.map(|(proof, _)| proof));
+        let pinned = |scope: &PinScope| {
+            scope
+                .check(self.intent, &self.fence)
+                .map_err(|_| ArmError::ReaderCheck(evidence::unproven()))
+        };
         let check = || {
-            if let Some(scope) = scope {
-                scope
-                    .check(self.intent, &self.fence)
-                    .map_err(|_| ArmError::ReaderEvidenceUnproven)?;
+            let Some(scope) = scope else {
+                return Ok(());
+            };
+            pinned(scope)?;
+            if let Some(proof) = &enrollment {
+                proof.current().map_err(ArmError::ReaderCheck)?;
+                pinned(scope)?;
             }
             Ok(())
         };
@@ -2871,8 +2885,7 @@ impl<'a> Driver<'a> {
                 }
                 // The CAS spent the action. Settle only this known no-send;
                 // never turn an uncertain request into a new dispatch.
-                Err(ArmError::ReaderEvidenceUnproven) => {
-                    let error = evidence::unproven();
+                Err(ArmError::ReaderCheck(error)) => {
                     self.settle(sequence, &failure(error.code))?;
                     Err(error)
                 }

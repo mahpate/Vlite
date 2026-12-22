@@ -842,15 +842,6 @@ impl ArmClient {
         if subject.is_some() && ManagementSubject::of(&token).as_ref() != subject {
             return Err(refused(ASSOCIATION_UNPROVEN));
         }
-        // A token refresh can leave even the first readback out of time.
-        // Only refuse before dispatch; expiry after sending cannot undo a PUT.
-        let now = self
-            .clock
-            .now()
-            .ok_or_else(|| refused("clock_unavailable"))?;
-        if now >= deadline {
-            return Err(refused("observation_expired"));
-        }
         let request = self
             .http
             .put(self.url(&call.resource, ""))
@@ -858,6 +849,16 @@ impl ArmClient {
             .header("content-type", "application/json")
             .body(body);
         check()?;
+        // A token refresh or the final check (which may reread the writer
+        // authority) can leave even the first readback out of time. Only
+        // refuse before dispatch; expiry after sending cannot undo a PUT.
+        let now = self
+            .clock
+            .now()
+            .ok_or_else(|| refused("clock_unavailable"))?;
+        if now >= deadline {
+            return Err(refused("observation_expired"));
+        }
         let sent = request.send();
         let Ok(response) = sent else {
             return Ok(base);
@@ -8244,12 +8245,16 @@ mod tests {
         })
         .unwrap();
         let result = arm.begin_checked(&call(&id, reader_create()), &|| {
-            valid
-                .load(Ordering::SeqCst)
-                .then_some(())
-                .ok_or(ArmError::ReaderEvidenceUnproven)
+            valid.load(Ordering::SeqCst).then_some(()).ok_or_else(|| {
+                ArmError::ReaderCheck(crate::server::tenant_provisioning::aca::evidence::unproven())
+            })
         });
-        assert_eq!(result, Err(ArmError::ReaderEvidenceUnproven));
+        assert_eq!(
+            result,
+            Err(ArmError::ReaderCheck(
+                crate::server::tenant_provisioning::aca::evidence::unproven()
+            ))
+        );
         assert_eq!(fake.finish().len(), 1);
     }
 
@@ -8868,6 +8873,28 @@ mod tests {
         assert_eq!(handle, v1(format!("resource:{id}")));
         assert_eq!(arm.poll(&handle), Err(ArmError::Unknown));
         assert_eq!(fake.finish().len(), 2);
+    }
+
+    /// The final pre-send check can block (it rereads the writer
+    /// authority): one that outlives the observation budget sends nothing.
+    #[test]
+    fn a_bound_create_needs_observation_time_left_after_its_final_check() {
+        let id = bound_app();
+        let (listener, base) = bind();
+        let mut arm = bound_adapter(&base, &id);
+        let clock = TestClock::install(&mut arm, START);
+        let fake = serve(listener, vec![clock.during(jwt_token(), DEADLINE - 1)]);
+        let checks = std::cell::Cell::new(0);
+        let result = arm.begin_checked(&call(&id, create()), &|| {
+            checks.set(checks.get() + 1);
+            if checks.get() == 2 {
+                clock.set(DEADLINE);
+            }
+            Ok(())
+        });
+        assert_eq!(checks.get(), 2);
+        assert_eq!(result, Err(refused("observation_expired")));
+        assert_eq!(fake.finish().len(), 1);
     }
 
     /// Whatever the reply, nothing is retried: a dropped connection, a 5xx,

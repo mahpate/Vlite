@@ -1701,6 +1701,26 @@ Leaving both archive fields blank preserves the unbound request; no later
 step attaches the deployment link. Binding makes a generated installer
 eligible for opt-in seeding, not deployment, reader approval or routing.
 
+**Prepare a reader from the same Create.** Before writer delivery, opt in
+to reader trust on the dedicated tenant form. Use an automatically seeded
+installer with archive and control prefixes under `tenants/<deployment_id>/`.
+The controller pins the public verification bundle to this Create. Check
+the first key's ID, public key and delivery generation against the operator's
+independent gateway bundle. The second key must be the distinct validator
+for the returned tenant. Stop on any mismatch; do not rotate keys or
+create a second tenant to recover a missing response. Check the operation
+and retry only the identical request with the same principal and UUID.
+The dashboard checks the returned writer settings against the request
+even on a terminal replay. Status and terminal replays do not return
+the bundle.
+
+Use the checked public JSON as `GatewayVerificationBundle` for
+`New-VLiteHaTenantReaderProfile` with that tenant ID and a different
+request UUID. Submit the resulting profile and scaling rule in **Configure
+reader replicas**, keeping reads on the writer. These are separate requests.
+The bundle is not a credential or an approval. Neither request launches
+an app or enables a route. Leave the option off for an ordinary Create.
+
 **Status.** `GET /v1/admin/tenant-deployment-operations/{operation}` (or
 `status`) shows `phase` (`accepted`, `reserved`, `cancelling`, `activated`,
 `succeeded`, `cancelled`, `retired`), `next_step`, the generation tokens
@@ -2951,10 +2971,15 @@ or the permission evidence expires (`reader_evidence_unproven`), the reader
 endpoint stays withdrawn. The writer route and reservation are unchanged.
 If no update was recorded, the same attempt can retry with fresh evidence.
 
-Permission must still hold after the action is recorded and, for a create,
-after management token refresh. If it expires there, the adapter sends no
-mutation. The recorded action is spent: a retry cannot send it again. This
-local check cannot prevent a pause or a permission change in transit.
+After recording a fresh create or scale update, the driver checks that the
+Managed writer authority still has the revision and ETag used for sizing.
+The create adapter repeats the check after obtaining its management token.
+Even rewriting identical authority bytes changes the ETag. A changed
+or unreadable authority stops the request. Pin permission must still hold
+after the authority read, and the create must have time left for readback.
+If a final check fails, no mutation is sent and the recorded action is
+spent. An uncertain response after sending is **not** a local refusal.
+These checks cannot prevent a pause or a change while a request is in transit.
 An already dispatched action can still reconcile by readback after growth;
 it cannot send another create or update. The app and revision inventory
 reject unexpected storage or a workload profile inconsistent with the

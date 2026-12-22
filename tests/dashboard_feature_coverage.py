@@ -297,10 +297,15 @@ chain("GET", "/v1/admin/tenant-deployment-operations", "tenant-deployment-refres
 SUBMIT = ("async function tdSubmit(mark, form, build)",
           'ctx.api("POST", submission.path, { idempotency_key: key, request, contents }, { data: false, inspectorSummary }')
 chain("POST", "/v1/admin/tenant-deployments", "tenant-deployment-create", (
-    ('on(TD("create"),', 'tdSubmit(mark, "tdCreate", async () => deploymentCreateSubmission('),
+    ('on(TD("create"),', 'tdSubmit(mark, "tdCreate", async () => {'),
+    ('on(TD("create"),', "return deploymentCreateSubmission("),
     SUBMIT,
-    ("function deploymentCreateSubmission(form)", "path: DEPLOY_SUBMIT, request,"),
+    ("function deploymentCreateSubmission(form)", "path: readerTrust ? `${DEPLOY_SUBMIT}${DEPLOY_READER_TRUST}` : DEPLOY_SUBMIT, request,"),
     ("const DEPLOY_SUBMIT =", '"/v1/admin/tenant-deployments"'),
+    # The default-off paired reader trust opt-in adds only the query; check the matching Create receipt.
+    ('on(TD("create"),', 'readerTrust: readerTrust.checked === true'),
+    ("const DEPLOY_READER_TRUST =", '"?reader_trust=true"'),
+    ("async function tdSubmit(mark, form, build)", "const receipt = paired ? deploymentPairedReceipt(value, request) : null;"),
 ), "tenant-deployments.js")
 chain("POST", "/v1/admin/tenant-deployments/{tenant}/readers", "tenant-deployment-readers", (
     ('on(TD("readers"),', 'tdSubmit(mark, "tdReaders",'),

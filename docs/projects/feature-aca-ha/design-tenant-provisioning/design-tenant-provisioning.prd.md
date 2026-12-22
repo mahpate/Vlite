@@ -2183,6 +2183,14 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   authorize deployment, activate a route or release the Create. Connected
   coverage uses real TLS, a configured writer and Azurite with scripted
   ARM responses, not an ACA deployment.
+- **ITEM-024/010 paired dashboard Create:** let an administrator request
+  `reader_trust=true` explicitly on a planned encrypted Create with a
+  tenant-scoped control projection. Keep ordinary Create unchanged. Check
+  the operation, redacted desired inputs, reservation, public keys and tenant-specific
+  validator before displaying the bundle. Keep the pairing choice bound
+  to the retry and clear the result on sign-out. The operator still checks
+  the gateway key independently. Submitting the resulting reader profile
+  is a separate intent, not approval, deployment or routing.
 - **Reader inputs:** `reader_plan` requires the original acknowledgement,
   held Create, recorded signer and trust bundle, serving E2 and verified
   claim and first-head receipts. Reconstruct the exact writer review from
@@ -2239,6 +2247,10 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   new effect. Expiry during withdrawal leaves the reader unpublished but
   permits the same holder to retry with fresh evidence. Check again after
   the journal CAS and after token acquisition, immediately before sending.
+  For a fresh Managed create or scale, reread the admitted authority and
+  require the original revision and ETag, then check pin permission after
+  the blocking read. The create adapter must still have observation time
+  left. Do not impose the old head version on readback-only reconciliation.
   For a known local refusal, settle the recorded action as failed without
   sending or replaying it. Never treat an unknown outcome as a refusal.
   A local lease check is not a platform fence.

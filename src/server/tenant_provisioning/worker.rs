@@ -802,17 +802,16 @@ pub(super) fn installer_test_proofs() -> Proofs {
     tests::full()
 }
 
-/// The fixture advances the authority during withdrawal. Only a fresh
-/// observation may issue the update; publication still requires readback.
+/// A moved authority permits a fresh attempt only before recording.
 #[cfg(all(test, target_os = "linux"))]
 pub(super) fn exercise_reader_update(
-    objects: &Objects,
-    ops: &Operations,
+    (objects, ops): (&Objects, &Operations),
     evidence: &ReaderEvidence,
     original: &reader_inputs::Resolved,
     change: &reader_inputs::Resolved,
     operation: &str,
     attempt: &str,
+    during_record: bool,
 ) {
     let run = |adapter: &Adapter<'_>| {
         let result = work_readers(
@@ -861,7 +860,7 @@ pub(super) fn exercise_reader_update(
     assert_eq!(update(), Some("reader_enrollment_stale"));
     let journal = ops.journal(operation).unwrap();
     assert_eq!(journal.attempt.as_deref(), Some(attempt));
-    assert!(!aca::reader_update_dispatched(&journal));
+    assert_eq!(aca::reader_update_dispatched(&journal), during_record);
     assert_eq!(arm.calls(), 0);
     assert!(arm.staged_readers().is_empty());
     assert!(ops.terminal(operation).unwrap().is_none());
@@ -875,6 +874,23 @@ pub(super) fn exercise_reader_update(
             ..
         })
     ));
+    if during_record {
+        assert_eq!(
+            journal.steps.last().unwrap().outcome,
+            StepOutcome::Settled {
+                observed: "failed:reader_enrollment_stale".into()
+            }
+        );
+        assert_eq!(update(), Some("cloud_action_failed"));
+        assert_eq!(ops.journal(operation).unwrap(), journal);
+        assert_eq!(arm.calls(), 0);
+        assert!(arm.staged_readers().is_empty());
+        assert_eq!(
+            objects.read().unwrap().0.record_for(&original.tenant_id),
+            Some(&withdrawn)
+        );
+        return;
+    }
     assert_eq!(update(), Some("served_endpoint_unproven"));
     assert!(arm.staged_readers().is_empty());
     assert_eq!(

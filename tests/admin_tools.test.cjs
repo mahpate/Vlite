@@ -38,7 +38,7 @@ const ids = ["tenant-list", "tenant-name", "tenant-max-vectors", "tenant-create"
   "auto-failover-status", "auto-failover-facts", "auto-failover-refresh", "auto-failover-toggle", "auto-failover-help", "auto-failover-result",
   "tenant-deployment-status", "tenant-deployment-list", "tenant-deployment-refresh", "tenant-deployment-next", "tenant-deployment-help", "tenant-deployment-result",
   ...["operation", "operation-status", "operation-facts", "operation-help", "operation-message", "check", "cancel",
-    "name", "max-vectors", "resources", "secrets", "archive-target", "archive-request-id", "create", "create-message",
+    "name", "max-vectors", "resources", "secrets", "archive-target", "archive-request-id", "reader-trust", "reader-trust-bundle", "create", "create-message",
     "readers-tenant", "readers-mode", "readers-present", "readers-request-id", "readers-origin", "readers-plan-help", "readers-min", "readers-max", "readers-routing", "readers", "readers-message",
     "retire-tenant", "retire-receipt", "retire-reason", "retire", "retire-message",
     "grant-name", "grant-days", "grant-graphs", "issue", "ack-confirm", "ack-text", "acknowledge", "replace-confirm", "replace-text", "replace",
@@ -1515,7 +1515,7 @@ async function tenantDeploymentWriteTests() {
   const { sha256Hex, deploymentContent, deploymentCreateSubmission, deploymentReadersSubmission, deploymentRetireSubmission, deploymentTerminal, deploymentView,
     deploymentCancelRequest, deploymentCancelConfirm, deploymentRetryable, deploymentProfileText, deploymentExplain, DEPLOY_HINTS, DEPLOY_SETTLED,
     deploymentAck, deploymentReleasePending, deploymentReleaseConfirm, deploymentSavedCancel, DEPLOY_PHASES, DEPLOY_KINDS, RELEASE_PENDING, RELEASE_LOST, RELEASE_REFUSED,
-    deploymentPrincipal, deploymentCancelOwner, deploymentCancelScope, deploymentApiScope, READY_HINTS } = utils;
+    deploymentPrincipal, deploymentCancelOwner, deploymentCancelScope, deploymentApiScope, READY_HINTS, deploymentPairedReceipt } = utils;
   const nodeSha = (data) => require("node:crypto").createHash("sha256").update(data).digest("hex");
   const plain = (value) => JSON.parse(JSON.stringify(value));
   const fail = (status, code) => Object.assign(new Error(`HTTP ${status}: ${code}: x`), { status, code });
@@ -1646,6 +1646,101 @@ async function tenantDeploymentWriteTests() {
   assert.throws(() => deploymentCreateSubmission({ ...boundForm, writer: '{"seed_configuration":{"encryption":{"mode":"none"}}}' }),
     /encrypted writer profile.*no request sent/i);
 
+  // ITEM-024/010 paired reader trust: an explicit opt-in (off by default) on a planned encrypted create whose archive and
+  // control prefixes lie under tenants/<deployment_id>/ and whose writer client IDs are not zero. The idempotent request and
+  // its contents are unchanged; the builder adds ?reader_trust=true to the sent path, which is part of the fingerprint.
+  assert.equal(Object.hasOwn(bound, "readerTrust"), false);
+  assert.doesNotMatch(bound.confirm, /reader trust/i);
+  const pairedTarget = { ...target, prefix: "tenants/acme-ha/data/", control_projection: { ...control_projection, prefix: "tenants/acme-ha/" } };
+  const pairedForm = { ...boundForm, archiveTarget: JSON.stringify(pairedTarget), readerTrust: true };
+  const paired = deploymentCreateSubmission(pairedForm);
+  const unpaired = deploymentCreateSubmission({ ...pairedForm, readerTrust: false });
+  assert.deepEqual([paired.path, paired.readerTrust, unpaired.path, Object.hasOwn(unpaired, "readerTrust")],
+    ["/v1/admin/tenant-deployments?reader_trust=true", true, "/v1/admin/tenant-deployments", false]);
+  assert.deepEqual(plain([paired.request, paired.contents, paired.plan]), plain([unpaired.request, unpaired.contents, unpaired.plan]));
+  assert.match(paired.confirm, /paired reader trust[\s\S]*PUBLIC reader verification bundle[\s\S]*no reader[\s\S]*approval[\s\S]*activation[\s\S]*deployment/i);
+  assert.doesNotMatch(unpaired.confirm, /reader trust/i);
+  const zeroClient = "00000000-0000-0000-0000-000000000000";
+  for (const [label, form] of [
+    ["unbound", { ...pairedForm, archiveTarget: "", archiveRequestId: "" }],
+    ["no projection", { ...pairedForm, archiveTarget: JSON.stringify({ ...pairedTarget, control_projection: undefined }) }],
+    ["legacy prefix", { ...pairedForm, archiveTarget: JSON.stringify(target) }],
+    ["partial segment", { ...pairedForm, archiveTarget: JSON.stringify({ ...pairedTarget, prefix: "tenants/acme-hax/" }) }],
+    ["case variant", { ...pairedForm, archiveTarget: JSON.stringify({ ...pairedTarget, deployment_id: "Acme-ha" }) }],
+    ["control outside", { ...pairedForm, archiveTarget: JSON.stringify({ ...pairedTarget, control_projection: { ...control_projection, prefix: "tenants/acme-ha-2/" } }) }],
+    ["control root", { ...pairedForm, archiveTarget: JSON.stringify({ ...pairedTarget, control_projection: { ...control_projection, prefix: "tenants/" } }) }],
+    ["zero client", { ...pairedForm, archiveTarget: JSON.stringify({ ...pairedTarget, writer_identities: [{ ...identity, client_id: zeroClient }] }) }],
+  ]) {
+    assert.throws(() => deploymentCreateSubmission(form), /reader trust[\s\S]*no request sent/i, label);
+    assert.doesNotThrow(() => deploymentCreateSubmission({ ...form, readerTrust: false }), label);
+  }
+
+  // The returned bundle is checked against TenantReaderTrust (src/openapi.json) and against the fresh linked reservation it pins.
+  const K1 = `${"a".repeat(42)}E`, K2 = `${"b".repeat(42)}Q`;
+  const freshObserved = { reserved: true, routed: false, cancellation_requested: false, release_pending: false, journal_steps: 2, uncertain_steps: 0, terminal: false };
+  const desiredCreate = (p) => ({ ...paired.request, writer_profile: nodeSha(p.writer), secret_versions: 1 });
+  const linkedOp = (id, extra = {}) => op(id, { request_digest: "e".repeat(64), observed: freshObserved, desired: desiredCreate({ writer }), ...extra });
+  const trustOp = linkedOp(boundOperation);
+  const trust = { schema_version: 1, delivery_generation: 1, keys: [{ kid: "operator-1", public_key: K1 }, { kid: `validator-${T}`, public_key: K2 }] };
+  const answer = (t = trust, extra = {}) => ({ duplicate: false, operation: trustOp, reader_trust: t, ...extra });
+  assert.deepEqual(plain(deploymentPairedReceipt(answer(), paired.request).bundle), trust);
+  assert.equal(deploymentPairedReceipt(answer({ ...trust, delivery_generation: Number.MAX_SAFE_INTEGER }), paired.request).bundle.delivery_generation, Number.MAX_SAFE_INTEGER);
+  assert.deepEqual(plain(deploymentPairedReceipt(answer({ delivery_generation: 1, keys: trust.keys, schema_version: 1 }), paired.request).bundle), trust);
+  const badKey = (i, key) => ({ ...trust, keys: trust.keys.map((k, j) => (i === j ? key : k)) });
+  for (const [label, value, operation = trustOp] of [
+    ["missing", { duplicate: false, operation: trustOp }],
+    ["null", answer(null)],
+    ["array", answer([trust])],
+    ["extra answer field", answer(trust, { note: "x" })],
+    ["duplicate not boolean", answer(trust, { duplicate: "false" })],
+    ["extra trust field", answer({ ...trust, private_key: "x" })],
+    ["schema 2", answer({ ...trust, schema_version: 2 })],
+    ["schema text", answer({ ...trust, schema_version: "1" })],
+    ["generation 0", answer({ ...trust, delivery_generation: 0 })],
+    ["generation negative", answer({ ...trust, delivery_generation: -1 })],
+    ["generation fraction", answer({ ...trust, delivery_generation: 1.5 })],
+    ["generation unsafe", answer({ ...trust, delivery_generation: 2 ** 53 })],
+    ["generation text", answer({ ...trust, delivery_generation: "1" })],
+    ["one key", answer({ ...trust, keys: [trust.keys[0]] })],
+    ["three keys", answer({ ...trust, keys: [...trust.keys, { kid: "other", public_key: `${"c".repeat(42)}A` }] })],
+    ["keys object", answer({ ...trust, keys: { 0: trust.keys[0], 1: trust.keys[1] } })],
+    ["extra key field", answer(badKey(0, { ...trust.keys[0], d: "x" }))],
+    ["upper kid", answer(badKey(0, { kid: "Operator", public_key: K1 }))],
+    ["long kid", answer(badKey(0, { kid: "o".repeat(65), public_key: K1 }))],
+    ["padded key", answer(badKey(0, { kid: "operator-1", public_key: `${K1}=` }))],
+    ["non-canonical key", answer(badKey(0, { kid: "operator-1", public_key: `${"a".repeat(42)}B` }))],
+    ["standard base64", answer(badKey(0, { kid: "operator-1", public_key: `${"a".repeat(41)}+E` }))],
+    ["validator first", answer({ ...trust, keys: [trust.keys[1], trust.keys[0]] })],
+    ["validator-prefixed operator", answer(badKey(0, { kid: "validator-x", public_key: K1 }))],
+    ["other tenant validator", answer(badKey(1, { kid: `validator-${"d".repeat(32)}`, public_key: K2 }))],
+    ["same keys", answer(badKey(1, { kid: `validator-${T}`, public_key: K1 }))],
+    ["missing desired", answer(), linkedOp(boundOperation, { desired: undefined })],
+    ["different writer", answer(), linkedOp(boundOperation, { desired: { ...trustOp.desired, writer_profile: "f".repeat(64) } })],
+    ["different projection", answer(), linkedOp(boundOperation, { desired: { ...trustOp.desired, archive_target: target } })],
+    ["unredacted secrets", answer(), linkedOp(boundOperation, { desired: paired.request })],
+    ["accepted", answer(), linkedOp(boundOperation, { phase: "accepted" })],
+    ["not reserved", answer(), linkedOp(boundOperation, { observed: { ...freshObserved, reserved: false } })],
+    ["routed", answer(), linkedOp(boundOperation, { observed: { ...freshObserved, routed: true } })],
+    ["cancelling", answer(), linkedOp(boundOperation, { observed: { ...freshObserved, cancellation_requested: true } })],
+    ["release pending", answer(), linkedOp(boundOperation, { observed: { ...freshObserved, release_pending: true } })],
+    ["release pending missing", answer(), linkedOp(boundOperation, { observed: { ...freshObserved, release_pending: undefined } })],
+    ["release pending text", answer(), linkedOp(boundOperation, { observed: { ...freshObserved, release_pending: "false" } })],
+    ["receipt", answer(), linkedOp(boundOperation, { receipt_digest: "f".repeat(64) })],
+    ["receipt missing", answer(), linkedOp(boundOperation, { receipt_digest: undefined })],
+    ["request digest missing", answer(), op(boundOperation, { observed: freshObserved })],
+    ["request digest upper", answer(), linkedOp(boundOperation, { request_digest: "E".repeat(64) })],
+    ["request digest short", answer(), linkedOp(boundOperation, { request_digest: "e".repeat(63) })],
+    ["uncertain", answer(), linkedOp(boundOperation, { observed: { ...freshObserved, uncertain_steps: 1 } })],
+    ["terminal", answer(), linkedOp(boundOperation, { observed: { ...freshObserved, terminal: true } })],
+    ["not create", answer(), linkedOp(boundOperation, { kind: "set_readers" })],
+    ["bad tenant", answer(), linkedOp(boundOperation, { tenant_id: T.toUpperCase() })],
+  ]) assert.equal(deploymentPairedReceipt({ ...value, operation }, paired.request), null, label);
+  assert.equal(deploymentPairedReceipt(answer(trust, { operation: linkedOp(boundOperation, { tenant_id: "d".repeat(32) }) }), paired.request), null);
+  for (const code of ["reader_trust_unavailable", "reader_trust_mismatch", "archive_target_namespace_mismatch"]) assert.ok(DEPLOY_SETTLED.has(code), code);
+  assert.match(DEPLOY_HINTS.reader_trust_unavailable, /control projection[\s\S]*delivery[\s\S]*Do not use a new request UUID/);
+  assert.match(DEPLOY_HINTS.reader_trust_mismatch, /Do not use a new request UUID or new keys[\s\S]*administrator/);
+  assert.match(DEPLOY_HINTS.archive_target_namespace_mismatch, /tenants\/[\s\S]*deployment_id[\s\S]*Nothing was recorded/);
+
   // Readers: a present fleet references both profiles; absent sends no contents.
   const R = "reader: {}\n", S = "scale: cpu above 70\n";
   const readers = deploymentReadersSubmission({ tenant: ` ${T.toUpperCase()} `, mode: "present", min: "1", max: " 3 ", routing: "writer_only", reader: R, scaling: S });
@@ -1742,7 +1837,7 @@ async function tenantDeploymentWriteTests() {
   // come only from the command line's flags and its --admin-dir lock: no route takes an admin directory or command-line flags.
   // deployment_operation_mismatch and seed_handoff_unconfigured (ITEM-024/010 writer custody) come only from the seed-writer and
   // deliver-writer-key verbs (the command line, or the server's own admin routes for those verbs), which this panel never calls.
-  // reader_trust_unavailable requires the paired helper's explicit reader_trust=true. The panel submits ordinary creates.
+  // reader_trust_unavailable comes from the explicit reader_trust=true opt-in, which the create form can now request, so it is explained.
   // The ready route reads the seed handoff as optional, so a missing handoff never raises seed_handoff_unconfigured there.
   // validator_signer_unproven is raised only by route activation (the worker and the command line). The ready route reports an
   // activation refusal as text in its success answer, never as an error, and without a qualified clock it names
@@ -1753,7 +1848,7 @@ async function tenantDeploymentWriteTests() {
     "control_state_clock_unavailable", "control_state_exists", "credential_delivery_unacknowledged", "deployment_operation_mismatch", "directory_invalid", "invalid_arguments",
     "lifecycle_cancellation_requested", "lifecycle_guard_held",
     "lifecycle_managed_tenant", "lifecycle_target_mismatch", "migration_source_released", "not_a_transfer", "operation_suffix_only",
-    "qualification_missing", "reader_trust_unavailable", "rollback_requires_reconciliation", "seed_handoff_unconfigured", "suffix_headless",
+    "qualification_missing", "rollback_requires_reconciliation", "seed_handoff_unconfigured", "suffix_headless",
     "tenant_migration_ack_required", "transfer_acknowledgement_mismatch", "transfer_dispatched", "transfer_indeterminate", "transfer_not_landed", "transfer_refused",
     "transfer_target_not_managed", "validator_signer_unproven"]);
   assert.ok(raised.size > 40, "the error code scan found too few codes; check the pattern");
@@ -1803,9 +1898,17 @@ async function tenantDeploymentWriteTests() {
   assert.match(READY_HINTS.ready_successor_unbound, /operation ID.*validator.*server operator/);
   assert.match(deploymentExplain(fail(409, "validator_unbound"), READY_HINTS), /^HTTP 409: validator_unbound: x\nThat validator credential ID is not/);
   // The explicit pending publisher's refusals are checked as the readiness form shows them (Wiring, below).
-  // The panel does not call the custody verbs or request paired installer trust.
-  for (const file of fs.readdirSync("src/dashboard").filter((name) => name.endsWith(".js")))
-    assert.doesNotMatch(fs.readFileSync(`src/dashboard/${file}`, "utf8"), /\/(?:seed-writer|deliver-writer-key)\b|\breader_trust\b/, file);
+  // The panel never calls the custody verbs. It requests paired installer trust only through the create form's explicit
+  // opt-in: tenant-deployments.js holds the one ?reader_trust=true query, and no other dashboard script names reader_trust.
+  for (const file of fs.readdirSync("src/dashboard").filter((name) => name.endsWith(".js"))) {
+    const text = fs.readFileSync(`src/dashboard/${file}`, "utf8");
+    assert.doesNotMatch(text, /\/(?:seed-writer|deliver-writer-key)\b/, file);
+    if (file !== "tenant-deployments.js") assert.doesNotMatch(text, /\breader_trust\b/, file);
+    else {
+      assert.deepEqual(text.match(/reader_trust\s*=[^"]*/g), ["reader_trust=true"], file);
+      assert.equal(text.match(/"\?reader_trust=true"/g)?.length, 1, file);
+    }
+  }
   const readyOp = "0123456789abcdef0123456789abcdef";
   const readyApp = "/subscriptions/s/resourceGroups/rg/providers/Microsoft.App/containerApps/w-1";
   assert.deepEqual(JSON.parse(JSON.stringify(utils.deploymentReadyRequest(readyOp, ` ${readyApp} `, " abcdefgh2345 "))),
@@ -2151,6 +2254,145 @@ async function tenantDeploymentWriteTests() {
   assert.equal(el("archive-target").value, "");
   assert.equal(el("archive-request-id").value, "");
   assert.match(el("create-message").textContent, /^Recorded\. Submission did not deploy a writer or activate a route/);
+
+  // Paired reader trust (ITEM-024/010): off by default; ineligible bindings are refused before confirmation.
+  assert.deepEqual([el("reader-trust").checked, el("reader-trust-bundle").textContent, el("reader-trust-bundle").hidden], [false, "", true]);
+  assert.equal(ctx.calls.at(-2).path, "/v1/admin/tenant-deployments");
+  const pairedId = "33333333-4444-4555-8666-777777777777", pairedPlan = plan(pairedId);
+  const pairedOp = (extra = {}) => linkedOp(pairedPlan.operation, { desired: desiredCreate(pairedPlan), ...extra });
+  const fillPaired = (p, id) => {
+    el("name").value = "acme"; el("writer-text").value = p.writer; el("init-text").value = initialization; el("secrets").value = p.reference;
+    el("archive-target").value = JSON.stringify(pairedTarget); el("archive-request-id").value = id;
+    el("reader-trust").checked = true; el("reader-trust").change();
+  };
+  fillPaired(pairedPlan, pairedId);
+  el("archive-target").value = JSON.stringify(target);
+  const beforePaired = [ctx.calls.length, ctx.confirms.length];
+  await el("create").click();
+  assert.deepEqual([ctx.calls.length, ctx.confirms.length], beforePaired);
+  assert.match(el("create-message").textContent, /reader trust[\s\S]*tenants\/acme-ha\/[\s\S]*no request sent/);
+  el("archive-target").value = JSON.stringify(pairedTarget);
+  // A malformed or missing bundle on a fresh reserved create is not confirmed: the planned UUID and form stay for the same
+  // request, and nothing the server sent is shown.
+  ctx.responses.push({ duplicate: false, operation: pairedOp(), reader_trust: { ...trust, keys: [trust.keys[0], { kid: "not-for-display", public_key: K2 }] } });
+  await el("create").click();
+  const pairedPost = ctx.calls.at(-1);
+  assert.deepEqual([pairedPost.path, pairedPost.body.idempotency_key], ["/v1/admin/tenant-deployments?reader_trust=true", pairedId]);
+  assert.deepEqual(plain(pairedPost.body.request.archive_target), pairedTarget);
+  assert.match(ctx.confirms.at(-1), /paired reader trust[\s\S]*PUBLIC reader verification bundle/);
+  assert.match(el("create-message").textContent, /did not confirm the paired reader trust[\s\S]*same planned request UUID/);
+  assert.doesNotMatch(el("create-message").textContent, /not-for-display|^Recorded|new UUID and matching/);
+  assert.deepEqual([el("reader-trust-bundle").textContent, el("reader-trust-bundle").hidden], ["", true]);
+  assert.deepEqual([el("archive-request-id").value, el("reader-trust").checked], [pairedId, true]);
+  ctx.responses.push({ duplicate: true, operation: pairedOp({ desired: desiredCreate(nextPlan) }), reader_trust: trust });
+  await el("create").click();
+  assert.equal(el("reader-trust-bundle").textContent, "", "a receipt for a different writer cannot pair the reader");
+  assert.equal(el("archive-request-id").value, pairedId);
+  ctx.responses.push({ duplicate: true, operation: pairedOp() });
+  await el("create").click();
+  assert.deepEqual(plain(ctx.calls.at(-1).body), plain(pairedPost.body));
+  assert.match(ctx.confirms.at(-1), /repeats your earlier request whose outcome is unknown/);
+  assert.match(el("create-message").textContent, /did not confirm the paired reader trust/);
+  // The sent path is part of the fingerprint: an unknown paired Create is never silently downgraded under its key. The
+  // pending retry stays, and the message points back to the original choice, not to a new UUID.
+  el("reader-trust").checked = false; el("reader-trust").change();
+  const beforeToggle = [ctx.calls.length, ctx.confirms.length];
+  await el("create").click();
+  assert.deepEqual([ctx.calls.length, ctx.confirms.length], beforeToggle);
+  assert.match(el("create-message").textContent, /unknown outcome[\s\S]*Request paired reader trust on\. Set it back to on[\s\S]*do not use a new request UUID; no request sent/);
+  // Changing the choice while the confirmation is open is refused too.
+  el("reader-trust").checked = true; el("reader-trust").change();
+  ctx.answer = () => { el("reader-trust").checked = false; return true; };
+  const beforeConfirmToggle = ctx.calls.length;
+  await el("create").click();
+  ctx.answer = true;
+  assert.equal(ctx.calls.length, beforeConfirmToggle);
+  assert.match(el("create-message").textContent, /paired reader trust choice changed[\s\S]*no request sent/);
+  // Back on the original choice, the same pending request is repeated; a verified bundle is shown, rebuilt from checked fields.
+  el("reader-trust").checked = true; el("reader-trust").change();
+  ctx.responses.push({ duplicate: true, operation: pairedOp({ next_step: hostile }), reader_trust: { delivery_generation: 1, keys: trust.keys, schema_version: 1 } }, listed());
+  await el("create").click();
+  assert.match(ctx.confirms.at(-1), /repeats your earlier request whose outcome is unknown/);
+  assert.equal(ctx.calls.at(-2).path, "/v1/admin/tenant-deployments?reader_trust=true");
+  assert.deepEqual(plain(ctx.calls.at(-2).body), plain(pairedPost.body));
+  assert.deepEqual([el("reader-trust-bundle").textContent, el("reader-trust-bundle").hidden], [JSON.stringify(trust, null, 2), false]);
+  assert.match(el("create-message").textContent, /^Reused the same operation\. No second tenant was created\.\n[\s\S]*PUBLIC reader verification bundle[\s\S]*[Vv]erify the operator key[\s\S]*independently/);
+  assert.match(el("create-message").textContent, /no reader, approval, activation or deployment/);
+  assert.deepEqual([el("reader-trust").checked, el("archive-request-id").value, el("name").value], [false, "", ""]);
+  // Any later create clears the bundle first, even one that is not sent.
+  el("name").value = "beta"; el("writer-text").value = "{}"; el("init-text").value = "{}";
+  ctx.answer = false;
+  await el("create").click();
+  ctx.answer = true;
+  assert.deepEqual([el("reader-trust-bundle").textContent, el("reader-trust-bundle").hidden], ["", true]);
+  // A terminal replay carries no trust: it is shown, not retried, and the request key is dropped.
+  const endedId = "44444444-5555-4666-8777-888888888888", endedPlan = plan(endedId);
+  fillPaired(endedPlan, endedId);
+  const endedOp = linkedOp(endedPlan.operation, { phase: "cancelled", desired: desiredCreate(endedPlan), observed: { ...freshObserved, reserved: false, terminal: true } });
+  for (const reply of [
+    { duplicate: true, operation: { ...endedOp, desired: desiredCreate(nextPlan) } },
+    { duplicate: true, operation: { ...endedOp, observed: freshObserved } },
+    { duplicate: true, operation: { ...endedOp, phase: "reserved" } },
+    { duplicate: false, operation: endedOp },
+    { duplicate: true, operation: endedOp, reader_trust: trust },
+  ]) {
+    ctx.responses.push(reply);
+    await el("create").click();
+    assert.match(el("create-message").textContent, /did not confirm the paired reader trust/);
+    assert.equal(el("archive-request-id").value, endedId);
+    assert.equal(el("reader-trust-bundle").textContent, "");
+  }
+  ctx.responses.push({ duplicate: true, operation: endedOp });
+  await el("create").click();
+  assert.match(ctx.confirms.at(-1), /repeats your earlier request whose outcome is unknown/);
+  assert.equal(ctx.calls.at(-1).path, "/v1/admin/tenant-deployments?reader_trust=true");
+  assert.match(el("create-message").textContent, /already ended[\s\S]*no reader trust/);
+  assert.doesNotMatch(el("create-message").textContent, /same button again|same planned request UUID|Select Record create request again/);
+  assert.equal(el("operation").value, endedPlan.operation);
+  assert.equal(el("reader-trust-bundle").textContent, "");
+  ctx.answer = false;
+  await el("create").click();
+  ctx.answer = true;
+  assert.doesNotMatch(ctx.confirms.at(-1), /repeats your earlier request/);
+  // Refusals of the opt-in are settled and explained; they never suggest a new UUID or keys to obtain trust.
+  for (const code of ["reader_trust_unavailable", "reader_trust_mismatch"]) {
+    ctx.responses.push(fail(409, code));
+    await el("create").click();
+    assert.match(el("create-message").textContent, new RegExp(`^HTTP 409: ${code}: x\\n[\\s\\S]*Do not use a new request UUID`), code);
+    assert.doesNotMatch(el("create-message").textContent, /same button again/, code);
+  }
+  // An unknown ordinary Create is never silently upgraded under its key either.
+  const plainId = "66666666-7777-4888-9999-aaaaaaaaaaaa", plainPlan = plan(plainId);
+  fillPaired(plainPlan, plainId);
+  el("reader-trust").checked = false; el("reader-trust").change();
+  ctx.responses.push(new Error("network down"));
+  await el("create").click();
+  assert.equal(ctx.calls.at(-1).path, "/v1/admin/tenant-deployments");
+  el("reader-trust").checked = true; el("reader-trust").change();
+  const beforeUpgrade = ctx.calls.length;
+  await el("create").click();
+  assert.equal(ctx.calls.length, beforeUpgrade);
+  assert.match(el("create-message").textContent, /unknown outcome[\s\S]*Request paired reader trust off\. Set it back to off[\s\S]*no request sent/);
+  assert.doesNotMatch(el("create-message").textContent, /new request UUID and matching/);
+  el("reader-trust").checked = false; el("reader-trust").change();
+  ctx.responses.push({ duplicate: true, operation: linkedOp(plainPlan.operation) }, listed());
+  await el("create").click();
+  assert.match(ctx.confirms.at(-1), /repeats your earlier request whose outcome is unknown/);
+  assert.deepEqual([ctx.calls.at(-2).path, ctx.calls.at(-2).body.idempotency_key], ["/v1/admin/tenant-deployments", plainId]);
+  assert.match(el("create-message").textContent, /^Reused the same operation/);
+  // The bundle is placed below the create message, as the message says.
+  const createMarkup = fs.readFileSync("src/dashboard/index.html", "utf8");
+  assert.ok(createMarkup.indexOf('id="tenant-deployment-create-message"') < createMarkup.indexOf('id="tenant-deployment-reader-trust-bundle"'));
+  // Sign-out clears the shown bundle and the opt-in.
+  const lastId = "55555555-6666-4777-8888-999999999999", lastPlan = plan(lastId);
+  fillPaired(lastPlan, lastId);
+  ctx.responses.push({ duplicate: false, operation: linkedOp(lastPlan.operation, { desired: desiredCreate(lastPlan) }), reader_trust: trust }, listed());
+  await el("create").click();
+  assert.equal(el("reader-trust-bundle").textContent, JSON.stringify(trust, null, 2));
+  el("reader-trust").checked = true;
+  tools.disconnect();
+  assert.deepEqual([el("reader-trust-bundle").textContent, el("reader-trust-bundle").hidden, el("reader-trust").checked], ["", true, false]);
+  tools.capabilities(caps);
 
   // Readers: profiles hidden and ignored when the tenant should have no readers.
   el("readers-tenant").value = T; el("readers-min").value = "1"; el("readers-max").value = "2";

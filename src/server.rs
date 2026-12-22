@@ -2282,7 +2282,7 @@ async fn admission(
     next.run(request).await
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ApiError {
     status: StatusCode,
     code: &'static str,

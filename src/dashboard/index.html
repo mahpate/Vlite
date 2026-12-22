@@ -851,10 +851,13 @@
         <p id="tenant-deployment-archive-help" class="field-help">Use the deployment plan's <code>deployment_id</code>, <code>generation</code>, <code>account</code>, <code>container</code>, optional <code>coordination_container</code>, <code>prefix</code> ending in / and <code>writer_identities</code> with <code>resource_id</code> and <code>client_id</code>. For readers, include <code>control_projection</code> with separate containers. Never paste keys, tokens or URLs. You cannot add a binding after creation.</p>
         <label>Planned request UUID (only with an archive binding)<input id="tenant-deployment-archive-request-id" data-admin autocomplete="off" spellcheck="false" aria-describedby="tenant-deployment-archive-request-help"></label>
         <p id="tenant-deployment-archive-request-help" class="field-help">Use the lowercase v4 UUID supplied to <code>vlite-server tenant-deployment app-names --key</code> for this writer and the signed-in administrator. List its seed key reference once in Secret versions. Leave both archive fields blank for an unbound request.</p>
+        <label><input id="tenant-deployment-reader-trust" data-admin type="checkbox" aria-describedby="tenant-deployment-reader-trust-help"> Request paired reader trust (optional; off by default)</label>
+        <p id="tenant-deployment-reader-trust-help" class="field-help">Returns only the PUBLIC reader verification bundle (operator and <code>validator-&lt;tenant ID&gt;</code> keys) for a reader profile; no reader, approval, activation or deployment. Needs a planned encrypted binding with <code>control_projection</code>, both prefixes under <code>tenants/&lt;deployment_id&gt;/</code> and non-zero client IDs. Verify the operator key independently before use.</p>
       </div>
       <p class="field-help">Choosing a file sends its exact bytes, so its SHA-256 matches <code>sha256sum</code> or <code>Get-FileHash</code>. Pasted text is sent with plain line breaks (LF). The confirmation shows each SHA-256 before anything is sent.</p>
       <button id="tenant-deployment-create" data-admin type="button">Record create request</button>
       <p id="tenant-deployment-create-message" class="td-message" role="status" aria-live="polite"></p>
+      <pre id="tenant-deployment-reader-trust-bundle" aria-label="Public reader verification bundle" hidden></pre>
     </fieldset>
     </details>
     <details id="tenant-deployment-readers-form">
