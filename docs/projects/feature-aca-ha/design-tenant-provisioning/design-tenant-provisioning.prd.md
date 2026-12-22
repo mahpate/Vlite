@@ -2027,6 +2027,17 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   spools. Missing counters remain null; lifetime peaks are not attributed
   to individual phases or treated as effective replica limits. No
   deployment, qualification, capacity issuance or writer claim follows.
+- **ACA recovery observation (partial):** West US 2 Consumption Job
+  `0cc4323cb53345ca827590fe34c02d3b` (2026-12-22, `ba2677ff`) exercised
+  the public `maintenance measure-image` command on ext4 `EmptyDir` after
+  a Legacy writer hard stop and manual transfer. Five synchronous
+  checkpoints replayed to sequence 69 with the exact 99,390,959-byte
+  scratch budget; one byte less refused. A replacement on a new path
+  published an epoch-2 baseline with byte-identical database recovery.
+  The loss report stayed `unknown`. Process samples were available,
+  but per-phase cgroup readings were not. Both scoped Blob prefixes
+  were empty after cleanup and the terminal Job was retired. This was
+  one replica, not a `DisposableV1` launch or independent quota proof.
 - **Candidate capacity trial (partial):** `measure_capacity` binds the
   configuration approval, executing binary and exact proposed S8 record
   bytes by SHA-256. Regenerate the candidate file from the native root

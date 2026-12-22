@@ -539,6 +539,29 @@ authority, installs an image, serves requests or publishes a snapshot. It
 does not measure a writer's journal, upload failures or ongoing growth,
 and does not substitute for approved capacity or ACA qualification.
 
+**Encrypted recovery on ACA (diagnostic only).** On 2026-12-22, a West US 2
+Consumption Job (`0cc4323cb53345ca827590fe34c02d3b`, build `ba2677ff`)
+ran one replica with 1 CPU, 2 GiB and an ext4 `EmptyDir` at `/data`.
+An encrypted Legacy writer started with 32,000 synthetic vectors and
+acknowledged five more writes synchronously. The harness killed the writer
+after the last acknowledgement, hashed and removed the original database,
+then transferred authority manually. The loss report remained `unknown`:
+it had no independent stopped-source position.
+
+Before the replacement claimed epoch 2, `measure-image` replayed the
+epoch-1 base through sequence 69 at both 128 MiB and the exact 99,390,959-byte
+scratch limit. One byte less returned `writer_image_space_insufficient`.
+The authority and archive owner stayed unchanged. The exact-limit exercise
+used 32,284,672 allocated scratch bytes and four inodes with both spools
+retained. All six phases reported process memory; the per-phase cgroup
+readings were null. The replacement published a new baseline and returned
+ready about 1.54 seconds after process launch, **not** after the original
+failure. Its 10,759,216-byte ciphertext matched the original SHA-256.
+Eight vector reads, including all five new records, and exact and
+approximate searches succeeded. Both test prefixes were verified empty
+and the Job was removed. This tests a fresh path within one replica,
+not loss of the replica, an effective storage quota or a managed deployment.
+
 ## Planned or unplanned writer failover
 
 **When:** preparing a manual handoff after maintenance or writer loss in an
