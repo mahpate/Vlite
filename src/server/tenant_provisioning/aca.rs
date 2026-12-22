@@ -1510,6 +1510,39 @@ pub(super) fn secret_volume(body: &Value) -> bool {
 /// out of band is seen even where the subset digest is not.
 pub(super) fn storage_drift(desired: Option<&Value>, found: &Value) -> bool {
     declarations(found) != desired.map(declarations).unwrap_or_default()
+        || desired.is_some_and(|body| {
+            matches!(reader_delivery(body), Ok(Some(_))) && !reader_storage_matches(body, found)
+        })
+}
+
+// The subset digest misses extra consumers of the replica allowance and
+// a provider-reported storage size not stated in the approved template.
+fn reader_storage_matches(body: &Value, found: &Value) -> bool {
+    let Ok(Some(template)) = at(found, &["properties", "template"]) else {
+        return false;
+    };
+    match at(template, &["initContainers"]) {
+        Ok(None | Some(Value::Null)) => {}
+        Ok(Some(Value::Array(init))) if init.is_empty() => {}
+        _ => return false,
+    }
+    let Ok(Some(Value::Array(containers))) = at(template, &["containers"]) else {
+        return false;
+    };
+    let [container] = containers.as_slice() else {
+        return false;
+    };
+    let resources = body.pointer("/properties/template/containers/0/resources");
+    let expected = resources.and_then(|r| r.get("ephemeralStorage"));
+    match at(container, &["resources", "ephemeralStorage"]) {
+        Ok(None) => expected.is_none(),
+        Ok(Some(echo)) => match expected {
+            Some(stated) => stated == echo,
+            None => seed::custody::delivery::ephemeral_default(resources)
+                .is_some_and(|size| echo == size),
+        },
+        Err(_) => false,
+    }
 }
 
 /// ha-reader-identity-contract: where `desired` states a top-level
@@ -2646,7 +2679,7 @@ pub(super) struct Driver<'a> {
     ops: &'a Operations,
     arm: &'a dyn Arm,
     intent: &'a Intent,
-    reader_enrollment: Option<reader_inputs::CredentialEnrollment<'a>>,
+    reader_admission: Option<(reader_inputs::CredentialEnrollment<'a>, u64)>,
     /// The owner and fence generation this attempt claimed: every journal
     /// mutation names it, so a superseded driver is refused before it can
     /// record (and so dispatch) anything.
@@ -2671,17 +2704,17 @@ impl<'a> Driver<'a> {
             ops,
             arm,
             intent,
-            reader_enrollment: None,
+            reader_admission: None,
             fence,
             polls,
         })
     }
 
-    pub(super) fn with_reader_enrollment(
+    pub(super) fn with_reader_admission(
         mut self,
-        enrollment: Option<reader_inputs::CredentialEnrollment<'a>>,
+        admission: Option<(reader_inputs::CredentialEnrollment<'a>, u64)>,
     ) -> Self {
-        self.reader_enrollment = enrollment;
+        self.reader_admission = admission;
         self
     }
 
@@ -2839,7 +2872,7 @@ impl<'a> Driver<'a> {
             }
             match desired.ownership {
                 Ownership::Verified => self.verify(desired)?,
-                Ownership::Owned => self.create(desired)?,
+                Ownership::Owned => self.create(desired, || Ok(()))?,
             }
         }
         Ok(())
@@ -2884,7 +2917,11 @@ impl<'a> Driver<'a> {
         }
     }
 
-    fn create(&self, desired: &Desired) -> Result<(), ApiError> {
+    fn create(
+        &self,
+        desired: &Desired,
+        admit: impl FnOnce() -> Result<(), ApiError>,
+    ) -> Result<(), ApiError> {
         let action = create_action(self.intent, desired);
         match self.step(&action)? {
             Some(Step {
@@ -2902,7 +2939,7 @@ impl<'a> Driver<'a> {
             }
             // Never adopt: anything there before the first dispatch is not ours.
             None if self.read(&desired.resource)?.is_some() => return Err(ownership_conflict()),
-            None => {}
+            None => admit()?,
         }
         let call = Call {
             resource: desired.resource.clone(),
@@ -3569,10 +3606,22 @@ pub(super) struct InstalledWriter {
     pub(super) projected_sha256: String,
     terminal_digest: String,
     delivery_digest: String,
-    successor: Option<seed::custody::first_writer::Activation>,
+    successor: Option<seed::custody::first_writer::Installed>,
 }
 
 impl InstalledWriter {
+    pub(super) fn admit_reader(
+        &self,
+        admission: Option<(reader_inputs::CredentialEnrollment<'_>, u64)>,
+        body: &Value,
+    ) -> Result<(), ApiError> {
+        match (&self.successor, admission) {
+            (Some(activated), Some((proof, bytes))) => activated.admit_reader(proof, body, bytes),
+            (None, None) => Ok(()),
+            _ => Err(readers_unanchored()),
+        }
+    }
+
     pub(super) fn check_enrollment(
         &self,
         enrollment: Option<reader_inputs::CredentialEnrollment<'_>>,
@@ -3714,7 +3763,7 @@ fn installed_reader_anchor(
     let (projected_sha256, delivery_digest, successor) =
         match snapshot.writer_profile(&intent.tenant_id) {
             Some(authority::WriterProfile::DisposableV1) => {
-                let saved = first_writer::Activation::installed(ops, &create, &receipt, writer)?;
+                let saved = first_writer::Installed::load(ops, &create, &receipt, writer)?;
                 (
                     saved.projected_sha256().to_owned(),
                     receipt.proof_digest,
@@ -4025,7 +4074,7 @@ impl Driver<'_> {
                     objects,
                     self.intent,
                     endpoint,
-                    self.reader_enrollment,
+                    self.reader_admission.map(|(proof, _)| proof),
                 )? != *checked
             {
                 return Err(reader_anchor_changed());
@@ -4176,20 +4225,36 @@ impl Driver<'_> {
                 {
                     return Err(mismatch());
                 }
-                if plan.apps.iter().all(|app| app.reader) {
-                    let (writer, _) = installed_reader_anchor(
+                let installed = if plan.apps.iter().all(|app| app.reader) {
+                    let (writer, installed) = installed_reader_anchor(
                         self.ops,
                         objects,
                         self.intent,
                         raw_plan,
-                        self.reader_enrollment,
+                        self.reader_admission.map(|(proof, _)| proof),
                     )?;
                     if writer.eq_ignore_ascii_case(&reader.resource)
                         || plan.readers().any(|app| app.eq_ignore_ascii_case(&writer))
                     {
                         return Err(mismatch());
                     }
-                }
+                    Some(installed)
+                } else {
+                    None
+                };
+                // Recheck after ARM pre-reads, only for a new effect. An
+                // uncertain step must remain recoverable by readback alone.
+                let admit = || {
+                    if let Some(installed) = &installed {
+                        let body = profile
+                            .profile
+                            .bodies()
+                            .get(&reader.resource)
+                            .ok_or_else(mismatch)?;
+                        installed.admit_reader(self.reader_admission, body)?;
+                    }
+                    Ok(())
+                };
                 self.holding(objects)?;
                 for desired in &profile.profile.resources {
                     if desired.ownership == Ownership::Verified {
@@ -4209,7 +4274,7 @@ impl Driver<'_> {
                     {
                         // ITEM-013: the endpoint leaves the route before the
                         // in-place update (a scale-in among them) can act.
-                        self.update(reader, name, || match plan.endpoint.as_deref() {
+                        self.update(reader, name, admit, || match plan.endpoint.as_deref() {
                             Some(endpoint) => withdraw_readers(
                                 self.ops,
                                 objects,
@@ -4222,7 +4287,7 @@ impl Driver<'_> {
                         })?;
                     }
                     Some(_) => return Err(mismatch()),
-                    None => self.create(reader)?,
+                    None => self.create(reader, admit)?,
                 }
                 self.holding(objects)?;
                 // A plan pins an expectation, not an observed address. The fleet
@@ -4341,6 +4406,7 @@ impl Driver<'_> {
         &self,
         desired: &Desired,
         app: &str,
+        admit: impl FnOnce() -> Result<(), ApiError>,
         withdraw: impl FnOnce() -> Result<(), ApiError>,
     ) -> Result<(), ApiError> {
         let Some(action) = self.update_action(desired, app)? else {
@@ -4361,7 +4427,9 @@ impl Driver<'_> {
                 Err(failed())
             }
         };
-        match self.step(&action)? {
+        let step = self.step(&action)?;
+        let fresh = step.is_none();
+        match step {
             // A settled step (possibly journaled by code that predates the
             // withdrawal, with the endpoint still published) is not resent,
             // but the endpoint still leaves the route before the caller
@@ -4399,10 +4467,17 @@ impl Driver<'_> {
                     return Err(ownership_conflict());
                 }
                 // Never roll a reader app that already mounts storage.
-                Some(found) => storage_free(&found)?,
+                Some(found) => {
+                    storage_free(&found)?;
+                    admit()?;
+                }
             },
         }
         withdraw()?;
+        if fresh && let Some((proof, _)) = self.reader_admission {
+            // Withdrawal is a separate control-store CAS and can take time.
+            proof.current()?;
+        }
         let call = Call {
             resource: desired.resource.clone(),
             owner: self.owner(),

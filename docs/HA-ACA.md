@@ -2821,6 +2821,26 @@ first head and original key projection. Neither a stray record nor a
 the closed Create journal and checks the current enrollment against those
 bindings. It never substitutes an Azure Files installer receipt.
 
+**An approved plan does not reserve capacity.** Before a new reader create
+or scale update, the worker sizes the current Serving head again using the
+approved **reader** CPU, memory and per-copy limit. It verifies the encrypted
+header against the sealed seed handoff. If growth exceeds the limit
+(`reader_capacity_exceeded`) or initial enrollment no longer fits the
+replica (`reader_storage_insufficient`), the worker stops before contacting
+ARM or claiming a fresh operation. `reader_capacity_unsupported` means the
+reader size or storage configuration is not supported. Adding replicas
+does not enlarge any one replica. A bounds-only scale cannot change the
+per-copy limit.
+
+Credential custody checks independently before opening the original key.
+The driver checks again after ARM pre-reads, before creating or withdrawing
+the endpoint for an update. A moved authority requires a fresh observation.
+An already dispatched action can still reconcile by readback after growth;
+it cannot send another create or update. The app and revision inventory
+reject unexpected storage, including a reported `ephemeralStorage` value
+different from the expected default. A matching echo is not proof of free
+disk space or a guarantee that the head will not advance after the check.
+
 Before the first managed reader create, the worker records the original
 enrollment digest and ETag and the authority revision and ETag in a
 `vlite.reader-enrollment-witness/1` record. After dispatch, retries read

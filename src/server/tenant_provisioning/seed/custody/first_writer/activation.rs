@@ -17,10 +17,17 @@ pub(super) struct Witness {
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(in crate::server::tenant_provisioning) struct Activation {
+struct Activation {
     schema: String,
     readiness_sha256: String,
     witness: Witness,
+}
+
+// Derived from the sealed handoff, never serialized into the activation record.
+#[derive(PartialEq, Eq)]
+pub(in crate::server::tenant_provisioning) struct Installed {
+    activation: Activation,
+    header: Vec<u8>,
 }
 
 // Keep the live admission check separate from the value-free record.
@@ -87,12 +94,19 @@ impl Inputs<'_> {
     }
 }
 
-fn inputs(ops: &Operations, intent: &Intent, closed: bool) -> Result<String, ApiError> {
+fn inputs(ops: &Operations, intent: &Intent, closed: bool) -> Result<(String, Vec<u8>), ApiError> {
     let op = &intent.operation_id;
     let journal = ops.journal(op)?;
     let binding = ops.binding(op)?.ok_or_else(unproven)?;
     let target = &binding.target;
-    let handoff = published(ops, &Handoff::for_operations(ops)?, op)?;
+    let (handoff, database) = published_database(ops, &Handoff::for_operations(ops)?, op)?;
+    // The committed database digest covers the exact encrypted log header
+    // authenticated at bootstrap. The live manifest must still match it.
+    let header = database
+        .get(..crate::format::HEADER_SIZE as usize + crate::crypto::DESCRIPTOR_SIZE)
+        .ok_or_else(unproven)?
+        .to_vec();
+    drop(database);
     let (objects, root) = transfer::journal(ops);
     let Stage::Landed {
         epoch: 2,
@@ -121,7 +135,7 @@ fn inputs(ops: &Operations, intent: &Intent, closed: bool) -> Result<String, Api
     }
     let configuration = ops.get(&ops.name(op, APPROVAL))?.ok_or_else(unproven)?;
     let reviewed = deployment::Reviewed::load(ops, intent)?;
-    Inputs {
+    let commitment = Inputs {
         binding: &binding,
         handoff: &handoff,
         journal: &journal,
@@ -130,7 +144,8 @@ fn inputs(ops: &Operations, intent: &Intent, closed: bool) -> Result<String, Api
         configuration: &configuration,
         delivery: reviewed.delivery_binding(ops, intent)?,
     }
-    .commitment()
+    .commitment()?;
+    Ok((commitment, header))
 }
 
 impl Witness {
@@ -225,7 +240,7 @@ impl Candidate {
         };
         if snapshot.writer_profile(&intent.tenant_id) != Some(WriterProfile::DisposableV1)
             || sha256_hex(&bytes) != proof
-            || witness.inputs_sha256 != inputs(ops, intent, false)?
+            || witness.inputs_sha256 != inputs(ops, intent, false)?.0
         {
             return Err(unproven());
         }
@@ -234,7 +249,7 @@ impl Candidate {
         let (saved, version) = ops.get(&name)?.ok_or_else(indeterminate)?;
         if saved != bytes
             || version.trim().is_empty()
-            || witness.inputs_sha256 != inputs(ops, intent, false)?
+            || witness.inputs_sha256 != inputs(ops, intent, false)?.0
         {
             return Err(unproven());
         }
@@ -242,8 +257,8 @@ impl Candidate {
     }
 }
 
-impl Activation {
-    pub(in crate::server::tenant_provisioning) fn installed(
+impl Installed {
+    pub(in crate::server::tenant_provisioning) fn load(
         ops: &Operations,
         intent: &Intent,
         receipt: &Receipt,
@@ -251,7 +266,7 @@ impl Activation {
     ) -> Result<Self, ApiError> {
         let name = Candidate::name(ops, intent, &receipt.proof_digest)?;
         let (bytes, version) = ops.get(&name)?.ok_or_else(unproven)?;
-        let saved: Self = Operations::parse(&bytes)?;
+        let saved: Activation = Operations::parse(&bytes)?;
         if saved.schema != SCHEMA
             || version.trim().is_empty()
             || receipt.epoch != 2
@@ -260,18 +275,50 @@ impl Activation {
                 b.target.app_resource_id == writer
                     && b.target.lineage == cloud_backup::lineage_hex(receipt.lineage)
             })
-            || saved.witness.inputs_sha256 != inputs(ops, intent, true)?
         {
             return Err(unproven());
         }
-        Ok(saved)
+        let (commitment, header) = inputs(ops, intent, true)?;
+        if saved.witness.inputs_sha256 != commitment {
+            return Err(unproven());
+        }
+        Ok(Self {
+            activation: saved,
+            header,
+        })
     }
 
     pub(in crate::server::tenant_provisioning) fn projected_sha256(&self) -> &str {
-        &self.witness.projected_sha256
+        &self.activation.witness.projected_sha256
     }
 
     pub(in crate::server::tenant_provisioning) fn check_enrollment(
+        &self,
+        proof: reader_inputs::CredentialEnrollment<'_>,
+    ) -> Result<String, ApiError> {
+        self.activation.check_enrollment(proof)
+    }
+
+    pub(in crate::server::tenant_provisioning) fn admit_reader(
+        &self,
+        proof: reader_inputs::CredentialEnrollment<'_>,
+        body: &Value,
+        capacity_bytes: u64,
+    ) -> Result<(), ApiError> {
+        let allowance = reader_allowance(body)?;
+        self.check_enrollment(proof)?;
+        let current = proof.current()?;
+        let archive = proof.port.installed_archive(&current.record)?;
+        archive.check_initial_follower(&self.header, capacity_bytes, allowance)?;
+        proof.verified.reverify(proof.port)?;
+        self.check_enrollment(proof)?;
+        proof.current()?;
+        Ok(())
+    }
+}
+
+impl Activation {
+    fn check_enrollment(
         &self,
         proof: reader_inputs::CredentialEnrollment<'_>,
     ) -> Result<String, ApiError> {

@@ -228,7 +228,9 @@ const EPHEMERAL_STORAGE: &str = "ephemeralStorage";
 /// 1 GiB; 0.5: 2 GiB; 1: 4 GiB; more: 8 GiB), which its readback reports
 /// as `resources.ephemeralStorage` for a container stated without one.
 /// `None` for stated `resources` that name one, or any other cpu.
-fn ephemeral_default(resources: Option<&Value>) -> Option<&'static str> {
+pub(in crate::server::tenant_provisioning) fn ephemeral_default(
+    resources: Option<&Value>,
+) -> Option<&'static str> {
     let resources = resources?.as_object()?;
     if resources.contains_key(EPHEMERAL_STORAGE) {
         return None;

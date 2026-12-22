@@ -669,6 +669,9 @@ fn revision(
     let template = aca::at(properties, &["template"])
         .ok()?
         .filter(|t| t.is_object())?;
+    if aca::storage_drift(Some(desired), item) {
+        return None;
+    }
     let mut shadow = found.clone();
     shadow
         .as_object_mut()?
@@ -1141,7 +1144,8 @@ mod tests {
         json!({
             "identity": {"type": "UserAssigned", "userAssignedIdentities": assigned},
             "properties": {"template": {
-                "containers": [{"name": "reader", "image": "contoso.azurecr.io/vlite:1", "volumeMounts": mounts}],
+                "containers": [{"name": "reader", "image": "contoso.azurecr.io/vlite:1",
+                    "resources": {"cpu": 0.5, "memory": "1Gi"}, "volumeMounts": mounts}],
                 "volumes": volumes
             }}
         })
@@ -1288,6 +1292,41 @@ mod tests {
             vec![("replica-0".to_string(), REVISION.to_string())]
         );
         assert_eq!(collect(&reads).unwrap().replicas.len(), 1);
+    }
+
+    #[test]
+    fn reader_storage_echo_must_match_on_the_app_and_revision() {
+        fn template(i: &mut Inventory, revision: bool) -> &mut Value {
+            let item = if revision {
+                &mut i.revisions[0]
+            } else {
+                &mut i.app
+            };
+            &mut item["properties"]["template"]
+        }
+        for revision in [false, true] {
+            let mut inventory = Inventory::new();
+            template(&mut inventory, revision)["containers"][0]["resources"]["ephemeralStorage"] =
+                json!("2Gi");
+            read(&inventory.arm()).unwrap();
+            refuses("wrong default", |i| {
+                template(i, revision)["containers"][0]["resources"]["ephemeralStorage"] =
+                    json!("1Gi");
+            });
+            refuses("ambiguous default", |i| {
+                template(i, revision)["containers"][0]["resources"]["EphemeralStorage"] =
+                    json!("2Gi");
+            });
+            refuses("unexpected init", |i| {
+                template(i, revision)["initContainers"] = json!([{"name":"other"}]);
+            });
+            refuses("additional volume", |i| {
+                template(i, revision)["volumes"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"name":"extra","storageType":"EmptyDir"}));
+            });
+        }
     }
 
     #[test]

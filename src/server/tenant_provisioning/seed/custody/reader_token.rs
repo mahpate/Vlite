@@ -93,7 +93,6 @@ impl Directory {
                 }
                 let plan = aca::reader_apps(ops, objects, intent, Some(&resolved.endpoint))?;
                 let installed = plan.installed.ok_or_else(delivery::install_unproven)?;
-                installed.check_enrollment(request.enrollment)?;
                 if installed.create != stored.create_operation
                     || plan.writers != stored.writer_apps
                     || !plan.readers.is_empty()
@@ -110,6 +109,12 @@ impl Directory {
                 }
                 storage::verify(ops, &profile, &create.intent)?;
                 runtime::verify_reader_trust(ops, &create.intent, &resolved.files)?;
+                installed.admit_reader(
+                    request
+                        .enrollment
+                        .map(|proof| (proof, resolved.capacity_bytes)),
+                    request.body,
+                )?;
                 let original = self.original(ops, &create, &profile, None)?;
                 if original.writer_binding()["projected_sha256"] != installed.projected_sha256 {
                     return Err(delivery::provenance_unproven());

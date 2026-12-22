@@ -737,15 +737,26 @@ pub(super) fn published(
     handoff: &Handoff,
     operation_id: &str,
 ) -> Result<HandoffManifest, ApiError> {
+    published_database(ops, handoff, operation_id).map(|(manifest, _)| manifest)
+}
+
+fn published_database(
+    ops: &Operations,
+    handoff: &Handoff,
+    operation_id: &str,
+) -> Result<(HandoffManifest, Vec<u8>), ApiError> {
     let loaded = ops.load(operation_id)?;
     let config = SeedConfig::from_loaded(&loaded)?;
     let destination = configured_destination(&aca::Profile::resolve(&loaded)?)?;
     let seed = recorded_seed(&ops.journal(operation_id)?).ok_or_else(handoff_unpublished)?;
     let manifest = handoff.bound(operation_id, &config, &destination, Some(&seed))?;
-    if sha256_hex(&handoff.database(&manifest)?) != manifest.receipt.database_digest {
+    let database = handoff.database(&manifest)?;
+    if database.len() as u64 != manifest.database_size
+        || sha256_hex(&database) != manifest.receipt.database_digest
+    {
         return Err(handoff_unverified());
     }
-    Ok(manifest)
+    Ok((manifest, database))
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -21,6 +21,8 @@ pub(super) struct Dispatched {
     reader: Intent,
     resolved: reader_inputs::Resolved,
     signer: Rc<ValidatorSigner>,
+    exact: (Deployments, Intent),
+    started: Deployments,
 }
 
 impl Dispatched {
@@ -44,6 +46,49 @@ impl Dispatched {
     }
 
     pub(super) fn resume(&self, port: &Sets) {
+        let (resolved, verified) = check_exact(&self.exact, port, "reader_capacity_exceeded");
+        let (delayed, intent) = &self.exact;
+        let app = &resolved.reader.resource;
+        // No key or token exists here. Custody must reject the size first,
+        // even when invoked independently of the worker.
+        let empty = seed_tests::private_dir();
+        let directory = open(&Arc::new(Memory::default()), empty.path());
+        let result = directory.custody().unwrap().reader_credentials(
+            &delayed.ops,
+            &delayed.objects,
+            ReaderRequest {
+                operation: &intent.operation_id,
+                tenant: &intent.tenant_id,
+                app,
+                body: &resolved.profile.bodies()[app],
+                files: &resolved.secrets,
+                key_ref: resolved.key_secret_ref.as_deref(),
+                enrollment: Some(reader_inputs::CredentialEnrollment {
+                    port,
+                    verified: &verified,
+                }),
+            },
+        );
+        assert_eq!(result.err().unwrap().code, "reader_capacity_exceeded");
+        assert!(
+            !empty
+                .path()
+                .join(format!("tenant-reader-token-{}.key", intent.tenant_id))
+                .exists()
+        );
+        model_overlay(self._dir.path());
+        // The identical plan that dispatched before growth still gets
+        // readback, not another create or a second credential request.
+        assert!(
+            dispatch(
+                &self.started,
+                intent,
+                &resolved,
+                port,
+                arm::ReaderAttempt::Resume { eligible: false }
+            )
+            .is_none()
+        );
         let d = &self.controller;
         let name = self
             .fork
@@ -502,6 +547,7 @@ pub(super) fn first_reader(
     (proof, route): (Proof, Route),
     resolved: &reader_inputs::Resolved,
     enrollment: reader_inputs::CredentialEnrollment<'_>,
+    exact_plan: &Value,
 ) -> Dispatched {
     let op = &create.operation_id;
     let tenant = &create.tenant_id;
@@ -634,6 +680,49 @@ pub(super) fn first_reader(
     let installed = planned.installed.unwrap();
     assert_eq!(installed.create, *op);
     assert!(installed.check_enrollment(None).is_err());
+    // Approve the exact-fit plan on a separate copy of the activated
+    // controller. Delay it until the same writer has replaced its baseline.
+    let copy = Fork::snapshot(&*fork, "bootstrap/");
+    let delayed = Deployments::new(Arc::new(copy), &object, &prefix);
+    accept(
+        &delayed,
+        &create.principal,
+        Kind::SetReaders,
+        Some(tenant),
+        serde_json::from_value(exact_plan["submission"].clone()).unwrap(),
+        now(),
+    )
+    .unwrap();
+    let draft = serde_json::from_value(exact_plan["approval_draft"].clone()).unwrap();
+    assert!(
+        archive_target::approve_readers(&delayed.ops, &draft)
+            .unwrap()
+            .1
+    );
+    let id = exact_plan["reader_operation_id"].as_str().unwrap();
+    let intent = delayed.ops.load(id).unwrap().intent;
+    let exact = (delayed, intent);
+    let (fit, _) = check_exact(&exact, enrollment.port, "adapter_reached");
+    let early = Arc::new(Fork::snapshot(&*exact.0.ops.store, "bootstrap/"));
+    let early_dir = seed_tests::private_dir();
+    fs::copy(admin.join(&key), early_dir.path().join(&key)).unwrap();
+    let early_controller = lock_admin(
+        Deployments::new(early.clone(), &object, &prefix),
+        early_dir.path(),
+    );
+    assert!(
+        dispatch(
+            &early_controller,
+            &exact.1,
+            &fit,
+            enrollment.port,
+            arm::ReaderAttempt::Create(early_controller.reader_source().unwrap()),
+        )
+        .is_some()
+    );
+    drop(early_controller);
+    model_overlay(dir.path());
+    let started = Deployments::new(early, &object, &prefix);
     assert!(
         d.ops
             .journal(&reader.operation_id)
@@ -699,6 +788,8 @@ pub(super) fn first_reader(
         fork,
         reader: reader.clone(),
         resolved: resolved.clone(),
+        exact,
+        started,
         signer: Rc::new(
             source
                 .custody()
@@ -711,6 +802,57 @@ pub(super) fn first_reader(
 }
 
 const ATTEMPT: &str = "installed-reader";
+
+fn check_exact(
+    (d, reader): &(Deployments, Intent),
+    port: &Sets,
+    expected: &str,
+) -> (
+    reader_inputs::Resolved,
+    crate::server::reader_apply::enrollment::VerifiedEnrollment,
+) {
+    let ops = &d.ops;
+    let op = &reader.operation_id;
+    let binding =
+        evidence::Binding::for_reader(ops, &d.objects, reader, ATTEMPT, Some(port)).unwrap();
+    let stored = archive_target::for_reader(ops, reader).unwrap();
+    let (resolved, verified) = reader_inputs::dispatch_change(
+        ops,
+        reader_inputs::ReaderClass::Managed,
+        &ops.load(op).unwrap(),
+        &stored,
+        Some(port),
+        Some(0),
+    )
+    .unwrap();
+    let scope = evidence::collect_scope(&binding, &permissions(&resolved)).unwrap();
+    let evidence = worker::ReaderEvidence {
+        coordination: Some(Rc::new(port.clone())),
+        scope: Some(Rc::new(scope)),
+        observe: Some(Box::new(|_| panic!("no deployment"))),
+    };
+    let before = d.objects.read().unwrap().1;
+    let result = worker::work_readers(
+        &d.objects,
+        ops,
+        &worker::installer_test_proofs(),
+        &evidence,
+        &|_, _| {
+            Err(conflict(
+                "adapter_reached",
+                "stop before identity or credential staging",
+            ))
+        },
+        op,
+        ATTEMPT,
+        now(),
+    )
+    .unwrap();
+    assert_eq!(result.error.map(|e| e.code), Some(expected));
+    assert!(ops.journal(op).unwrap().attempt.is_none());
+    assert_eq!(d.objects.read().unwrap().1, before);
+    (resolved, verified.unwrap())
+}
 
 fn permissions(
     resolved: &reader_inputs::Resolved,

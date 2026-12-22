@@ -2717,10 +2717,8 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             small["step"]["reader"]["capacity_bytes"] = json!(exact - 1);
             assert_eq!(plan(&small).unwrap_err().code, "reader_capacity_exceeded");
             small["step"]["reader"]["capacity_bytes"] = json!(exact);
-            assert!(
-                plan(&small).is_ok(),
-                "checkpoint envelopes are not follower bytes"
-            );
+            small["step"]["reader"]["request_id"] = json!("abcdef01-2345-4678-8abc-0123456789ad");
+            let exact_plan = plan(&small).expect("checkpoint envelopes are not follower bytes");
             assert_eq!(plan(&readers).unwrap(), planned);
             assert_eq!(reopened.read_authority().unwrap().unwrap(), serving);
             assert!(
@@ -2818,6 +2816,7 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
                             port: &reopened,
                             verified: &verified,
                         },
+                        &exact_plan["bootstrap"],
                     )
                 },
             );

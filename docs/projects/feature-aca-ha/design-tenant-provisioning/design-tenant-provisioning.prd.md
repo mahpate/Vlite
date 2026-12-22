@@ -2157,6 +2157,20 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   using the worker's borrowed coordination store and a fresh route binding
   generation. The authority and receipt versions must match the worker's
   observation. This does not replace proof of a settled writer installation.
+- **ITEM-010/012 deployment capacity:** for an installed encrypted successor,
+  repeat the initial follower checks against the current Serving archive
+  before constructing a fresh create or scale adapter. Use the approved
+  reader tier and parsed apply-file limit, not the writer size. Bind the
+  encrypted header to the digest-verified seed without reopening the key.
+  Require stable authority revision and ETag across sizing. Recheck in
+  credential custody before opening the key and after management pre-reads
+  before a new effect. Verify the app and revision storage layouts and any
+  provider-reported ephemeral default. These checks do not qualify storage.
+  Exercise the same exact-fit approval on separate controller copies: after
+  snapshot replacement and growth an undispatched request must refuse
+  before claim or credential access, but an existing create must permit
+  GET-only reconciliation without rematerialization. Keep the larger reader
+  running through growth and a separately approved bounds-only update.
 - **Connected Linux rehearsal:** after configuration review, the same REST
   tenant's original key opens the transferred image under an unqualified,
   test-only capacity envelope. That envelope is derived from the base's

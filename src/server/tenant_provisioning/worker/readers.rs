@@ -344,9 +344,6 @@ pub(super) fn run(
         enrollment,
     )
     .map_err(blocked)?;
-    if let Some(installed) = &checked.installed {
-        installed.check_enrollment(enrollment).map_err(blocked)?;
-    }
     let scale = resolved
         .reader_create_operation
         .as_ref()
@@ -360,11 +357,23 @@ pub(super) fn run(
         )));
     }
     materialization.check(ops).map_err(blocked)?;
-    let arm = adapter(bound, &bodies).map_err(blocked)?;
-    let journal = ops.journal(&intent.operation_id).map_err(blocked)?;
     // A plan or prerequisite verify alone can still precede a fresh PUT.
     // A create step, even if uncertain, can only be reconciled read-only.
     let create = aca::create_action(intent, &resolved.reader);
+    let admission = enrollment.map(|proof| (proof, resolved.capacity_bytes));
+    if let Some(installed) = &checked.installed {
+        if (scale && aca::reader_update_dispatched(&initial))
+            || (!scale && initial.steps.iter().any(|step| step.action == create))
+        {
+            installed.check_enrollment(enrollment).map_err(blocked)?;
+        } else {
+            installed
+                .admit_reader(admission, &bodies[app])
+                .map_err(blocked)?;
+        }
+    }
+    let arm = adapter(bound, &bodies).map_err(blocked)?;
+    let journal = ops.journal(&intent.operation_id).map_err(blocked)?;
     let created = journal.steps.iter().any(|step| step.action == create);
     if matches!(action, ReaderAction::Create) && !created {
         // The identity GET can outlive the attempt. Do not acquire credentials
@@ -456,29 +465,11 @@ pub(super) fn run(
             )));
         }
     }
-    if let Some(verified) = &verified {
-        let port = evidence
-            .coordination
-            .as_deref()
-            .expect("verified through this port");
-        verified
-            .reverify(port)
-            .and_then(|()| {
-                // The shared capability is epoch-stable; this controller
-                // attempt also binds the exact authority observation.
-                let observed = port.read_authority()?;
-                if observed.as_ref().is_some_and(|observed| {
-                    observed.etag == verified.binding().authority_etag
-                        && observed.record.revision == verified.binding().authority_revision
-                }) {
-                    Ok(())
-                } else {
-                    Err(conflict(
-                        "reader_enrollment_stale",
-                        "strict enrollment evidence moved",
-                    ))
-                }
-            })
+    if let Some(proof) = enrollment {
+        proof
+            .verified
+            .reverify(proof.port)
+            .and_then(|()| proof.current())
             .map_err(|_| {
                 blocked(ApiError::new(
                     StatusCode::CONFLICT,
@@ -490,7 +481,7 @@ pub(super) fn run(
     // The claim: from here every error leaves the operation claimed.
     let driver = aca::Driver::new(ops, &*arm, intent, attempt, None, POLLS)
         .map_err(claim_refused)?
-        .with_reader_enrollment(enrollment);
+        .with_reader_admission(admission);
     let claimed = |error| claimed(ops, intent, attempt, error);
     // Recorded before any effect: no reservation, route or ARM mutation
     // precedes it. Once a successor reader create has been journaled,

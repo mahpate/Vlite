@@ -17,7 +17,7 @@ use bootstrap::{Publish, PublishReceipt};
 mod activation;
 mod deployment;
 mod probe;
-pub(in crate::server::tenant_provisioning) use activation::{Activation, Candidate};
+pub(in crate::server::tenant_provisioning) use activation::{Candidate, Installed};
 pub(in crate::server::tenant_provisioning) use deployment::Admission;
 pub(in crate::server::tenant_provisioning) use probe::Probe;
 
@@ -26,7 +26,7 @@ const TRANSFER: &str = "seed-bootstrap-transfer";
 const APPROVAL: &str = "successor-approval.json";
 /// The total ephemeral storage ACA documents for a Consumption replica,
 /// which its EmptyDir volumes share with the container, for each exact
-/// supported writer size. Any other size fails closed.
+/// supported writer or reader size. Any other size fails closed.
 const CONSUMPTION: [(f64, &str, u64); 4] = [
     (0.25, "0.5Gi", 1 << 30),
     (0.5, "1Gi", 2 << 30),
@@ -334,14 +334,37 @@ fn claimed_capacity(
     Ok(file)
 }
 
+fn consumption_tier(resources: &Value) -> Option<u64> {
+    let (cpu, memory) = (&resources["cpu"], &resources["memory"]);
+    CONSUMPTION
+        .into_iter()
+        .find(|(vcpu, size, _)| cpu.as_f64() == Some(*vcpu) && memory == *size)
+        .map(|(_, _, bytes)| bytes)
+}
+
+fn reader_allowance(body: &Value) -> Result<u64, ApiError> {
+    let unsupported = || {
+        conflict(
+            "reader_capacity_unsupported",
+            "the reader needs a supported single-container Consumption size and its replica-local data volume",
+        )
+    };
+    let resources = &body["properties"]["template"]["containers"][0]["resources"];
+    if aca::at(body, &["properties", "workloadProfileName"])?.is_some()
+        || aca::at(body, &["properties", "template", "initContainers"])?
+            .is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty))
+        || resources.as_object().is_none_or(|r| r.len() != 2)
+        || aca::reader_delivery(body)?.is_none()
+    {
+        return Err(unsupported());
+    }
+    consumption_tier(resources).ok_or_else(unsupported)
+}
+
 fn consumption_allowance(body: &Value) -> Result<u64, ApiError> {
     let template = &body["properties"]["template"];
     let main = &template["containers"][0];
-    let (cpu, memory) = (&main["resources"]["cpu"], &main["resources"]["memory"]);
-    let allowance = CONSUMPTION
-        .into_iter()
-        .find(|(vcpu, size, _)| cpu.as_f64() == Some(*vcpu) && memory == *size)
-        .map(|(_, _, bytes)| bytes);
+    let allowance = consumption_tier(&main["resources"]);
     let only_data = template["volumes"]
         .as_array()
         .and_then(|volumes| volumes.split_first())
@@ -1499,4 +1522,42 @@ fn seed_report(
         return Err(mismatch());
     }
     failover::report_from(observed, None, None).map_err(|_| mismatch())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reader_sizing_uses_its_own_consumption_tier_and_layout() {
+        let (volumes, mounts) = aca::reader_token_layout(1);
+        let mut body = json!({"properties":{"template":{
+            "containers":[{"volumeMounts":mounts,"resources":{"cpu":0.25,"memory":"0.5Gi"}}],
+            "volumes":volumes
+        }}});
+        assert_eq!(reader_allowance(&body).unwrap(), 1 << 30);
+        let resources = "/properties/template/containers/0/resources";
+        *body.pointer_mut(resources).unwrap() = json!({"cpu":1,"memory":"2Gi"});
+        assert_eq!(reader_allowance(&body).unwrap(), 4 << 30);
+        for invalid in [
+            json!({"cpu":1,"memory":"1Gi"}),
+            json!({"cpu":0.75,"memory":"1.5Gi"}),
+            json!({"cpu":1,"memory":"2Gi","ephemeralStorage":"4Gi"}),
+        ] {
+            let mut changed = body.clone();
+            *changed.pointer_mut(resources).unwrap() = invalid;
+            assert_eq!(
+                reader_allowance(&changed).unwrap_err().code,
+                "reader_capacity_unsupported"
+            );
+        }
+        let mut changed = body.clone();
+        changed["properties"]["workloadProfileName"] = json!("D4");
+        assert!(reader_allowance(&changed).is_err());
+        changed = body.clone();
+        changed["properties"]["template"]["initContainers"] = json!([{"name":"extra"}]);
+        assert!(reader_allowance(&changed).is_err());
+        body["properties"]["template"]["volumes"][2]["storageType"] = json!("AzureFile");
+        assert!(reader_allowance(&body).is_err());
+    }
 }

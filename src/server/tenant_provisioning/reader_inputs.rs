@@ -101,6 +101,25 @@ pub(super) struct CredentialEnrollment<'a> {
     pub(super) verified: &'a VerifiedEnrollment,
 }
 
+impl CredentialEnrollment<'_> {
+    /// Same-claim advancement is valid between attempts, not within one admission.
+    pub(super) fn current(&self) -> Result<crate::server::authority::Observed, ApiError> {
+        let binding = self.verified.binding();
+        self.port
+            .read_authority()?
+            .filter(|observed| {
+                observed.etag == binding.authority_etag
+                    && observed.record.revision == binding.authority_revision
+            })
+            .ok_or_else(|| {
+                conflict(
+                    "reader_enrollment_stale",
+                    "strict enrollment evidence moved",
+                )
+            })
+    }
+}
+
 pub(super) fn resolve_credentials(
     class: ReaderClass,
     loaded: &Loaded,
@@ -468,6 +487,7 @@ pub(super) struct Resolved {
     pub(super) min_replicas: u32,
     pub(super) max_replicas: u32,
     pub(super) staleness_bound_ms: u64,
+    pub(super) capacity_bytes: u64,
     /// The platform secret for the reader's token file or legacy environment.
     pub(super) token_secret_ref: String,
     pub(super) key_secret_ref: Option<String>,
@@ -760,8 +780,13 @@ fn interpret(
             "the encrypted reader's registry must match its image and use only the reader identity",
         ));
     }
-    let (files, client_id, staleness_bound_ms, control_object) =
-        files(&doc, &process, archive, bound, verified)?;
+    let ResolvedFiles {
+        files,
+        client_id,
+        staleness_bound_ms,
+        capacity_bytes,
+        control_object,
+    } = files(&doc, &process, archive, bound, verified)?;
     let identity = Identity {
         resource_id,
         client_id,
@@ -836,6 +861,7 @@ fn interpret(
         min_replicas: scaling.min_replicas,
         max_replicas: scaling.max_replicas,
         staleness_bound_ms,
+        capacity_bytes,
         token_secret_ref: process.token_secret_ref,
         reader_create_operation: process
             .key_secret_ref
@@ -2168,6 +2194,14 @@ pub(super) fn staged_key(
 
 // ------------------------------------------------------------ the files
 
+struct ResolvedFiles {
+    files: Vec<ProjectedFile>,
+    client_id: String,
+    staleness_bound_ms: u64,
+    capacity_bytes: u64,
+    control_object: String,
+}
+
 /// Resolves every file the process reads against the retained files: each
 /// reference names a retained file of its kind, and every retained file is
 /// referenced. The archive target must name exactly `archive`, the control
@@ -2180,7 +2214,7 @@ fn files(
     archive: &Archive,
     bound: &ProjectionTarget,
     verified: Option<&VerifiedEnrollment>,
-) -> Result<(Vec<ProjectedFile>, String, u64, String), ApiError> {
+) -> Result<ResolvedFiles, ApiError> {
     if doc.files.len() > MAX_FILES {
         return Err(profile_invalid(
             "the reader profile declares too many files",
@@ -2378,13 +2412,12 @@ fn files(
             })
         })
         .collect::<Result<_, _>>()
-        .map(|files| {
-            (
-                files,
-                client_id,
-                apply.staleness_bound_ms,
-                projection.store.object,
-            )
+        .map(|files| ResolvedFiles {
+            files,
+            client_id,
+            staleness_bound_ms: apply.staleness_bound_ms,
+            capacity_bytes: apply.capacity_bytes,
+            control_object: projection.store.object,
         })
 }
 
