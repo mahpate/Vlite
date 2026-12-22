@@ -10,7 +10,7 @@ use crate::server::tenant_provisioning::{
 use crate::server::{backup_policy, control_state, gateway_trust, principal_envelope};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
-pub(super) mod successor;
+pub(in crate::server::tenant_provisioning) mod successor;
 
 const TRUST: &str = "trust.json";
 pub(super) const VERIFY: &str = "public-keys.json";
@@ -85,7 +85,7 @@ impl Directory {
     }
 
     /// Planning may use existing custody, never establish or repair it.
-    pub(super) fn recorded_files(
+    pub(in crate::server::tenant_provisioning) fn recorded_files(
         &self,
         ops: &Operations,
         writer: &BoundWriter,
@@ -435,6 +435,7 @@ mod tests {
     use crate::server::cloud_backup::fake::Memory;
     use crate::server::principal_envelope::tests::{public_bundle, signer};
     use crate::server::tenant_provisioning::seed_tests;
+    use crate::server::writer_authority::image::capacity::CapacityFile;
 
     fn accepted(
         name: &str,
@@ -601,6 +602,205 @@ mod tests {
         let mut changed = files;
         changed[3].bytes.push(b' ');
         assert!(render(&policy, &changed).is_err());
+    }
+
+    fn disposable(files: &[FileProjection; 5]) -> backup_policy::Policy {
+        let mut policy: backup_policy::Policy = serde_json::from_slice(&files[4].bytes).unwrap();
+        policy.drill_every = 0;
+        policy.disposable_writer = Some(backup_policy::DisposableWriterPolicy {
+            max_unarchived_commits: 8,
+            max_unarchived_bytes: 1 << 20,
+        });
+        policy
+    }
+
+    fn capacity() -> CapacityFile {
+        let mut bytes = serde_json::to_vec(&json!({
+            "schema": "vlite.writer-image-capacity/1", "writer_profile": "disposable-v1",
+            "measurement_profile_id": "aca-emptydir-v1", "measurement_sha256": "a".repeat(64),
+            "platform": {"os": "linux", "architecture": "x86_64", "filesystem": "ext4",
+                "binary_sha256": "b".repeat(64)},
+            "budget_bytes": 1 << 30, "overhead_bytes": 1 << 20, "free_reserve_bytes": 1 << 20,
+            "restore_envelope": {"max_database_bytes": 1 << 20, "max_bundle_bytes": 1 << 20,
+                "max_replay_segment_bytes": 1 << 20, "max_restored_bytes": 1 << 21,
+                "additional_peak_bytes": 1 << 20, "additional_peak_inodes": 64},
+        }))
+        .unwrap();
+        bytes.push(b'\n');
+        CapacityFile::parse(&bytes).unwrap()
+    }
+
+    #[test]
+    fn successor_materializes_exactly_the_reviewed_six_files() {
+        let target = archive_target::tests::linked(1);
+        let identity = target.writer_identities[0].clone();
+        let (ops, op) = accepted("materialize", target, true, true);
+        let loaded = ops.load(&op).unwrap();
+        let profile = aca::Profile::resolve(&loaded).unwrap();
+        let writer = bind(&ops, &op, &identity).unwrap();
+        let bundle = public_bundle(&[&signer("gateway", 8)], 1);
+        let files = writer
+            .generate(&trust(&bundle), &validator(writer.tenant()))
+            .unwrap();
+        let policy = disposable(&files);
+        let plan = successor::plan(&loaded.intent, &profile, &writer, &policy, &files).unwrap();
+        let capacity = capacity();
+        let made = successor::materialize(&writer, &policy, &files, &plan, &capacity).unwrap();
+        assert_eq!(
+            made,
+            successor::materialize(&writer, &policy, &files, &plan, &capacity).unwrap()
+        );
+        let secrets = &plan["body"]["properties"]["template"]["volumes"][2]["secrets"];
+        assert_eq!(secrets.as_array().unwrap().len(), 6);
+        for (i, file) in made.iter().enumerate() {
+            assert_eq!(
+                secrets[i],
+                json!({"secretRef": file.secret_name, "path": file.filename})
+            );
+            assert!(aca::secret_name(&file.secret_name));
+        }
+        assert_eq!(made[..4], files[..4]);
+        assert_ne!(made[4].secret_name, files[4].secret_name);
+        assert_eq!(made[4].bytes, serde_json::to_vec(&policy).unwrap());
+        let hashes = plan["projection_sha256"].as_object().unwrap();
+        assert_eq!(hashes.len(), 5);
+        for file in &made[..5] {
+            assert_eq!(hashes[file.filename], sha256_hex(&file.bytes));
+        }
+        assert_eq!(made[5].filename, "writer-image-capacity.json");
+        assert_eq!(made[5].bytes, capacity.bytes());
+        assert!(made[5].bytes.ends_with(b"}\n"));
+        assert_eq!(sha256_hex(&made[5].bytes), capacity.file_sha256);
+        let Payload::Create {
+            archive_target: Some(bound),
+            ..
+        } = &loaded.intent.payload
+        else {
+            unreachable!()
+        };
+        successor::expected_projection(
+            &plan,
+            bound.deployment_id.as_deref().unwrap(),
+            sha256_hex(&made[5].bytes),
+        )
+        .unwrap();
+
+        let refused = |policy: &backup_policy::Policy,
+                       files: &[FileProjection; 5],
+                       plan: &Value,
+                       capacity: &CapacityFile| {
+            let err = successor::materialize(&writer, policy, files, plan, capacity).unwrap_err();
+            assert_eq!(err.code, "seed_successor_plan_unproven");
+        };
+        // Malformed or reordered references, even with a recomputed digest.
+        let edited = |edit: &dyn Fn(&mut Value)| {
+            let mut plan = plan.clone();
+            edit(&mut plan);
+            plan["config_digest"] = json!(digest::config_digest(&plan["body"]));
+            plan
+        };
+        let legacy = files[4].secret_name.clone();
+        let volumes = "/body/properties/template/volumes";
+        for bad in [
+            edited(&|p| {
+                p.pointer_mut(volumes).unwrap()[2]["secrets"][4]["secretRef"] = json!(legacy)
+            }),
+            edited(&|p| {
+                p.pointer_mut(volumes).unwrap()[2]["secrets"]
+                    .as_array_mut()
+                    .unwrap()
+                    .swap(0, 1)
+            }),
+            edited(&|p| {
+                p.pointer_mut(volumes).unwrap()[2]["secrets"]
+                    .as_array_mut()
+                    .unwrap()
+                    .pop()
+                    .map(drop)
+                    .unwrap()
+            }),
+            edited(&|p| {
+                let extra = json!({"secretRef": legacy, "path": "extra.json"});
+                p.pointer_mut(volumes).unwrap()[2]["secrets"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(extra);
+            }),
+            edited(&|p| {
+                let copy = p.pointer(volumes).unwrap()[2].clone();
+                p.pointer_mut(volumes)
+                    .unwrap()
+                    .as_array_mut()
+                    .unwrap()
+                    .push(copy);
+            }),
+            edited(&|p| p["body"]["identity"]["type"] = json!("SystemAssigned")),
+            edited(&|p| p["schema"] = json!("vlite.seed-successor-plan/2")),
+            edited(&|p| p["app_resource_id"] = json!("/apps/writer-0000000000000000")),
+            edited(&|p| p["projection_sha256"]["extra.json"] = json!("0".repeat(64))),
+            edited(&|p| {
+                p["projection_sha256"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(POLICY)
+                    .map(drop)
+                    .unwrap()
+            }),
+            edited(&|p| p["projection_sha256"][TRUST] = json!("0".repeat(64))),
+            {
+                let mut changed = plan.clone();
+                changed["body"]["location"] = json!("eastus");
+                changed
+            },
+            Value::Null,
+        ] {
+            refused(&policy, &files, &bad, &capacity);
+        }
+        // Approved files, policy and operation must be the reviewed ones.
+        for i in 0..5 {
+            let mut changed = writer
+                .generate(&trust(&bundle), &validator(writer.tenant()))
+                .unwrap();
+            changed[i].bytes.push(b' ');
+            if i == 4 {
+                // The legacy installer policy is never projected; the typed
+                // successor policy replaces it.
+                let made = successor::materialize(&writer, &policy, &changed, &plan, &capacity);
+                assert_eq!(made.unwrap()[4].bytes, serde_json::to_vec(&policy).unwrap());
+            } else {
+                refused(&policy, &changed, &plan, &capacity);
+            }
+            changed[i].bytes.pop();
+            changed[i].secret_name.push('x');
+            refused(&policy, &changed, &plan, &capacity);
+        }
+        let mut other = policy.clone();
+        other.interval_secs = 1800;
+        refused(&other, &files, &plan, &capacity);
+        other = policy.clone();
+        other.target.prefix.push_str("other/");
+        refused(&other, &files, &plan, &capacity);
+        other = policy.clone();
+        other.disposable_writer = None;
+        refused(&other, &files, &plan, &capacity);
+        let target = archive_target::tests::linked(1);
+        let (other_ops, other_op) = accepted("materialize-other", target, true, true);
+        let foreign = bind(&other_ops, &other_op, &identity).unwrap();
+        let foreign_files = foreign
+            .generate(&trust(&bundle), &validator(foreign.tenant()))
+            .unwrap();
+        let foreign_policy = disposable(&foreign_files);
+        assert!(
+            successor::materialize(&foreign, &foreign_policy, &foreign_files, &plan, &capacity)
+                .is_err()
+        );
+        assert!(successor::materialize(&foreign, &policy, &files, &plan, &capacity).is_err());
+        // The typed capacity must hash to its own exact bytes.
+        let mut altered = capacity.clone();
+        altered.file_sha256 = "0".repeat(64);
+        refused(&policy, &files, &plan, &altered);
+        altered.file_sha256 = sha256_hex(altered.bytes().trim_ascii_end());
+        refused(&policy, &files, &plan, &altered);
     }
 
     #[test]
