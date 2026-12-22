@@ -61,6 +61,7 @@ pub(super) fn command(
         return Err(conflict());
     }
     measure_encrypted_image(&sets, &observed, &key, &work, budget, now, None)
+        .map(|(report, _)| report)
 }
 
 fn conflict() -> String {
@@ -176,7 +177,7 @@ impl CapacityTrial<'_> {
 }
 
 /// Keep the resolved key in custody and use only the caller's archive
-/// connection. Never select a replacement head while preparing scratch.
+/// connection. Keep the exact trial file separate from the public report.
 pub(in crate::server) fn measure_encrypted_image(
     sets: &Sets,
     observed: &Observed,
@@ -185,7 +186,7 @@ pub(in crate::server) fn measure_encrypted_image(
     budget: u64,
     now: u64,
     trial: Option<CapacityTrial<'_>>,
-) -> Result<Value, String> {
+) -> Result<(Value, Option<image::capacity::CapacityFile>), String> {
     check_scratch(work)?;
     let scratch = cloud::private_dir(work, "encrypted-exercise-").map_err(io("create scratch"))?;
     let result = (|| {
@@ -278,10 +279,11 @@ pub(in crate::server) fn measure_encrypted_image(
         report["available_inodes"] = json!(volume.available_inodes);
         report["total_bytes"] = json!(volume.total_bytes);
         report["total_inodes"] = json!(volume.total_inodes);
-        if let Some((_, evidence)) = candidate {
+        let file = candidate.map(|(file, evidence)| {
             report["capacity_trial"] = evidence;
-        }
-        Ok(report)
+            file
+        });
+        Ok((report, file))
     })();
     scratch.close().map_err(io("remove exercise scratch"))?;
     result

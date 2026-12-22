@@ -10,7 +10,7 @@ use crate::server::{
     },
     serve_mode::unix_ms,
     writer_authority::ClaimedAttempt,
-    writer_authority::image::{self, membership::Membership},
+    writer_authority::image::{self, capacity::CapacityFile, membership::Membership},
 };
 use bootstrap::{Publish, PublishReceipt};
 
@@ -255,7 +255,7 @@ fn claimed_capacity(
     restore: &RestorePlan,
     growth: u64,
     allowance: u64,
-) -> Result<String, ApiError> {
+) -> Result<CapacityFile, ApiError> {
     let unproven = || {
         conflict(
             "seed_successor_capacity_unproven",
@@ -315,7 +315,7 @@ fn claimed_capacity(
     }
     ClaimedAttempt::admit_startup(&record.sample, restore.database, growth)
         .map_err(|_| unproven())?;
-    Ok(file.file_sha256)
+    Ok(file)
 }
 
 fn consumption_allowance(body: &Value) -> Result<u64, ApiError> {
@@ -918,6 +918,9 @@ impl Request<'_> {
             {
                 return Err(mismatch());
             }
+            let prepare = |capacity: &CapacityFile| {
+                runtime::successor::materialize(&bound, policy, &files, &plan, capacity)
+            };
             // Approval names the sealed Recovering record, not the mutable
             // Serving head. After claim only the verified attempt supplies its ETag.
             let review = |source_etag: &str| -> Result<WriterApproval, ApiError> {
@@ -1129,7 +1132,7 @@ impl Request<'_> {
                             };
                             recheck()?;
                             check_approval()?;
-                            let exercise =
+                            let (exercise, candidate) =
                                 crate::server::writer_authority::measure_encrypted_image(
                                     &sets,
                                     &before,
@@ -1149,15 +1152,25 @@ impl Request<'_> {
                                 {
                                     return Err(mismatch());
                                 }
-                                let hash = exercise["capacity_trial"]["capacity_file_sha256"]
-                                    .as_str()
-                                    .ok_or_else(mismatch)?;
+                                let capacity = candidate.ok_or_else(mismatch)?;
+                                if exercise["capacity_trial"]["capacity_file_sha256"]
+                                    != capacity.file_sha256
+                                {
+                                    return Err(mismatch());
+                                }
+                                let mount = prepare(&capacity)?;
                                 report["stage"] = json!("capacity_measured");
+                                report["runtime_files"] = Value::Array(
+                                    mount.iter().map(|file| json!({
+                                        "path": file.filename, "secretRef": file.secret_name,
+                                        "bytes": file.bytes.len(), "sha256": sha256_hex(&file.bytes)
+                                    })).collect()
+                                );
                                 report["expected_writer_projection"] =
                                     runtime::successor::expected_projection(
                                         &plan,
                                         deployment,
-                                        hash.into(),
+                                        capacity.file_sha256,
                                     )?;
                             }
                             report
@@ -1243,9 +1256,13 @@ impl Request<'_> {
                             consumption_allowance(&plan["body"])?,
                         )
                     };
-                    let digest = capacity()?;
-                    let expected =
-                        runtime::successor::expected_projection(&plan, deployment, digest.clone())?;
+                    let claimed = capacity()?;
+                    prepare(&claimed)?;
+                    let expected = runtime::successor::expected_projection(
+                        &plan,
+                        deployment,
+                        claimed.file_sha256.clone(),
+                    )?;
                     if let Some((mut reader_plan, bytes)) = reader_plan {
                         installed.check_initial_follower(
                             header.as_deref().ok_or_else(mismatch)?,
@@ -1259,7 +1276,7 @@ impl Request<'_> {
                             recheck()?;
                             check_approval()?;
                             verified.reverify(&sets)?;
-                            if capacity()? != digest
+                            if capacity()?.bytes() != claimed.bytes()
                                 || sets.installed_manifest(live)? != installed.head.manifest_sha256
                             {
                                 return Err(proof_refused());

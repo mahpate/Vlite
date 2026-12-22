@@ -4837,7 +4837,6 @@ mod flow {
         sets: crate::server::cloud_backup::Sets,
         policy: crate::server::backup_policy::Policy,
         key: crate::EncryptionKey,
-        candidate: Option<&[u8]>,
         mount: impl FnOnce(&Path) -> Option<crate::server::secret_projection::SecretProjection>,
         live: impl FnOnce(
             &Value,
@@ -4892,9 +4891,10 @@ mod flow {
         let config = tempfile::tempdir().unwrap();
         let root = images.path().join("writer-images");
         let capacity_file = config.path().join("writer-image-capacity.json");
-        if let Some(bytes) = candidate {
-            std::fs::write(&capacity_file, bytes).unwrap();
-        } else {
+        let policy_file = config.path().join("archive-policy.json");
+        let projection = mount(config.path());
+        if projection.is_none() {
+            std::fs::write(&policy_file, serde_json::to_vec(&policy).unwrap()).unwrap();
             image::validate_root(&root).unwrap();
             let plan = sets.restore_plan_with_key(&base, Some(&key)).unwrap();
             let measured =
@@ -4922,6 +4922,9 @@ mod flow {
             });
             std::fs::write(&capacity_file, serde_json::to_vec(&envelope).unwrap()).unwrap();
         }
+        let mounted = crate::server::backup_policy::read_writer_policy(&policy_file).unwrap();
+        assert_eq!(mounted, policy);
+        let policy = mounted;
         let capacity = CapacityFile::load(&capacity_file).unwrap();
         let valid = image::validate_root(&root).unwrap();
         capacity.check_platform(&valid).unwrap();
@@ -5059,9 +5062,7 @@ mod flow {
                 assert_eq!(reply["error"]["code"], "writer_archive_not_ready");
             }
         });
-        let policy_file = config.path().join("archive-policy.json");
-        std::fs::write(&policy_file, serde_json::to_vec(&policy).unwrap()).unwrap();
-        let service = service.with_secret_projection(mount(config.path()));
+        let service = service.with_secret_projection(projection);
         let options = crate::server::ServerOptions {
             database_path: Some(database.clone()),
             archive_policy_file: Some(policy_file),
@@ -5278,7 +5279,6 @@ mod flow {
             fixture.env.sets.clone(),
             policy,
             key,
-            None,
             |_| None,
             |ready, _, _, put, snapshot| {
                 assert!(ready.get("secret_projection").is_none());

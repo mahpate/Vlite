@@ -2501,8 +2501,11 @@ the underlying failure. Inspect any retained pin or scratch files before
 retrying. This measures the **executing binary and scratch volume**, not a
 deployed ACA replica. Both `deployable` and `qualified` remain false.
 
-**Rehearse a candidate capacity file.** For an approved but unclaimed
-transfer, change `measure_image` to `measure_capacity`. Keep its
+**Rehearse a candidate capacity file.** The S8 generator supports only
+`linux/amd64`. On other architectures, `measure_image` can still exercise
+the encrypted restore, but `measure_capacity` refuses before taking a pin
+or fetching seed payloads. For an approved but unclaimed transfer on
+`linux/amd64`, change `measure_image` to `measure_capacity`. Keep its
 `acknowledgement`, `work_dir` and `scratch_bytes` and supply four more
 required fields in `step`:
 
@@ -2528,8 +2531,13 @@ restore reservation and claim.
 as decoded, without adding a newline. Together with the original record it
 reproduces the capacity file, including its final LF. Compare the file's
 SHA-256 with `exercise.capacity_trial.capacity_file_sha256`.
-`expected_writer_projection` includes that file alongside the five reviewed
-runtime files. This is a candidate for comparison, **not** independent
+`runtime_files` lists the six files in the approved volume's mount order.
+Compare each relative `path` and `secretRef` with `writer_plan`, and each
+`bytes` count and `sha256` with the exact file to be mounted. The policy
+is the reviewed disposable policy, not the original installer's policy.
+The inventory contains no file contents, database key or startup token.
+`expected_writer_projection` is the combined witness for those same files.
+This is a candidate for comparison, **not** independent
 approval, effective quota evidence, deployment or a route. `qualified` and
 `deployable` remain false. None of these preclaim steps is available after
 the writer claims the transfer.

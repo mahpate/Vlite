@@ -2030,6 +2030,13 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   writer projection. A caller-provided digest is **not** qualification or
   deployment authority. Effective replica quota, workload peaks and
   independent encrypted approval remain outstanding.
+- **Successor mount preparation (partial):** derive the six runtime files
+  from recorded custody, the reviewed disposable policy and the exact
+  capacity file. Check paths, operation-bound references and reviewed
+  digests against the reserved app. Report only names, lengths and hashes
+  in `runtime_files`. The private writer rehearsal mounts the entire set
+  before restore and claim, without regenerating the policy or capacity
+  at startup. This is not an ACA secret write or a deployment receipt.
 - **Internal synchronous startup:** before registering a keyed attempt,
   check its restore peak and both startup peaks against one bound volume
   sample. For each startup peak charge the future database including

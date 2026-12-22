@@ -1242,123 +1242,160 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
     assert_eq!(exercise["restored_bytes"], restore.database);
     assert_eq!(exercise["samples"][2]["files"], 3);
     assert!(exercise.get("capacity_trial").is_none());
+    assert!(result.get("runtime_files").is_none());
     let candidate = capacity_trial(&measure, result);
-    let proposed: Value =
-        serde_json::from_str(candidate["step"]["record"].as_str().unwrap()).unwrap();
-    let with_record = |record: &Value| {
-        let mut request = candidate.clone();
-        let text = record.to_string();
-        request["step"]["record_sha256"] = json!(sha256_hex(text.as_bytes()));
-        request["step"]["record"] = json!(text);
-        request
-    };
-    let result = execute(&candidate).unwrap();
-    let report = &result["bootstrap"];
-    assert_eq!(report["stage"], "capacity_measured");
-    assert_eq!(report["requirements"], *capacity);
-    assert_eq!(report["qualified"], false);
-    assert_eq!(report["deployable"], false);
-    let trial_exercise = &report["exercise"];
-    let evidence = &trial_exercise["capacity_trial"];
-    let line = evidence["measurement_line"].as_str().unwrap();
-    let manifest: Value = serde_json::from_str(line).unwrap();
-    assert_eq!(manifest["platform"], trial_exercise["platform"]);
-    for field in [
-        "total_bytes",
-        "total_inodes",
-        "available_bytes",
-        "available_inodes",
-    ] {
-        assert_eq!(manifest["volume"][field], trial_exercise[field]);
-    }
-    regenerate_capacity(&candidate, report);
-    let expected = &report["expected_writer_projection"];
-    assert_eq!(expected["files"].as_array().unwrap().len(), 6);
-    assert!(
-        expected["files"]
+    // The S8 generator maps only linux/amd64. Other native runners must
+    // reject this trial without taking a pin or fetching a seed payload.
+    if !cfg!(target_arch = "x86_64") {
+        let (sent, downloaded) = std::sync::mpsc::channel();
+        data.hook(Op::Get, "/objects/", move || sent.send(()).unwrap());
+        let (sent, pinned) = std::sync::mpsc::channel();
+        meta.hook(Op::Put, "reader-pins/", move || sent.send(()).unwrap());
+        let failure = execute(&candidate).unwrap_err();
+        assert_eq!(failure.code, "seed_successor_measurement_failed");
+        assert!(failure.message.contains("writer_image_capacity_invalid"));
+        assert!(downloaded.try_recv().is_err());
+        assert!(pinned.try_recv().is_err());
+        execute(&measure).unwrap();
+        downloaded.try_recv().unwrap();
+        pinned.try_recv().unwrap();
+    } else {
+        let proposed: Value =
+            serde_json::from_str(candidate["step"]["record"].as_str().unwrap()).unwrap();
+        let with_record = |record: &Value| {
+            let mut request = candidate.clone();
+            let text = record.to_string();
+            request["step"]["record_sha256"] = json!(sha256_hex(text.as_bytes()));
+            request["step"]["record"] = json!(text);
+            request
+        };
+        let result = execute(&candidate).unwrap();
+        let report = &result["bootstrap"];
+        assert_eq!(report["stage"], "capacity_measured");
+        assert_eq!(report["requirements"], *capacity);
+        assert_eq!(report["qualified"], false);
+        assert_eq!(report["deployable"], false);
+        let trial_exercise = &report["exercise"];
+        let evidence = &trial_exercise["capacity_trial"];
+        let line = evidence["measurement_line"].as_str().unwrap();
+        let manifest: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(manifest["platform"], trial_exercise["platform"]);
+        for field in [
+            "total_bytes",
+            "total_inodes",
+            "available_bytes",
+            "available_inodes",
+        ] {
+            assert_eq!(manifest["volume"][field], trial_exercise[field]);
+        }
+        let bytes = regenerate_capacity(&candidate, report);
+        let mount = report["runtime_files"].as_array().unwrap();
+        let references = writer["plan"]["body"]["properties"]["template"]["volumes"][2]["secrets"]
             .as_array()
-            .unwrap()
-            .contains(&json!("writer-image-capacity.json"))
-    );
-    assert_eq!(
-        evidence["largest_spool_bytes"],
-        proposed["largest_spool_bytes"]
-    );
-    assert_eq!(trial_exercise["samples"][2]["scratch_used_inodes"], 4);
-    assert!(
-        !report
-            .to_string()
-            .contains(&scratch.path().display().to_string())
-    );
-    let (sent, downloaded) = std::sync::mpsc::channel();
-    data.hook(Op::Get, "/objects/", move || sent.send(()).unwrap());
-    meta.fault(Op::Put, "reader-pins/", Fault::Refuse, 0, 1);
-    let mut unexpected = candidate.clone();
-    unexpected["step"]["qualified"] = json!(true);
-    assert_eq!(
-        execute(&unexpected).unwrap_err().code,
-        "operation_request_invalid"
-    );
-    for field in [
-        "record",
-        "record_sha256",
-        "binary_sha256",
-        "approval_sha256",
-    ] {
-        let mut missing = candidate.clone();
-        missing["step"].as_object_mut().unwrap().remove(field);
-        assert_eq!(
-            execute(&missing).unwrap_err().code,
-            "operation_request_invalid",
-            "{field}"
-        );
-    }
-    for (field, code) in [
-        ("approval_sha256", "successor_approval_mismatch"),
-        ("record_sha256", "seed_successor_measurement_failed"),
-        ("binary_sha256", "seed_successor_measurement_failed"),
-    ] {
-        let mut stale = candidate.clone();
-        stale["step"][field] = json!(sha256_hex(b"different"));
-        assert_eq!(execute(&stale).unwrap_err().code, code, "{field}");
-    }
-    for (pointer, value) in [
-        (
-            "/largest_spool_bytes",
-            proposed["largest_spool_bytes"].as_u64().unwrap() - 1,
-        ),
-        ("/restore_envelope/max_bundle_bytes", restore.bundle - 1),
-        ("/budget_bytes", restore.needed() + (2u64 << 20)),
-        ("/free_reserve_bytes", 2u64 << 30),
-        ("/free_reserve_bytes", u64::MAX),
-        ("/restore_envelope/additional_peak_inodes", u64::MAX),
-    ] {
-        let mut invalid = proposed.clone();
-        *invalid.pointer_mut(pointer).unwrap() = json!(value);
-        let err = execute(&with_record(&invalid)).unwrap_err();
-        assert_eq!(err.code, "seed_successor_measurement_failed", "{pointer}");
+            .unwrap();
+        assert_eq!((mount.len(), references.len()), (6, 6));
+        for (entry, reference) in mount.iter().zip(references) {
+            let path = reference["path"].as_str().unwrap();
+            let hash = if path == "writer-image-capacity.json" {
+                assert_eq!(entry["bytes"], bytes.len());
+                &evidence["capacity_file_sha256"]
+            } else {
+                &writer["plan"]["projection_sha256"][path]
+            };
+            assert!(entry["bytes"].as_u64().unwrap() > 0);
+            assert_eq!(
+                *entry,
+                json!({"path":path, "secretRef":reference["secretRef"], "bytes":entry["bytes"], "sha256":hash})
+            );
+        }
+        let expected = &report["expected_writer_projection"];
+        assert_eq!(expected["files"].as_array().unwrap().len(), 6);
         assert!(
-            err.message.contains("writer_image_space_insufficient"),
-            "{pointer}"
+            expected["files"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("writer-image-capacity.json"))
+        );
+        assert_eq!(
+            evidence["largest_spool_bytes"],
+            proposed["largest_spool_bytes"]
+        );
+        assert_eq!(trial_exercise["samples"][2]["scratch_used_inodes"], 4);
+        assert!(
+            !report
+                .to_string()
+                .contains(&scratch.path().display().to_string())
+        );
+        let (sent, downloaded) = std::sync::mpsc::channel();
+        data.hook(Op::Get, "/objects/", move || sent.send(()).unwrap());
+        meta.fault(Op::Put, "reader-pins/", Fault::Refuse, 0, 1);
+        let mut unexpected = candidate.clone();
+        unexpected["step"]["qualified"] = json!(true);
+        assert_eq!(
+            execute(&unexpected).unwrap_err().code,
+            "operation_request_invalid"
+        );
+        for field in [
+            "record",
+            "record_sha256",
+            "binary_sha256",
+            "approval_sha256",
+        ] {
+            let mut missing = candidate.clone();
+            missing["step"].as_object_mut().unwrap().remove(field);
+            assert_eq!(
+                execute(&missing).unwrap_err().code,
+                "operation_request_invalid",
+                "{field}"
+            );
+        }
+        for (field, code) in [
+            ("approval_sha256", "successor_approval_mismatch"),
+            ("record_sha256", "seed_successor_measurement_failed"),
+            ("binary_sha256", "seed_successor_measurement_failed"),
+        ] {
+            let mut stale = candidate.clone();
+            stale["step"][field] = json!(sha256_hex(b"different"));
+            assert_eq!(execute(&stale).unwrap_err().code, code, "{field}");
+        }
+        for (pointer, value) in [
+            (
+                "/largest_spool_bytes",
+                proposed["largest_spool_bytes"].as_u64().unwrap() - 1,
+            ),
+            ("/restore_envelope/max_bundle_bytes", restore.bundle - 1),
+            ("/budget_bytes", restore.needed() + (2u64 << 20)),
+            ("/free_reserve_bytes", 2u64 << 30),
+            ("/free_reserve_bytes", u64::MAX),
+            ("/restore_envelope/additional_peak_inodes", u64::MAX),
+        ] {
+            let mut invalid = proposed.clone();
+            *invalid.pointer_mut(pointer).unwrap() = json!(value);
+            let err = execute(&with_record(&invalid)).unwrap_err();
+            assert_eq!(err.code, "seed_successor_measurement_failed", "{pointer}");
+            assert!(
+                err.message.contains("writer_image_space_insufficient"),
+                "{pointer}"
+            );
+        }
+        assert!(execute(&candidate).is_err(), "the pin fault is still armed");
+        assert!(
+            downloaded.try_recv().is_err(),
+            "no seed payload before admission and pin"
+        );
+        assert!(execute(&candidate).is_ok());
+        downloaded
+            .try_recv()
+            .expect("the admitted exercise downloaded the image");
+        let (approval, name, bytes) = (rest.memory.clone(), approval_name.clone(), saved.clone());
+        meta.hook(Op::Put, "reader-pins/", move || {
+            approval.set_raw(&name, &bytes)
+        });
+        assert_eq!(
+            execute(&candidate).unwrap_err().code,
+            "successor_approval_mismatch"
         );
     }
-    assert!(execute(&candidate).is_err(), "the pin fault is still armed");
-    assert!(
-        downloaded.try_recv().is_err(),
-        "no seed payload before admission and pin"
-    );
-    assert!(execute(&candidate).is_ok());
-    downloaded
-        .try_recv()
-        .expect("the admitted exercise downloaded the image");
-    let (approval, name, bytes) = (rest.memory.clone(), approval_name.clone(), saved.clone());
-    meta.hook(Op::Put, "reader-pins/", move || {
-        approval.set_raw(&name, &bytes)
-    });
-    assert_eq!(
-        execute(&candidate).unwrap_err().code,
-        "successor_approval_mismatch"
-    );
     assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 0);
     assert_eq!(stores(), before);
     assert_eq!(record(), second);
@@ -1883,6 +1920,7 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
     let measured = plan(&measure).unwrap();
     let result = &measured["bootstrap"];
     assert_eq!(result["requirements"], sized["bootstrap"]);
+    assert!(result.get("runtime_files").is_none());
     assert_eq!(result["qualified"], false);
     assert_eq!(result["deployable"], false);
     let sample = &result["exercise"];
@@ -1951,22 +1989,17 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
     assert_eq!(d.ops.journal(op).unwrap(), journal);
     assert_eq!(reopened.read_authority().unwrap().unwrap(), observation);
     let custody = d.custody().unwrap();
-    let files = bound
-        .generate(
-            &runtime::OperatorTrust {
-                gateway_public_bundle: &fs::read(dir.path().join("tenant-gateway-public.json"))
-                    .unwrap(),
-                audience: &runtime::audience(tenant),
-                control_object: runtime::CONTROL_OBJECT,
-                s_ctl_ms: runtime::S_CTL_MS,
-                poll_interval_ms: runtime::POLL_MS,
-                skew_ms: runtime::SKEW_MS,
-                max_lifetime_ms: runtime::MAX_LIFETIME_MS,
-                readiness_propagation_ms: runtime::PROPAGATION_MS,
-            },
-            &custody.recorded_validator(&d.ops, tenant).unwrap(),
-        )
-        .unwrap();
+    let capacity =
+        crate::server::writer_authority::image::capacity::CapacityFile::parse(&capacity_bytes)
+            .unwrap();
+    let files = runtime::successor::materialize(
+        &bound,
+        &policy,
+        &custody.recorded_files(&d.ops, &bound).unwrap(),
+        &writer["bootstrap"]["plan"],
+        &capacity,
+    )
+    .unwrap();
     let control = files
         .iter()
         .find(|f| f.filename == "control-target.json")
@@ -2020,25 +2053,32 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
         sets,
         policy,
         key.clone(),
-        Some(&capacity_bytes),
         |mount| {
-            // The harness already loaded the real capacity file and wrote
-            // the reviewed disposable policy, not the legacy installer's.
-            for file in &files[..4] {
+            assert_eq!(reopened.read_authority().unwrap().unwrap(), observation);
+            assert_eq!(fs::read_dir(mount).unwrap().count(), 0);
+            for (index, file) in files.iter().enumerate() {
+                let entry = &trial["runtime_files"][index];
+                assert_eq!(entry["path"], file.filename);
+                assert_eq!(entry["secretRef"], file.secret_name);
+                assert_eq!(entry["bytes"], file.bytes.len());
+                assert_eq!(entry["sha256"], sha256_hex(&file.bytes));
                 fs::write(mount.join(file.filename), &file.bytes).unwrap();
             }
-            Some(
-                SecretProjection::for_test(
-                    "bootstrap",
-                    &aca::bound_app_name(op, "writer").unwrap(),
-                    "writer",
-                    "1",
-                    mount,
-                )
-                .unwrap()
-                .plan_writer_image_capacity(true)
-                .unwrap(),
+            let projection = SecretProjection::for_test(
+                "bootstrap",
+                &aca::bound_app_name(op, "writer").unwrap(),
+                "writer",
+                "1",
+                mount,
             )
+            .unwrap()
+            .plan_writer_image_capacity(true)
+            .unwrap();
+            assert_eq!(
+                projection.report().unwrap(),
+                trial["expected_writer_projection"]
+            );
+            Some(projection)
         },
         |ready, service, mount, put, snapshot| {
             let serving = reopened.read_authority().unwrap().unwrap();
@@ -2288,7 +2328,7 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             assert!(d.ops.create(&review_name, &saved).unwrap());
             let current = serving.record.head.as_ref().unwrap();
             let copy = tempfile::tempdir().unwrap();
-            let measured = crate::server::writer_authority::measure_encrypted_image(
+            let (measured, trial_file) = crate::server::writer_authority::measure_encrypted_image(
                 &reopened,
                 &serving,
                 &key,
@@ -2298,6 +2338,7 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
                 None,
             )
             .unwrap();
+            assert!(trial_file.is_none());
             let exact = measured["restored_bytes"].as_u64().unwrap();
             assert!(exact > measured["database_bytes"].as_u64().unwrap());
             let mut small = readers.clone();
