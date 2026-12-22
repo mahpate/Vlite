@@ -372,6 +372,32 @@ impl WriterAuthority {
             ));
             format!("{}: {}", error.code, error.message)
         })?;
+        // ITEM-010 (S8 section 6): an encrypted image that could not hold its
+        // first publication and first write beside its restored database is
+        // refused here, from the same plan, policy and one volume sample,
+        // before the nonce or any payload. The claim still admits the
+        // post-restore sample.
+        if self.encryption_key.is_some() {
+            let growth = self
+                .policy
+                .as_ref()
+                .and_then(|policy| policy.disposable_writer)
+                .ok_or(NEEDS_BUDGET)?
+                .max_unarchived_bytes;
+            let refuse = |error| {
+                image::capacity_refusal(
+                    "hold the encrypted restore's first publication and first write",
+                    &error,
+                    true,
+                )
+            };
+            let database = plan
+                .database
+                .checked_add(plan.segments)
+                .ok_or_else(|| refuse(Unknown::Capacity))?;
+            let sample = volume.sample().map_err(refuse)?;
+            ClaimedAttempt::admit_planned(&sample, database, growth).map_err(refuse)?;
+        }
         // Review G6: the nonce and the attempt's paths, with no filesystem
         // effect. The restore's injection registration (its staging path
         // only) and the S7 announcement come before the allocation, so a
@@ -711,6 +737,23 @@ impl ClaimedAttempt {
         required.used = required.used.max(database);
         for peak in Self::startup_peaks(database, growth)? {
             image::capacity::admit(&required, &peak)?;
+        }
+        Ok(())
+    }
+
+    /// Before a restore: the database it will materialize is not yet in
+    /// `sample`, so it is charged on top of existing use, with its inode,
+    /// beside each startup peak.
+    fn admit_planned(sample: &CapacitySample, database: u64, growth: u64) -> Evidence<()> {
+        for peak in Self::startup_peaks(database, growth)? {
+            let charged = Peak {
+                additional_bytes: peak
+                    .additional_bytes
+                    .checked_add(database)
+                    .ok_or(Unknown::Capacity)?,
+                inodes: peak.inodes.checked_add(1).ok_or(Unknown::Capacity)?,
+            };
+            image::capacity::admit(sample, &charged)?;
         }
         Ok(())
     }

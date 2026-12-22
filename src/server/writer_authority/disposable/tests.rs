@@ -2616,6 +2616,175 @@ mod flow {
             .unwrap()
     }
 
+    /// ITEM-010 (S8 section 6): a keyed restore whose first publication or
+    /// first write cannot fit beside its materialized database is refused
+    /// from authenticated metadata and one volume sample, before its nonce,
+    /// member, reservation, history, pin or payload. Existing use is charged
+    /// plus the database (not their maximum), with its inode, and equality
+    /// is admitted on each limit.
+    #[test]
+    fn encrypted_restore_refuses_an_impossible_first_publication_or_write_before_payload() {
+        use std::sync::atomic::AtomicBool;
+        let key = crate::EncryptionKey::from_bytes([7; 32]);
+        let fixture = Fixture::encrypted_base(&key, true);
+        let observed = fixture.store.read().unwrap();
+        let base = observed.record.base.clone().unwrap();
+        let plan = fixture
+            .env
+            .sets
+            .restore_plan_with_key(&base, Some(&key))
+            .unwrap();
+        // The restore's own peak is the plan's need, below each startup
+        // peak, so a tight volume binds on the startup and not the restore.
+        fixture.edit_capacity(|value| {
+            value["restore_envelope"]["additional_peak_bytes"] = json!(plan.needed());
+            value["restore_envelope"]["additional_peak_inodes"] = json!(1);
+        });
+        let database = plan.database + plan.segments;
+        let growth = BUDGET.unwrap().1;
+        let [first, write] = ClaimedAttempt::startup_peaks(database, growth).unwrap();
+        let (write_bytes, first_inodes) = (write.additional_bytes + database, first.inodes + 1);
+        assert!(write_bytes > first.additional_bytes + database && write_bytes > plan.needed());
+        assert!(first_inodes > write.inodes + 1);
+        let baseline = hash_file(&fixture.env.dir.path().join("encrypted-snapshot.vlite")).unwrap();
+        let payload = format!("{PREFIX}sets/{}/objects/{}", base.set_id, baseline.0);
+        let ample = (u64::MAX, 1 << 20);
+        let cases = [
+            // The budget: U + database + first write + H <= C.
+            (
+                "budget",
+                (
+                    CAPACITY_BUDGET - CAPACITY_OVERHEAD - write_bytes,
+                    ample.0,
+                    ample.1,
+                ),
+                (1, 0, 0),
+            ),
+            // The free bytes: database + first write + reserve <= available.
+            (
+                "free",
+                (0, write_bytes + CAPACITY_RESERVE, ample.1),
+                (0, 1, 0),
+            ),
+            // The inodes: the database's and the first publication's.
+            ("inodes", (0, ample.0, first_inodes), (0, 0, 1)),
+        ];
+        let mut members = 0;
+        for (n, (dimension, (used, free, inodes), (over, under, fewer))) in
+            cases.into_iter().enumerate()
+        {
+            let byte = 0x3c + n as u8;
+            let restore = |measured: (u64, u64, u64)| {
+                fixture.measure(Some(measured));
+                let mut authority = fixture.authority(BUDGET);
+                authority.set_encryption_key(Some(key.clone()));
+                let capacity = CapacityFile::load(&fixture.capacity).unwrap();
+                let root = image::validate_root(&fixture.root).unwrap();
+                capacity.check_platform(&root).unwrap();
+                let volume = Volume::open(&root, &capacity).unwrap();
+                authority
+                    .restore_attempt(root, volume, observed.clone(), base.clone())
+                    .map(|(image, _)| image)
+            };
+            let downloaded = Arc::new(AtomicBool::new(false));
+            let seen = downloaded.clone();
+            fixture.env.data.hook(Op::Get, &payload, move || {
+                seen.store(true, Ordering::SeqCst);
+            });
+            image::queue_nonce([byte; 16]);
+            let ledger = fixture.root.join(image::capacity::CAPACITY_DIR);
+            let before = ledger.exists().then(|| fixture.ledger());
+            let entries = history::read(&fixture.epoch_dir())
+                .unwrap_or_default()
+                .len();
+            let error = restore((used + over, free - under, inodes - fewer))
+                .err()
+                .unwrap_or_else(|| panic!("{dimension}: one short was admitted"));
+            refused(&error, "writer_image_space_insufficient");
+            assert!(
+                error.contains("first publication and first write"),
+                "{error}"
+            );
+            assert!(
+                !downloaded.load(Ordering::SeqCst),
+                "{dimension}: payload read"
+            );
+            assert_eq!(fixture.env.pins(), 0, "{dimension}");
+            assert_eq!(fixture.puts(), 0, "{dimension}");
+            assert!(!fixture.attempt(&hex(byte)).exists(), "{dimension}");
+            assert_eq!(
+                history::read(&fixture.epoch_dir())
+                    .unwrap_or_default()
+                    .len(),
+                entries,
+                "{dimension}"
+            );
+            assert!(
+                fixture
+                    .env
+                    .meta
+                    .raw(&membership(&fixture).member_name(members + 1))
+                    .is_none(),
+                "{dimension}: registered a member"
+            );
+            if let Some(before) = before {
+                assert_eq!(fixture.ledger(), before, "{dimension}: charged the ledger");
+            }
+            assert_eq!(fixture.ledger()["reservations"], json!([]), "{dimension}");
+            // Exact fit: the same nonce, never drawn above, restores.
+            let image = restore((used, free, inodes))
+                .unwrap_or_else(|error| panic!("{dimension}: exact fit refused: {error}"));
+            members += 1;
+            assert_eq!(image.nonce.hex(), hex(byte), "{dimension}");
+            assert!(downloaded.load(Ordering::SeqCst), "{dimension}: no payload");
+            assert!(
+                fixture
+                    .env
+                    .meta
+                    .raw(&membership(&fixture).member_name(members))
+                    .is_some()
+            );
+            assert_eq!(fixture.ledger()["reservations"], json!([]), "{dimension}");
+            assert_eq!(fixture.env.pins(), 0, "{dimension}");
+            drop(image);
+        }
+    }
+
+    /// The pre-restore admission's sums are checked: a database whose
+    /// startup arithmetic overflows is refused, never wrapped into a fit.
+    #[test]
+    fn encrypted_restore_admission_refuses_overflow() {
+        let sample = CapacitySample {
+            writer_profile: "disposable-v1".into(),
+            volume: "v".into(),
+            used: 0,
+            reserved: 0,
+            overhead: 0,
+            budget: u64::MAX,
+            available_bytes: u64::MAX,
+            available_inodes: u64::MAX,
+            reserved_inodes: 0,
+            free_reserve: 0,
+            revision: 1,
+            measurement: None,
+        };
+        assert!(ClaimedAttempt::admit_planned(&sample, 1 << 20, 1 << 20).is_ok());
+        for (database, growth) in [(u64::MAX, 0), (0, u64::MAX), (u64::MAX / 2, 1)] {
+            assert!(matches!(
+                ClaimedAttempt::admit_planned(&sample, database, growth),
+                Err(Unknown::Capacity)
+            ));
+        }
+        let used = CapacitySample {
+            used: u64::MAX - (1 << 30),
+            ..sample
+        };
+        assert!(matches!(
+            ClaimedAttempt::admit_planned(&used, 1 << 30, 0),
+            Err(Unknown::Capacity)
+        ));
+    }
+
     #[test]
     fn encrypted_attempts_account_for_failed_downloads_and_install_only_the_transferred_head() {
         use crate::server::cloud_backup::FREE_BYTES;
