@@ -2265,7 +2265,12 @@ async function tenantDeploymentWriteTests() {
   assert.ok(el("readers-plan-help").textContent.includes(appName));
   el("reader-text").value = readerProfile(readerApp(nextReaderOp));
   await refusedReaders(/owned reader app/);
-  el("reader-text").value = readerProfile(appName);
+  const scaled = JSON.parse(readerProfile(appName));
+  scaled.resources[0].body.properties = { template: { scale: { minReplicas: 2, maxReplicas: 3 } } };
+  const rule = JSON.stringify({ reader_app_id: appId(appName), min_replicas: 2, max_replicas: 3 });
+  el("readers-min").value = "2";
+  el("reader-text").value = JSON.stringify(scaled);
+  el("scaling-text").value = rule;
   ctx.answer = () => { origin.value = ""; origin.input(); return true; };
   await refusedReaders(/reader plan changed/, 1);
   ctx.answer = true;
@@ -2273,8 +2278,11 @@ async function tenantDeploymentWriteTests() {
   ctx.responses.push({ duplicate: false, operation: op(nextReaderOp, { kind: "set_readers", phase: "accepted" }) }, listed());
   await el("readers").click();
   assert.equal(ctx.calls.at(-2).body.idempotency_key, nextReaderKey);
-  assert.equal(ctx.calls.at(-2).body.request.fleet.max_replicas, 3);
-  assert.deepEqual(plain(ctx.calls.at(-2).body.contents), [readerProfile(appName), S]);
+  assert.deepEqual(plain(ctx.calls.at(-2).body.request.fleet), {
+    state: "present", min_replicas: 2, max_replicas: 3, read_routing: "writer_only",
+    reader_profile: nodeSha(JSON.stringify(scaled)), scaling_rule: nodeSha(rule),
+  });
+  assert.deepEqual(plain(ctx.calls.at(-2).body.contents), [JSON.stringify(scaled), rule]);
   assert.equal(origin.value, "");
 
   // "Use this operation" fills the operation, tenant and receipt in; Retire then quotes that receipt.

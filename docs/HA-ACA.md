@@ -2811,6 +2811,38 @@ principal. Review `bootstrap.approval_draft` separately before using
 `approve-readers`. Submission and approval alone do not activate the writer,
 launch readers or change the writer-only routing policy.
 
+**How an installed successor authorizes readers.** A clock-qualified,
+authenticated activation retains a `vlite.seed-successor-activation/1`
+record before publishing the writer route. The successful Create receipt
+must name its exact digest. The record binds the reviewed deployment and
+delivery, seed handoff, transfer, guard version, archive owner, writer claim,
+first head and original key projection. Neither a stray record nor a
+`writer_observed` response can authorize delivery. The controller reopens
+the closed Create journal and checks the current enrollment against those
+bindings. It never substitutes an Azure Files installer receipt.
+
+Before the first managed reader create, the worker records the original
+enrollment digest and ETag and the authority revision and ETag in a
+`vlite.reader-enrollment-witness/1` record. After dispatch, retries read
+these records without repairing them or resending credentials. Checkpoints
+and full snapshots can advance under the same claim. The original claim,
+first head, target and recorded enrollment must still match. A scale request
+needs its own approved profile and rule, but reuses the successful reader
+creation's app, identity, files, secret references and enrollment. Change
+only the minimum and maximum in both the app template and the scaling rule.
+Use a new request ID for the change. Retrying the identical request with
+that ID returns the same operation. A missing original enrollment, witness
+or previously dispatched update's intent stops reconciliation; resubmitting
+the request does not recreate that evidence.
+The worker withdraws the endpoint before updating and requires a new fleet
+observation before publishing it again.
+
+This path is exercised on an isolated control copy, not a live ACA tenant.
+It uses encrypted followers and signed HTTPS responses, with a test clock,
+scripted management responses and recorded permission evidence. An eligible
+endpoint is directory metadata, **not** permission to route customer reads.
+The production adapter still refuses new updates (`update_fence_unproven`).
+
 ### Transfer a managed target's writer (DD-009, command line only)
 
 A managed DD-009 target is one whose authority record carries the

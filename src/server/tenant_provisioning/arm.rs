@@ -7853,11 +7853,17 @@ mod tests {
         let env = &resolved.environment_id;
         let bodies = resolved.profile.bodies();
         let (environment, app) = reader_inventory(resolved);
-        let name = aca::bound_app_name(operation, "reader").unwrap();
+        let creator = resolved
+            .reader_create_operation
+            .as_deref()
+            .unwrap_or(operation);
+        let scale = creator != operation;
+        let name = aca::bound_app_name(creator, "reader").unwrap();
         assert_eq!(app["name"], name);
         let get_env = || on(line("GET", env), ok(environment.clone()));
         let get_app = || on(line("GET", id), ok(app.clone()));
         let resume = matches!(attempt, ReaderAttempt::Resume { .. });
+        assert!(!scale || resume);
         let count = if resume { 2 } else { 1 };
         let revisions = || {
             on(
@@ -7923,7 +7929,7 @@ mod tests {
         }
         let fake = serve(listener, steps);
         run(&|bound, requested| {
-            assert_eq!(bound, Some(operation));
+            assert_eq!(bound, (!scale).then_some(operation));
             assert_eq!(requested, bodies);
             let client = ArmClient::reader_at(
                 &base,
@@ -7933,10 +7939,14 @@ mod tests {
                     header: "hdr-secret".into(),
                 },
                 None,
-                Some(source.clone()),
+                (!scale).then(|| source.clone()),
                 true,
-            )?
-            .with_bound_creates(operation)?;
+            )?;
+            let client = if scale {
+                client
+            } else {
+                client.with_bound_creates(operation)?
+            };
             Ok(Box::new(client))
         });
         let seen = fake.finish();

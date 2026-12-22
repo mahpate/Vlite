@@ -2770,6 +2770,7 @@ impl Served {
 #[derive(Debug)]
 pub(super) struct Proof {
     digest: String,
+    successor: Option<Box<seed::custody::first_writer::Candidate>>,
     operation_id: String,
     route_digest: String,
     epoch: u64,
@@ -2865,6 +2866,7 @@ fn prove(
     );
     Ok(Proof {
         digest,
+        successor: None,
         operation_id: intent.operation_id.clone(),
         route_digest,
         epoch: record.epoch,
@@ -3763,16 +3765,21 @@ pub(super) fn activate_create(
     if !proof.authenticated {
         return Err(validator_signer_unproven());
     }
-    let seed = recorded_seed(&ops.journal(&intent.operation_id)?).ok_or_else(seed_unrecorded)?;
+    let journal = ops.journal(&intent.operation_id)?;
+    let seed = recorded_seed(&journal).ok_or_else(seed_unrecorded)?;
     if proof.operation_id != intent.operation_id
         || control_state::route_digest(route) != proof.route_digest
         || !writer_only(route, intent, seed.lineage, proof.epoch)
         || route.lineage != proof.lineage
+        || seed::custody::first_writer::started(&journal) != proof.successor.is_some()
     {
         return Err(route_invalid());
     }
     let mut previous = now;
     activate_checked(ops, objects, intent, route, &proof.digest, now, |current| {
+        if let Some(successor) = &proof.successor {
+            successor.retain(ops, guards, current, intent, &proof.digest)?;
+        }
         let at = clock()?;
         if at < previous {
             return Err(conflict(

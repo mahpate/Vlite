@@ -2198,8 +2198,30 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   baseline's one retained spool is materialized in the attempt's staging
   with its set's database bytes. The updated ciphertext is restored
   independently, only with the key, and the capacity ledger is empty.
-  No directory entry is published. This does not
+  The original controller publishes no directory entry. This does not
   exercise managed identity, network routing or platform storage on ACA.
+- **ITEM-010/012 isolated successor rehearsal:** only a copy of the
+  controller state receives an authenticated activation with a test clock.
+  Its sealed Create proof binds `vlite.seed-successor-activation/1` to
+  the original encrypted key projection, bootstrap journal, approvals,
+  delivery, guard, archive owner, claim and first head. Reader custody
+  rechecks that chain after guard release. A missing or orphaned record
+  cannot authorize a token. Keep the original enrollment SHA and ETag in
+  `vlite.reader-enrollment-witness/1`; confirm both objects across the
+  materialization reads. After a journaled create, allow same-claim head
+  progress, never a replacement enrollment or a second credential PUT.
+  Probe both running followers over authenticated HTTPS against the current
+  manifest, live pins and scripted inventory before publishing the endpoint
+  on the copy. Submit the bounds-only change twice through authenticated
+  REST (202, same operation, second marked duplicate), then approve it
+  separately. Refuse missing original enrollment or witness before update,
+  and missing update intent after withdrawal, without repairing them.
+  The original settled reader creation owns the unchanged generation and
+  enrollment. The production adapter must refuse a new update before claim
+  or withdrawal. Only the fake conditional adapter may perform the update.
+  A GET-only retry must confirm the origin and collect fresh eligibility.
+  Permissions and management responses are fixtures. Routing remains
+  writer-only throughout.
 - **Boundary:** transfer stops with the original reservation held and the
   unclaimed E2 base. Neither the generated Azure Files launch nor its
   approval authorizes a disposable successor. No public encrypted startup,

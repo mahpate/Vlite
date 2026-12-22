@@ -357,6 +357,7 @@ enum Publication {
 }
 
 /// The control worker's side: one tenant's projection object.
+#[derive(Clone)]
 pub(in crate::server) struct Publisher {
     source: Objects,
     store: Arc<dyn ObjectStore>,

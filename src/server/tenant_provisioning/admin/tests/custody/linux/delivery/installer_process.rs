@@ -108,7 +108,7 @@ pub(in super::super) fn local(mut target: Target) -> Target {
 
 // Active diagnostics open the accepted binding's own archive; the loopback
 // instance again changes only transport, account and authentication.
-fn azurite(binding: &Binding) -> Result<ArchiveReads, ApiError> {
+pub(in super::super) fn azurite(binding: &Binding) -> Result<ArchiveReads, ApiError> {
     let key = std::env::var("VLITE_AZURITE_ACCOUNT_KEY").unwrap();
     ArchiveReads::loopback(
         binding,

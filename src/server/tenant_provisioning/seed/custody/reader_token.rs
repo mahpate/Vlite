@@ -93,6 +93,7 @@ impl Directory {
                 }
                 let plan = aca::reader_apps(ops, objects, intent, Some(&resolved.endpoint))?;
                 let installed = plan.installed.ok_or_else(delivery::install_unproven)?;
+                installed.check_enrollment(request.enrollment)?;
                 if installed.create != stored.create_operation
                     || plan.writers != stored.writer_apps
                     || !plan.readers.is_empty()

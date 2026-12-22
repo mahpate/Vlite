@@ -209,6 +209,7 @@ fn ready_reads_only_the_bound_stores_of_the_create_tenant() {
 fn a_causal_ready_proof_reports_activation_refused() {
     let proof = Proof {
         digest: "d".repeat(64),
+        successor: None,
         operation_id: "0".repeat(32),
         route_digest: "r".repeat(64),
         epoch: 2,

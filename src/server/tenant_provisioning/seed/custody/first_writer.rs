@@ -14,8 +14,10 @@ use crate::server::{
 };
 use bootstrap::{Publish, PublishReceipt};
 
+mod activation;
 mod deployment;
 mod probe;
+pub(in crate::server::tenant_provisioning) use activation::{Activation, Candidate};
 pub(in crate::server::tenant_provisioning) use deployment::Admission;
 pub(in crate::server::tenant_provisioning) use probe::Probe;
 
@@ -1423,7 +1425,26 @@ impl Request<'_> {
                         }
                         let signer = custody.recorded_validator(ops, tenant)?;
                         let evidence = probe::Expected {
+                            activation: activation::Witness::observed(
+                                activation::Inputs {
+                                    binding: &binding,
+                                    handoff: &handoff,
+                                    journal: &journal,
+                                    receipt: &sealed,
+                                    record: &record,
+                                    configuration: held.as_ref().ok_or_else(approval_mismatch)?,
+                                    delivery: reviewed.delivery_binding(ops, intent)?,
+                                },
+                                &original,
+                                &verified,
+                                &guard,
+                                &version,
+                            )?,
                             authority: &authority,
+                            enrollment: reader_inputs::CredentialEnrollment {
+                                port: &sets,
+                                verified: &verified,
+                            },
                             manifest: &installed.head.manifest_sha256,
                             app: &draft.app_resource_id,
                             body: &plan["body"],

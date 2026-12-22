@@ -325,8 +325,28 @@ pub(super) fn run(
         ))
     })?;
     aca::readers_precheck(ops, objects, intent, Some(&endpoint)).map_err(blocked)?;
-    let (checked, action) =
-        anchored(ops, objects, loaded, &reader.writer_apps, app, &endpoint).map_err(blocked)?;
+    let enrollment = verified
+        .as_ref()
+        .map(|verified| reader_inputs::CredentialEnrollment {
+            port: evidence
+                .coordination
+                .as_deref()
+                .expect("verified through this port"),
+            verified,
+        });
+    let (checked, action) = anchored(
+        ops,
+        objects,
+        loaded,
+        &reader.writer_apps,
+        app,
+        &endpoint,
+        enrollment,
+    )
+    .map_err(blocked)?;
+    if let Some(installed) = &checked.installed {
+        installed.check_enrollment(enrollment).map_err(blocked)?;
+    }
     let scale = resolved
         .reader_create_operation
         .as_ref()
@@ -345,9 +365,8 @@ pub(super) fn run(
     // A plan or prerequisite verify alone can still precede a fresh PUT.
     // A create step, even if uncertain, can only be reconciled read-only.
     let create = aca::create_action(intent, &resolved.reader);
-    if matches!(action, ReaderAction::Create)
-        && !journal.steps.iter().any(|step| step.action == create)
-    {
+    let created = journal.steps.iter().any(|step| step.action == create);
+    if matches!(action, ReaderAction::Create) && !created {
         // The identity GET can outlive the attempt. Do not acquire credentials
         // for a withdrawn change or one another executor has advanced.
         let recheck = || {
@@ -364,15 +383,7 @@ pub(super) fn run(
                 ));
             }
             scope.check(intent, &fence)?;
-            Ok(verified
-                .as_ref()
-                .map(|verified| reader_inputs::CredentialEnrollment {
-                    port: evidence
-                        .coordination
-                        .as_deref()
-                        .expect("verified through this port"),
-                    verified,
-                }))
+            Ok(enrollment)
         };
         arm.stage_reader_secrets(
             app,
@@ -477,19 +488,40 @@ pub(super) fn run(
             })?;
     }
     // The claim: from here every error leaves the operation claimed.
-    let driver =
-        aca::Driver::new(ops, &*arm, intent, attempt, None, POLLS).map_err(claim_refused)?;
+    let driver = aca::Driver::new(ops, &*arm, intent, attempt, None, POLLS)
+        .map_err(claim_refused)?
+        .with_reader_enrollment(enrollment);
     let claimed = |error| claimed(ops, intent, attempt, error);
-    if let Some(verified) = &verified {
+    // Recorded before any effect: no reservation, route or ARM mutation
+    // precedes it. Once a successor reader create has been journaled,
+    // reconcile against the original records without rematerializing.
+    let installed = verified.as_ref().filter(|_| checked.installed.is_some());
+    let dispatched = if scale {
+        aca::reader_update_dispatched(&journal)
+    } else {
+        created
+    };
+    if !dispatched || installed.is_none() {
+        if let Some(verified) = &verified
+            && !scale
+        {
+            materialization
+                .record_enrollment(ops, driver.fence(), verified)
+                .map_err(claimed)?;
+        }
         materialization
-            .record_enrollment(ops, driver.fence(), verified)
+            .record(ops, driver.fence())
             .map_err(claimed)?;
     }
-    // Recorded before any effect: no reservation, route or ARM mutation
-    // precedes it (ha-reader-materialization-journal).
-    materialization
-        .record(ops, driver.fence())
-        .map_err(claimed)?;
+    if let Some(verified) = installed {
+        materialization
+            .confirm_enrollment(
+                ops,
+                verified,
+                (!scale && !created).then_some(driver.fence()),
+            )
+            .map_err(claimed)?;
+    }
     driver
         .reserve_readers_checked(objects, Some(&endpoint), &checked, now)
         .map_err(claimed)?;
@@ -530,8 +562,10 @@ fn anchored(
     writer_apps: &[String],
     app: &str,
     endpoint: &str,
+    enrollment: Option<reader_inputs::CredentialEnrollment<'_>>,
 ) -> Result<(aca::PlannedApps, ReaderAction), ApiError> {
-    let plan = aca::reader_apps(ops, objects, &loaded.intent, Some(endpoint))?;
+    let plan =
+        aca::reader_apps_with_enrollment(ops, objects, &loaded.intent, Some(endpoint), enrollment)?;
     let set = |apps: &[String]| {
         apps.iter()
             .map(|app| app.to_ascii_lowercase())
@@ -1369,6 +1403,132 @@ pub(super) mod tests {
         refused(&done, Outcome::Failed, "actuator_fence_stale");
         assert!(f.w.memory.raw(&f.enrollment_name()).is_none());
         assert_eq!((f.w.memory.raw(CONTROL), f.arm.calls()), (control, calls));
+    }
+
+    #[test]
+    fn historical_enrollment_is_read_only_and_requires_the_original_versions() {
+        let f = Managed::new();
+        let ops = &f.w.ops;
+        let id = &f.reader.id;
+        let loaded = ops.load(id).unwrap();
+        let stored = archive_target::for_reader(ops, &loaded.intent).unwrap();
+        let resolved = reader_inputs::resolve_dd009(
+            &loaded,
+            &stored.writer_apps,
+            Some(&stored.archive),
+            stored.approval.as_ref(),
+            &f.verified,
+        )
+        .unwrap();
+        let binding = reader_inputs::Materialization::of(ops, id, &resolved);
+        let fence = ops.claim(id, ATTEMPT, None).unwrap();
+        binding.record_enrollment(ops, &fence, &f.verified).unwrap();
+        binding.record(ops, &fence).unwrap();
+        let name = f.enrollment_name();
+        let witness = ops.name(id, "reader-enrollment.json");
+        let memory = &f.w.memory;
+        let resume = || binding.confirm_enrollment(ops, &f.verified, None);
+        assert!(resume().is_err());
+        assert!(memory.raw(&witness).is_none());
+        memory.fault(Op::Put, &witness, Fault::After, 0, 1);
+        binding
+            .confirm_enrollment(ops, &f.verified, Some(&fence))
+            .unwrap();
+        resume().unwrap();
+        let saved = memory.raw(&witness).unwrap();
+        for (during, _) in binding.objects() {
+            let replace = memory.clone();
+            let key = witness.clone();
+            memory.hook(Op::Get, &during, move || {
+                replace.set_raw(&key, &replace.raw(&key).unwrap());
+            });
+            assert!(resume().is_err(), "witness replaced during {during}");
+        }
+        memory.remove(&witness);
+        let replace = memory.clone();
+        let key = witness.clone();
+        memory.hook(Op::Get, &witness, move || {
+            replace.set_raw(&key, &replace.raw(&key).unwrap());
+        });
+        assert!(
+            binding
+                .confirm_enrollment(ops, &f.verified, Some(&fence))
+                .is_err(),
+            "a direct create must read back its own version"
+        );
+        let replace = memory.clone();
+        let op = id.clone();
+        let epoch = fence.epoch;
+        memory.hook(Op::Get, &binding.objects()[1].0, move || {
+            let stopped = ActuatorStopped::proven_for_test(ATTEMPT, epoch);
+            Operations::new(replace, PREFIX)
+                .claim(&op, "attempt-b", Some(&stopped))
+                .unwrap();
+        });
+        assert_eq!(
+            binding
+                .confirm_enrollment(ops, &f.verified, Some(&fence))
+                .unwrap_err()
+                .code,
+            "actuator_fence_stale"
+        );
+        memory.remove(&witness);
+        assert_eq!(
+            binding
+                .confirm_enrollment(ops, &f.verified, Some(&fence))
+                .unwrap_err()
+                .code,
+            "actuator_fence_stale"
+        );
+        assert!(memory.raw(&witness).is_none());
+        memory.set_raw(&witness, &saved);
+        for (key, original) in binding.objects() {
+            memory.remove(&key);
+            assert!(resume().is_err());
+            assert!(memory.raw(&key).is_none());
+            memory.set_raw(&key, original);
+        }
+        for field in [
+            "schema",
+            "operation_id",
+            "authority_revision",
+            "authority_etag",
+            "enrollment_etag",
+            "enrollment_sha256",
+        ] {
+            let mut changed: Value = serde_json::from_slice(&saved).unwrap();
+            changed[field] = json!("f".repeat(32));
+            let bytes = serde_json::to_vec(&changed).unwrap();
+            memory.set_raw(&witness, &bytes);
+            assert!(resume().is_err(), "{field}");
+            assert_eq!(memory.raw(&witness).unwrap(), bytes);
+        }
+        memory.set_raw(&witness, b"{");
+        assert!(resume().is_err());
+        memory.set_raw(&witness, &saved);
+        resume().unwrap();
+        let replace = memory.clone();
+        let key = name.clone();
+        memory.hook(Op::Get, &witness, move || {
+            replace.set_raw(&key, &replace.raw(&key).unwrap());
+        });
+        assert!(resume().is_err(), "enrollment replaced during witness read");
+        assert!(resume().is_err(), "same bytes under another version");
+        let original = memory.raw(&name).unwrap();
+        memory.remove(&name);
+        assert!(resume().is_err());
+        assert!(memory.raw(&name).is_none());
+        for field in ["claim", "first_head"] {
+            let mut changed: Value = serde_json::from_slice(&original).unwrap();
+            changed[field]["etag"] = json!("different");
+            let bytes = serde_json::to_vec(&changed).unwrap();
+            memory.set_raw(&name, &bytes);
+            let mut other: Value = serde_json::from_slice(&saved).unwrap();
+            other["enrollment_etag"] = json!(ops.get(&name).unwrap().unwrap().1);
+            other["enrollment_sha256"] = json!(sha256_hex(&bytes));
+            memory.set_raw(&witness, &serde_json::to_vec(&other).unwrap());
+            assert!(resume().is_err(), "{field}");
+        }
     }
 
     type StoreCalls = Vec<(Op, String, String)>;
@@ -2476,7 +2636,16 @@ pub(super) mod tests {
         assert_eq!(stored, vec![writer("contoso")]);
         let loaded = w.ops.load(&reader.id).unwrap();
         let check = |apps: &[String]| {
-            anchored(&w.ops, &w.objects, &loaded, apps, &reader_app(), ENDPOINT).map(|_| ())
+            anchored(
+                &w.ops,
+                &w.objects,
+                &loaded,
+                apps,
+                &reader_app(),
+                ENDPOINT,
+                None,
+            )
+            .map(|_| ())
         };
         check(&stored).unwrap();
         // ARM IDs compare case-insensitively.

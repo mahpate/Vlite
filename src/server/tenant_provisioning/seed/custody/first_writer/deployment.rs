@@ -93,12 +93,24 @@ impl Reviewed {
             file,
             projection,
         )?;
-        let name = ops.name(&intent.operation_id, delivery::SUCCESSOR_INTENT);
-        let (saved, version) = ops.get(&name)?.ok_or_else(changed)?;
-        if draft != self.approval || saved != self.intent(intent)? || version.trim().is_empty() {
+        if draft != self.approval {
             return Err(changed());
         }
+        self.delivery_binding(ops, intent)?;
         self.check(ops, intent)
+    }
+
+    pub(super) fn delivery_binding(
+        &self,
+        ops: &Operations,
+        intent: &Intent,
+    ) -> Result<(String, String), ApiError> {
+        let name = ops.name(&intent.operation_id, delivery::SUCCESSOR_INTENT);
+        let (saved, version) = ops.get(&name)?.ok_or_else(changed)?;
+        if saved != self.intent(intent)? || version.trim().is_empty() {
+            return Err(changed());
+        }
+        Ok((sha256_hex(&saved), version))
     }
 
     pub(super) fn dispatch(

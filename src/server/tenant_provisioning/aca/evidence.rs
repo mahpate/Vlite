@@ -78,6 +78,23 @@ impl Binding {
         attempt: &str,
         coordination: Option<&crate::server::cloud_backup::Sets>,
     ) -> Result<Self, ApiError> {
+        Ok(Self::resolve_reader(ops, objects, intent, attempt, coordination)?.0)
+    }
+
+    fn resolve_reader(
+        ops: &Operations,
+        objects: &Objects,
+        intent: &Intent,
+        attempt: &str,
+        coordination: Option<&crate::server::cloud_backup::Sets>,
+    ) -> Result<
+        (
+            Self,
+            reader_inputs::Resolved,
+            Option<crate::server::reader_apply::enrollment::VerifiedEnrollment>,
+        ),
+        ApiError,
+    > {
         let loaded = ops.load(&intent.operation_id)?;
         if loaded.intent != *intent {
             return Err(unproven());
@@ -88,7 +105,7 @@ impl Binding {
             epoch: ops.journal(&intent.operation_id)?.claim_epoch(attempt),
         };
         let (snapshot, _) = objects.read()?;
-        let (resolved, _) = reader_inputs::dispatch_change(
+        let (resolved, verified) = reader_inputs::dispatch_change(
             ops,
             reader_inputs::classify(&snapshot, &intent.tenant_id),
             &loaded,
@@ -98,7 +115,8 @@ impl Binding {
                 .record_for(&intent.tenant_id)
                 .map(|route| route.binding_generation),
         )?;
-        Self::from_snapshot(&snapshot, intent, &fence, &stored, &resolved)
+        let binding = Self::from_snapshot(&snapshot, intent, &fence, &stored, &resolved)?;
+        Ok((binding, resolved, verified))
     }
 
     fn from_resolved(

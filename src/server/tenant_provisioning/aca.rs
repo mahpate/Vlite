@@ -2646,6 +2646,7 @@ pub(super) struct Driver<'a> {
     ops: &'a Operations,
     arm: &'a dyn Arm,
     intent: &'a Intent,
+    reader_enrollment: Option<reader_inputs::CredentialEnrollment<'a>>,
     /// The owner and fence generation this attempt claimed: every journal
     /// mutation names it, so a superseded driver is refused before it can
     /// record (and so dispatch) anything.
@@ -2670,9 +2671,18 @@ impl<'a> Driver<'a> {
             ops,
             arm,
             intent,
+            reader_enrollment: None,
             fence,
             polls,
         })
+    }
+
+    pub(super) fn with_reader_enrollment(
+        mut self,
+        enrollment: Option<reader_inputs::CredentialEnrollment<'a>>,
+    ) -> Self {
+        self.reader_enrollment = enrollment;
+        self
     }
 
     /// The fence this attempt claimed the operation at.
@@ -3559,6 +3569,20 @@ pub(super) struct InstalledWriter {
     pub(super) projected_sha256: String,
     terminal_digest: String,
     delivery_digest: String,
+    successor: Option<seed::custody::first_writer::Activation>,
+}
+
+impl InstalledWriter {
+    pub(super) fn check_enrollment(
+        &self,
+        enrollment: Option<reader_inputs::CredentialEnrollment<'_>>,
+    ) -> Result<(), ApiError> {
+        match (&self.successor, enrollment) {
+            (Some(activated), Some(proof)) => activated.check_enrollment(proof).map(|_| ()),
+            (None, None) => Ok(()),
+            _ => Err(readers_unanchored()),
+        }
+    }
 }
 
 /// ITEM-022 worker prerequisite (read-only): the plan a reader change
@@ -3574,6 +3598,16 @@ pub(super) fn reader_apps(
     intent: &Intent,
     endpoint: Option<&str>,
 ) -> Result<PlannedApps, ApiError> {
+    reader_apps_with_enrollment(ops, objects, intent, endpoint, None)
+}
+
+pub(super) fn reader_apps_with_enrollment(
+    ops: &Operations,
+    objects: &Objects,
+    intent: &Intent,
+    endpoint: Option<&str>,
+    enrollment: Option<reader_inputs::CredentialEnrollment<'_>>,
+) -> Result<PlannedApps, ApiError> {
     let planned = match reader_plan(ops, objects, intent, endpoint)? {
         Some((_, planned)) => Some(planned),
         None => plan(&ops.journal(&intent.operation_id)?).map(str::to_owned),
@@ -3586,10 +3620,11 @@ pub(super) fn reader_apps(
     let (readers, mut writers): (Vec<App>, Vec<App>) =
         parsed.apps.into_iter().partition(|app| app.reader);
     // The serialized app list also grants retirement authority. Keep the
-    // installer-only writer out of it, even across successive reader changes.
+    // independently delivered writer out of it, even across reader changes.
     // Reconstruct its identity for the worker on every attempt instead.
     let installed = if writers.is_empty() && endpoint.is_some() {
-        let (writer, installed) = installed_reader_anchor(ops, objects, intent, &planned)?;
+        let (writer, installed) =
+            installed_reader_anchor(ops, objects, intent, &planned, enrollment)?;
         if readers
             .iter()
             .any(|app| app.name.eq_ignore_ascii_case(&writer))
@@ -3618,8 +3653,9 @@ fn installed_reader_anchor(
     objects: &Objects,
     intent: &Intent,
     planned: &str,
+    enrollment: Option<reader_inputs::CredentialEnrollment<'_>>,
 ) -> Result<(String, InstalledWriter), ApiError> {
-    use seed::custody::{delivery, runtime};
+    use seed::custody::{delivery, first_writer, runtime};
     let binding = archive_target::for_reader(ops, intent)?;
     let op = &binding.create_operation;
     let [writer] = binding.writer_apps.as_slice() else {
@@ -3653,9 +3689,8 @@ fn installed_reader_anchor(
     }
     // A reader change may only have added, replaced or withdrawn the
     // endpoint. Everything else must still be the sealed create's route.
-    let mut route = objects
-        .read()?
-        .0
+    let (snapshot, _) = objects.read()?;
+    let mut route = snapshot
         .record_for(&intent.tenant_id)
         .cloned()
         .ok_or_else(readers_unanchored)?;
@@ -3676,19 +3711,46 @@ fn installed_reader_anchor(
     {
         return Err(readers_unanchored());
     }
-    let handoff = seed::Handoff::for_operations(ops)?;
-    let provenance =
-        delivery::provenance(ops, &handoff, op, writer)?.ok_or_else(delivery::install_unproven)?;
-    if !provenance.settled_install || provenance.seed.lineage != receipt.lineage {
-        return Err(delivery::install_unproven());
-    }
+    let (projected_sha256, delivery_digest, successor) =
+        match snapshot.writer_profile(&intent.tenant_id) {
+            Some(authority::WriterProfile::DisposableV1) => {
+                let saved = first_writer::Activation::installed(ops, &create, &receipt, writer)?;
+                (
+                    saved.projected_sha256().to_owned(),
+                    receipt.proof_digest,
+                    Some(saved),
+                )
+            }
+            None => {
+                let handoff = seed::Handoff::for_operations(ops)?;
+                let provenance = delivery::provenance(ops, &handoff, op, writer)?
+                    .ok_or_else(delivery::install_unproven)?;
+                if !provenance.settled_install || provenance.seed.lineage != receipt.lineage {
+                    return Err(delivery::install_unproven());
+                }
+                (
+                    provenance.projected_sha256,
+                    provenance.delivery_digest,
+                    None,
+                )
+            }
+        };
     let change = ReaderPlan::parse(planned).ok_or_else(readers_unanchored)?;
     if let Some(reader) = change.readers().next() {
         let loaded = ops.load(&intent.operation_id)?;
         if loaded.intent != *intent {
             return Err(readers_unanchored());
         }
-        let (desired, original) = reader_inputs::resolve_scale(ops, &loaded, &binding)?;
+        let verified = match (&successor, enrollment) {
+            (Some(activated), Some(proof)) => {
+                proof.verified.reverify(proof.port)?;
+                activated.check_enrollment(proof)?;
+                Some(proof.verified)
+            }
+            (None, None) => None,
+            _ => return Err(readers_unanchored()),
+        };
+        let (desired, original) = reader_inputs::resolve_scale(ops, &loaded, &binding, verified)?;
         if desired.reader.resource != reader
             || change.endpoint.as_ref() != Some(&desired.endpoint)
             || desired.audience != route.audience
@@ -3706,9 +3768,10 @@ fn installed_reader_anchor(
         writer.clone(),
         InstalledWriter {
             create: op.clone(),
-            projected_sha256: provenance.projected_sha256,
+            projected_sha256,
             terminal_digest: digest,
-            delivery_digest: provenance.delivery_digest,
+            delivery_digest,
+            successor,
         },
     ))
 }
@@ -3957,7 +4020,13 @@ impl Driver<'_> {
                 return Err(reader_anchor_changed());
             }
             if checked.installed.is_some()
-                && reader_apps(self.ops, objects, self.intent, endpoint)? != *checked
+                && reader_apps_with_enrollment(
+                    self.ops,
+                    objects,
+                    self.intent,
+                    endpoint,
+                    self.reader_enrollment,
+                )? != *checked
             {
                 return Err(reader_anchor_changed());
             }
@@ -4108,8 +4177,13 @@ impl Driver<'_> {
                     return Err(mismatch());
                 }
                 if plan.apps.iter().all(|app| app.reader) {
-                    let (writer, _) =
-                        installed_reader_anchor(self.ops, objects, self.intent, raw_plan)?;
+                    let (writer, _) = installed_reader_anchor(
+                        self.ops,
+                        objects,
+                        self.intent,
+                        raw_plan,
+                        self.reader_enrollment,
+                    )?;
                     if writer.eq_ignore_ascii_case(&reader.resource)
                         || plan.readers().any(|app| app.eq_ignore_ascii_case(&writer))
                     {
@@ -5003,11 +5077,14 @@ pub(super) fn reader_cancel_facts(journal: &Journal, payload: &Payload) -> (Opti
             .and_then(|plan| plan.endpoint),
         _ => None,
     };
-    let dispatched = journal
+    (endpoint, reader_update_dispatched(journal))
+}
+
+pub(super) fn reader_update_dispatched(journal: &Journal) -> bool {
+    journal
         .steps
         .iter()
-        .any(|step| step.action.operation == UPDATE_APP);
-    (endpoint, dispatched)
+        .any(|step| step.action.operation == UPDATE_APP)
 }
 
 /// Called by the sealing journal CAS: a cancelled operation ends only once

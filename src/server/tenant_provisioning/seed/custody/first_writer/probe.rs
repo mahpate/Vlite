@@ -8,10 +8,15 @@ type ReadOrigin<'a> = dyn Fn(&str, &str, &Value) -> Option<(Value, aca::Observed
 pub(in crate::server::tenant_provisioning) struct Probe<'a> {
     pub(in crate::server::tenant_provisioning) http: reqwest::blocking::Client,
     pub(in crate::server::tenant_provisioning) origin: Box<ReadOrigin<'a>>,
+    #[cfg(all(test, target_os = "linux"))]
+    pub(in crate::server::tenant_provisioning) capture:
+        Option<&'a std::cell::OnceCell<(Proof, Route)>>,
 }
 
 pub(super) struct Expected<'a> {
+    pub activation: activation::Witness,
     pub authority: &'a AuthorityStore,
+    pub enrollment: reader_inputs::CredentialEnrollment<'a>,
     pub manifest: &'a str,
     pub app: &'a str,
     pub body: &'a Value,
@@ -34,6 +39,8 @@ impl Probe<'_> {
         .with_bound_creates(operation)?;
         Ok(Self {
             http: https::builder().build().map_err(|_| proof_refused())?,
+            #[cfg(all(test, target_os = "linux"))]
+            capture: None,
             origin: Box::new(move |id, owner, body| {
                 let app = arm.installed_writer(id, owner, body)?;
                 let inventory = arm.successor_inventory(id, body, &app)?;
@@ -149,8 +156,23 @@ impl Probe<'_> {
             served,
             authenticated: true,
         };
-        let proof = prove(ops, expected.authority, intent, &readiness, None)?;
+        let observe = |clock: Option<&projection::ClockProof>| {
+            let proof = prove(ops, expected.authority, intent, &readiness, clock)?;
+            expected
+                .activation
+                .bind(proof, publisher, &pending, &etag, expected.enrollment)
+        };
+        let proof = observe(None)?;
+        #[cfg(all(test, target_os = "linux"))]
+        let clocked = self
+            .capture
+            .map(|_| observe(Some(&projection::ClockProof::for_test(50))))
+            .transpose()?;
         confirm()?;
+        #[cfg(all(test, target_os = "linux"))]
+        if let (Some(capture), Some(clocked)) = (self.capture, clocked) {
+            assert!(capture.set((clocked, readiness.route.clone())).is_ok());
+        }
         let mut report = ready::report(&proof, &readiness.route);
         report["stage"] = json!("writer_observed");
         report["admission"] = json!("pending");

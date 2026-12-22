@@ -29,6 +29,7 @@ pub(in crate::server) struct EnrollmentBinding {
 }
 
 #[cfg_attr(not(test), allow(dead_code))] // K2b/K3 consume the retained binding and reverify.
+#[derive(Clone)]
 pub(in crate::server) struct VerifiedEnrollment {
     target: EnrollmentTarget,
     writer_claim: image::Receipt,

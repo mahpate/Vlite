@@ -7,6 +7,8 @@ use crate::server::{
 };
 use seed::custody::first_writer::{Admission, Outcome, Request, capacity};
 
+mod activation;
+
 #[test]
 fn bootstrap_writer_is_an_explicit_file_only_operator_command() {
     let dir = seed_tests::private_dir();
@@ -320,6 +322,7 @@ fn local_sets(target: &Target) -> Result<Sets, ApiError> {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_successor_https(
     d: &Arc<Deployments>,
     intent: &Intent,
@@ -328,7 +331,8 @@ fn check_successor_https(
     service: &crate::server::Service,
     mount: &std::path::Path,
     connect: impl Fn(&Target) -> Result<Sets, ApiError>,
-) {
+    activate_copy: impl FnOnce((Proof, Route)) -> activation::Dispatched,
+) -> activation::Dispatched {
     use crate::server::{
         GatewayTrust, GatewayTrustConfig,
         tenant_provisioning::{aca::evidence::https, arm},
@@ -391,6 +395,9 @@ fn check_successor_https(
         Renewed,
         Withdrawn,
     }
+    let mut capture = std::cell::OnceCell::new();
+    let mut activate = Some(activate_copy);
+    let mut sent = None;
     for case in [
         Case::Valid,
         Case::Moved(2),
@@ -483,6 +490,7 @@ fn check_successor_https(
         let result = bootstrap_writer::execute_over(d, None, op, &bytes, &connect, None, || {
             Ok(Probe {
                 http,
+                capture: (case == Case::Valid).then_some(&capture),
                 origin: Box::new(|id, owner, body| {
                     assert_eq!(id, plan["app_resource_id"]);
                     assert_eq!(owner, format!("{}:{tenant}", aca::OWNER_TAG));
@@ -546,6 +554,7 @@ fn check_successor_https(
                             let controller = weak.upgrade().unwrap();
                             Probe {
                                 http: http.clone(),
+                                capture: None,
                                 origin: Box::new(move |_, _, body| {
                                     let lock =
                                         controller.seed_lock(&intended.operation_id).unwrap();
@@ -626,6 +635,7 @@ fn check_successor_https(
                 report["proof"],
                 result.as_ref().unwrap()["bootstrap"]["proof"]
             );
+            sent = Some(activate.take().unwrap()(capture.take().unwrap()));
         }
         drop(site);
         trust.stop();
@@ -668,6 +678,7 @@ fn check_successor_https(
         "projection_pending_changed"
     );
     assert_eq!(store.get(&object, 65_536).unwrap().etag, withdrawn);
+    sent.unwrap()
 }
 
 fn capacity_trial(measure: &Value, measured: &Value) -> Value {
@@ -2530,22 +2541,6 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             assert_eq!(etag(), stopped);
             assert_eq!(d.ops.journal(op).unwrap(), journal);
             assert_eq!(reopened.read_authority().unwrap().unwrap(), serving);
-            check_successor_https(
-                &d,
-                &intent,
-                &probe,
-                &writer["bootstrap"]["plan"],
-                service,
-                mount,
-                connect,
-            );
-            // Withdrawn: the scheduler refuses, writing nothing.
-            let withdrawn = etag();
-            assert_eq!(renew_now().unwrap_err().code, "projection_pending_changed");
-            assert_eq!(etag(), withdrawn);
-            assert_eq!(d.objects.read().unwrap().1, control_version);
-            assert_eq!(d.ops.journal(op).unwrap(), journal);
-            assert_eq!(reopened.read_authority().unwrap().unwrap(), serving);
             let (objects, prefix) = reopened.coordination();
             let claim = image::decode_claim_receipt(
                 &objects
@@ -2801,9 +2796,41 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
                     aca::bound_app_name(reader_op, "reader").unwrap()
                 )
             );
-            assert_eq!(verified.unwrap().target().source_revision, before.revision);
+            let verified = verified.unwrap();
+            assert_eq!(verified.target().source_revision, before.revision);
             assert!(d.ops.journal(reader_op).unwrap().steps.is_empty());
-            strict_followers(&reopened, &resolved, before.clone(), &key, put, snapshot);
+            let dispatched = check_successor_https(
+                &d,
+                &intent,
+                &probe,
+                &writer["bootstrap"]["plan"],
+                service,
+                mount,
+                connect,
+                |proof| {
+                    activation::first_reader(
+                        &d,
+                        &intent,
+                        &loaded.intent,
+                        proof,
+                        &resolved,
+                        reader_inputs::CredentialEnrollment {
+                            port: &reopened,
+                            verified: &verified,
+                        },
+                    )
+                },
+            );
+            // Withdrawn: the scheduler refuses, writing nothing.
+            let withdrawn = etag();
+            assert_eq!(renew_now().unwrap_err().code, "projection_pending_changed");
+            assert_eq!(etag(), withdrawn);
+            assert_eq!(d.objects.read().unwrap().1, control_version);
+            assert_eq!(d.ops.journal(op).unwrap(), journal);
+            assert_eq!(reopened.read_authority().unwrap().unwrap(), serving);
+            strict_followers(&reopened, &dispatched, before.clone(), &key, put, snapshot);
+            assert_eq!(d.objects.read().unwrap().1, control_version);
+            assert!(d.ops.terminal(reader_op).unwrap().is_none());
             // The fourth write extends the replacement snapshot.
             let next = reopened.read_authority().unwrap().unwrap().record;
             let (first, head) = (
@@ -2876,12 +2903,12 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
     assert_eq!(d.objects.read().unwrap().1, control_version);
 }
 
-/// Two strict followers enrolled from `resolved` while the writer is live:
+/// Two strict followers enrolled from the actual reader PUT while the writer is live:
 /// each serves the first write, follows the second by its own step and
 /// follows the third by polling, then rolls to a new pin and follows the fourth.
 fn strict_followers(
     sets: &Sets,
-    resolved: &reader_inputs::Resolved,
+    dispatched: &activation::Dispatched,
     transferred: crate::server::authority::Record,
     key: &crate::EncryptionKey,
     put: &mut dyn FnMut(f32) -> u64,
@@ -2895,14 +2922,8 @@ fn strict_followers(
     use std::time::{Duration, Instant};
     use tower::ServiceExt;
     let scratch = seed_tests::private_dir();
-    let file = |name: &str| {
-        &resolved
-            .secrets
-            .iter()
-            .find(|s| s.name == name)
-            .unwrap()
-            .bytes
-    };
+    let file = |name: &str| dispatched.file(name);
+    let revision = dispatched.revision();
     let bytes = file("archive-target-g1");
     let target: Target = serde_json::from_slice(bytes).unwrap();
     let config: ReaderApplyConfig = serde_json::from_slice(file("reader-config-g1")).unwrap();
@@ -2930,7 +2951,7 @@ fn strict_followers(
         if !strict {
             projected.enrollment_target = None;
         }
-        ReaderApply::enroll_for_installer(sets.clone(), projected, name, "reader--local")
+        ReaderApply::enroll_for_installer(sets.clone(), projected, name, &revision)
     };
     assert_eq!(
         enroll("legacy", false, key.clone()).err().unwrap().code,
@@ -3117,6 +3138,12 @@ fn strict_followers(
     let head = sets.read_authority().unwrap().unwrap().record.head.unwrap();
     assert_eq!((head.sequence, &head.set_id), (4, &rolled.set_id));
     verified.reverify(sets).unwrap();
+    dispatched.resume(sets);
+    dispatched.publish(
+        sets,
+        names,
+        readers.each_ref().map(|(_, service, _)| service.clone()),
+    );
     for (apply, service, _) in readers {
         apply.stop();
         assert!(service.reader_failure().is_none());

@@ -714,6 +714,85 @@ pub(super) fn installer_test_proofs() -> Proofs {
     tests::full()
 }
 
+/// Exercise withdrawal and one simulated conditional update. FakeArm cannot
+/// confirm an internal origin, so publication must wait for real readback.
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn exercise_reader_update(
+    objects: &Objects,
+    ops: &Operations,
+    evidence: &ReaderEvidence,
+    original: &reader_inputs::Resolved,
+    change: &reader_inputs::Resolved,
+    operation: &str,
+    attempt: &str,
+) {
+    let run = |adapter: &Adapter<'_>| {
+        let result = work_readers(
+            objects,
+            ops,
+            &tests::full(),
+            evidence,
+            adapter,
+            operation,
+            attempt,
+            crate::server::serve_mode::unix_ms(),
+        )
+        .unwrap();
+        result.error.map(|e| e.code)
+    };
+    let version = objects.read().unwrap().1;
+    assert_eq!(
+        run(&production_arm(None, None, None)),
+        Some("update_fence_unproven")
+    );
+    assert!(ops.journal(operation).unwrap().attempt.is_none());
+    assert_eq!(objects.read().unwrap().1, version);
+    let arm = tests::FakeArm::default();
+    let owner = format!("{}:{}", aca::OWNER_TAG, original.tenant_id);
+    for desired in original.profile.resources() {
+        arm.exists(
+            &desired.resource,
+            aca::Observed {
+                owner: desired.app.then(|| owner.clone()),
+                config_digest: desired.config_digest.clone(),
+                succeeded: true,
+                revisions: aca::Revisions::NotApplicable,
+                mounts: false,
+            },
+        );
+    }
+    assert_eq!(
+        run(&|bound, bodies| {
+            assert!(bound.is_none());
+            assert_eq!(bodies, change.profile.bodies());
+            Ok(Box::new(arm.clone()))
+        }),
+        Some("served_endpoint_unproven")
+    );
+    assert!(arm.staged_readers().is_empty());
+    assert_eq!(
+        arm.sent(),
+        [aca::Call {
+            resource: original.reader.resource.clone(),
+            owner,
+            verb: aca::Verb::Update {
+                config_digest: change.reader.config_digest.clone()
+            },
+        }]
+    );
+    assert!(
+        objects
+            .read()
+            .unwrap()
+            .0
+            .record_for(&original.tenant_id)
+            .unwrap()
+            .reader
+            .is_none()
+    );
+    assert!(ops.terminal(operation).unwrap().is_none());
+}
+
 #[cfg(all(test, target_os = "linux"))]
 pub(super) fn provision_with_fake(objects: &Objects, ops: &Operations, now: u64) -> Attempt {
     let arm = tests::FakeArm::default();

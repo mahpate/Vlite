@@ -62,8 +62,7 @@ pub(super) fn dispatch_change(
     coordination: Option<&cloud_backup::Sets>,
     route_binding_generation: Option<u64>,
 ) -> Result<(Resolved, Option<VerifiedEnrollment>), ApiError> {
-    if matches!(class, ReaderClass::Legacy(_))
-        && stored.encrypted
+    if stored.encrypted
         && let Some(approval) = &stored.approval
         && approval.key_secret_ref.is_some()
         && key_reference(
@@ -73,7 +72,17 @@ pub(super) fn dispatch_change(
         )
         .is_err()
     {
-        return Ok((resolve_scale(ops, loaded, stored)?.0, None));
+        let verified = match class {
+            ReaderClass::Legacy(_) => None,
+            ReaderClass::Managed => Some(verify_enrollment(
+                loaded,
+                stored,
+                coordination,
+                route_binding_generation,
+            )?),
+        };
+        let (change, _) = resolve_scale(ops, loaded, stored, verified.as_ref())?;
+        return Ok((change, verified));
     }
     dispatch(
         class,
@@ -139,41 +148,8 @@ pub(super) fn dispatch(
             (resolved, None)
         }
         ReaderClass::Managed => {
-            let port = coordination.ok_or_else(|| {
-                conflict(
-                    "reader_enrollment_unproven",
-                    "the strict enrollment verifier is not available",
-                )
-            })?;
-            let Payload::SetReaders {
-                fleet: Fleet::Present { reader_profile, .. },
-                ..
-            } = &loaded.intent.payload
-            else {
-                return Err(enrollment_unproven());
-            };
-            let profile = loaded
-                .contents
-                .get(reader_profile)
-                .filter(|bytes| sha256_hex(bytes) == *reader_profile)
-                .ok_or_else(|| {
-                    ApiError::new(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "operation_input_unavailable",
-                        "retained operation content is missing or corrupt",
-                    )
-                })?;
-            let bytes = retained_archive_target(profile)?;
-            let verified = enrollment::verify(
-                port,
-                &stored.archive.prefix,
-                &bytes,
-                Expect {
-                    lifecycle: None,
-                    route_binding_generation: route_binding_generation
-                        .ok_or_else(enrollment_unproven)?,
-                },
-            )?;
+            let verified =
+                verify_enrollment(loaded, stored, coordination, route_binding_generation)?;
             let resolved = resolve_dd009(
                 loaded,
                 &stored.writer_apps,
@@ -193,6 +169,47 @@ pub(super) fn dispatch(
         ));
     }
     Ok((resolved, enrollment))
+}
+
+fn verify_enrollment(
+    loaded: &Loaded,
+    stored: &archive_target::Reader,
+    coordination: Option<&cloud_backup::Sets>,
+    route_binding_generation: Option<u64>,
+) -> Result<VerifiedEnrollment, ApiError> {
+    let port = coordination.ok_or_else(|| {
+        conflict(
+            "reader_enrollment_unproven",
+            "the strict enrollment verifier is not available",
+        )
+    })?;
+    let Payload::SetReaders {
+        fleet: Fleet::Present { reader_profile, .. },
+        ..
+    } = &loaded.intent.payload
+    else {
+        return Err(enrollment_unproven());
+    };
+    let profile = loaded
+        .contents
+        .get(reader_profile)
+        .filter(|bytes| sha256_hex(bytes) == *reader_profile)
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "operation_input_unavailable",
+                "retained operation content is missing or corrupt",
+            )
+        })?;
+    enrollment::verify(
+        port,
+        &stored.archive.prefix,
+        &retained_archive_target(profile)?,
+        Expect {
+            lifecycle: None,
+            route_binding_generation: route_binding_generation.ok_or_else(enrollment_unproven)?,
+        },
+    )
 }
 
 fn retained_archive_target(profile: &[u8]) -> Result<Vec<u8>, ApiError> {
@@ -864,6 +881,7 @@ pub(super) fn resolve_scale(
     ops: &Operations,
     loaded: &Loaded,
     stored: &archive_target::Reader,
+    verified: Option<&VerifiedEnrollment>,
 ) -> Result<(Resolved, Resolved), ApiError> {
     let refuse =
         || mismatch("an encrypted reader scale requires its original approved app and generation");
@@ -915,7 +933,7 @@ pub(super) fn resolve_scale(
         &prior.writer_apps,
         Some(&prior.archive),
         prior.approval.as_ref(),
-        None,
+        verified,
         &origin,
     )?;
     let change = resolve_profile(
@@ -923,7 +941,7 @@ pub(super) fn resolve_scale(
         &stored.writer_apps,
         Some(&stored.archive),
         Some(approval),
-        None,
+        verified,
         &origin,
     )?;
     if original.reader.resource != *app
@@ -950,8 +968,12 @@ pub(super) fn resolve_scale(
     }
     let binding = Materialization::of(ops, &origin, &original);
     same(&bytes, &binding.generation)?;
-    let [_, (name, expected)] = binding.objects();
-    same(&ops.get(&name)?.ok_or_else(refuse)?.0, expected)?;
+    if let Some(verified) = verified {
+        binding.confirm_enrollment(ops, verified, None)?;
+    } else {
+        let [_, (name, expected)] = binding.objects();
+        same(&ops.get(&name)?.ok_or_else(refuse)?.0, expected)?;
+    }
     Ok((change, original))
 }
 
@@ -1013,7 +1035,7 @@ fn delivered(
 pub(super) struct Materialization {
     root: String,
     generation: Vec<u8>,
-    reuse_generation: bool,
+    creator: String,
     operation: String,
     intent: Vec<u8>,
 }
@@ -1077,6 +1099,19 @@ struct IntentRecord {
     generation_sha256: String,
 }
 
+// Bind the exact enrollment used for the first encrypted reader PUT.
+// An observation-only retry must not rewrite it as the writer advances.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnrollmentWitness {
+    schema: String,
+    operation_id: String,
+    authority_revision: String,
+    authority_etag: String,
+    enrollment_etag: String,
+    enrollment_sha256: String,
+}
+
 impl Materialization {
     fn root(ops: &Operations, tenant: &str, app: &str, generation: u64) -> String {
         let key = &sha256_hex(app.to_ascii_lowercase().as_bytes())[..32];
@@ -1124,10 +1159,11 @@ impl Materialization {
         Self {
             root: Self::root(ops, &resolved.tenant_id, app, generation),
             generation: generation_bytes,
-            reuse_generation: resolved
+            creator: resolved
                 .reader_create_operation
                 .as_deref()
-                .is_some_and(|op| op != operation_id),
+                .unwrap_or(operation_id)
+                .to_owned(),
             operation: operation_id.to_owned(),
             intent: serde_json::to_vec(&intent).expect("a plain record serializes"),
         }
@@ -1149,7 +1185,7 @@ impl Materialization {
         for (index, (name, bytes)) in self.objects().into_iter().enumerate() {
             if let Some((found, _)) = ops.get(&name)? {
                 same(&found, bytes)?;
-            } else if index == 0 && self.reuse_generation {
+            } else if index == 0 && self.creator != self.operation {
                 return Err(mismatch(
                     "the original encrypted reader generation is missing",
                 ));
@@ -1169,7 +1205,7 @@ impl Materialization {
     pub(super) fn record(&self, ops: &Operations, fence: &Fence) -> Result<(), ApiError> {
         for (index, (name, bytes)) in self.objects().into_iter().enumerate() {
             ops.holds(&self.operation, fence)?;
-            if index == 0 && self.reuse_generation {
+            if index == 0 && self.creator != self.operation {
                 let (found, _) = ops.get(&name)?.ok_or_else(|| {
                     mismatch("the original encrypted reader generation is missing")
                 })?;
@@ -1190,12 +1226,7 @@ impl Materialization {
         Ok(())
     }
 
-    pub(super) fn record_enrollment(
-        &self,
-        ops: &Operations,
-        fence: &Fence,
-        verified: &VerifiedEnrollment,
-    ) -> Result<(), ApiError> {
+    fn enrollment_bytes(&self, binding: &enrollment::EnrollmentBinding) -> Vec<u8> {
         #[derive(Serialize)]
         struct Record<'a> {
             schema: &'static str,
@@ -1203,12 +1234,24 @@ impl Materialization {
             #[serde(flatten)]
             binding: &'a enrollment::EnrollmentBinding,
         }
-        let bytes = serde_json::to_vec(&Record {
+        serde_json::to_vec(&Record {
             schema: "vlite.reader-enrollment-binding/1",
-            operation_id: &self.operation,
-            binding: verified.binding(),
+            operation_id: &self.creator,
+            binding,
         })
-        .expect("a plain record serializes");
+        .expect("a plain record serializes")
+    }
+
+    pub(super) fn record_enrollment(
+        &self,
+        ops: &Operations,
+        fence: &Fence,
+        verified: &VerifiedEnrollment,
+    ) -> Result<(), ApiError> {
+        if self.creator != self.operation {
+            return Err(enrollment_unproven());
+        }
+        let bytes = self.enrollment_bytes(verified.binding());
         let name = format!("{}enrollment.json", self.root);
         ops.holds(&self.operation, fence)?;
         match ops.store.put(&name, &bytes, Cond::Create) {
@@ -1225,6 +1268,81 @@ impl Materialization {
             Err(StoreError::TooLarge) => Err(state_invalid()),
             Err(_) => Err(indeterminate()),
         }
+    }
+
+    /// Only an invocation about to create the app may establish the witness.
+    /// On recovery the old authority observation is historical, never a
+    /// substitute for verifying the current claim and first head.
+    pub(super) fn confirm_enrollment(
+        &self,
+        ops: &Operations,
+        verified: &VerifiedEnrollment,
+        establish: Option<&Fence>,
+    ) -> Result<(), ApiError> {
+        const SCHEMA: &str = "vlite.reader-enrollment-witness/1";
+        let changed = || {
+            conflict(
+                "reader_materialization_conflict",
+                "the original reader enrollment or its materialization changed",
+            )
+        };
+        // An update owns its intent, never a second enrollment or witness.
+        if establish.is_some() && self.creator != self.operation {
+            return Err(changed());
+        }
+        let name = ops.name(&self.creator, "reader-enrollment.json");
+        let enrollment = format!("{}enrollment.json", self.root);
+        let (bytes, version) = ops.get(&enrollment)?.ok_or_else(changed)?;
+        let mut binding = verified.binding().clone();
+        let written = if let Some(fence) = establish {
+            if bytes != self.enrollment_bytes(&binding) || version.trim().is_empty() {
+                return Err(changed());
+            }
+            let witness = EnrollmentWitness {
+                schema: SCHEMA.into(),
+                operation_id: self.operation.clone(),
+                authority_revision: binding.authority_revision.clone(),
+                authority_etag: binding.authority_etag.clone(),
+                enrollment_etag: version.clone(),
+                enrollment_sha256: sha256_hex(&bytes),
+            };
+            ops.holds(&self.operation, fence)?;
+            ops.create_version(&name, &serde_json::to_vec(&witness).map_err(internal)?)?
+        } else {
+            None
+        };
+        let (saved, etag) = ops.get(&name)?.ok_or_else(changed)?;
+        let witness: EnrollmentWitness = Operations::parse(&saved)?;
+        if witness.schema != SCHEMA
+            || witness.operation_id != self.creator
+            || etag.trim().is_empty()
+            || written.is_some_and(|v| v != etag)
+            || version.trim().is_empty()
+            || version != witness.enrollment_etag
+            || sha256_hex(&bytes) != witness.enrollment_sha256
+            || !is_hex(&witness.authority_revision, 32)
+            || witness.authority_etag.trim().is_empty()
+            || (witness.authority_revision == binding.authority_revision)
+                != (witness.authority_etag == binding.authority_etag)
+        {
+            return Err(changed());
+        }
+        binding.authority_revision = witness.authority_revision;
+        binding.authority_etag = witness.authority_etag;
+        if bytes != self.enrollment_bytes(&binding) {
+            return Err(changed());
+        }
+        for (name, expected) in self.objects() {
+            same(&ops.get(&name)?.ok_or_else(changed)?.0, expected)?;
+        }
+        if ops.get(&name)? != Some((saved, etag)) || ops.get(&enrollment)? != Some((bytes, version))
+        {
+            return Err(changed());
+        }
+        if let Some(fence) = establish {
+            ops.holds(&self.operation, fence)?;
+        }
+        Ok(())
     }
 }
 

@@ -200,11 +200,9 @@ impl Request {
                 kind: Kind::SetReaders, request_digest, cancellation_requested: false,
                 receipt: None, expected_route: Some(held), ..
             }) if request_digest == &b.request_digest && held == &change.planned)
-            || Binding::for_reader(ops, objects, &intent, &b.attempt, None)? != *b
         {
             return Err(unproven());
         }
-        let anchor = installed_reader_anchor(ops, objects, &intent, raw_plan)?;
         let create = ops.load(&b.create_operation)?.intent;
         let delivery = ops.delivered(&b.create_operation)?;
         let now = crate::server::serve_mode::unix_ms();
@@ -219,8 +217,50 @@ impl Request {
         seed::custody::delivery::check_installer_grant(&snapshot, &create, &grant)?;
         let (coordination, prefix) = sets.coordination();
         let store = authority::AuthorityStore::new(coordination, prefix);
-        let archive =
-            || seed::install::archive_witness(&store, &create, b.lineage).map_err(|_| unproven());
+        let (binding, resolved, verified) =
+            Binding::resolve_reader(ops, objects, &intent, &b.attempt, Some(sets))?;
+        let enrollment = verified
+            .as_ref()
+            .map(|verified| reader_inputs::CredentialEnrollment {
+                port: sets,
+                verified,
+            });
+        let anchor = installed_reader_anchor(ops, objects, &intent, raw_plan, enrollment)?;
+        if binding != *b || verified.is_some() != anchor.1.successor.is_some() {
+            return Err(unproven());
+        }
+        let archive = || {
+            let Some(verified) = &verified else {
+                return seed::install::archive_witness(&store, &create, b.lineage)
+                    .map_err(|_| unproven());
+            };
+            // A managed reader must still serve the claim that was activated
+            // and enrolled. Head progress before this sweep is permitted.
+            verified.reverify(sets)?;
+            let owner = anchor
+                .1
+                .successor
+                .as_ref()
+                .ok_or_else(unproven)?
+                .check_enrollment(reader_inputs::CredentialEnrollment {
+                    port: sets,
+                    verified,
+                })?;
+            reader_inputs::Materialization::of(ops, &b.operation, &resolved)
+                .confirm_enrollment(ops, verified, None)?;
+            let observed = store.read()?;
+            if observed.etag.trim().is_empty()
+                || observed.etag != verified.binding().authority_etag
+                || observed.record.revision != verified.binding().authority_revision
+                || observed.record.installation_id != seed::install::installation_id(&create)
+                || observed.record.scope_id != b.tenant
+                || observed.record.lineage != cloud_backup::lineage_hex(b.lineage)
+                || Some(observed.record.epoch) != b.epoch
+            {
+                return Err(unproven());
+            }
+            Ok((observed, owner))
+        };
         let before = archive()?;
         sets.installed_manifest(&before.0.record)
             .map_err(|_| unproven())?;
@@ -262,7 +302,7 @@ impl Request {
             transport.get(b, &raw, &token, current)
         })?;
         transport.origin(b)?;
-        if installed_reader_anchor(ops, objects, &intent, raw_plan)? != anchor
+        if installed_reader_anchor(ops, objects, &intent, raw_plan, enrollment)? != anchor
             || plan(&ops.journal(&b.operation)?) != Some(raw_plan)
             || archive()? != before
         {
