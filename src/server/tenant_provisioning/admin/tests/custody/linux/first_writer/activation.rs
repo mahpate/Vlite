@@ -13,6 +13,23 @@ use crate::server::tenant_provisioning::{
 };
 use std::rc::Rc;
 
+pub(super) struct DelayedReader(Deployments, Intent);
+
+impl DelayedReader {
+    pub(super) fn check_after_growth(self, port: &Sets) {
+        let Self(d, scale) = &self;
+        let snapshot = d.objects.read().unwrap().0;
+        assert!(
+            snapshot
+                .record_for(&scale.tenant_id)
+                .unwrap()
+                .reader
+                .is_some()
+        );
+        check_exact(&self, port, "reader_capacity_exceeded");
+    }
+}
+
 pub(super) struct Dispatched {
     sent: Value,
     controller: Arc<Deployments>,
@@ -21,7 +38,7 @@ pub(super) struct Dispatched {
     reader: Intent,
     resolved: reader_inputs::Resolved,
     signer: Rc<ValidatorSigner>,
-    exact: (Deployments, Intent),
+    exact: DelayedReader,
     started: Deployments,
 }
 
@@ -47,7 +64,7 @@ impl Dispatched {
 
     pub(super) fn resume(&self, port: &Sets) {
         let (resolved, verified) = check_exact(&self.exact, port, "reader_capacity_exceeded");
-        let (delayed, intent) = &self.exact;
+        let DelayedReader(delayed, intent) = &self.exact;
         let app = &resolved.reader.resource;
         // No key or token exists here. Custody must reject the size first,
         // even when invoked independently of the worker.
@@ -121,9 +138,10 @@ impl Dispatched {
     pub(super) fn publish(
         &self,
         port: &Sets,
+        prior: Blob,
         names: [&'static str; 2],
         services: [crate::server::Service; 2],
-    ) {
+    ) -> DelayedReader {
         self.publish_one(port, names, services.clone(), &self.reader, &self.resolved);
         let d = &self.controller;
         let ops = &d.ops;
@@ -187,15 +205,70 @@ impl Dispatched {
         };
         missing(&witness);
         missing(&enrollment);
+        let (object, prefix) = Deployments::names("bootstrap/", "state.json");
+        let copy = Fork::snapshot(&*self.fork, "bootstrap/");
+        let delayed = Deployments::new(Arc::new(copy), &object, &prefix);
+        let delayed = DelayedReader(delayed, scale.clone());
+        let (fit, _) = check_exact(&delayed, port, "adapter_reached");
+        assert_eq!(fit.capacity_bytes, self.resolved.capacity_bytes);
+
+        // Replay the real sequence-3 to sequence-4 transition only on a
+        // private coordination copy. Never rewind the live writer's head.
+        let (meta, prefix) = port.coordination();
+        let authority = format!("{prefix}authority.json");
+        let overlay = Arc::new(Fork::snapshot(&*meta, &prefix));
+        let current = port.read_authority().unwrap().unwrap();
+        assert_eq!(overlay.frozen[&authority].etag, current.etag);
+        overlay.local.set_raw(&authority, &prior.bytes);
+        let mut data: Target = serde_json::from_slice(self.file("archive-target-g1")).unwrap();
+        assert!(data.coordination_container.take().is_some());
+        let archive = local_sets(&data).unwrap().coordination().0;
+        let isolated = Sets::new(overlay.clone(), archive, false, prefix);
+        let mut earlier = isolated.read_authority().unwrap().unwrap();
+        assert_eq!(earlier.record.head.as_ref().unwrap().sequence, 3);
+        assert_ne!(prior.etag, current.etag);
+        assert_ne!(earlier.record.revision, current.record.revision);
+        earlier.record.head.clone_from(&current.record.head);
+        earlier.record.revision.clone_from(&current.record.revision);
+        assert_eq!(earlier.record, current.record);
+        let control = Arc::downgrade(&self.fork);
+        use crate::server::cloud_backup::fake::Op;
+        // The first control CAS reserves the route. Advance the authority
+        // during the second CAS, which withdraws its reader endpoint.
+        let withdraw = object.clone();
+        self.fork.local.hook(Op::Put, &object, move || {
+            control
+                .upgrade()
+                .unwrap()
+                .local
+                .hook(Op::Put, &withdraw, move || {
+                    overlay.local.remove(&authority);
+                });
+        });
+        let racing = worker::ReaderEvidence {
+            coordination: Some(Rc::new(isolated)),
+            scope: evidence.scope.clone(),
+            observe: Some(Box::new(|_| panic!("no origin confirmed yet"))),
+        };
         worker::exercise_reader_update(
             &d.objects,
             ops,
-            &evidence,
+            &racing,
             &self.resolved,
             &resolved,
             op,
             ATTEMPT,
         );
+        assert_eq!(
+            racing
+                .coordination
+                .unwrap()
+                .read_authority()
+                .unwrap()
+                .unwrap(),
+            current
+        );
+        assert_eq!(port.read_authority().unwrap().unwrap(), current);
         let change = reader_inputs::Materialization::of(ops, op, &resolved);
         let [_, (name, bytes)] = change.objects();
         let update = ops.get(&name).unwrap().unwrap();
@@ -213,6 +286,7 @@ impl Dispatched {
             d.objects.read().unwrap().0.record_for(&scale.tenant_id),
             Some(&published)
         );
+        delayed
     }
 
     fn scale(&self, port: &Sets) -> (Intent, reader_inputs::Resolved) {
@@ -701,7 +775,7 @@ pub(super) fn first_reader(
     );
     let id = exact_plan["reader_operation_id"].as_str().unwrap();
     let intent = delayed.ops.load(id).unwrap().intent;
-    let exact = (delayed, intent);
+    let exact = DelayedReader(delayed, intent);
     let (fit, _) = check_exact(&exact, enrollment.port, "adapter_reached");
     let early = Arc::new(Fork::snapshot(&*exact.0.ops.store, "bootstrap/"));
     let early_dir = seed_tests::private_dir();
@@ -804,7 +878,7 @@ pub(super) fn first_reader(
 const ATTEMPT: &str = "installed-reader";
 
 fn check_exact(
-    (d, reader): &(Deployments, Intent),
+    DelayedReader(d, reader): &DelayedReader,
     port: &Sets,
     expected: &str,
 ) -> (
@@ -816,13 +890,16 @@ fn check_exact(
     let binding =
         evidence::Binding::for_reader(ops, &d.objects, reader, ATTEMPT, Some(port)).unwrap();
     let stored = archive_target::for_reader(ops, reader).unwrap();
+    let (snapshot, before) = d.objects.read().unwrap();
     let (resolved, verified) = reader_inputs::dispatch_change(
         ops,
         reader_inputs::ReaderClass::Managed,
         &ops.load(op).unwrap(),
         &stored,
         Some(port),
-        Some(0),
+        snapshot
+            .record_for(&reader.tenant_id)
+            .map(|route| route.binding_generation),
     )
     .unwrap();
     let scope = evidence::collect_scope(&binding, &permissions(&resolved)).unwrap();
@@ -831,7 +908,6 @@ fn check_exact(
         scope: Some(Rc::new(scope)),
         observe: Some(Box::new(|_| panic!("no deployment"))),
     };
-    let before = d.objects.read().unwrap().1;
     let result = worker::work_readers(
         &d.objects,
         ops,

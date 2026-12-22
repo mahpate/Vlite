@@ -2768,6 +2768,11 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             small["step"]["reader"]["request_id"] = json!("abcdef01-2345-4678-8abc-0123456789ad");
             let exact_plan = plan(&small).expect("checkpoint envelopes are not follower bytes");
             assert_eq!(plan(&readers).unwrap(), planned);
+            // The four equal-sized vector writes fit, but a fifth will
+            // outgrow the approved reader without changing the claim.
+            let frame = exact - measured["database_bytes"].as_u64().unwrap();
+            readers["step"]["reader"]["capacity_bytes"] = json!(exact + 3 * frame);
+            let planned = plan(&readers).unwrap();
             assert_eq!(reopened.read_authority().unwrap().unwrap(), serving);
             assert!(
                 reopened
@@ -2875,7 +2880,8 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             assert_eq!(d.objects.read().unwrap().1, control_version);
             assert_eq!(d.ops.journal(op).unwrap(), journal);
             assert_eq!(reopened.read_authority().unwrap().unwrap(), serving);
-            strict_followers(&reopened, &dispatched, before.clone(), &key, put, snapshot);
+            let delayed_scale =
+                strict_followers(&reopened, &dispatched, before.clone(), &key, put, snapshot);
             assert_eq!(d.objects.read().unwrap().1, control_version);
             assert!(d.ops.terminal(reader_op).unwrap().is_none());
             // The fourth write extends the replacement snapshot.
@@ -2930,7 +2936,9 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             );
             assert_eq!(guards.current().unwrap().as_ref(), Some(&guard));
             assert_eq!(d.objects.read().unwrap().1, control_version);
-            advanced = Some(next);
+            assert_eq!(put(0.03125), 5);
+            delayed_scale.check_after_growth(&reopened);
+            advanced = Some(reopened.read_authority().unwrap().unwrap().record);
         },
     );
     // The full snapshot changed the set, not the confirmed position or claim.
@@ -2960,7 +2968,7 @@ fn strict_followers(
     key: &crate::EncryptionKey,
     put: &mut dyn FnMut(f32) -> u64,
     snapshot: &mut dyn FnMut() -> crate::server::authority::HeadRef,
-) {
+) -> activation::DelayedReader {
     use crate::server::{
         ReaderApply, ReaderApplyConfig, ServeMode, Service,
         reader_apply::{self, Step, enrollment},
@@ -3178,6 +3186,10 @@ fn strict_followers(
         assert!(moved.iter().any(|(_, new)| new == reason));
     }
     verified.reverify(sets).unwrap();
+    let (meta, prefix) = sets.coordination();
+    let prior = meta
+        .get(&format!("{prefix}authority.json"), 65_536)
+        .unwrap();
     assert_eq!(put(0.0625), 4);
     converge(&third, &(4, json!([0.0625, 0.0625, 0.0625])));
     assert_eq!(held(&rolled.set_id), moved);
@@ -3186,8 +3198,9 @@ fn strict_followers(
     assert_eq!((head.sequence, &head.set_id), (4, &rolled.set_id));
     verified.reverify(sets).unwrap();
     dispatched.resume(sets);
-    dispatched.publish(
+    let delayed = dispatched.publish(
         sets,
+        prior,
         names,
         readers.each_ref().map(|(_, service, _)| service.clone()),
     );
@@ -3196,4 +3209,5 @@ fn strict_followers(
         assert!(service.reader_failure().is_none());
     }
     assert!(sets.reader_pins().unwrap().is_empty());
+    delayed
 }

@@ -737,6 +737,7 @@ impl ArmClient {
         call: &Call,
         body: Vec<u8>,
         subject: Option<&ManagementSubject>,
+        check: &dyn Fn() -> Result<(), ArmError>,
     ) -> Result<String, ArmError> {
         let started = self
             .clock
@@ -778,13 +779,14 @@ impl ArmClient {
         if now >= deadline {
             return Err(refused("observation_expired"));
         }
-        let sent = self
+        let request = self
             .http
             .put(self.url(&call.resource, ""))
             .header("authorization", &token)
             .header("content-type", "application/json")
-            .body(body)
-            .send();
+            .body(body);
+        check()?;
+        let sent = request.send();
         let Ok(response) = sent else {
             return Ok(base);
         };
@@ -1207,8 +1209,17 @@ impl Arm for ArmClient {
     /// [`Self::admit`]) except an admitted bound create, sent once
     /// ([`Self::create`]); handles persisted earlier still poll.
     fn begin(&self, call: &Call) -> Result<String, ArmError> {
+        self.begin_checked(call, &|| Ok(()))
+    }
+
+    fn begin_checked(
+        &self,
+        call: &Call,
+        check: &dyn Fn() -> Result<(), ArmError>,
+    ) -> Result<String, ArmError> {
+        check()?;
         let (body, subject) = self.admit(call)?;
-        self.create(call, body, subject.as_ref())
+        self.create(call, body, subject.as_ref(), check)
     }
 
     fn poll(&self, operation: &str) -> Result<Poll, ArmError> {
@@ -7990,7 +8001,12 @@ mod tests {
             let subject = arm.associated(&mi(), &reader_body()).unwrap();
             // A fresh adapter exercises the token-refresh path without sleeping.
             let next = reader_adapter(&base, &id, Some(READER_TOKEN));
-            let result = next.create(&call(&id, reader_create()), b"{}".to_vec(), Some(&subject));
+            let result = next.create(
+                &call(&id, reader_create()),
+                b"{}".to_vec(),
+                Some(&subject),
+                &|| Ok(()),
+            );
             if allowed {
                 assert!(result.is_ok());
             } else {
@@ -7998,6 +8014,32 @@ mod tests {
             }
             fake.finish();
         }
+    }
+
+    #[test]
+    fn a_reader_create_rechecks_pin_permission_after_token_refresh() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (listener, base) = bind();
+        let id = bound_app();
+        let valid = Arc::new(AtomicBool::new(true));
+        let expire = valid.clone();
+        let mut refresh = token();
+        refresh.before_reply = Some(Box::new(move || expire.store(false, Ordering::SeqCst)));
+        let fake = serve(listener, vec![refresh]);
+        let arm = reader_adapter(&base, &id, Some(READER_TOKEN));
+        arm.stage_reader_secrets(&id, "t-1", "reader-token", &reader_files(), &mi(), &|| {
+            Ok(None)
+        })
+        .unwrap();
+        let result = arm.begin_checked(&call(&id, reader_create()), &|| {
+            valid
+                .load(Ordering::SeqCst)
+                .then_some(())
+                .ok_or(ArmError::ReaderEvidenceUnproven)
+        });
+        assert_eq!(result, Err(ArmError::ReaderEvidenceUnproven));
+        assert_eq!(fake.finish().len(), 1);
     }
 
     /// The reader secret source: a bound create of a reader body sends the

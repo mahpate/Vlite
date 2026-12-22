@@ -714,8 +714,8 @@ pub(super) fn installer_test_proofs() -> Proofs {
     tests::full()
 }
 
-/// Exercise withdrawal and one simulated conditional update. FakeArm cannot
-/// confirm an internal origin, so publication must wait for real readback.
+/// The fixture advances the authority during withdrawal. Only a fresh
+/// observation may issue the update; publication still requires readback.
 #[cfg(all(test, target_os = "linux"))]
 pub(super) fn exercise_reader_update(
     objects: &Objects,
@@ -740,7 +740,9 @@ pub(super) fn exercise_reader_update(
         .unwrap();
         result.error.map(|e| e.code)
     };
-    let version = objects.read().unwrap().1;
+    let (before, version) = objects.read().unwrap();
+    let mut withdrawn = before.record_for(&original.tenant_id).unwrap().clone();
+    assert_eq!(withdrawn.reader.take().as_ref(), Some(&original.endpoint));
     assert_eq!(
         run(&production_arm(None, None, None)),
         Some("update_fence_unproven")
@@ -761,14 +763,31 @@ pub(super) fn exercise_reader_update(
             },
         );
     }
-    assert_eq!(
+    let update = || {
         run(&|bound, bodies| {
             assert!(bound.is_none());
             assert_eq!(bodies, change.profile.bodies());
             Ok(Box::new(arm.clone()))
-        }),
-        Some("served_endpoint_unproven")
-    );
+        })
+    };
+    assert_eq!(update(), Some("reader_enrollment_stale"));
+    let journal = ops.journal(operation).unwrap();
+    assert_eq!(journal.attempt.as_deref(), Some(attempt));
+    assert!(!aca::reader_update_dispatched(&journal));
+    assert_eq!(arm.calls(), 0);
+    assert!(arm.staged_readers().is_empty());
+    assert!(ops.terminal(operation).unwrap().is_none());
+    let snapshot = objects.read().unwrap().0;
+    assert_eq!(snapshot.record_for(&original.tenant_id), Some(&withdrawn));
+    assert!(matches!(
+        holds(&snapshot, &ops.load(operation).unwrap().intent),
+        Some(Slot::Reserved {
+            cancellation_requested: false,
+            receipt: None,
+            ..
+        })
+    ));
+    assert_eq!(update(), Some("served_endpoint_unproven"));
     assert!(arm.staged_readers().is_empty());
     assert_eq!(
         arm.sent(),
@@ -780,15 +799,9 @@ pub(super) fn exercise_reader_update(
             },
         }]
     );
-    assert!(
-        objects
-            .read()
-            .unwrap()
-            .0
-            .record_for(&original.tenant_id)
-            .unwrap()
-            .reader
-            .is_none()
+    assert_eq!(
+        objects.read().unwrap().0.record_for(&original.tenant_id),
+        Some(&withdrawn)
     );
     assert!(ops.terminal(operation).unwrap().is_none());
 }

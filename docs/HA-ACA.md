@@ -2896,8 +2896,17 @@ does not enlarge any one replica. A bounds-only scale cannot change the
 per-copy limit.
 
 Credential custody checks independently before opening the original key.
-The driver checks again after ARM pre-reads, before creating or withdrawing
-the endpoint for an update. A moved authority requires a fresh observation.
+The driver checks capacity and permission to manage reader pins again after
+ARM pre-reads, before creating an app or withdrawing the endpoint for an
+update. If the writer advances during withdrawal (`reader_enrollment_stale`)
+or the permission evidence expires (`reader_evidence_unproven`), the reader
+endpoint stays withdrawn. The writer route and reservation are unchanged.
+If no update was recorded, the same attempt can retry with fresh evidence.
+
+Permission must still hold after the action is recorded and, for a create,
+after management token refresh. If it expires there, the adapter sends no
+mutation. The recorded action is spent: a retry cannot send it again. This
+local check cannot prevent a pause or a permission change in transit.
 An already dispatched action can still reconcile by readback after growth;
 it cannot send another create or update. The app and revision inventory
 reject unexpected storage or a workload profile inconsistent with the

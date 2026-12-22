@@ -2205,6 +2205,18 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   before claim or credential access, but an existing create must permit
   GET-only reconciliation without rematerialization. Keep the larger reader
   running through growth and a separately approved bounds-only update.
+  On a copy of the published route, the same unclaimed scale must reach
+  adapter construction at sequence 4 but refuse `reader_capacity_exceeded`
+  at sequence 5, before adapter construction, claim or withdrawal. The
+  existing endpoint and control-object version must not change.
+- **ITEM-012/013 reader permission lifetime:** recheck the collected pin
+  scope after management reads and after withdrawal, before recording a
+  new effect. Expiry during withdrawal leaves the reader unpublished but
+  permits the same holder to retry with fresh evidence. Check again after
+  the journal CAS and after token acquisition, immediately before sending.
+  For a known local refusal, settle the recorded action as failed without
+  sending or replaying it. Never treat an unknown outcome as a refusal.
+  A local lease check is not a platform fence.
 - **Connected Linux rehearsal:** after configuration review, the same REST
   tenant's original key opens the transferred image under an unqualified,
   test-only capacity envelope. That envelope is derived from the base's
@@ -2230,7 +2242,8 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   at sequence 3 without replacing the claim. Both workers must acquire
   distinct replacement pins, release their original pins and independently
   serve the fourth acknowledged value on the new set. Stopping the workers
-  releases all reader pins. Repeat the full snapshot at sequence 4. For
+  releases all reader pins. Acknowledge a fifth synchronous PUT, exercise
+  the delayed scale refusal, then repeat the full snapshot at sequence 5. For
   each rollover check the five journal events, a single reserve and
   release, physical removal of the old spool and retention of the new one.
   After the
@@ -2266,8 +2279,14 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   and missing update intent after withdrawal, without repairing them.
   The original settled reader creation owns the unchanged generation and
   enrollment. The production adapter must refuse a new update before claim
-  or withdrawal. Only the fake conditional adapter may perform the update.
-  A GET-only retry must confirm the origin and collect fresh eligibility.
+  or withdrawal. Replay the real sequence 3 to 4 authority change on an
+  isolated coordination copy during endpoint withdrawal. Require
+  `reader_enrollment_stale`, no journaled update, no mutation or credential
+  staging, and the same claim, reservation and route except for the removed
+  reader endpoint. With fresh enrollment the same attempt may issue exactly
+  one simulated conditional update without credentials. A GET-only retry
+  must confirm the origin and collect fresh signed evidence from both
+  followers before republishing the original endpoint.
   Permissions and management responses are fixtures. Routing remains
   writer-only throughout.
 - **Boundary:** transfer stops with the original reservation held and the

@@ -133,6 +133,8 @@ pub(super) enum Poll {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum ArmError {
+    /// The reader permission check failed locally before sending the request.
+    ReaderEvidenceUnproven,
     /// The platform refused the request; it took no effect.
     Refused(String),
     /// Whether the request took effect is unknown.
@@ -251,6 +253,16 @@ pub(super) trait Arm {
     /// own. `Err(Refused)` means the call took no effect; `Err(Unknown)`
     /// means whether it did is unknown and there is nothing to poll.
     fn begin(&self, call: &Call) -> Result<String, ArmError>;
+    /// Check locally just before sending. Adapters that block in preparation
+    /// (e.g. to refresh a token) must repeat the check after that work.
+    fn begin_checked(
+        &self,
+        call: &Call,
+        check: &dyn Fn() -> Result<(), ArmError>,
+    ) -> Result<String, ArmError> {
+        check()?;
+        self.begin(call)
+    }
     /// One status check of `operation`. [`Driver`] polls a bounded number
     /// of times without sleeping, so an implementation paces itself
     /// (including any throttling back-off) before it answers.
@@ -2826,7 +2838,7 @@ impl<'a> Driver<'a> {
             match self.arm.poll(operation) {
                 Ok(Poll::Succeeded) => return Outcome::Succeeded,
                 Ok(Poll::Failed(code)) => return Outcome::Failed(code),
-                Ok(Poll::Running) | Err(ArmError::Unknown | ArmError::Refused(_)) => {}
+                Ok(Poll::Running) | Err(_) => {}
             }
         }
         Outcome::Open
@@ -2835,14 +2847,34 @@ impl<'a> Driver<'a> {
     /// Records `action` and dispatches it once, persisting the returned
     /// cloud operation ID; a resume polls that ID instead. Returns the step
     /// and the operation's outcome, for the caller's readback.
-    fn dispatch(&self, action: &Action, call: Call) -> Result<Dispatched, ApiError> {
+    fn dispatch(
+        &self,
+        action: &Action,
+        call: Call,
+        scope: Option<&PinScope>,
+    ) -> Result<Dispatched, ApiError> {
+        let check = || {
+            if let Some(scope) = scope {
+                scope
+                    .check(self.intent, &self.fence)
+                    .map_err(|_| ArmError::ReaderEvidenceUnproven)?;
+            }
+            Ok(())
+        };
         match self.ops.record_fenced(self.op(), &self.fence, action)? {
             Decision::Settled(_) => Ok(Dispatched::Settled),
-            Decision::Dispatch(sequence) => match self.arm.begin(&call) {
+            Decision::Dispatch(sequence) => match self.arm.begin_checked(&call, &check) {
                 Ok(operation) => {
                     self.ops
                         .observe_fenced(self.op(), &self.fence, sequence, &operation)?;
                     Ok(Dispatched::Pending(sequence, self.wait(Some(&operation))))
+                }
+                // The CAS spent the action. Settle only this known no-send;
+                // never turn an uncertain request into a new dispatch.
+                Err(ArmError::ReaderEvidenceUnproven) => {
+                    let error = evidence::unproven();
+                    self.settle(sequence, &failure(error.code))?;
+                    Err(error)
                 }
                 // The port guarantees a refused call took no effect, so
                 // nothing at the name can be this dispatch's doing.
@@ -2889,7 +2921,7 @@ impl<'a> Driver<'a> {
             }
             match desired.ownership {
                 Ownership::Verified => self.verify(desired)?,
-                Ownership::Owned => self.create(desired, || Ok(()))?,
+                Ownership::Owned => self.create(desired, None, || Ok(()))?,
             }
         }
         Ok(())
@@ -2937,6 +2969,7 @@ impl<'a> Driver<'a> {
     fn create(
         &self,
         desired: &Desired,
+        scope: Option<&PinScope>,
         admit: impl FnOnce() -> Result<(), ApiError>,
     ) -> Result<(), ApiError> {
         let action = create_action(self.intent, desired);
@@ -2965,7 +2998,7 @@ impl<'a> Driver<'a> {
                 config_digest: desired.config_digest.clone(),
             },
         };
-        let (sequence, outcome) = match self.dispatch(&action, call)? {
+        let (sequence, outcome) = match self.dispatch(&action, call, scope)? {
             Dispatched::Settled => {
                 let step = self.step(&action)?.ok_or_else(state_invalid)?;
                 return match step.outcome {
@@ -3181,7 +3214,7 @@ impl<'a> Driver<'a> {
             owner: self.owner(),
             verb,
         };
-        let (sequence, outcome, refused) = match self.dispatch(&action, call)? {
+        let (sequence, outcome, refused) = match self.dispatch(&action, call, None)? {
             // Settled by another executor in between: its outcome stands.
             Dispatched::Settled => {
                 let step = self.step(&action)?.ok_or_else(state_invalid)?;
@@ -4270,7 +4303,7 @@ impl Driver<'_> {
                             .ok_or_else(mismatch)?;
                         installed.admit_reader(self.reader_admission, body)?;
                     }
-                    Ok(())
+                    scope.check(self.intent, &self.fence)
                 };
                 self.holding(objects)?;
                 for desired in &profile.profile.resources {
@@ -4291,20 +4324,22 @@ impl Driver<'_> {
                     {
                         // ITEM-013: the endpoint leaves the route before the
                         // in-place update (a scale-in among them) can act.
-                        self.update(reader, name, admit, || match plan.endpoint.as_deref() {
-                            Some(endpoint) => withdraw_readers(
-                                self.ops,
-                                objects,
-                                self.intent,
-                                &plan.planned,
-                                endpoint,
-                                now,
-                            ),
-                            None => Ok(()),
+                        self.update(reader, name, scope, admit, || {
+                            match plan.endpoint.as_deref() {
+                                Some(endpoint) => withdraw_readers(
+                                    self.ops,
+                                    objects,
+                                    self.intent,
+                                    &plan.planned,
+                                    endpoint,
+                                    now,
+                                ),
+                                None => Ok(()),
+                            }
                         })?;
                     }
                     Some(_) => return Err(mismatch()),
-                    None => self.create(reader, admit)?,
+                    None => self.create(reader, Some(scope), admit)?,
                 }
                 self.holding(objects)?;
                 // A plan pins an expectation, not an observed address. The fleet
@@ -4423,6 +4458,7 @@ impl Driver<'_> {
         &self,
         desired: &Desired,
         app: &str,
+        scope: &PinScope,
         admit: impl FnOnce() -> Result<(), ApiError>,
         withdraw: impl FnOnce() -> Result<(), ApiError>,
     ) -> Result<(), ApiError> {
@@ -4491,9 +4527,12 @@ impl Driver<'_> {
             },
         }
         withdraw()?;
-        if fresh && let Some((proof, _)) = self.reader_admission {
+        if fresh {
             // Withdrawal is a separate control-store CAS and can take time.
-            proof.current()?;
+            if let Some((proof, _)) = self.reader_admission {
+                proof.current()?;
+            }
+            scope.check(self.intent, &self.fence)?;
         }
         let call = Call {
             resource: desired.resource.clone(),
@@ -4502,7 +4541,7 @@ impl Driver<'_> {
                 config_digest: desired.config_digest.clone(),
             },
         };
-        let (sequence, outcome) = match self.dispatch(&action, call)? {
+        let (sequence, outcome) = match self.dispatch(&action, call, Some(scope))? {
             Dispatched::Settled => {
                 return match self.step(&action)?.map(|step| step.outcome) {
                     Some(StepOutcome::Settled { observed }) => updated(&observed),

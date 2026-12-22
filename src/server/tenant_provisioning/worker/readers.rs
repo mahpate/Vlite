@@ -1837,6 +1837,90 @@ pub(super) mod tests {
         assert_eq!(state(&w, &next.id), before);
     }
 
+    fn attempt_with_fresh_evidence(w: &World, arm: &FakeArm, reader: &Reader) -> Attempt {
+        use aca::evidence::Completeness;
+        let evidence = collected(
+            w,
+            reader,
+            arm,
+            Rc::new(std::cell::Cell::new(Completeness::Complete)),
+        );
+        attempt(
+            w,
+            (&full(), &evidence),
+            arm,
+            &reader.id,
+            ATTEMPT,
+            &Adapted::default(),
+        )
+    }
+
+    #[test]
+    fn a_reader_change_rechecks_pin_permission_after_management_reads() {
+        for update in [false, true] {
+            let (w, arm, reader) = if update {
+                let (w, arm, first) = created();
+                let change = accept(&w, &first.tenant, &first.app, "debug");
+                (w, arm, change)
+            } else {
+                setup()
+            };
+            let run = || attempt_with_fresh_evidence(&w, &arm, &reader);
+            let calls = arm.calls();
+            let route = route_reader(&w, &reader.tenant);
+            arm.delay_next_read(60_000);
+            let done = run();
+            assert_eq!(arm.calls(), calls, "expired permission reached ARM");
+            refused(&done, Outcome::Failed, "reader_evidence_unproven");
+            assert_eq!(route_reader(&w, &reader.tenant), route);
+            assert!(w.ops.terminal(&reader.id).unwrap().is_none());
+            assert_eq!(run().outcome, Outcome::Applied);
+            assert_eq!(arm.calls(), calls + 1);
+        }
+    }
+
+    #[test]
+    fn an_update_rechecks_pin_permission_through_withdrawal_and_recording() {
+        for during_record in [false, true] {
+            let (w, arm, first) = created();
+            let reader = accept(&w, &first.tenant, &first.app, "debug");
+            let calls = arm.calls();
+            let journal = w.ops.name(&reader.id, "journal.json");
+            let memory = w.memory.clone();
+            let mut reserved = false;
+            pause_at(&w.memory, Op::Put, CONTROL, move || {
+                if !reserved {
+                    reserved = true;
+                    return true;
+                }
+                let expire = || aca::advance_clock_for_test(60_000);
+                if during_record {
+                    memory.hook(Op::Put, &journal, expire);
+                } else {
+                    expire();
+                }
+                false
+            });
+            let run = || attempt_with_fresh_evidence(&w, &arm, &reader);
+            let done = run();
+            assert_eq!(arm.calls(), calls, "expired update reached ARM");
+            refused(&done, Outcome::Failed, "reader_evidence_unproven");
+            assert_eq!(route_reader(&w, &reader.tenant), None);
+            let journal = w.ops.journal(&reader.id).unwrap();
+            assert_eq!(aca::reader_update_dispatched(&journal), during_record);
+            assert!(w.ops.terminal(&reader.id).unwrap().is_none());
+            if during_record {
+                // A recorded request is spent even when refused locally.
+                refused(&run(), Outcome::Failed, "cloud_action_failed");
+                assert_eq!(arm.calls(), calls);
+                assert_eq!(w.ops.journal(&reader.id).unwrap(), journal);
+            } else {
+                assert_eq!(run().outcome, Outcome::Applied);
+                assert_eq!(arm.calls(), calls + 1);
+            }
+        }
+    }
+
     #[test]
     fn collected_pin_scope_cannot_authorize_another_actuator_attempt() {
         let (w, arm, reader) = setup();
