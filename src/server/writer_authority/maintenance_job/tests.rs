@@ -1639,6 +1639,30 @@ fn measure_image_rehearses_the_encrypted_head_without_claiming_or_installing() {
     assert_eq!(measured["scratch_limit_bytes"], budget);
     assert_eq!(measured["restored_bytes"], plan.database);
     assert_eq!(measured["spool_bytes"], plan.database);
+    let timeline = measured["resource_samples"]
+        .as_array()
+        .expect("phase observations");
+    assert_eq!(
+        timeline.iter().map(|s| &s["phase"]).collect::<Vec<_>>(),
+        [
+            "pinned",
+            "fetched",
+            "replayed",
+            "restored",
+            "first_spool",
+            "retained_pair"
+        ]
+    );
+    let mut elapsed = 0;
+    for point in timeline {
+        let now = point["elapsed_us"].as_u64().unwrap();
+        assert!(now >= elapsed);
+        elapsed = now;
+        assert!(point["rss_bytes"].as_u64().unwrap() > 0);
+        assert!(point["hwm_bytes"].as_u64().unwrap() > 0);
+        assert!(point.get("cgroup").is_some());
+    }
+    assert!(elapsed > 0);
     assert_eq!(
         measured["platform"]["binary_sha256"]
             .as_str()

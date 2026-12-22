@@ -2288,6 +2288,11 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
     assert_eq!(trial["requirements"], sized["bootstrap"]);
     assert_eq!(trial["deployable"], false);
     assert_eq!(trial["qualified"], false);
+    for image in [sample, &trial["exercise"]] {
+        let phases = image["resource_samples"].as_array().unwrap();
+        assert_eq!(phases.last().unwrap()["phase"], "retained_pair");
+        assert!(phases.last().unwrap()["hwm_bytes"].as_u64().unwrap() > 0);
+    }
     let capacity_bytes = regenerate_capacity(&candidate, trial);
     let decision = deployment_request(&candidate, trial);
     let reviewed = plan(&decision).unwrap();

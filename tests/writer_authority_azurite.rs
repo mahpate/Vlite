@@ -1590,9 +1590,16 @@ fn encrypted_ack_survives_immediate_hard_stop_and_manual_transfer_without_source
         assert!(measured["segment_bytes"].as_u64().unwrap() > 0);
         assert_eq!(measured["restored_bytes"], ciphertext.len() as u64);
         assert_eq!(measured["spool_bytes"], measured["restored_bytes"]);
+        let phases = measured["resource_samples"].as_array().unwrap();
+        assert_eq!(phases.len(), 6);
+        assert_eq!(phases[1]["phase"], "fetched");
+        assert_eq!(phases[2]["phase"], "replayed");
+        assert!(phases[2]["elapsed_us"].as_u64().unwrap() > 0);
         assert_eq!(measured["samples"][2]["files"], 3);
         for (i, count) in [2, 3, 4].into_iter().enumerate() {
             assert_eq!(measured["samples"][i]["scratch_used_inodes"], count);
+            assert_eq!(phases[i + 3]["phase"], measured["samples"][i]["phase"]);
+            assert!(phases[i + 3]["rss_bytes"].as_u64().unwrap() > 0);
         }
         let retained = &measured["samples"][2];
         let used = retained["scratch_used_bytes"].as_u64().unwrap();

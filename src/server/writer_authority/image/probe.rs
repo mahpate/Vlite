@@ -77,6 +77,66 @@ fn unavailable(reason: &str) -> String {
     format!("writer_image_measurement_unavailable: {reason}")
 }
 
+// Diagnostics only. Keep these observations out of the byte-exact S8 manifest.
+pub(in crate::server::writer_authority) fn memory() -> Value {
+    #[cfg(target_os = "linux")]
+    let read = |path: &str| {
+        use std::io::Read;
+        let mut text = String::new();
+        fs::File::open(path)
+            .ok()?
+            .take(65537)
+            .read_to_string(&mut text)
+            .ok()?;
+        (text.len() <= 65536).then_some(text)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let read = |_: &str| None;
+    memory_from(read)
+}
+
+fn memory_from(read: impl Fn(&str) -> Option<String>) -> Value {
+    let status = read("/proc/self/status");
+    let bytes = |field: &str| {
+        let line = status
+            .as_ref()?
+            .lines()
+            .find_map(|s| s.strip_prefix(field))?;
+        let mut parts = line.split_ascii_whitespace();
+        let kib = parts.next()?.parse::<u64>().ok()?;
+        if parts.next()? != "kB" || parts.next().is_some() {
+            return None;
+        }
+        kib.checked_mul(1024)
+    };
+    let cgroup = read("/proc/self/cgroup").and_then(|membership| {
+        // On a hybrid hierarchy the memory controller can still be on v1.
+        let v1 = membership.lines().find_map(|line| {
+            let (_, rest) = line.split_once(':')?;
+            let (controllers, path) = rest.split_once(':')?;
+            controllers.split(',').any(|c| c == "memory").then_some(path)
+        });
+        let (version, mount, path, current, peak) = match v1 {
+            Some(path) => (1, "/sys/fs/cgroup/memory", path, "memory.usage_in_bytes", "memory.max_usage_in_bytes"),
+            None => (2, "/sys/fs/cgroup", membership.lines().find_map(|line| line.strip_prefix("0::"))?, "memory.current", "memory.peak"),
+        };
+        if !path.starts_with('/') || path.split('/').any(|s| matches!(s, ".." | ".")) {
+            return None;
+        }
+        // A container's cgroup namespace and visible mounts may have
+        // different roots. Never substitute an ancestor's counters.
+        let dir = format!("{mount}{}", path.trim_end_matches('/'));
+        let pid = std::process::id().to_string();
+        let member = || read(&format!("{dir}/cgroup.procs"))?.lines().any(|p| p == pid).then_some(());
+        member()?;
+        let counter = |name: &str| read(&format!("{dir}/{name}"))?.trim().parse::<u64>().ok();
+        let sample = json!({"version":version, "current_bytes":counter(current), "peak_bytes":counter(peak)});
+        member()?;
+        Some(sample)
+    });
+    json!({"rss_bytes":bytes("VmRSS:"), "hwm_bytes":bytes("VmHWM:"), "cgroup":cgroup})
+}
+
 #[cfg(any(test, feature = "ha-fault-barriers"))]
 type VolumeInjections = std::collections::HashMap<std::path::PathBuf, Option<VolumeMeasurement>>;
 #[cfg(any(test, feature = "ha-fault-barriers"))]

@@ -14,30 +14,18 @@ fn fixture(key: &crate::EncryptionKey) -> Fixture {
 fn sample(start: Instant, stage: &str, path: &Path) -> Value {
     let volume = image::probe::volume(path).unwrap();
     let usage = image::capacity::measure(path).unwrap();
-    let status = fs::read_to_string("/proc/self/status").unwrap();
-    let bytes = |key: &str| {
-        let line = status.lines().find(|s| s.starts_with(key)).unwrap();
-        line.split_whitespace()
-            .nth(1)
-            .unwrap()
-            .parse::<u64>()
-            .unwrap()
-            * 1024
-    };
-    let cgroup = |file: &str| {
-        fs::read_to_string(Path::new("/sys/fs/cgroup").join(file))
-            .unwrap()
-            .trim()
-            .parse::<u64>()
-            .unwrap()
-    };
+    let memory = image::probe::memory();
+    let cgroup = &memory["cgroup"];
+    assert_eq!(cgroup["version"], 2);
     json!({
         "stage":stage, "elapsed_us":start.elapsed().as_micros(),
         "volume_bytes":volume.total_bytes, "free_bytes":volume.available_bytes,
         "volume_inodes":volume.total_inodes, "free_inodes":volume.available_inodes,
         "allocated_bytes":usage.used, "used_inodes":usage.used_inodes.unwrap(),
-        "rss_bytes":bytes("VmRSS:"), "hwm_bytes":bytes("VmHWM:"),
-        "cgroup_bytes":cgroup("memory.current"), "cgroup_peak_bytes":cgroup("memory.peak")
+        "rss_bytes":memory["rss_bytes"].as_u64().unwrap(),
+        "hwm_bytes":memory["hwm_bytes"].as_u64().unwrap(),
+        "cgroup_bytes":cgroup["current_bytes"].as_u64().unwrap(),
+        "cgroup_peak_bytes":cgroup["peak_bytes"].as_u64().unwrap()
     })
 }
 

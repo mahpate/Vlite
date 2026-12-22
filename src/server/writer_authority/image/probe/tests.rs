@@ -34,6 +34,56 @@ fn keys(value: &Value) -> Vec<&str> {
 }
 
 #[test]
+fn memory_samples_distinguish_cgroup_versions_and_preserve_missing_counters() {
+    let pid = std::process::id().to_string();
+    let read = |membership: &str| {
+        memory_from(|path| {
+            Some(
+                match path {
+                    "/proc/self/status" => "VmHWM:\t300 kB\nVmRSS:\t200 kB\n",
+                    "/proc/self/cgroup" => membership,
+                    "/sys/fs/cgroup/cgroup.procs"
+                    | "/sys/fs/cgroup/memory/cgroup.procs"
+                    | "/sys/fs/cgroup/tenant/cgroup.procs" => &pid,
+                    "/sys/fs/cgroup/other/cgroup.procs" => "0\n",
+                    "/sys/fs/cgroup/other/memory.current" => "999999",
+                    "/sys/fs/cgroup/tenant/memory.current" => "0\n",
+                    "/sys/fs/cgroup/tenant/memory.peak" => "malformed",
+                    "/sys/fs/cgroup/memory.current" => "204800\n",
+                    "/sys/fs/cgroup/memory/memory.usage_in_bytes" => "102400",
+                    "/sys/fs/cgroup/memory/memory.max_usage_in_bytes" => "409600",
+                    _ => return None,
+                }
+                .to_owned(),
+            )
+        })
+    };
+    let v2 = read("0::/\n");
+    assert_eq!(v2["rss_bytes"], 204800);
+    assert_eq!(v2["hwm_bytes"], 307200);
+    assert_eq!(v2["cgroup"]["version"], 2);
+    assert_eq!(v2["cgroup"]["current_bytes"], 204800);
+    assert_eq!(v2["cgroup"].get("peak_bytes"), Some(&Value::Null));
+    let v1 = read("5:cpu,memory:/\n0::/\n");
+    assert_eq!(v1["cgroup"]["version"], 1);
+    assert_eq!(v1["cgroup"]["current_bytes"], 102400);
+    assert_eq!(v1["cgroup"]["peak_bytes"], 409600);
+    let nested = read("0::/tenant\n");
+    assert_eq!(nested["cgroup"]["current_bytes"], 0);
+    assert_eq!(nested["cgroup"].get("peak_bytes"), Some(&Value::Null));
+    for membership in ["0::/other", "5:memory:/other\n0::/", "0::/../", ""] {
+        assert_eq!(read(membership).get("cgroup"), Some(&Value::Null));
+    }
+    let missing = memory_from(|path| {
+        (path == "/proc/self/status")
+            .then(|| "VmRSS: 18446744073709551615 kB\nVmHWM: 999 B\n".into())
+    });
+    for field in ["rss_bytes", "hwm_bytes", "cgroup"] {
+        assert_eq!(missing.get(field), Some(&Value::Null));
+    }
+}
+
+#[test]
 fn the_manifest_has_exactly_the_schema_keys_and_types() {
     let dir = fixture();
     let value = probe(dir.path()).unwrap();

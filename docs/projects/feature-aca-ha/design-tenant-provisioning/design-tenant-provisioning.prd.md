@@ -2021,7 +2021,11 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   from the same bounded, device-checked walk that counts the blocks; a
   hardlinked file counts once. It refuses a sample whose spool shares
   another file's inode. Report the local platform,
-  executable and sampled allocations alongside the requirements. No
+  executable and sampled allocations alongside the requirements. Record
+  elapsed time, process RSS and high-water RSS, and available memory cgroup
+  readings from pin verification through fetch, replay, open and both
+  spools. Missing counters remain null; lifetime peaks are not attributed
+  to individual phases or treated as effective replica limits. No
   deployment, qualification, capacity issuance or writer claim follows.
 - **Candidate capacity trial (partial):** `measure_capacity` binds the
   configuration approval, executing binary and exact proposed S8 record

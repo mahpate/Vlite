@@ -519,6 +519,20 @@ file once. A sample whose files do not each have their own inode, such as a
 spool hardlinked to the image, is refused with
 `writer_authority_base_mismatch`. The count is null, and this check is
 skipped, only when a test or fault-barrier build injects the measurement.
+
+`resource_samples` records `pinned`, `fetched`, `replayed`, `restored`
+(verified open), `first_spool` and `retained_pair` in order. `elapsed_us`
+is cumulative Linux boot-clock time from pin verification, including
+intervening checks and sampling, not total startup or request latency.
+`rss_bytes` and `hwm_bytes` are process RSS and process high-water RSS.
+`cgroup` reports `version`, `current_bytes` and `peak_bytes` from the
+standard v1 or v2 memory files only when `cgroup.procs` confirms the
+process in its reported group before and after the reads. Unverified
+membership yields null, not the parent's counters.
+Unavailable readings are null, not zero. Peaks can predate the exercise;
+group counters can include other processes and file cache. No counters are
+reset. These readings are separate from the capacity measurement digest.
+
 These are **samples, not upper bounds**. The
 command does not impose a filesystem quota. It never claims
 authority, installs an image, serves requests or publishes a snapshot. It

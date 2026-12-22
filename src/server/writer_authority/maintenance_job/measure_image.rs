@@ -5,7 +5,7 @@ use super::*;
 use crate::server::{
     authority::{HeadRef, Phase, Record},
     cloud_backup::{self as cloud, Sets, archive::RestorePlan, work::Spool},
-    ops,
+    freshness_clock, ops,
     writer_authority::{check_fetched, image, mismatch, restore_error},
 };
 
@@ -379,14 +379,28 @@ fn exercise(
     {
         return Err(mismatch("the pinned archive does not match the authority"));
     }
+    let start = freshness_clock::now();
+    let observe = |phase: &str| {
+        let elapsed = start
+            .zip(freshness_clock::now())
+            .and_then(|(start, now)| now.checked_sub(start))
+            .and_then(|d| u64::try_from(d.as_micros()).ok());
+        let mut point = image::probe::memory();
+        point["phase"] = json!(phase);
+        point["elapsed_us"] = json!(elapsed);
+        point
+    };
+    let mut resources = vec![observe("pinned")];
     scratch.check(scratch.payload, 3)?;
     let fetched = sets
         .fetch_with_key(&head.set_id, pin, dir, plan.database, Some(key))
         .map_err(restore_error)?;
     check_fetched(&fetched, record, head)?;
+    resources.push(observe("fetched"));
     scratch.check(scratch.payload - plan.database, 2)?;
     sets.restore_ha_head_with_key(&fetched, dir, head, Some(key))
         .map_err(restore_error)?;
+    resources.push(observe("replayed"));
     let path = &fetched.database;
     let restored = facts(path, &record.lineage, Some(key))?;
     if restored.sequence != head.sequence || restored.bytes > plan.database + plan.segments {
@@ -405,6 +419,7 @@ fn exercise(
         ));
     }
     let mut samples = vec![sample(&scratch, "restored", 1, bytes)?];
+    resources.push(observe("restored"));
     for phase in ["first_spool", "retained_pair"] {
         ops::prepare_snapshot(&mut db).map_err(restore_error)?;
         let spool = Spool::new(dir, bytes).map_err(restore_error)?;
@@ -415,6 +430,7 @@ fn exercise(
             ));
         }
         samples.push(sample(&scratch, phase, samples.len() + 1, bytes)?);
+        resources.push(observe(phase));
     }
     db.close()
         .map_err(|e| fail("maintenance_database_invalid", e))?;
@@ -434,7 +450,8 @@ fn exercise(
         "manifest_sha256":head.manifest_sha256, "index_sha256":head.index_sha256,
         "archived_policy_sha256":fetched.manifest.policy.sha256,
         "database_bytes":plan.database, "bundle_bytes":plan.bundle, "segment_bytes":plan.segments,
-        "restored_bytes":bytes, "spool_bytes":bytes, "samples":samples
+        "restored_bytes":bytes, "spool_bytes":bytes, "samples":samples,
+        "resource_samples":resources
     }))
 }
 
