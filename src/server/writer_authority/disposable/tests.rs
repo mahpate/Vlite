@@ -4460,6 +4460,63 @@ mod flow {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn synchronous_start_rechecks_first_write_space_after_the_baseline_upload() {
+        use crate::server::writer_fence::{admission_record, first_head};
+        for (short_bytes, short_inodes) in [(1, 0), (0, 1), (0, 0)] {
+            let (fixture, service, database, state, _) = encrypted_claim(true, false).await;
+            let options = archive_options(&fixture, &database, &state);
+            let bytes = std::fs::metadata(&database).unwrap().len();
+            let growth = service.writer_fence.budget().unwrap().bytes;
+            let write = publication_peak(bytes, growth).unwrap();
+            let root = fixture.key.clone();
+            // The baseline is already on disk. A competing allocation at
+            // the head CAS leaves just enough for the first write, or not.
+            fixture.env.meta.hook(Op::Put, AUTHORITY, move || {
+                image::capacity::inject_measurement(
+                    &root,
+                    Some(image::capacity::Measured {
+                        used: 2 * bytes,
+                        available_bytes: write.additional_bytes + CAPACITY_RESERVE - short_bytes,
+                        available_inodes: write.inodes - short_inodes,
+                    }),
+                );
+            });
+            let mut bound = false;
+            let result = crate::server::configure_then_bind(service.clone(), options, || {
+                bound = true;
+                async { Ok(()) }
+            })
+            .await;
+            let head = fixture.record().head.unwrap();
+            assert_eq!((head.epoch, head.sequence), (2, 2));
+            let fits = short_bytes == 0 && short_inodes == 0;
+            assert_eq!(bound, fits, "incorrect first-write admission at bind");
+            assert_eq!(service.writer_fence.ready(), bound);
+            for name in [
+                first_head::first_head_name(PREFIX, 2),
+                admission_record::admission_name(PREFIX, 2),
+            ] {
+                assert_eq!(fixture.env.meta.raw(&name).is_some(), bound, "{name}");
+            }
+            if fits {
+                let (router, ()) = result.unwrap();
+                assert_eq!(
+                    call(&router, "PUT", "/v1/vectors/3", VECTOR).await.0,
+                    StatusCode::NO_CONTENT
+                );
+            } else {
+                refused(
+                    &result.err().unwrap().to_string(),
+                    "writer_image_space_insufficient",
+                );
+                assert!(service.writer_fence.admit_read().is_err());
+                assert!(service.writer_fence.admit_mutation().is_err());
+            }
+            service.close().await.unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn synchronous_start_returns_no_router_if_the_encrypted_baseline_fails() {
         let (fixture, service, database, state, _) = encrypted_claim(true, false).await;
         let options = archive_options(&fixture, &database, &state);

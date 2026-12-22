@@ -250,12 +250,58 @@ fn encrypted_restore_on_bounded_tmpfs() {
     assert_eq!((f.env.pins(), f.puts()), (0, 0));
     assert_eq!(f.store.read().unwrap(), observed);
     samples.push(sample(start, "retry_restored", &f.root));
+
+    // Claim the fresh restore with the old charge still outstanding, then
+    // consume real blocks while publishing its baseline.
+    let retry_sequence = retry.sequence;
+    authority.image = Some(retry);
+    let (path, state) = authority.image_paths().unwrap();
+    let mut db = crate::Database::open_encrypted(&path, &key).unwrap();
+    db.set_durability(crate::Durability::Full).unwrap();
+    let service = Service::try_new_with_encryption_key(db, key)
+        .unwrap()
+        .with_archive_before_ack()
+        .unwrap()
+        .with_serve_mode(ServeMode::Writer)
+        .unwrap()
+        .with_writer_authority(authority)
+        .unwrap();
+    samples.push(sample(start, "claimed", &f.root));
+    let write = publication_peak(original.1, service.writer_fence.budget().unwrap().bytes).unwrap();
+    let write_free = write.additional_bytes + reserve + plan.needed();
+    let leave = (write_free - 1) / BLOCK * BLOCK;
+    f.env.meta.hook(Op::Put, AUTHORITY, move || {
+        occupy(&filler, leave);
+    });
+    let options = archive_options(&f, &path, &state);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let error = rt
+        .block_on(crate::server::configure_then_bind::<(), _>(
+            service.clone(),
+            options,
+            || async { panic!("bound without first-write space") },
+        ))
+        .err()
+        .unwrap();
+    refused(&error.to_string(), "writer_image_space_insufficient");
+    let head = f.record().head.unwrap();
+    assert_eq!((head.epoch, head.sequence), (2, retry_sequence));
+    assert!(!service.writer_fence.ready());
+    assert!(free() <= leave);
+    assert_eq!(f.ledger()["reservations"], charges);
+    assert_eq!(hash_file(&partial).unwrap(), partial_hash);
+    samples.push(sample(start, "first_write_refused", &f.root));
+    rt.block_on(service.close()).unwrap();
     println!(
         "VLITE_CAPACITY {}",
         json!({
             "database_bytes":plan.database, "tail_bytes":plan.segments,
             "required_bytes":required, "reserve_bytes":reserve, "samples":samples,
-            "partial_bytes":partial_hash.1, "retry_sequence":retry.sequence,
+            "partial_bytes":partial_hash.1, "retry_sequence":retry_sequence,
+            "first_write_required_free_bytes":write_free, "baseline_sequence":head.sequence,
             "retained_charge_bytes":plan.needed(), "quarantine_complete":false
         })
     );

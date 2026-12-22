@@ -2655,6 +2655,15 @@ impl Runtime {
                     if let Some(site) = handle.writer_fence.first_head_site() {
                         barrier::reach(Barrier::AfterFirstHeadBeforeReady, &site);
                     }
+                    // The baseline spool is now in measured use. Recheck the
+                    // first write before publishing the receipt that opens
+                    // admission, without charging that spool a second time.
+                    if let Some(attempt) = &handle.synchronous_attempt
+                        && let Some(budget) = handle.writer_fence.first_write_budget()
+                    {
+                        attempt
+                            .check_publication_space(ha.manifest.database.bytes, budget.bytes)?;
+                    }
                     handle.writer_fence.confirm_snapshot(
                         cut,
                         &writer_fence::admission::SnapshotReceipt {

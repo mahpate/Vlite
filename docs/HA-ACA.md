@@ -2116,6 +2116,10 @@ the ledger still charges that attempt: the old threshold no longer
 suffices. After releasing only the test filler, a **new** attempt restores
 the same encrypted database. It neither resumes nor removes the partial
 download. Never clear a reservation just because free space increased.
+The new attempt then claims the writer. While it publishes the first
+baseline, the test consumes real blocks until the first write no longer
+fits with the original charge and reserve. The archive head advances,
+but the listener must stay closed and the charge must remain intact.
 
 The second case uses the separate 256 MiB temporary filesystem for a
 writer that acknowledges writes after archival, replaces snapshots and
@@ -2487,6 +2491,13 @@ the restored database once, not the released restore reservation.
   and a possible replacement snapshot. The reviewed policy's full
   `max_unarchived_bytes` (`growth_bytes`) must fit in both the database
   and the replacement. Do not add the retained spool a second time.
+
+In the encrypted successor rehearsal, the writer checks first-write space
+again after the baseline upload, before publishing the first-head receipt
+and opening the listener. The volume sample already includes the retained
+copy. If space or inodes run short, the archive can contain the new head
+but the writer stays unready. Do not treat that head alone as a successful
+installation. The check does not reserve space for future writes.
 
 `capacity_requirements` reports `deployable: false` and `qualified: false`,
 and keeps the plan's blockers. Its numbers are requirements, not

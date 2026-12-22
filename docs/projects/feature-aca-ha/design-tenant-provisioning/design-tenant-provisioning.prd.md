@@ -1990,6 +1990,10 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   publication includes claim and startup metadata. The first write includes
   the retained baseline, a replacement snapshot and the approved growth
   budget in both the database and replacement. Reject snapshot size overflow.
+  After publishing the encrypted baseline, recheck the first write against
+  the current volume sample before the first-head receipt opens admission.
+  Count the retained spool only in measured use. A shortage must withhold
+  readiness and binding even if the archive head has already advanced.
   Check the maximum against the documented
   Consumption ephemeral allowance for the pinned writer size: 0.25/0.5Gi,
   0.5/1Gi, 1/2Gi or 2/4Gi gives 1, 2, 4 or 8 GiB. Any other size,
@@ -2037,6 +2041,8 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   reservation charged even if quarantine cannot be persisted. Reopening
   the ledger refuses at the former threshold, then restores under a new
   nonce with more space, preserving both prior images and the charge.
+  On that same volume, pressure during the new attempt's baseline upload
+  must prevent binding without losing the earlier failed reservation.
   A separate writer recovers the last synchronous update after repeated
   snapshot replacements. Phase samples on a local test binary and
   in-memory archive do not establish an ACA capacity ceiling.

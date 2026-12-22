@@ -269,6 +269,13 @@ impl WriterFence {
         self.inner.as_ref().and_then(|inner| inner.budget)
     }
 
+    pub(super) fn first_write_budget(&self) -> Option<admission::Budget> {
+        self.with_admission(|_, admission| {
+            (!admission.baseline_confirmed()).then(|| admission.budget())
+        })
+        .flatten()
+    }
+
     /// Archive work (snapshot, checkpoint, head CAS) needs ownership only:
     /// never the data latch, the archived position or the budget, which
     /// only archive work can restore.
