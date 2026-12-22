@@ -27,6 +27,24 @@ def child(*lines, end="raise SystemExit(1)"):
                       "sys.stderr.flush()", end])
 
 
+def stopping_child(code, *, start=START, signum=signal.SIGTERM, notify_parent=False):
+    # Block before notifying the parent: a stop forwarded immediately must
+    # stay pending even if the child hasn't entered the wait yet.
+    return f"""
+import os, signal, sys
+stops = {{signal.SIGTERM, signal.SIGINT}}
+signal.pthread_sigmask(signal.SIG_BLOCK, stops)
+sys.stderr.write({start!r})
+sys.stderr.flush()
+{'os.kill(os.getppid(), signal.SIGTERM)' if notify_parent else 'print("ready", flush=True)'}
+received = signal.sigtimedwait(stops, 10)
+if received is None or received.si_signo != {int(signum)}:
+    raise SystemExit(2)
+sys.stderr.write({STOP!r})
+raise SystemExit({code})
+"""
+
+
 @unittest.skipUnless(sys.platform == "linux", "the observer runs in Linux containers")
 class ObserveProcess(unittest.TestCase):
     def setUp(self):
@@ -286,7 +304,9 @@ print('{"event":"server_shutdown"}', file=sys.stderr)
         for during_spawn in (False, True):
             directory = self.root / str(during_spawn)
             directory.mkdir()
-            child = Mock(pid=42, stderr=io.BytesIO())
+            read, write = os.pipe()
+            os.close(write)
+            child = Mock(pid=42, stderr=os.fdopen(read, "rb", buffering=0))
             child.wait.return_value = child.poll.return_value = 0
             original = observer.stamp
 
@@ -489,17 +509,7 @@ print('{"event":"server_shutdown"}', file=sys.stderr)
                         revision="ha-si-w-test--g1", server_sha256="d" * 64)
         ledger = observer.LaunchLedger(permits, identity, causal=True)
         replica = identity["revision"] + "-abc"
-        child = """
-import signal, sys
-def stop(*_):
-    print('{"event":"server_shutdown"}', file=sys.stderr)
-    raise SystemExit(0)
-signal.signal(signal.SIGTERM, stop)
-signal.alarm(10)
-print('{"event":"server_start"}', file=sys.stderr)
-print("ready", flush=True)
-signal.pause()
-"""
+        child = stopping_child(0)
         parent = ("import observe_process as o,sys; from pathlib import Path; "
                   f"sys.exit(o.observe(Path({str(writer)!r}), {dict(identity, replica=replica)!r}, "
                   f"[sys.executable, '-c', {child!r}], causal=True, permits=Path({str(permits)!r})))")
@@ -813,16 +823,7 @@ signal.pause()
                 reconcile([{main: 1}, {main: 2}], roster={main: 2})
 
     def test_termination_is_forwarded_and_parent_waits_for_child(self):
-        child = """
-import signal, sys
-def stop(*_):
-    print('{"event":"server_shutdown"}', file=sys.stderr)
-    raise SystemExit(7)
-signal.signal(signal.SIGTERM, stop)
-print('{"event":"gateway_started"}', file=sys.stderr)
-print("ready", flush=True)
-signal.pause()
-"""
+        child = stopping_child(7, start='{"event":"gateway_started"}\n')
         parent = ("import observe_process as o,sys; from pathlib import Path; "
                   f"sys.exit(o.observe(Path({str(self.root)!r}), o.binding({self.args!r}, {self.env!r}), "
                   f"[sys.executable, '-c', {child!r}]))")
@@ -909,17 +910,7 @@ signal.pause()
         self.assertIs(original, signal.getsignal(signal.SIGTERM))
 
     def test_writer_hold_is_skipped_unless_one_clean_lifecycle_ends_with_code_one(self):
-        stop_during_run = """
-import os, signal, sys
-def stop(*_):
-    print('{"event":"server_shutdown"}', file=sys.stderr, flush=True)
-    raise SystemExit(1)
-signal.signal(signal.SIGTERM, stop)
-signal.alarm(10)
-print('{"event":"server_start"}', file=sys.stderr, flush=True)
-os.kill(os.getppid(), signal.SIGTERM)
-signal.pause()
-"""
+        stop_during_run = stopping_child(1, notify_parent=True)
         hold = dict(hold=True)
         cases = (("exit 0", child(START, STOP, end="raise SystemExit(0)"), hold, 0),
                  ("exit 2", child(START, STOP, end="raise SystemExit(2)"), hold, 2),
@@ -1069,18 +1060,7 @@ signal.pause()
 
     def test_operator_stop_before_the_writer_exits_never_holds(self):
         receipts, permits, identity, ledger = self.gated_writer(self.root)
-        program = """
-import signal, sys
-def stop(*_):
-    print('{"event":"server_shutdown"}', file=sys.stderr, flush=True)
-    raise SystemExit(1)
-signal.signal(signal.SIGTERM, stop)
-signal.signal(signal.SIGINT, stop)
-signal.alarm(10)
-print('{"event":"server_start"}', file=sys.stderr, flush=True)
-print("ready", flush=True)
-signal.pause()
-"""
+        program = stopping_child(1, signum=signal.SIGINT)
         with self.writer_parent(receipts, permits, identity, program, stdout=subprocess.PIPE) as proc:
             try:
                 deadline = time.monotonic() + 5

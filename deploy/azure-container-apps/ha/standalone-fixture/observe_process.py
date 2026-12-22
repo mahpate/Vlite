@@ -2,11 +2,13 @@
 
 from collections import Counter
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import re
 import secrets
+import select
 import signal
 import subprocess
 import sys
@@ -71,6 +73,25 @@ def unique(pairs):
     if len(obj) != len(pairs):
         raise ValueError("ambiguous record")
     return obj
+
+
+class ChildPipe(io.RawIOBase):
+    """Give a pending Python stop handler a turn even while stderr is quiet."""
+
+    def __init__(self, pipe):
+        self.pipe = pipe
+        self.poller = select.poll()
+        self.poller.register(pipe, select.POLLIN)
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        # A signal just before a blocking read need not interrupt it. Poll
+        # before every raw read, including those inside a partial readline.
+        while not self.poller.poll(100):
+            pass
+        return self.pipe.readinto(buffer)
 
 
 def drain(stream, gateway):
@@ -181,14 +202,14 @@ def observe(directory, identity, command, *, causal=False, permits=None, hold=Fa
                     raise ValueError("inconsistent launch permit")
             if pending is not None:
                 return 128 + pending
-            child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, bufsize=0,
                                      start_new_session=True)
             after = stamp()
             if pending is not None:
                 child.send_signal(pending)
-            with child.stderr:
+            with child.stderr, io.BufferedReader(ChildPipe(child.stderr)) as stream_err:
                 record(stream, "launched", before=before, after=after, pid=child.pid)
-                counts = drain(child.stderr, identity["role"] == "gateway")
+                counts = drain(stream_err, identity["role"] == "gateway")
             code = child.wait()
             if causal:
                 counts["challenge"] = challenge(directory)

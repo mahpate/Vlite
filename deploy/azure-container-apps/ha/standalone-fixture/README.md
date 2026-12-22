@@ -349,7 +349,10 @@ the report does not assert they were supplied.
 
 Collect `/measurement/cutover/<role>/*.jsonl` after **all** processes have
 stopped. The parent syncs a registration before spawning, times the launch
-and records the exit after consuming the whole stderr stream. It does not
+and records the exit after consuming the whole stderr stream. The parent
+polls the pipe in 100 ms intervals so it can forward a pending stop even
+when the child is silent or partway through a line. A poll timeout never
+counts as EOF, a shutdown or evidence of a stopped writer. It does not
 store arguments, configuration or raw stderr. Do not use log tails or the
 presence of a file to infer a clean gateway lifetime.
 
