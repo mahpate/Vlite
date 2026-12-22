@@ -323,7 +323,16 @@ fn the_runtime_loop_retries_a_pending_admission_record() {
     let f = Fixture::new();
     f.fail();
     f.confirm();
-    let now = Instant::now();
+    // The retry interval starts before publication, not when confirm returns.
+    let now = f
+        .fence
+        .with_admission(|_, a| {
+            let RecordState::Pending { last_attempt, .. } = &a.admission_record else {
+                panic!("pending record");
+            };
+            last_attempt.expect("initial publication attempt")
+        })
+        .unwrap();
     f.fence.retry_admission_record(now, true);
     assert!(f.memory.raw(&f.name()).is_none());
     f.fence

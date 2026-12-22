@@ -688,20 +688,21 @@ fn capacity_trial(measure: &Value, measured: &Value) -> Value {
     trial["step"]["kind"] = json!("measure_capacity");
     trial["step"]["approval_sha256"] = capacity["approval_sha256"].clone();
     trial["step"]["binary_sha256"] = measured["exercise"]["platform"]["binary_sha256"].clone();
+    let envelope = crate::server::writer_authority::ClaimedAttempt::trial_envelope(
+        restore["restored_bytes"].as_u64().unwrap(),
+        restore["segment_bytes"].as_u64().unwrap(),
+        capacity["first_write"]["growth_bytes"].as_u64().unwrap(),
+    );
     let proposed = json!({
         "schema":"vlite.s8-capacity-record/1",
         "measurement_profile_id":"unqualified-test-only.encrypted-trial.item-010",
         "budget_bytes":128u64 << 20,
         "overhead_bytes":2u64 << 20,
         "free_reserve_bytes":8u64 << 20,
-        "largest_spool_bytes":restore["restored_bytes"].as_u64().unwrap()
-            + capacity["first_write"]["growth_bytes"].as_u64().unwrap(),
-        "restore_envelope":{
-            "max_database_bytes":restore["database_bytes"], "max_restored_bytes":restore["restored_bytes"],
-            "max_bundle_bytes":restore["bundle_bytes"], "max_replay_segment_bytes":0,
-            "additional_peak_bytes":restore["floor_bytes"], "additional_peak_inodes":64
-        }
-    }).to_string();
+        "largest_spool_bytes":envelope.max_database_bytes,
+        "restore_envelope":envelope
+    })
+    .to_string();
     trial["step"]["record_sha256"] = json!(sha256_hex(proposed.as_bytes()));
     trial["step"]["record"] = json!(proposed);
     trial
@@ -1448,7 +1449,14 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
                 "/largest_spool_bytes",
                 proposed["largest_spool_bytes"].as_u64().unwrap() - 1,
             ),
-            ("/restore_envelope/max_bundle_bytes", restore.bundle - 1),
+            (
+                "/restore_envelope/max_bundle_bytes",
+                crate::server::recovery_bundle::MAX_BYTES - 1,
+            ),
+            (
+                "/restore_envelope/max_database_bytes",
+                restore.database + write["growth_bytes"].as_u64().unwrap() - 1,
+            ),
             ("/budget_bytes", restore.needed() + (2u64 << 20)),
             ("/free_reserve_bytes", 2u64 << 30),
             ("/free_reserve_bytes", u64::MAX),
@@ -2648,11 +2656,14 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             let floor = restore["floor_bytes"].as_u64().unwrap();
             let used = record.sample.used;
             let minimum = write["floor_bytes"].as_u64().unwrap() + file.overhead_bytes;
-            let budget = used
+            let claim_budget = used
                 + record.sample.reserved
                 + write["additional_bytes"].as_u64().unwrap()
                 + file.overhead_bytes;
-            assert!(budget >= minimum && minimum > floor + file.overhead_bytes);
+            assert!(claim_budget >= minimum && minimum > floor + file.overhead_bytes);
+            // A fresh restart also needs the grown database, its retained
+            // baseline and its replacement spool, with the same write budget.
+            let budget = claim_budget.max(minimum + 3 * write["growth_bytes"].as_u64().unwrap());
             for (field, value, reserve, measured, fits) in [
                 ("/restore_envelope/max_bundle_bytes", 0, 0, used, false),
                 ("/budget_bytes", allowance + 1, 0, used, false),

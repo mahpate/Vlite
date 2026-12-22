@@ -458,6 +458,13 @@ fn measurable_restores() {
 /// measurable image root on [`FILESYSTEM`] with ample space, and writes the
 /// matching [`capacity_json`] into `dir`; returns that file.
 pub(in crate::server::writer_authority) fn capacity_ready(root: &Path, dir: &Path) -> PathBuf {
+    measurable_volume(root);
+    let path = dir.join("capacity.json");
+    std::fs::write(&path, serde_json::to_vec(&capacity_json()).unwrap()).unwrap();
+    path
+}
+
+fn measurable_volume(root: &Path) {
     measurable_restores();
     let key = capacity_key(root);
     image::capacity::inject_filesystem(&key, Some(FILESYSTEM));
@@ -469,9 +476,6 @@ pub(in crate::server::writer_authority) fn capacity_ready(root: &Path, dir: &Pat
             available_inodes: 1 << 20,
         }),
     );
-    let path = dir.join("capacity.json");
-    std::fs::write(&path, serde_json::to_vec(&capacity_json()).unwrap()).unwrap();
-    path
 }
 
 fn json_file(path: &Path) -> Value {
@@ -2645,17 +2649,21 @@ mod flow {
             .sets
             .restore_plan_with_key(&base, Some(&key))
             .unwrap();
-        // The restore's own peak is the plan's need, below each startup
-        // peak, so a tight volume binds on the startup and not the restore.
+        // Include the largest replacement bundle, still below the startup peak.
+        let rebase = RestorePlan {
+            database: plan.database + plan.segments,
+            bundle: crate::server::recovery_bundle::MAX_BYTES,
+            segments: 0,
+        };
         fixture.edit_capacity(|value| {
-            value["restore_envelope"]["additional_peak_bytes"] = json!(plan.needed());
+            value["restore_envelope"]["additional_peak_bytes"] = json!(rebase.needed());
             value["restore_envelope"]["additional_peak_inodes"] = json!(1);
         });
         let database = plan.database + plan.segments;
         let growth = BUDGET.unwrap().1;
         let [first, write] = ClaimedAttempt::startup_peaks(database, growth).unwrap();
         let (write_bytes, first_inodes) = (write.additional_bytes + database, first.inodes + 1);
-        assert!(write_bytes > first.additional_bytes + database && write_bytes > plan.needed());
+        assert!(write_bytes > first.additional_bytes + database && write_bytes > rebase.needed());
         assert!(first_inodes > write.inodes + 1);
         let baseline = hash_file(&fixture.env.dir.path().join("encrypted-snapshot.vlite")).unwrap();
         let payload = format!("{PREFIX}sets/{}/objects/{}", base.set_id, baseline.0);
@@ -4235,8 +4243,15 @@ mod flow {
 
     // Fixture capacity exercises the runtime, not production admission.
     async fn encrypted_restore() -> (Fixture, WriterAuthority, crate::EncryptionKey) {
+        encrypted_restore_with(|_, _| {}).await
+    }
+
+    async fn encrypted_restore_with(
+        configure: impl FnOnce(&Fixture, &crate::EncryptionKey),
+    ) -> (Fixture, WriterAuthority, crate::EncryptionKey) {
         let key = crate::EncryptionKey::from_bytes([7; 32]);
         let fixture = Fixture::encrypted_base(&key, true);
+        configure(&fixture, &key);
         let mut authority = fixture.authority(BUDGET);
         authority.set_encryption_key(Some(key.clone()));
         let root = fixture.root.clone();
@@ -4741,6 +4756,144 @@ mod flow {
             .unwrap()
     }
 
+    async fn start_synchronous(
+        fixture: &Fixture,
+        authority: WriterAuthority,
+        key: &crate::EncryptionKey,
+        grouped: bool,
+    ) -> (Service, axum::Router) {
+        let (path, state) = authority.image_paths().unwrap();
+        let mut db = crate::Database::open_encrypted(&path, key).unwrap();
+        db.set_durability(crate::Durability::Full).unwrap();
+        let mut service = Service::try_new_with_encryption_key(db, key.clone())
+            .unwrap()
+            .with_archive_before_ack()
+            .unwrap();
+        if grouped {
+            service = service.with_group_commit(Default::default()).unwrap();
+        }
+        let service = service
+            .with_serve_mode(ServeMode::Writer)
+            .unwrap()
+            .with_writer_authority(authority)
+            .unwrap();
+        let options = archive_options(fixture, &path, &state);
+        let (router, ()) =
+            crate::server::configure_then_bind(service.clone(), options, || async { Ok(()) })
+                .await
+                .unwrap();
+        (service, router)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn synchronous_writes_roll_over_at_replay_limit_and_stop_before_snapshot_limit() {
+        for (grouped, rollover) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (fixture, authority, key) = encrypted_restore_with(|f, key| {
+                // Size one real checkpoint, not just its frame. Leave room
+                // for exactly one more full growth budget after that write.
+                let source = f.env.dir.path().join("encrypted.vlite");
+                let mut db = crate::Database::open_encrypted(&source, key).unwrap();
+                db.put(3, &[1.0, 0.5, -1.0], b"").unwrap();
+                let segment = db.export_log(2, 1 << 20).unwrap();
+                let encoded = segment.to_bytes().len() as u64;
+                assert!(encoded > segment.frames.len() as u64);
+                db.close().unwrap();
+                let limit = std::fs::metadata(&source).unwrap().len() + BUDGET.unwrap().1;
+                f.edit_capacity(|file| {
+                    file["restore_envelope"]["max_database_bytes"] = json!(limit);
+                    file["restore_envelope"]["max_replay_segment_bytes"] =
+                        json!(encoded * 2 - u64::from(rollover));
+                });
+            })
+            .await;
+            let (path, _) = authority.image_paths().unwrap();
+            let (service, router) = start_synchronous(&fixture, authority, &key, grouped).await;
+            let first = fixture.record().head.unwrap();
+            let file = CapacityFile::load(&fixture.capacity).unwrap();
+            let plan = |head: &HeadRef| {
+                fixture
+                    .env
+                    .sets
+                    .restore_plan_with_key(head, Some(&key))
+                    .unwrap()
+            };
+            let (status, _, body) = call(&router, "PUT", "/v1/vectors/3", VECTOR).await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+            let checkpoint = fixture.record().head.unwrap();
+            assert_eq!(checkpoint.set_id, first.set_id);
+            let tail = plan(&checkpoint);
+            assert_eq!(
+                tail.segments * 2,
+                file.restore_envelope.max_replay_segment_bytes + u64::from(rollover)
+            );
+            file.restore_peak(&tail).unwrap();
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().len() + BUDGET.unwrap().1,
+                file.restore_envelope.max_database_bytes
+            );
+            let (status, _, body) = call(&router, "PUT", "/v1/vectors/4", VECTOR).await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+            let replacement = fixture.record().head.unwrap();
+            assert_eq!(replacement.set_id != first.set_id, rollover);
+            assert_eq!(replacement.sequence, 4);
+            assert_eq!(replacement.index_sha256.is_none(), rollover);
+            file.restore_peak(&plan(&replacement)).unwrap();
+            let before = fixture.store.read().unwrap();
+            let ledger = fixture.ledger();
+            let (status, _, body) = call(&router, "PUT", "/v1/vectors/5", VECTOR).await;
+            assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE, "{body}");
+            assert_eq!(body["error"]["code"], "writer_image_space_insufficient");
+            assert_eq!(sequence(&service), 4);
+            assert_eq!(fixture.store.read().unwrap(), before);
+            assert_eq!(fixture.ledger(), ledger);
+            assert_eq!(call(&router, "GET", "/ready", "").await.0, StatusCode::OK);
+            assert!(!*service.writer_stop_signal().unwrap().borrow());
+            service.close().await.unwrap();
+            drop(router);
+            drop(service);
+
+            // A full writer must still be replaceable with its original file.
+            let transferred = fixture
+                .store
+                .prepare_transfer(&before, 2, &before.record.revision)
+                .unwrap();
+            let fresh = tempfile::tempdir().unwrap();
+            let path = fresh.path().join("writer-images");
+            measurable_volume(&path);
+            image::inject_free_bytes(&path, Some(u64::MAX));
+            let root = image::validate_root(&path).unwrap();
+            let original = CapacityFile::load(&fixture.capacity).unwrap();
+            assert_eq!(original.bytes(), file.bytes());
+            original.check_platform(&root).unwrap();
+            let volume = Volume::open(&root, &original).unwrap();
+            let mut next = fixture.authority(BUDGET);
+            next.set_encryption_key(Some(key.clone()));
+            next.image = Some(
+                next.restore_attempt(root, volume, transferred, replacement)
+                    .unwrap()
+                    .0,
+            );
+            let (next, router) = start_synchronous(&fixture, next, &key, grouped).await;
+            assert_eq!(sequence(&next), 4);
+            let head = fixture.record().head.unwrap();
+            assert_eq!((head.epoch, head.sequence), (3, 4));
+            assert!(head.index_sha256.is_none());
+            original.restore_peak(&plan(&head)).unwrap();
+            assert_eq!(call(&router, "GET", "/ready", "").await.0, StatusCode::OK);
+            assert_eq!(
+                call(&router, "GET", "/v1/vectors/4", "").await.0,
+                StatusCode::OK
+            );
+            let (status, _, body) = call(&router, "PUT", "/v1/vectors/5", VECTOR).await;
+            assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE, "{body}");
+            assert_eq!(body["error"]["code"], "writer_image_space_insufficient");
+            assert_eq!(fixture.record().head.unwrap(), head);
+            assert_eq!(sequence(&next), 4);
+            assert!(!*next.writer_stop_signal().unwrap().borrow());
+            next.close().await.unwrap();
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn synchronous_publication_needs_growth_and_the_grown_spool_but_not_the_previous_one() {
         use crate::server::cloud_backup::MAX_DATABASE_BYTES;
@@ -4872,6 +5025,31 @@ mod flow {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    impl ClaimedAttempt {
+        // Two growth windows for the fixture, with a separate encoded
+        // replay allowance. A full tail can always roll over to a snapshot.
+        pub(in crate::server) fn trial_envelope(
+            restored: u64,
+            segments: u64,
+            growth: u64,
+        ) -> image::capacity::RestoreEnvelope {
+            let largest = RestorePlan {
+                database: restored + 2 * growth,
+                bundle: crate::server::recovery_bundle::MAX_BYTES,
+                segments: segments.max(growth),
+            };
+            image::capacity::RestoreEnvelope {
+                max_database_bytes: largest.database,
+                max_bundle_bytes: largest.bundle,
+                max_replay_segment_bytes: largest.segments,
+                max_restored_bytes: largest.database + largest.segments,
+                additional_peak_bytes: largest.needed(),
+                additional_peak_inodes: 64,
+            }
+        }
+    }
+
     /// ITEM-010, DD-009 decision 23(c): the writer a managed Create's real
     /// transfer hands to, run once over `sets`. They must hold an unclaimed
     /// `disposable-v1` target already transferred to E=2, whose E1 base is
@@ -4970,6 +5148,11 @@ mod flow {
                     .unwrap();
             assert_eq!(measured["volume"]["measured"], "root");
             let overhead = 2u64 << 20;
+            let recovery = ClaimedAttempt::trial_envelope(
+                plan.database + plan.segments,
+                plan.segments,
+                policy.disposable_writer.unwrap().max_unarchived_bytes,
+            );
             let envelope = json!({
                 "schema": "vlite.writer-image-capacity/1",
                 "writer_profile": "disposable-v1",
@@ -4979,14 +5162,7 @@ mod flow {
                 "budget_bytes": overhead + 2 * plan.needed(),
                 "overhead_bytes": overhead,
                 "free_reserve_bytes": 0,
-                "restore_envelope": {
-                    "max_database_bytes": plan.database,
-                    "max_bundle_bytes": plan.bundle,
-                    "max_replay_segment_bytes": plan.segments,
-                    "max_restored_bytes": plan.database + plan.segments,
-                    "additional_peak_bytes": plan.needed(),
-                    "additional_peak_inodes": 64
-                }
+                "restore_envelope": recovery
             });
             std::fs::write(&capacity_file, serde_json::to_vec(&envelope).unwrap()).unwrap();
         }
@@ -4996,6 +5172,15 @@ mod flow {
         let capacity = CapacityFile::load(&capacity_file).unwrap();
         let valid = image::validate_root(&root).unwrap();
         capacity.check_platform(&valid).unwrap();
+        let recoverable = |head: &HeadRef| {
+            let plan = sets.restore_plan_with_key(head, Some(&key)).unwrap();
+            capacity.restore_peak(&plan).unwrap_or_else(|_| {
+                panic!(
+                    "mounted capacity cannot recover sequence {} (database {}, bundle {}, segments {})",
+                    head.sequence, plan.database, plan.bundle, plan.segments
+                )
+            });
+        };
         let volume = Volume::open(&valid, &capacity).unwrap();
         let probe = volume.clone();
 
@@ -5167,6 +5352,7 @@ mod flow {
         );
         assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
         assert_eq!(sequence(&service), first.sequence + 1);
+        recoverable(store.read().unwrap().record.head.as_ref().unwrap());
         settled("first checkpoint");
 
         // Still live: each further write is confirmed before it is acked.
@@ -5182,6 +5368,7 @@ mod flow {
             let head = store.read().unwrap().record.head.expect("a confirmed head");
             assert_eq!((head.epoch, head.sequence), (2, expected));
             assert_eq!(head.set_id, set);
+            recoverable(&head);
             settled(&format!("checkpoint {expected}"));
             written = value;
             expected
@@ -5209,6 +5396,7 @@ mod flow {
             let second = latest.head.clone().unwrap();
             assert_ne!(second.set_id, current.set_id);
             assert_eq!((second.epoch, second.sequence), (2, current.sequence));
+            recoverable(&second);
             let mut unchanged = from;
             unchanged.head = latest.head.clone();
             unchanged.revision.clone_from(&latest.revision);

@@ -187,10 +187,21 @@ impl CapacityTrial<'_> {
         {
             return Err(insufficient());
         }
+        // Only the envelope, not largest_spool_bytes, travels with the
+        // writer. Its snapshot ceiling must stay within the reviewed spool.
+        if file.restore_envelope.max_database_bytes > largest {
+            return Err(insufficient());
+        }
+        crate::server::writer_authority::ClaimedAttempt::replacement_fit(
+            &file,
+            plan.database,
+            self.growth,
+        )
+        .map_err(|_| insufficient())?;
         admit(&fresh, &restore).map_err(|_| insufficient())?;
         crate::server::writer_authority::ClaimedAttempt::admit_planned(
             &fresh,
-            plan.database,
+            file.restore_envelope.max_database_bytes,
             self.growth,
         )
         .map_err(|_| insufficient())?;

@@ -86,7 +86,9 @@ fn encrypted_restore_on_bounded_tmpfs() {
         .map(|p| p.additional_bytes + database)
         .max()
         .unwrap();
-    assert!(required > plan.needed());
+    let envelope = ClaimedAttempt::trial_envelope(database, plan.segments, BUDGET.unwrap().1);
+    let charge = envelope.additional_peak_bytes;
+    assert!(required > charge);
     let exact = (required + 8 * MIB).div_ceil(BLOCK) * BLOCK;
     let reserve = exact - required;
     let measurement =
@@ -97,7 +99,7 @@ fn encrypted_restore_on_bounded_tmpfs() {
         file["measurement_sha256"] = json!(sha_hex(&serde_json::to_vec(&measurement).unwrap()));
         file["budget_bytes"] = json!(LIMIT - reserve);
         file["free_reserve_bytes"] = json!(reserve);
-        file["restore_envelope"]["additional_peak_bytes"] = json!(plan.needed());
+        file["restore_envelope"] = json!(envelope);
     });
     let file = CapacityFile::load(&f.capacity).unwrap();
     file.check_platform(&root).unwrap();
@@ -215,7 +217,7 @@ fn encrypted_restore_on_bounded_tmpfs() {
     let charges = f.ledger()["reservations"].clone();
     assert_eq!(charges.as_array().unwrap().len(), 1);
     assert_eq!(charges[0]["owner"], hex(0x62));
-    assert_eq!(volume.sample().unwrap().reserved, plan.needed());
+    assert_eq!(volume.sample().unwrap().reserved, charge);
 
     // The previously sufficient threshold must now include the failed
     // attempt's charge, even when a new startup reopens the ledger.
@@ -256,7 +258,7 @@ fn encrypted_restore_on_bounded_tmpfs() {
         .unwrap();
     samples.push(sample(start, "claimed", &f.root));
     let write = publication_peak(original.1, service.writer_fence.budget().unwrap().bytes).unwrap();
-    let write_free = write.additional_bytes + reserve + plan.needed();
+    let write_free = write.additional_bytes + reserve + charge;
     let leave = (write_free - 1) / BLOCK * BLOCK;
     f.env.meta.hook(Op::Put, AUTHORITY, move || {
         occupy(&filler, leave);
@@ -290,7 +292,7 @@ fn encrypted_restore_on_bounded_tmpfs() {
             "required_bytes":required, "reserve_bytes":reserve, "samples":samples,
             "partial_bytes":partial_hash.1, "retry_sequence":retry_sequence,
             "first_write_required_free_bytes":write_free, "baseline_sequence":head.sequence,
-            "retained_charge_bytes":plan.needed(), "quarantine_complete":false
+            "retained_charge_bytes":charge, "quarantine_complete":false
         })
     );
 }

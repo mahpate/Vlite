@@ -329,6 +329,7 @@ fn claimed_capacity(
     if restore.segments != 0 {
         return Err(unproven());
     }
+    ClaimedAttempt::replacement_fit(&file, restore.database, growth).map_err(|_| unproven())?;
     ClaimedAttempt::admit_startup(&record.sample, restore.database, growth)
         .map_err(|_| unproven())?;
     Ok(file)

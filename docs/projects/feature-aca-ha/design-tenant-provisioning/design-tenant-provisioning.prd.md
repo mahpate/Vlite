@@ -2032,12 +2032,28 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   bytes by SHA-256. Regenerate the candidate file from the native root
   measurement using the existing S8 format. Check the spool ceiling,
   Consumption allowance, reserve, restore and startup peaks before a pin
-  or payload download. Measure allocated scratch against both budgets.
+  or payload download. The database ceiling must cover the seed plus a
+  growth window, stay within the reviewed spool ceiling and fit startup.
+  Require room for the maximum recovery bundle. Measure allocated scratch
+  against both budgets.
   Reconfirm the full encrypted seed and approval after the exercise.
   Return the exact measurement line, file digest and expected six-file
   writer projection. A caller-provided digest is **not** qualification or
   deployment authority. Effective replica quota, workload peaks and
   independent encrypted approval remain outstanding.
+- **Continued encrypted recovery (partial):** Before each synchronous
+  mutation, require a full growth window and a restorable replacement
+  snapshot under the mounted file. Size the next checkpoint with cumulative
+  encoded replay bytes, not just newly committed frames. If the head or
+  its next-epoch baseline would not fit, roll over to a verified snapshot
+  before sending the checkpoint. Check actual snapshot sizes before
+  publication and the authenticated head before acknowledgement. At the
+  logical growth limit the same file must still permit a fresh writer to
+  restore, publish and serve reads, subject to physical first-write checks.
+  A further write that cannot fit returns `507 writer_image_space_insufficient`
+  before mutation; post-commit uncertainty remains `502 write_outcome_unknown`.
+  The grouped and ordinary restart cases use both checkpoint and snapshot
+  heads. This is not proof of effective ACA quota.
 - **Local disk pressure (partial):** `tests/ha_encrypted_capacity.py`
   exercises a checkpointed encrypted restore on a bounded private tmpfs.
   One block short refuses before registration or payload reads; the exact

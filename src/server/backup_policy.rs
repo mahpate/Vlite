@@ -2287,6 +2287,13 @@ impl Runtime {
                 sets.append_checkpoint(archive, &segment, &bundle, now, &authorize)?
             }
             OpenArchive::Ha(archive) => {
+                // Roll over before dispatch, never after a checkpoint
+                // outside this attempt's restore envelope becomes the head.
+                if let Some(attempt) = &handle.synchronous_attempt
+                    && !attempt.can_recover(&archive.checkpoint_plan(&segment)?)
+                {
+                    return self.cycle(handle, false);
+                }
                 let (store, claim) = handle.writer_fence.authority().ok_or_else(unavailable)?;
                 let appended = {
                     #[cfg(any(test, feature = "ha-fault-barriers"))]
@@ -2578,13 +2585,20 @@ impl Runtime {
             memory.as_ref(),
             now,
         );
-        let uploads = vec![
-            database,
-            Upload::bytes(
-                cloud::ROLE_BUNDLE,
-                serde_json::to_vec_pretty(&bundle).map_err(internal)?,
-            ),
-        ];
+        let bundle = serde_json::to_vec_pretty(&bundle).map_err(internal)?;
+        if let Some(attempt) = &handle.synchronous_attempt
+            && (bundle.len() as u64 > recovery_bundle::MAX_BYTES
+                || !attempt.can_recover(&cloud::archive::RestorePlan {
+                    database: database.bytes,
+                    bundle: bundle.len() as u64,
+                    segments: 0,
+                }))
+        {
+            return Err(writer_authority::image::space_error(
+                "the encrypted replacement exceeds the writer's recovery capacity",
+            ));
+        }
+        let uploads = vec![database, Upload::bytes(cloud::ROLE_BUNDLE, bundle)];
         let set_id = cloud::new_set_id(now)?;
         let mut manifest = Manifest::new(
             &set_id,
@@ -3155,6 +3169,13 @@ impl ArchiveAck {
         {
             return Err(unavailable());
         }
+        if let Some(attempt) = &self.handle.synchronous_attempt
+            && !attempt.can_recover(&archive.restore_plan()?)
+        {
+            return Err(writer_authority::image::space_error(
+                "the encrypted head exceeds the writer's recovery capacity",
+            ));
+        }
         Ok(archive)
     }
 
@@ -3215,8 +3236,7 @@ pub(super) fn with_archive_ack<T>(
         let attempt = ack.handle.synchronous_attempt.as_ref().ok_or_else(|| {
             cloud::work::unavailable("the synchronous writer has no claimed image volume")
         })?;
-        attempt
-            .check_publication_space(db.file.0.metadata().map_err(internal)?.len(), budget.bytes)?;
+        attempt.check_write_space(db.file.0.metadata().map_err(internal)?.len(), budget.bytes)?;
     }
     let result = write(db);
     let sequence = db.sequence;

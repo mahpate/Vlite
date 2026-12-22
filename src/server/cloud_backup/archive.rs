@@ -438,7 +438,7 @@ impl HaArchive {
 
     /// What restoring exactly this opened head needs, from its authenticated
     /// metadata only (DD-009 S2, decision 24).
-    fn restore_plan(&self) -> Result<RestorePlan, ApiError> {
+    pub(in crate::server) fn restore_plan(&self) -> Result<RestorePlan, ApiError> {
         let manifest = &self.manifest;
         let (database, bundle) =
             manifest.entries(&self.set_id, &manifest.manifest.installation_id)?;
@@ -449,6 +449,20 @@ impl HaArchive {
                 bytes.saturating_add(c.checkpoint.segment_bytes)
             }),
         })
+    }
+
+    /// A checkpoint retains the baseline bundle and every earlier encoded
+    /// segment. The frame ledger alone does not count the segment wrappers.
+    pub(in crate::server) fn checkpoint_plan(
+        &self,
+        segment: &LogSegment,
+    ) -> Result<RestorePlan, ApiError> {
+        let mut plan = self.restore_plan()?;
+        plan.segments = plan
+            .segments
+            .checked_add(encoded_bytes(segment))
+            .ok_or_else(|| corrupt("the HA replay size overflowed"))?;
+        Ok(plan)
     }
 
     // The parsed manifest and head are accessible to callers. An append must

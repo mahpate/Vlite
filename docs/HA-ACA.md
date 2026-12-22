@@ -2571,9 +2571,12 @@ required fields in `step`:
 Before taking a reader pin or downloading seed payloads, the controller
 checks the record against the approved size, restore envelope, growth
 allowance and measured space and inodes. The budget plus free reserve
-must fit both the documented replica allowance and available space. The
-largest spool must cover the restored database plus the full growth
-allowance. The private keyed writer also checks its own volume before
+must fit both the documented replica allowance and available space.
+`max_database_bytes` must cover the seed plus a full growth allowance
+and must not exceed the reviewed `largest_spool_bytes`. Allow the full
+8 MiB recovery bundle, not just the seed's bundle. Startup must fit at
+the database ceiling, including the retained and replacement spools.
+The private keyed writer also checks its own volume before
 registering an attempt: the future database and its inode are additional
 to existing use and reservations. It checks the actual volume again at
 restore reservation and claim.
@@ -2808,10 +2811,24 @@ In the encrypted disposable writer rehearsal, the writer checks space
 before claiming, before each synchronous write or write group, and before
 cutting a full snapshot. A write must leave room for the metered growth
 in both the database and a replacement snapshot if checkpointing cannot
-continue. The old snapshot is already counted in measured use. A
-pre-write `507 writer_image_space_insufficient` leaves the database
-unchanged. Restore headroom before retrying. This check cannot reserve
-shared space: a failure after commit can still return
+continue. The old snapshot is already counted in measured use.
+
+The same capacity file must also admit recovery on a fresh volume.
+Checkpoint sizing counts **all** encoded segments since the baseline,
+including the wrappers that the per-write frame budget excludes. The
+writer uses the database plus those encoded bytes as an upper bound for
+the next writer's baseline. If the next checkpoint would exceed a limit,
+the writer takes a checked full snapshot instead, before publishing the
+checkpoint. A zero replay allowance therefore requires a full snapshot
+for every change.
+
+At the logical growth limit a replacement can still restore, publish its
+baseline and serve reads. It must pass the same physical startup checks,
+including first-write space and inodes. Only a new mutation requires room
+for **another** full growth allowance in the recovery profile. A pre-write
+`507 writer_image_space_insufficient` leaves the database unchanged.
+Freeing disk space alone cannot increase a profile limit. These checks
+cannot reserve shared space: a failure after commit can still return
 `502 write_outcome_unknown` and stop the writer.
 
 Each reader must fit the current encrypted baseline plus the log frames

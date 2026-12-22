@@ -391,6 +391,7 @@ impl WriterAuthority {
                 .database
                 .checked_add(plan.segments)
                 .ok_or_else(|| refuse(Unknown::Capacity))?;
+            ClaimedAttempt::baseline_fit(capacity, database, growth).map_err(refuse)?;
             let sample = volume.sample().map_err(refuse)?;
             image::capacity::admit(&sample, &peak).map_err(refuse)?;
             ClaimedAttempt::admit_planned(&sample, database, growth).map_err(refuse)?;
@@ -738,25 +739,88 @@ impl ClaimedAttempt {
         Ok(())
     }
 
-    /// Before a restore: the database it will materialize is not yet in
-    /// `sample`, so it is charged on top of existing use, with its inode,
-    /// beside each startup peak.
+    /// Before restore the materialized database and its inode are not
+    /// already in measured use. Charge both beside each startup peak.
+    fn planned_peaks(database: u64, growth: u64) -> Evidence<[Peak; 2]> {
+        let mut peaks = Self::startup_peaks(database, growth)?;
+        for peak in &mut peaks {
+            peak.additional_bytes = peak
+                .additional_bytes
+                .checked_add(database)
+                .ok_or(Unknown::Capacity)?;
+            peak.inodes = peak.inodes.checked_add(1).ok_or(Unknown::Capacity)?;
+        }
+        Ok(peaks)
+    }
+
     pub(super) fn admit_planned(
         sample: &CapacitySample,
         database: u64,
         growth: u64,
     ) -> Evidence<()> {
-        for peak in Self::startup_peaks(database, growth)? {
-            let charged = Peak {
-                additional_bytes: peak
-                    .additional_bytes
-                    .checked_add(database)
-                    .ok_or(Unknown::Capacity)?,
-                inodes: peak.inodes.checked_add(1).ok_or(Unknown::Capacity)?,
-            };
-            image::capacity::admit(sample, &charged)?;
+        for peak in Self::planned_peaks(database, growth)? {
+            image::capacity::admit(sample, &peak)?;
         }
         Ok(())
+    }
+
+    // A new epoch must be able to publish the restored database as its own
+    // baseline. Its configuration bundle can be larger than the seed's.
+    fn baseline_fit(file: &CapacityFile, database: u64, growth: u64) -> Evidence<()> {
+        let restore = file.restore_peak(&RestorePlan {
+            database,
+            bundle: super::super::recovery_bundle::MAX_BYTES,
+            segments: 0,
+        })?;
+        let [baseline, write] = Self::planned_peaks(database, growth)?;
+        let budget = file
+            .budget_bytes
+            .checked_sub(file.overhead_bytes)
+            .ok_or(Unknown::Capacity)?;
+        if [restore, baseline, write]
+            .iter()
+            .any(|p| p.additional_bytes > budget)
+        {
+            return Err(Unknown::Capacity);
+        }
+        Ok(())
+    }
+
+    /// Only a new mutation needs another logical growth window. Restarting
+    /// a full database still requires physical first-write headroom.
+    pub(in crate::server) fn replacement_fit(
+        file: &CapacityFile,
+        database: u64,
+        growth: u64,
+    ) -> Evidence<()> {
+        let grown = database.checked_add(growth).ok_or(Unknown::Capacity)?;
+        Self::baseline_fit(file, grown, growth)
+    }
+
+    pub(in crate::server) fn can_recover(&self, plan: &RestorePlan) -> bool {
+        let file = self.volume.file();
+        let Some(policy) = self.policy.disposable_writer else {
+            return false;
+        };
+        // Match the conservative pre-download bound used by restore_attempt.
+        file.restore_peak(plan).is_ok()
+            && plan
+                .database
+                .checked_add(plan.segments)
+                .is_some_and(|bytes| {
+                    Self::baseline_fit(file, bytes, policy.max_unarchived_bytes).is_ok()
+                })
+    }
+
+    pub(in crate::server) fn check_write_space(
+        &self,
+        database: u64,
+        growth: u64,
+    ) -> Result<(), ApiError> {
+        Self::replacement_fit(self.volume.file(), database, growth).map_err(|error| {
+            super::super::cloud_backup::work::refusal(&error, "encrypted replacement")
+        })?;
+        self.check_publication_space(database, growth)
     }
 
     pub(in crate::server) fn check_publication_space(
