@@ -80,6 +80,21 @@ const VOLUME_NUMBERS: [&str; 4] = [
     "available_inodes",
 ];
 
+#[test]
+fn only_the_encrypted_trial_requires_root_measurement() {
+    let record = record().to_string();
+    let record = record.as_bytes();
+    let parent = GOLDEN_LINE.as_bytes();
+    assert!(generate(record, parent).is_ok());
+    assert!(super::trial(record, parent).is_err());
+
+    let root = GOLDEN_LINE.replace("\"parent\"", "\"root\"");
+    let (bytes, _, volume) = super::trial(record, root.as_bytes()).unwrap();
+    assert_eq!(bytes, generate(record, root.as_bytes()).unwrap());
+    assert_eq!(volume.available_bytes, 8_589_934_592);
+    assert_eq!(volume.available_inodes, 1000);
+}
+
 /// T:61-78, `Record-Document`.
 fn record() -> Value {
     json!({

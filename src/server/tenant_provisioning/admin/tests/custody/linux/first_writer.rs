@@ -713,6 +713,18 @@ fn regenerate_capacity(candidate: &Value, report: &Value) -> Vec<u8> {
     bytes
 }
 
+fn deployment_request(candidate: &Value, report: &Value) -> Value {
+    let mut request = candidate.clone();
+    request["step"] = json!({
+        "kind":"approve_deployment",
+        "acknowledgement":candidate["step"]["acknowledgement"],
+        "record":candidate["step"]["record"],
+        "measurement_line":report["exercise"]["capacity_trial"]["measurement_line"],
+        "approval":report["deployment_draft"],
+    });
+    request
+}
+
 #[test]
 fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
     let dir = seed_tests::private_dir();
@@ -1289,6 +1301,56 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
             assert_eq!(manifest["volume"][field], trial_exercise[field]);
         }
         let bytes = regenerate_capacity(&candidate, report);
+        let decision = deployment_request(&candidate, report);
+        let approval = &decision["step"]["approval"];
+        assert_eq!(approval["app_resource_id"], draft["app_resource_id"]);
+        assert_eq!(
+            approval["configuration_sha256"],
+            capacity["approval_sha256"]
+        );
+        assert_eq!(approval["record_sha256"], evidence["record_sha256"]);
+        assert_eq!(
+            approval["measurement_sha256"],
+            evidence["measurement_sha256"]
+        );
+        assert_eq!(approval["capacity_file_sha256"], sha256_hex(&bytes));
+        assert_eq!(
+            approval["binary_sha256"],
+            manifest["platform"]["binary_sha256"]
+        );
+        assert_eq!(approval["image"], capacity["writer"]["image"]);
+        assert_eq!(
+            approval["projection_sha256"],
+            report["expected_writer_projection"]["projection_sha256"]
+        );
+        assert!(is_hex(approval["binding_sha256"].as_str().unwrap(), 64));
+        for field in approval.as_object().unwrap().keys() {
+            let mut wrong = decision.clone();
+            wrong["step"]["approval"][field] = json!("0".repeat(64));
+            assert_eq!(
+                execute(&wrong).unwrap_err().code,
+                "successor_deployment_mismatch",
+                "{field}"
+            );
+        }
+        for field in ["record", "measurement_line"] {
+            let mut wrong = decision.clone();
+            wrong["step"][field] = json!(format!("{} ", decision["step"][field].as_str().unwrap()));
+            assert_eq!(
+                execute(&wrong).unwrap_err().code,
+                "successor_deployment_mismatch",
+                "{field}"
+            );
+        }
+        for field in ["qualified", "deployable", "body", "secrets", "actuator"] {
+            let mut wrong = decision.clone();
+            wrong["step"][field] = json!(true);
+            assert_eq!(
+                execute(&wrong).unwrap_err().code,
+                "operation_request_invalid"
+            );
+        }
+        assert_eq!(stores(), before);
         let mount = report["runtime_files"].as_array().unwrap();
         let references = writer["plan"]["body"]["properties"]["template"]["volumes"][2]["secrets"]
             .as_array()
@@ -1394,6 +1456,11 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
         assert_eq!(
             execute(&candidate).unwrap_err().code,
             "successor_approval_mismatch"
+        );
+        assert_eq!(
+            execute(&decision).unwrap_err().code,
+            "successor_deployment_mismatch",
+            "a rewrite of the configuration approval invalidates a prior deployment review"
         );
     }
     assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 0);
@@ -1513,6 +1580,42 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
     assert_eq!(rest.memory.raw(&approval_name).unwrap(), b"{}");
     rest.memory.set_raw(&approval_name, &saved);
     assert_eq!(execute(&sizing).unwrap(), sized);
+    if cfg!(target_arch = "x86_64") {
+        let result = execute(&candidate).unwrap();
+        let decision = deployment_request(&candidate, &result["bootstrap"]);
+        let name = d.ops.name(op, "successor-deployment-approval.json");
+        rest.memory.fault(Op::Put, &name, Fault::Before, 0, 1);
+        assert!(execute(&decision).is_err());
+        assert!(rest.memory.raw(&name).is_none());
+        rest.memory.fault(Op::Put, &name, Fault::After, 0, 1);
+        let confirmed = execute(&decision).unwrap();
+        let retained = rest.memory.raw(&name).unwrap();
+        assert_eq!(confirmed["bootstrap"]["stage"], "deployment_reviewed");
+        assert_eq!(confirmed["bootstrap"]["qualified"], false);
+        assert_eq!(confirmed["bootstrap"]["deployable"], false);
+        assert_eq!(
+            confirmed["bootstrap"]["deployment_approval_sha256"],
+            sha256_hex(&retained)
+        );
+        let record: Value = serde_json::from_slice(&retained).unwrap();
+        assert_eq!(record["operation_id"], *op);
+        assert_eq!(record["approval"], decision["step"]["approval"]);
+        assert!(record.get("record").is_none());
+        assert!(record.get("measurement_line").is_none());
+        assert_eq!(execute(&decision).unwrap(), confirmed);
+        rest.memory.set_raw(&name, b"{}");
+        assert_eq!(
+            execute(&decision).unwrap_err().code,
+            "successor_deployment_conflict"
+        );
+        assert_eq!(rest.memory.raw(&name).unwrap(), b"{}");
+        rest.memory.set_raw(&name, &retained);
+        assert!(
+            rest.memory
+                .raw(&d.ops.name(op, "successor-delivery.json"))
+                .is_none()
+        );
+    }
     assert!(
         status(&d, op).unwrap()["next_step"]
             .as_str()

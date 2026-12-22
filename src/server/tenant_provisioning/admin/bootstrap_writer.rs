@@ -269,6 +269,7 @@ pub(super) fn execute_over<'a>(
         Step::Transfer { .. } => "bootstrap-writer-transfer",
         Step::WriterPlan { .. } => "bootstrap-writer-plan",
         Step::ApproveWriter { .. } => "bootstrap-writer-approve-configuration",
+        Step::ApproveDeployment { .. } => "bootstrap-writer-approve-deployment",
         Step::CapacityRequirements { .. } => "bootstrap-writer-capacity-requirements",
         Step::MeasureImage { .. } => "bootstrap-writer-measure-image",
         Step::MeasureCapacity { .. } => "bootstrap-writer-measure-capacity",

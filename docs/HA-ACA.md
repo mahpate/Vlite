@@ -2542,6 +2542,54 @@ approval, effective quota evidence, deployment or a route. `qualified` and
 `deployable` remain false. None of these preclaim steps is available after
 the writer claims the transfer.
 
+**Record the operator's deployment review.** Before claim, compare
+`bootstrap.deployment_draft` with the original app, pinned image,
+configuration approval, record, measurement, executing binary, generated
+capacity file and six-file projection. Keep the original `bootstrap-writer`
+request and replace only `step`:
+
+```json
+{
+  "kind": "approve_deployment",
+  "acknowledgement": {"report_id":"<reviewed-id>","expected_epoch":"1","expected_revision":"<reviewed-revision>"},
+  "record": "<exact record string from measure_capacity>",
+  "measurement_line": "<exact exercise.capacity_trial.measurement_line>",
+  "approval": {
+    "app_resource_id": "<original writer resource ID>",
+    "image": "<pinned image>",
+    "configuration_sha256": "<configuration approval digest>",
+    "record_sha256": "<record digest>",
+    "measurement_sha256": "<measurement digest>",
+    "binary_sha256": "<binary digest>",
+    "capacity_file_sha256": "<capacity file digest>",
+    "projection_sha256": "<combined projection digest>",
+    "binding_sha256": "<deployment binding digest>"
+  }
+}
+```
+
+Copy `approval` as the complete draft object, not a string. The controller
+regenerates the file using the recorded root measurement, not the controller's
+disk. Even a whitespace change to either input string or a new version of
+the same configuration approval invalidates the draft
+(`successor_deployment_mismatch`). `deployment_reviewed` returns the
+`deployment_approval_sha256` of the operation's create-only
+`successor-deployment-approval.json`. An exact retry reads back the same
+record; a conflicting record is never replaced (`successor_deployment_conflict`).
+The record holds no runtime values. This step sends nothing to ACA and
+leaves `qualified` and `deployable` false. A reproducible measurement is
+not independent evidence of capacity or platform admission.
+
+**ACA mount observation.** In a West US 2 Consumption test on 2026-12-22
+(`745521caf66c4f38b0244a90dd7b63d3`), an isolated app without ingress or
+identity mounted six public JSON markers under `/run/vlite` using the
+writer's filenames. UID 10001 opened all six as regular files with
+`O_NOFOLLOW` on a read-only volume. All bytes matched, including the
+final LF on the 1,024-byte capacity marker. The revision was deactivated
+and drained to zero replicas before deletion. This checks the observed
+mount layout, not maximum secret sizes, a deployed writer or capacity.
+Keep the regular-file requirement: a symlinked capacity file still fails.
+
 **Pending validation is separate from deployment.** The writer reads its
 control projection before claiming. With the configuration approval still
 intact and the original epoch-2 transfer unclaimed, use the same

@@ -139,22 +139,39 @@ fn generate_with(
 pub(in crate::server::writer_authority) fn trial(
     record: &[u8],
     measurement_line: &[u8],
-) -> Result<(Vec<u8>, u64), &'static str> {
+) -> Result<(Vec<u8>, u64, MeasuredVolume), &'static str> {
     let record = read_record(record, Fixtures::Refuse)?;
+    let measurement = read_measurement(measurement_line)?;
+    let volume = &measurement.volume;
+    if volume.measured != "root" {
+        return Err("encrypted trial requires a measured root");
+    }
     Ok((
-        encode(&record, measurement_line)?,
+        encode_for(&record, measurement_line, &measurement.platform)?,
         record.largest_spool_bytes,
+        MeasuredVolume {
+            available_bytes: volume.available_bytes,
+            available_inodes: volume.available_inodes,
+        },
     ))
 }
 
 fn encode(record: &Record, measurement_line: &[u8]) -> Result<Vec<u8>, &'static str> {
     let measurement = read_measurement(measurement_line)?;
+    encode_for(record, measurement_line, &measurement.platform)
+}
+
+fn encode_for(
+    record: &Record,
+    measurement_line: &[u8],
+    platform: &Platform,
+) -> Result<Vec<u8>, &'static str> {
     let document = CapacityDocument {
         schema: CAPACITY_SCHEMA,
         writer_profile: "disposable-v1",
         measurement_profile_id: &record.measurement_profile_id,
         measurement_sha256: digest(measurement_line),
-        platform: &measurement.platform,
+        platform,
         budget_bytes: record.budget_bytes,
         overhead_bytes: record.overhead_bytes,
         free_reserve_bytes: record.free_reserve_bytes,

@@ -106,43 +106,71 @@ impl CapacityTrial<'_> {
         platform: &image::capacity::Platform,
         volume: image::probe::VolumeMeasurement,
     ) -> Result<(image::capacity::CapacityFile, Value), String> {
+        let line = image::probe::manifest("root", platform, volume).to_string();
+        let usage = image::capacity::measure(root.path())
+            .map_err(|e| image::capacity_refusal("measure candidate root", &e, true))?;
+        let (file, report) = self.admit(plan, &line, Some(usage))?;
+        file.check_platform(root)
+            .map_err(|_| image::capacity_invalid("the candidate executable does not match"))?;
+        Ok((file, report))
+    }
+
+    /// Reproduce candidate bytes on the controller, not a new measurement
+    /// or a qualification of the writer's volume.
+    pub(in crate::server) fn reproduce(
+        &self,
+        plan: RestorePlan,
+        line: &str,
+    ) -> Result<image::capacity::CapacityFile, String> {
+        self.admit(plan, line, None).map(|(file, _)| file)
+    }
+
+    fn admit(
+        &self,
+        plan: RestorePlan,
+        line: &str,
+        usage: Option<image::capacity::Usage>,
+    ) -> Result<(image::capacity::CapacityFile, Value), String> {
         use crate::server::image_quarantine::CapacitySample;
         use image::capacity::{CapacityFile, admit, generator};
 
         let invalid =
             || image::capacity_invalid("the candidate record or executable does not match");
         if self.record.len() as u64 > image::capacity::MAX_CAPACITY_FILE_BYTES
+            || line.len() as u64 > image::capacity::MAX_CAPACITY_FILE_BYTES
             || sha_hex(self.record.as_bytes()) != self.record_sha256
-            || platform.binary_sha256 != self.binary_sha256
             || plan.segments != 0
         {
             return Err(invalid());
         }
-        let line = image::probe::manifest("root", platform, volume).to_string();
-        let (bytes, largest) = generator::trial(self.record.as_bytes(), line.as_bytes())
+        let (bytes, largest, volume) = generator::trial(self.record.as_bytes(), line.as_bytes())
             .map_err(image::capacity_invalid)?;
         let file = CapacityFile::parse(&bytes)?;
-        file.check_platform(root).map_err(|_| invalid())?;
+        if file.platform.binary_sha256 != self.binary_sha256 {
+            return Err(invalid());
+        }
         let insufficient = || {
             restore_error(image::space_error(
                 "candidate cannot host the encrypted writer",
             ))
         };
         let restore = file.restore_peak(&plan).map_err(|_| insufficient())?;
-        let usage = image::capacity::measure(root.path())
-            .map_err(|e| image::capacity_refusal("measure candidate root", &e, true))?;
         // This is an empty scratch root, not the writer's ledger. Use the
         // smaller free count if the filesystem changed during the probe.
         let fresh = CapacitySample {
             writer_profile: "disposable-v1".into(),
             volume: String::new(),
-            used: usage.used,
+            used: usage.as_ref().map_or(0, |u| u.used),
             reserved: 0,
             reserved_inodes: 0,
             overhead: file.overhead_bytes,
             budget: file.budget_bytes,
-            available_bytes: volume.available_bytes.min(usage.available_bytes),
-            available_inodes: volume.available_inodes.min(usage.available_inodes),
+            available_bytes: usage.as_ref().map_or(volume.available_bytes, |u| {
+                volume.available_bytes.min(u.available_bytes)
+            }),
+            available_inodes: usage.as_ref().map_or(volume.available_inodes, |u| {
+                volume.available_inodes.min(u.available_inodes)
+            }),
             free_reserve: file.free_reserve_bytes,
             revision: 0,
             measurement: Some(file.measurement()),

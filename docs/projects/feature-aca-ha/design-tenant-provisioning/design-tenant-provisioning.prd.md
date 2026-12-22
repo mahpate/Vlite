@@ -2030,6 +2030,12 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   writer projection. A caller-provided digest is **not** qualification or
   deployment authority. Effective replica quota, workload peaks and
   independent encrypted approval remain outstanding.
+- **Deployment review (partial):** `approve_deployment` reproduces the
+  exact capacity file from the proposed record and root measurement.
+  Bind the operation, configuration approval bytes and ETag, pinned image,
+  binary and six-file witness to a separate create-only review before
+  claim. Require exact readback on retry. The record carries no credential
+  or file values and does not authorize a PUT or qualify capacity.
 - **Successor mount preparation (partial):** derive the six runtime files
   from recorded custody, the reviewed disposable policy and the exact
   capacity file. Check paths, operation-bound references and reviewed
@@ -2037,6 +2043,10 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   in `runtime_files`. The private writer rehearsal mounts the entire set
   before restore and claim, without regenerating the policy or capacity
   at startup. This is not an ACA secret write or a deployment receipt.
+  A separate identity-free Consumption app in West US 2 verified that
+  the six public marker files were readable as regular files by UID
+  10001, including the exact trailing LF on the capacity marker. The
+  [operator guide](../../../HA-ACA.md) records the scope of the observation.
 - **Internal synchronous startup:** before registering a keyed attempt,
   check its restore peak and both startup peaks against one bound volume
   sample. For each startup peak charge the future database including

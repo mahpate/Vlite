@@ -14,6 +14,7 @@ use crate::server::{
 };
 use bootstrap::{Publish, PublishReceipt};
 
+mod deployment;
 mod probe;
 pub(in crate::server::tenant_provisioning) use probe::Probe;
 
@@ -147,6 +148,12 @@ pub(in crate::server::tenant_provisioning) enum BootstrapStep {
     ApproveWriter {
         acknowledgement: TransferAcknowledgement,
         approval: WriterApproval,
+    },
+    ApproveDeployment {
+        acknowledgement: TransferAcknowledgement,
+        record: String,
+        measurement_line: String,
+        approval: Box<deployment::Approval>,
     },
     /// Read-only sizing of the recorded writer configuration approval.
     CapacityRequirements {
@@ -500,6 +507,9 @@ impl Request<'_> {
             | BootstrapStep::ApproveWriter {
                 acknowledgement, ..
             }
+            | BootstrapStep::ApproveDeployment {
+                acknowledgement, ..
+            }
             | BootstrapStep::ReaderPlan {
                 acknowledgement, ..
             } => Some(acknowledgement),
@@ -511,6 +521,7 @@ impl Request<'_> {
                 | BootstrapStep::RenewPending { .. }
                 | BootstrapStep::ProbeWriter { .. }
                 | BootstrapStep::ApproveWriter { .. }
+                | BootstrapStep::ApproveDeployment { .. }
                 | BootstrapStep::CapacityRequirements { .. }
                 | BootstrapStep::MeasureCapacity { .. }
                 | BootstrapStep::MeasureImage { .. }
@@ -948,6 +959,7 @@ impl Request<'_> {
             let name = ops.name(op, APPROVAL);
             let held = match step {
                 BootstrapStep::CapacityRequirements { .. }
+                | BootstrapStep::ApproveDeployment { .. }
                 | BootstrapStep::PublishPending { .. }
                 | BootstrapStep::RenewPending { .. }
                 | BootstrapStep::ProbeWriter { .. }
@@ -1034,6 +1046,7 @@ impl Request<'_> {
             let plan = match step {
                 BootstrapStep::WriterPlan { .. }
                 | BootstrapStep::ApproveWriter { .. }
+                | BootstrapStep::ApproveDeployment { .. }
                 | BootstrapStep::PublishPending { .. }
                 | BootstrapStep::RenewPending { .. }
                 | BootstrapStep::CapacityRequirements { .. }
@@ -1066,6 +1079,49 @@ impl Request<'_> {
                             });
                         }
                         let (key, restore) = seed_restore()?;
+                        let deployment_draft = |file: &CapacityFile, record_sha256: &str| {
+                            let projection = runtime::successor::expected_projection(
+                                &plan,
+                                deployment,
+                                file.file_sha256.clone(),
+                            )?;
+                            let approval = deployment::Approval::draft(
+                                intent,
+                                held,
+                                &plan,
+                                record_sha256,
+                                file,
+                                &projection,
+                            )?;
+                            Ok::<_, ApiError>((approval, projection))
+                        };
+                        if let BootstrapStep::ApproveDeployment {
+                            approval,
+                            record,
+                            measurement_line,
+                            ..
+                        } = step
+                        {
+                            let capacity = approval.reproduce(
+                                record,
+                                measurement_line,
+                                restore,
+                                growth,
+                                consumption_allowance(&plan["body"])?,
+                            )?;
+                            prepare(&capacity)?;
+                            let (review, _) =
+                                deployment_draft(&capacity, &sha256_hex(record.as_bytes()))?;
+                            if review != **approval {
+                                return Err(deployment::changed());
+                            }
+                            recheck()?;
+                            check_approval()?;
+                            let result = review.record(ops, intent)?;
+                            recheck()?;
+                            check_approval()?;
+                            return Ok(Outcome::Plan(result));
+                        }
                         let scratch = match step {
                             BootstrapStep::MeasureCapacity {
                                 work_dir,
@@ -1147,7 +1203,7 @@ impl Request<'_> {
                                 "stage":"image_measured", "qualified":false, "deployable":false,
                                 "requirements":requirements, "exercise":exercise,
                             });
-                            if matches!(step, BootstrapStep::MeasureCapacity { .. }) {
+                            if let BootstrapStep::MeasureCapacity { record_sha256, .. } = step {
                                 if bootstrap::confirmed_seed(&input, seed, &original)?.0 != receipt
                                 {
                                     return Err(mismatch());
@@ -1166,12 +1222,11 @@ impl Request<'_> {
                                         "bytes": file.bytes.len(), "sha256": sha256_hex(&file.bytes)
                                     })).collect()
                                 );
-                                report["expected_writer_projection"] =
-                                    runtime::successor::expected_projection(
-                                        &plan,
-                                        deployment,
-                                        capacity.file_sha256,
-                                    )?;
+                                let (review, projection) =
+                                    deployment_draft(&capacity, record_sha256)?;
+                                report["expected_writer_projection"] = projection;
+                                report["deployment_draft"] =
+                                    serde_json::to_value(review).map_err(internal)?;
                             }
                             report
                         } else {
