@@ -4389,6 +4389,42 @@ mod flow {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn synchronous_start_requires_headroom_for_the_first_write_before_claim() {
+        let (fixture, authority, key) = encrypted_restore().await;
+        let (database, _) = authority.image_paths().unwrap();
+        let bytes = std::fs::metadata(&database).unwrap().len();
+        let policy = authority
+            .policy
+            .as_ref()
+            .unwrap()
+            .disposable_writer
+            .unwrap();
+        let write = publication_peak(bytes, policy.max_unarchived_bytes).unwrap();
+        let available = bytes + write.additional_bytes - 1;
+        assert!(
+            available
+                >= ClaimedAttempt::first_publication_peak(bytes)
+                    .unwrap()
+                    .additional_bytes
+        );
+        fixture.measure(Some((bytes, available + CAPACITY_RESERVE, 64)));
+        let mut db = crate::Database::open_encrypted(&database, &key).unwrap();
+        db.set_durability(crate::Durability::Full).unwrap();
+        let error = Service::try_new_with_encryption_key(db, key)
+            .unwrap()
+            .with_archive_before_ack()
+            .unwrap()
+            .with_serve_mode(ServeMode::Writer)
+            .unwrap()
+            .with_writer_authority(authority)
+            .err()
+            .expect("a writer that cannot replace the first spool must not claim");
+        refused(&error, "writer_image_space_insufficient");
+        assert_eq!(fixture.puts(), 0);
+        assert!(fixture.record().writer_id.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn synchronous_start_refuses_a_restored_volume_without_room_to_publish_before_claim() {
         let (fixture, authority, key) = encrypted_restore().await;
         let (database, _) = authority.image_paths().unwrap();

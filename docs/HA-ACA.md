@@ -2415,7 +2415,8 @@ The command uses the confirmed encrypted seed key to read the transferred
 base. It reports the writer's database (D), replay segment (S) and bundle
 (B) sizes, plus the restore floor `2(D+S) + B + 64 MiB`.
 `bootstrap.headroom_bytes` is the documented Consumption ephemeral storage
-for the approved size minus that floor. The
+for the approved size minus **only the restore floor**. It is not free
+space for writes. The
 [per-replica allowances](https://learn.microsoft.com/azure/container-apps/storage-mounts#ephemeral-storage)
 are:
 
@@ -2429,8 +2430,9 @@ are:
 The command refuses with `seed_successor_capacity_unsupported` if the
 writer has any other size, a workload profile, a second container or any
 volume besides the `data` `EmptyDir` and `Secret` projections. It refuses
-with `seed_successor_capacity_insufficient` if the floor exceeds the
-allowance.
+with `seed_successor_capacity_insufficient` if any writer phase exceeds the
+allowance or the restored image plus permitted growth exceeds the snapshot
+size limit.
 
 The result also binds the writer to its approval:
 
@@ -2442,19 +2444,26 @@ The result also binds the writer to its approval:
 An exact retry returns the same result. Apart from the local audit log,
 sizing writes nothing.
 
-`bootstrap.first_publication` reports the additional bytes and inodes
-needed **after restore**. The first snapshot must fit alongside the
-restored database, claim records, runtime state and journal. Compare
-these requirements with the remaining capacity after the restore
-reservation is released, not with the original empty volume. Do not add
-the entire restore peak to this second peak.
+`bootstrap.writer_floor_bytes` is the largest of three **independent**
+floors: restore, `first_publication.floor_bytes` and `first_write.floor_bytes`.
+Both later phases report `additional_bytes` and `additional_inodes`
+relative to the same post-restore sample. Each `floor_bytes` includes
+the restored database once, not the released restore reservation.
+
+- `first_publication` allows for the first snapshot, claim records,
+  runtime state and journal.
+- `first_write` includes the retained baseline (`retained_spool_bytes`)
+  and a possible replacement snapshot. The reviewed policy's full
+  `max_unarchived_bytes` (`growth_bytes`) must fit in both the database
+  and the replacement. Do not add the retained spool a second time.
 
 `capacity_requirements` reports `deployable: false` and `qualified: false`,
 and keeps the plan's blockers. Its numbers are requirements, not
 measurements. The allowance is shared with the container's own writable
-layer. Memory and inode limits are not checked. Measure and qualify the
-encrypted writer image against these figures before any deployment. Its
-capacity file must cover them in its restore envelope.
+layer. Sizing does not measure free inodes, allocation rounding, accumulated
+journal use or memory. Qualify the encrypted writer image before deployment:
+its restore envelope must cover the restore, and its budget must also cover
+the later phases with measured use, reservations and overhead.
 
 To rehearse that exact base on Linux without exporting the tenant key,
 keep the same `bootstrap-writer` request and replace `step` with:
@@ -2558,7 +2567,10 @@ recovery bundle. Its restore peak plus overhead must fit the budget, and
 the budget **plus the free-space reserve** must fit the reviewed
 Consumption replica's allowance. Free space reported by the host can
 exceed the replica's limit.
-The later claim sample must admit the first publication. It does not
+The later claim sample must admit both the first publication and the
+first write independently, including free bytes and inodes. Budget at
+least the larger of measured use and the restored database length, not
+their sum. A low allocation cannot waive the logical floor. The sample does not
 establish how much space was free before the restore or remains now.
 `seed_successor_capacity_unproven` means its membership, capacity or
 claim-time sample could not be verified. Planning does not contact the

@@ -29,7 +29,7 @@ use super::super::{
         work::{AttemptWork, RestorePermit},
     },
     cloud_recovery::{rename_no_replace, sync_directory},
-    image_quarantine::{Context, Evidence, Peak, Reservation, Unknown},
+    image_quarantine::{CapacitySample, Context, Evidence, Peak, Reservation, Unknown},
     tenant_provisioning::guard::Guards,
     writer_fence::{
         State, WriterFence, admission,
@@ -673,7 +673,7 @@ impl ClaimedAttempt {
     /// The post-restore sample precedes the local claim request, receipt,
     /// image replacement, backup and staging directories, installation ID
     /// and initial policy/status. Leave room for these before the first cut.
-    pub(in crate::server) fn first_publication_peak(database: u64) -> Evidence<Peak> {
+    fn first_publication_peak(database: u64) -> Evidence<Peak> {
         let snapshot = publication_peak(database, 0)?;
         let startup = image::history::MAX_RECORD_BYTES
             + 2 * image::MAX_WITNESS_BYTES
@@ -685,6 +685,34 @@ impl ClaimedAttempt {
                 .ok_or(Unknown::Capacity)?,
             inodes: snapshot.inodes + 7,
         })
+    }
+
+    /// Both peaks are relative to the post-restore sample. Only the first
+    /// write needs to retain the baseline while staging its replacement.
+    pub(in crate::server) fn startup_peaks(database: u64, growth: u64) -> Evidence<[Peak; 2]> {
+        let baseline = Self::first_publication_peak(database)?;
+        let mut write = publication_peak(database, growth)?;
+        write.additional_bytes = write
+            .additional_bytes
+            .checked_add(database)
+            .ok_or(Unknown::Capacity)?;
+        write.inodes += 1;
+        Ok([baseline, write])
+    }
+
+    pub(in crate::server) fn admit_startup(
+        sample: &CapacitySample,
+        database: u64,
+        growth: u64,
+    ) -> Evidence<()> {
+        // The materialized database is already in measured use. A smaller
+        // physical allocation must not undercut the logical sizing floor.
+        let mut required = sample.clone();
+        required.used = required.used.max(database);
+        for peak in Self::startup_peaks(database, growth)? {
+            image::capacity::admit(&required, &peak)?;
+        }
+        Ok(())
     }
 
     pub(in crate::server) fn check_publication_space(
@@ -875,11 +903,19 @@ fn claim_steps(
             .attempt
             .restored_image()
             .ok_or_else(|| mismatch("missing restored image"))?;
-        ClaimedAttempt::first_publication_peak(restored.bytes)
-            .and_then(|peak| image::capacity::admit(&capacity.sample, &peak))
-            .map_err(|error| {
-                image::capacity_refusal("publish the first encrypted baseline", &error, true)
-            })?;
+        let growth = policy
+            .disposable_writer
+            .ok_or(NEEDS_BUDGET)?
+            .max_unarchived_bytes;
+        ClaimedAttempt::admit_startup(&capacity.sample, restored.bytes, growth).map_err(
+            |error| {
+                image::capacity_refusal(
+                    "publish the encrypted baseline and first write",
+                    &error,
+                    true,
+                )
+            },
+        )?;
     }
     membership.publish_capacity(&capacity)?;
     // Slice C2c: the claim request is published in the history before the

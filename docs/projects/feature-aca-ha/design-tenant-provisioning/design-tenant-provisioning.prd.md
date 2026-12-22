@@ -1984,7 +1984,13 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   `successor_approval_mismatch`. It never creates or repairs the record.
   Using the confirmed seed key, it reads the transfer's archive restore
   metadata. It returns the database, segment and bundle sizes and the floor
-  `2(D+S) + B + 64 MiB`. The floor is checked against the documented
+  `2(D+S) + B + 64 MiB`. Keep `headroom_bytes` relative to that restore.
+  `writer_floor_bytes` is the maximum of the restore and two independent
+  post-restore floors. Each includes the restored database once. The first
+  publication includes claim and startup metadata. The first write includes
+  the retained baseline, a replacement snapshot and the approved growth
+  budget in both the database and replacement. Reject snapshot size overflow.
+  Check the maximum against the documented
   Consumption ephemeral allowance for the pinned writer size: 0.25/0.5Gi,
   0.5/1Gi, 1/2Gi or 2/4Gi gives 1, 2, 4 or 8 GiB. Any other size,
   workload profile, sidecar or non-`Secret` volume besides `data` is refused as
@@ -2015,7 +2021,11 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   deployment, qualification, capacity issuance or writer claim follows.
 - **Internal synchronous startup:** before claiming, check the encrypted
   image, keys and policy against the restore. Check the post-restore
-  sample against `first_publication` before publishing a claim request.
+  sample against both `first_publication` and `first_write` before publishing
+  capacity or a claim request. Neither phase includes the released restore
+  reservation. Only `first_write` anticipates a retained baseline spool.
+  Count the larger of the measured use and the authenticated restored length
+  toward the budget, not both. Apply this same rule to linked claim evidence.
   Allow for claim and runtime files, journal rotations, ledger replacements
   and a new spool. Recheck the same volume before each full snapshot and
   under the writer lock before a synchronous mutation or group, allowing
@@ -2066,7 +2076,8 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   must fit its budget. The budget plus free-space reserve must fit the
   approved app size even if the node reports more available space. Do not
   count the released restore reservation again at claim time. Require the
-  same first-publication byte and inode headroom as the claiming writer.
+  same first-publication and first-write byte and inode headroom as the
+  claiming writer, using the original policy's full growth limit.
   This is an expected mount report, not a
   capacity qualification, a probe or an activation receipt.
   It returns a writer-only reader submission

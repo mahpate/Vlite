@@ -244,6 +244,7 @@ fn claimed_capacity(
     claim: &image::Receipt,
     authority_claim_ms: Option<u64>,
     restore: &RestorePlan,
+    growth: u64,
     allowance: u64,
 ) -> Result<String, ApiError> {
     let unproven = || {
@@ -303,8 +304,7 @@ fn claimed_capacity(
     if restore.segments != 0 {
         return Err(unproven());
     }
-    ClaimedAttempt::first_publication_peak(restore.database)
-        .and_then(|baseline| image::capacity::admit(&record.sample, &baseline))
+    ClaimedAttempt::admit_startup(&record.sample, restore.database, growth)
         .map_err(|_| unproven())?;
     Ok(file.file_sha256)
 }
@@ -340,11 +340,12 @@ fn consumption_allowance(body: &Value) -> Result<u64, ApiError> {
     Ok(allowance)
 }
 
-/// Compare the exact restore floor with the planned Consumption replica's
-/// allowance. This is not a measurement or a qualification.
+/// Compare independent phase floors, not cumulative reservations, with the
+/// replica allowance. This is not a measurement or a qualification.
 pub(in crate::server::tenant_provisioning) fn capacity(
     body: &Value,
     restore: &RestorePlan,
+    growth: u64,
     scratch_bytes: Option<u64>,
 ) -> Result<Value, ApiError> {
     let allowance = consumption_allowance(body)?;
@@ -364,6 +365,24 @@ pub(in crate::server::tenant_provisioning) fn capacity(
             ),
         ));
     };
+    let insufficient = || {
+        conflict(
+            "seed_successor_capacity_insufficient",
+            "the encrypted baseline or first write exceeds the writer's storage or snapshot limit",
+        )
+    };
+    let [baseline, write] =
+        ClaimedAttempt::startup_peaks(restored, growth).map_err(|_| insufficient())?;
+    let baseline_floor = restored
+        .checked_add(baseline.additional_bytes)
+        .ok_or_else(insufficient)?;
+    let write_floor = restored
+        .checked_add(write.additional_bytes)
+        .ok_or_else(insufficient)?;
+    let writer_floor = floor.max(baseline_floor).max(write_floor);
+    if writer_floor > allowance {
+        return Err(insufficient());
+    }
     if let Some(budget) = scratch_bytes
         && (budget > allowance
             || restore
@@ -386,6 +405,16 @@ pub(in crate::server::tenant_provisioning) fn capacity(
             "segment_bytes":restore.segments, "restored_bytes":restored,
             "margin_bytes":RESTORE_SPACE_MARGIN, "floor_bytes":floor
         },
+        "first_publication":{
+            "additional_bytes":baseline.additional_bytes, "additional_inodes":baseline.inodes,
+            "floor_bytes":baseline_floor
+        },
+        "first_write":{
+            "growth_bytes":growth, "retained_spool_bytes":restored,
+            "additional_bytes":write.additional_bytes, "additional_inodes":write.inodes,
+            "floor_bytes":write_floor
+        },
+        "writer_floor_bytes":writer_floor,
         "headroom_bytes":allowance - floor
     }))
 }
@@ -495,10 +524,11 @@ impl Request<'_> {
         let body = profile.installer_body(op).ok_or_else(mismatch)?;
         let bound = delivery::bound_installer(ops, &loaded, &profile, body)?;
         let policy = &self.policy.policy;
-        if policy.disposable_writer.is_none()
-            || policy.target != bound.archive
-            || policy.validate().is_err()
-        {
+        let growth = policy
+            .disposable_writer
+            .ok_or_else(mismatch)?
+            .max_unarchived_bytes;
+        if policy.target != bound.archive || policy.validate().is_err() {
             return Err(mismatch());
         }
         let envs = delivery::environments(body);
@@ -1014,11 +1044,12 @@ impl Request<'_> {
                             }
                             _ => None,
                         };
-                        let sized =
-                            capacity(&plan["body"], &restore, scratch.map(|(_, bytes)| bytes))?;
-                        let baseline = ClaimedAttempt::first_publication_peak(restore.database)
-                            .map_err(|_| conflict("seed_successor_capacity_insufficient",
-                                "the transferred snapshot exceeds the writer's publication limit"))?;
+                        let sized = capacity(
+                            &plan["body"],
+                            &restore,
+                            growth,
+                            scratch.map(|(_, bytes)| bytes),
+                        )?;
                         let requirements = json!({
                             "stage":"capacity_requirements",
                             "schema":"vlite.seed-successor-capacity/1",
@@ -1031,8 +1062,9 @@ impl Request<'_> {
                             "authority_revision":live.revision, "base":receipt.head,
                             "archive_policy_sha256":input.policy.sha256,
                             "writer":sized["writer"], "restore":sized["restore"],
-                            "first_publication":{"additional_bytes":baseline.additional_bytes,
-                                "additional_inodes":baseline.inodes},
+                            "first_publication":sized["first_publication"],
+                            "first_write":sized["first_write"],
+                            "writer_floor_bytes":sized["writer_floor_bytes"],
                             "headroom_bytes":sized["headroom_bytes"],
                             "next_step":"retain custody; measure and qualify the encrypted writer against these requirements; no writer was deployed",
                         });
@@ -1131,6 +1163,7 @@ impl Request<'_> {
                             claim,
                             live.claimed_unix_ms,
                             &restore,
+                            growth,
                             consumption_allowance(&plan["body"])?,
                         )
                     };

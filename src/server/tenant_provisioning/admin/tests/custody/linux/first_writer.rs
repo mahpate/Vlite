@@ -1000,6 +1000,29 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
         })
     );
     assert_eq!(capacity["headroom_bytes"], (2u64 << 30) - restore.needed());
+    let first = &capacity["first_publication"];
+    assert_eq!(
+        first["floor_bytes"],
+        restore.database + first["additional_bytes"].as_u64().unwrap()
+    );
+    let write = &capacity["first_write"];
+    assert_eq!(write["growth_bytes"], 1u64 << 20);
+    assert_eq!(write["retained_spool_bytes"], restore.database);
+    assert_eq!(
+        write["floor_bytes"],
+        restore.database + write["additional_bytes"].as_u64().unwrap()
+    );
+    assert_eq!(
+        capacity["writer_floor_bytes"].as_u64().unwrap(),
+        [
+            restore.needed(),
+            first["floor_bytes"].as_u64().unwrap(),
+            write["floor_bytes"].as_u64().unwrap()
+        ]
+        .into_iter()
+        .max()
+        .unwrap()
+    );
     let scratch = tempfile::tempdir().unwrap();
     let required = restore.needed() + restore.database + restore.segments;
     let mut measure = sizing.clone();
@@ -1243,11 +1266,11 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
 
 /// ITEM-010: sizing states only the documented allowance of an exact
 /// supported Consumption writer with an EmptyDir data volume, and refuses
-/// any other size or a restore floor beyond that allowance.
+/// any other size or a writer phase beyond that allowance.
 #[test]
 fn writer_capacity_is_bounded_to_supported_consumption_sizes() {
     use crate::server::cloud_backup::archive::RestorePlan;
-    let size = |body: &Value, restore: &RestorePlan| capacity(body, restore, None);
+    let size = |body: &Value, restore: &RestorePlan| capacity(body, restore, 1 << 20, None);
     let body = |resources: Value| {
         json!({"properties":{"template":{
             "containers":[{"image":"example.azurecr.io/vlite@sha256:00","resources":resources}],
@@ -1322,9 +1345,42 @@ fn writer_capacity_is_bounded_to_supported_consumption_sizes() {
         .unwrap()
         .push(sidecar);
     assert_eq!(unsupported(&changed), "seed_successor_capacity_unsupported");
-    // A floor of exactly the allowance fits; one byte more, or one past
-    // u64, does not.
     let smallest = body(json!({"cpu": 0.25, "memory": "0.5Gi"}));
+    // Restore fits, but a write may need the old baseline and a new spool
+    // alongside the restored database, even before any journal overhead.
+    let mut rollover = RestorePlan {
+        database: 350 << 20,
+        bundle: 4096,
+        segments: 0,
+    };
+    assert!(rollover.needed() < 1 << 30);
+    assert_eq!(
+        size(&smallest, &rollover).err().map(|error| error.code),
+        Some("seed_successor_capacity_insufficient")
+    );
+    assert!(size(&supported, &rollover).is_ok());
+    // Each metered byte needs space in the database and its replacement spool.
+    rollover.database = 256 << 20;
+    let sized = capacity(&smallest, &rollover, 0, None).unwrap();
+    let growth = ((1u64 << 30) - sized["first_write"]["floor_bytes"].as_u64().unwrap()) / 2;
+    let sized = capacity(&smallest, &rollover, growth, None).unwrap();
+    assert_eq!(sized["writer_floor_bytes"], 1u64 << 30);
+    for growth in [growth + 1, u64::MAX] {
+        assert_eq!(
+            capacity(&smallest, &rollover, growth, None)
+                .unwrap_err()
+                .code,
+            "seed_successor_capacity_insufficient"
+        );
+    }
+    let large = body(json!({"cpu": 2, "memory": "4Gi"}));
+    rollover.database = crate::server::cloud_backup::MAX_DATABASE_BYTES;
+    assert!(capacity(&large, &rollover, 0, None).is_ok());
+    assert_eq!(
+        capacity(&large, &rollover, 1, None).unwrap_err().code,
+        "seed_successor_capacity_insufficient"
+    );
+    // An independently dominant restore may still fill the tier exactly.
     let mut exact = RestorePlan {
         database: 100,
         bundle: (1 << 30) - 300 - (64 << 20),
@@ -1742,9 +1798,13 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             // A valid restore and a non-negative balance do not prove room
             // for the required first baseline on this post-restore volume.
             let peak = &sized["bootstrap"]["first_publication"];
-            let bytes = peak["additional_bytes"].as_u64().unwrap() + record.sample.free_reserve;
+            let write = &sized["bootstrap"]["first_write"];
+            let baseline = peak["additional_bytes"].as_u64().unwrap() + record.sample.free_reserve;
+            let bytes = write["additional_bytes"].as_u64().unwrap() + record.sample.free_reserve;
+            assert!(bytes > baseline);
             let inodes = peak["additional_inodes"].as_u64().unwrap();
             for (available, free_inodes, fits) in [
+                (baseline, inodes, false),
                 (bytes - 1, inodes, false),
                 (bytes, inodes - 1, false),
                 (bytes, inodes, true),
@@ -1764,13 +1824,24 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
                 .as_u64()
                 .unwrap();
             let floor = restore["floor_bytes"].as_u64().unwrap();
-            for (field, value, reserve, fits) in [
-                ("/restore_envelope/max_bundle_bytes", 0, 0, false),
-                ("/budget_bytes", allowance + 1, 0, false),
-                ("/budget_bytes", floor, 0, false),
-                ("/budget_bytes", allowance - 1, 1, true),
-                ("/budget_bytes", allowance, 1, false),
-                ("/budget_bytes", allowance, u64::MAX, false),
+            let used = record.sample.used;
+            let minimum = write["floor_bytes"].as_u64().unwrap() + file.overhead_bytes;
+            let budget = used
+                + record.sample.reserved
+                + write["additional_bytes"].as_u64().unwrap()
+                + file.overhead_bytes;
+            assert!(budget >= minimum && minimum > floor + file.overhead_bytes);
+            for (field, value, reserve, measured, fits) in [
+                ("/restore_envelope/max_bundle_bytes", 0, 0, used, false),
+                ("/budget_bytes", allowance + 1, 0, used, false),
+                ("/budget_bytes", floor, 0, used, false),
+                ("/budget_bytes", budget - 1, 0, used, false),
+                ("/budget_bytes", budget, 0, used, true),
+                // A low physical sample cannot waive the logical image floor.
+                ("/budget_bytes", minimum - 1, 0, 0, false),
+                ("/budget_bytes", allowance - 1, 1, used, true),
+                ("/budget_bytes", allowance, 1, used, false),
+                ("/budget_bytes", allowance, u64::MAX, used, false),
             ] {
                 let mut document: Value = serde_json::from_slice(file.bytes()).unwrap();
                 *document.pointer_mut(field).unwrap() = json!(value);
@@ -1785,6 +1856,7 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
                 let mut evidence = record.clone();
                 evidence.capacity_file = base64::prelude::BASE64_STANDARD.encode(bytes);
                 evidence.sample.budget = changed.budget_bytes;
+                evidence.sample.used = measured;
                 evidence.sample.free_reserve = reserve;
                 // Node-wide free space must not mask the smaller ACA allowance.
                 evidence.sample.available_bytes = u64::MAX;
@@ -1798,7 +1870,7 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
                 assert_eq!(
                     plan(&readers).err().map(|e| e.code),
                     (!fits).then_some("seed_successor_capacity_unproven"),
-                    "{field}={value}, reserve={reserve}"
+                    "{field}={value}, reserve={reserve}, used={measured}"
                 );
             }
             replace(&member_name, &member);
