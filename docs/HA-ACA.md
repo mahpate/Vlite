@@ -2655,16 +2655,28 @@ matching evidence the command returns `encrypted_capacity_unqualified`
 without writing a delivery intent or contacting ARM. There is no request
 flag to qualify capacity, choose an actuator or supply credentials.
 
-The private rehearsal supplies an independent test transport. It checks
-the original reservation, key, transfer, review versions and current
-Pending witness, reads the app absent and checks the managed identity.
-Only an unambiguous create of `successor-delivery.json` followed by
-successful revalidation permits a single PUT. Reads before and after
-revalidation must match the ETag returned by that create, even if a
-replacement has identical bytes. The final read must finish within the
-Pending window. The intent contains no
-secret values. Once it exists, even after a lost response, retries can
-only read the original app. Never delete the intent to retry a create.
+The connected rehearsal supplies test admission, loopback ARM and identity
+endpoints, and simulated isolation evidence. The writer adapter binds the
+original operation and reserved app to the reviewed launch and hashes of
+the six regenerated files. It requires a proven actuator and a resource
+group that contains the app. The controller's live isolation check uses
+the managed identity and the locked administrator directory's preflight
+record. Neither the record alone nor the operator's review grants admission.
+
+Delivery checks the original reservation, key, transfer, review versions
+and current Pending witness. It verifies the app is absent and checks
+the managed identity. Only an unambiguous create of
+`successor-delivery.json` permits a single PUT.
+Delivery rechecks the approvals, control state, Pending witness and exact
+intent ETag before assembling credentials and again after obtaining the
+management token, just before sending. Even a same-byte replacement of
+the intent fails the ETag check. The final read must finish within the
+Pending window. Azure can still process a request after that window closes.
+
+The intent contains no secret values. Once it exists, even a late local
+refusal or lost response leaves retries limited to reading the original
+app. Treat `writer_key_delivery_unconfirmed` as unresolved. Never delete
+the intent to retry a create.
 `writer_dispatched` means ARM accepted the request; `writer_names_present`
 means the expected launch and secret names were observed, not their
 values. Neither means the app has claimed, is ready or serves traffic.
@@ -2680,6 +2692,19 @@ final LF on the 1,024-byte capacity marker. The revision was deactivated
 and drained to zero replicas before deletion. This checks the observed
 mount layout, not maximum secret sizes, a deployed writer or capacity.
 Keep the regular-file requirement: a symlinked capacity file still fails.
+
+**Combined ARM readback.** A separate internal Consumption app in West US 2
+(`8361408a91644a06bb468dcf8cf394c0`, 2026-12-22) used the controller's
+`2026-07-01` API. The app and single active revision preserved the submitted
+environment entries, EmptyDir, token and runtime volumes and mount order.
+The app reported all eight marker names without values, `Consumption` and
+`2Gi` of ephemeral storage. The revision reported only CPU and memory in
+its resources; the captured profile had no value. Both returned
+`initContainers: null`. UID 10001 verified the marker environment value,
+seven files on two read-only mounts and an initially empty data volume.
+The revision drained to zero before deletion. This
+tested public markers and a diagnostic image without a workload identity,
+not writer startup, role assignments or deployment through the dashboard.
 
 **Bounded EmptyDir observation.** On 2026-12-22, a separate West US 2
 Consumption replica (`7f783e807e2742f684ab9b55935321ed`, 0.5 CPU, 1 GiB

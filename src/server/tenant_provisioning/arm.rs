@@ -58,7 +58,7 @@
 //! alone); [`Handle`] documents their grammar.
 use super::aca::{self, Arm, ArmError, Call, OWNER_TAG, Observed, Poll, Revision, Revisions, Verb};
 use super::resource_id::{self, Type};
-use super::seed::custody::delivery::KeyProvenance;
+use super::seed::custody::delivery::{KeyProvenance, Successor};
 use super::{digest, invalid, is_hex, text};
 use crate::server::ApiError;
 use crate::server::cloud_backup::azure::{self, IdentitySource, ManagementCredential};
@@ -273,6 +273,78 @@ impl ArmClient {
             return Err(reader_source_refused());
         }
         Self::with_base(BASE, bodies, identity, client_id, false)
+    }
+
+    /// ITEM-010: [`Self::for_key_delivery`] for one reviewed successor only
+    /// ([`super::worker::successor_delivery`]): its single original writer
+    /// body declares no installer, and exactly the successor's generated
+    /// volumes (its data, startup token and six-file runtime Secret volume,
+    /// [`successor_volumes`]). Any other body or Secret volume is refused;
+    /// the general PUT path still refuses this body.
+    pub(super) fn for_successor(
+        successor: &Successor<'_>,
+        identity: IdentitySource,
+        client_id: Option<String>,
+    ) -> Result<Self, ApiError> {
+        Self::successor_at(BASE, successor, identity, client_id, false)
+    }
+
+    /// [`Self::for_successor`] at a loopback test endpoint.
+    #[cfg(test)]
+    pub(super) fn successor_for_test(
+        base: &str,
+        successor: &Successor<'_>,
+        identity: IdentitySource,
+        client_id: Option<String>,
+    ) -> Result<Self, ApiError> {
+        Self::successor_at(base, successor, identity, client_id, true)
+    }
+
+    fn successor_at(
+        base: &str,
+        successor: &Successor<'_>,
+        identity: IdentitySource,
+        client_id: Option<String>,
+        no_proxy: bool,
+    ) -> Result<Self, ApiError> {
+        let (operation_id, writer, body) = (
+            successor.operation_id(),
+            successor.writer(),
+            successor.body(),
+        );
+        Self::successor_of(
+            base,
+            operation_id,
+            writer,
+            body,
+            identity,
+            client_id,
+            no_proxy,
+        )
+    }
+
+    /// [`Self::successor_at`]'s gate. A reader layout is refused outright;
+    /// any other volume layout ([`aca::reader_delivery`] refuses the
+    /// successor's own as a malformed reader one) must equal the generated
+    /// successor volumes exactly.
+    fn successor_of(
+        base: &str,
+        operation_id: &str,
+        writer: &str,
+        body: &Value,
+        identity: IdentitySource,
+        client_id: Option<String>,
+        no_proxy: bool,
+    ) -> Result<Self, ApiError> {
+        let volumes = successor_volumes(operation_id).ok_or_else(reader_source_refused)?;
+        if aca::seed_install_operation(body).is_some()
+            || matches!(aca::reader_delivery(body), Ok(Some(_)))
+            || body.pointer("/properties/template/volumes") != Some(&volumes)
+        {
+            return Err(reader_source_refused());
+        }
+        let bodies = BTreeMap::from([(writer.to_owned(), body.clone())]);
+        Self::with_base(base, bodies, identity, client_id, no_proxy)
     }
 
     /// [`Self::new`] for a reader profile whose declared secrets this adapter
@@ -1969,12 +2041,28 @@ pub(super) struct KeyDelivery<'a> {
     associated: std::sync::OnceLock<ManagementSubject>,
     /// ITEM-010: the pinned successor's six runtime files, in mount order:
     /// public file name, secret name and SHA-256 of the exact bytes. Only
-    /// [`KeyDelivery::bind_successor`] (test-only) sets it, once.
+    /// [`KeyDelivery::bind_successor`] sets it, once.
     successor: Option<[(&'static str, String, String); 6]>,
 }
 
 fn delivery_refused(detail: &'static str) -> ApiError {
     super::conflict("writer_key_delivery_refused", detail)
+}
+
+/// ITEM-010: the successor writer's generated volumes for `operation_id`,
+/// in order: its data, its startup token, and its runtime Secret volume
+/// naming exactly the six bound references
+/// ([`super::seed::custody::runtime::successor::references`]).
+fn successor_volumes(operation_id: &str) -> Option<Value> {
+    let secrets: Vec<Value> = super::seed::custody::runtime::successor::references(operation_id)
+        .into_iter()
+        .map(|(path, name)| serde_json::json!({"secretRef": name, "path": path}))
+        .collect();
+    Some(serde_json::json!([
+        {"name": "data", "storageType": "EmptyDir"},
+        aca::seed_token_volume(operation_id)?,
+        {"name": aca::seed_runtime_mount()["volumeName"], "storageType": "Secret", "secrets": secrets},
+    ]))
 }
 
 fn association_unproven() -> ApiError {
@@ -2009,13 +2097,13 @@ fn wipe_value(value: &mut Value) {
 }
 
 impl KeyDelivery<'_> {
-    /// ITEM-010 (test-only for now): pins the successor's six runtime
-    /// `files` of this adapter's operation, once, before anything is
-    /// dispatched. Each must carry its generated public name and secret
-    /// name, in mount order, with nonempty, bounded, duplicate-free JSON
-    /// object bytes; only their hashes are kept. Its create then carries
-    /// exactly those bytes and only for the matching successor profile.
-    #[cfg(test)]
+    /// ITEM-010: pins the successor's six runtime `files` of this adapter's
+    /// operation, once, before anything is dispatched
+    /// ([`super::worker::successor_delivery`]). Each must carry its
+    /// generated public name and secret name, in mount order, with
+    /// nonempty, bounded, duplicate-free JSON object bytes; only their
+    /// hashes are kept. Its create then carries exactly those bytes and
+    /// only for the matching successor profile.
     pub(in crate::server::tenant_provisioning) fn bind_successor(
         &mut self,
         files: &[super::seed::custody::runtime::FileProjection; 6],
@@ -2072,10 +2160,9 @@ impl KeyDelivery<'_> {
         let Some(operation) = self.arm.bound.as_deref() else {
             return false;
         };
-        let (Ok(reference), Some(token), Some(token_volume), Some((_, app))) = (
+        let (Ok(reference), Some(token), Some((_, app))) = (
             aca::seed_key_reference(operation),
             aca::seed_token_name(operation),
-            aca::seed_token_volume(operation),
             writer.rsplit_once('/'),
         ) else {
             return false;
@@ -2105,11 +2192,6 @@ impl KeyDelivery<'_> {
             return false;
         };
         typed.insert("type".into(), Value::from("Microsoft.App/containerApps"));
-        let runtime = serde_json::json!({
-            "name": aca::seed_runtime_mount()["volumeName"],
-            "storageType": "Secret",
-            "secrets": pinned.iter().map(|(path, name, _)| serde_json::json!({"secretRef": name, "path": path})).collect::<Vec<_>>(),
-        });
         let Ok(args) = super::seed::custody::runtime::successor::launch_args() else {
             return false;
         };
@@ -2143,12 +2225,7 @@ impl KeyDelivery<'_> {
                     aca::seed_token_mount(),
                     aca::seed_runtime_mount()
                 ])
-            && template["volumes"]
-                == serde_json::json!([
-                    {"name": "data", "storageType": "EmptyDir"},
-                    token_volume,
-                    runtime
-                ]);
+            && successor_volumes(operation).is_some_and(|volumes| template["volumes"] == volumes);
         let Some(sent) = secrets.as_array().filter(|s| s.len() == 2 + pinned.len()) else {
             return false;
         };
@@ -2343,8 +2420,18 @@ impl KeyDelivery<'_> {
         Ok(bytes)
     }
 
-    fn put(&self, writer: &str, request: &reqwest::blocking::Request) -> Result<Reply, ApiError> {
+    fn put(
+        &self,
+        writer: &str,
+        request: &reqwest::blocking::Request,
+        confirm: Option<&dyn Fn() -> Result<(), ApiError>>,
+    ) -> Result<Reply, ApiError> {
         use std::sync::atomic::Ordering;
+        if self.successor.is_some() != confirm.is_some() {
+            return Err(delivery_refused(
+                "only a successor needs a dispatch witness",
+            ));
+        }
         if !self.absent.load(Ordering::SeqCst) {
             return Err(delivery_refused("the writer was not read absent first"));
         }
@@ -2390,16 +2477,20 @@ impl KeyDelivery<'_> {
             crate::crypto::wipe(&mut bytes);
             return Err(association_unproven());
         }
-        // The client consumes and drops the body; reqwest cannot wipe it.
-        let response = self
+        let request = self
             .arm
             .http
             .put(self.arm.url(writer, ""))
             .header("authorization", &token)
-            .header("content-type", "application/json")
-            .body(bytes)
-            .send()
-            .map_err(|_| unknown())?;
+            .header("content-type", "application/json");
+        if let Some(confirm) = confirm
+            && let Err(error) = confirm()
+        {
+            crate::crypto::wipe(&mut bytes);
+            return Err(error);
+        }
+        // The client consumes and drops the body; reqwest cannot wipe it.
+        let response = request.body(bytes).send().map_err(|_| unknown())?;
         let status = response.status().as_u16();
         Ok(Reply {
             status,
@@ -2422,11 +2513,14 @@ impl super::seed::custody::delivery::Transport for KeyDelivery<'_> {
     fn send(
         &self,
         request: reqwest::blocking::Request,
+        confirm: Option<&dyn Fn() -> Result<(), ApiError>>,
     ) -> Result<super::seed::custody::delivery::Reply, ApiError> {
         let writer = self.writer(request.url())?;
         let reply = match *request.method() {
-            reqwest::Method::GET if request.body().is_none() => self.get(writer)?,
-            reqwest::Method::PUT => self.put(writer, &request)?,
+            reqwest::Method::GET if request.body().is_none() && confirm.is_none() => {
+                self.get(writer)?
+            }
+            reqwest::Method::PUT => self.put(writer, &request, confirm)?,
             _ => return Err(delivery_refused("only one GET or the one PUT")),
         };
         Ok(super::seed::custody::delivery::Reply {
@@ -2464,7 +2558,7 @@ impl super::seed::custody::delivery::Transport for KeyDelivery<'_> {
 pub(super) use tests::{
     ReaderAttempt, record_reader_attempt, record_reader_fleet, record_reader_origins,
     record_successor_attempt, record_successor_inventory, record_writer_inventory,
-    record_writer_origin,
+    record_writer_origin, refuse_successor_attempt,
 };
 
 #[cfg(test)]
@@ -7538,20 +7632,49 @@ mod tests {
         result
     }
 
-    /// ITEM-010 connected rehearsal: the sealed key delivery adapter of
-    /// `intent`'s operation, mapped to `plan`'s successor body and pinned to
-    /// `files`, served to `run`. With no `found` app, exactly one JWT, the
-    /// app's absent read, the identity read of `identity` and one 201 PUT
-    /// are scripted; the parsed sent body is returned. With `found`, only
-    /// the JWT and its read as created by our identity; `None` is returned.
+    /// ITEM-010: the simulated environment of a successor binding
+    /// ([`super::super::worker::successor_delivery`]) at the loopback
+    /// `base`: its identity endpoint, and, with a `group`, isolation evidence
+    /// of that resource group held by the token's actuator.
+    #[cfg(target_os = "linux")]
+    fn simulated(base: &str, group: Option<&str>) -> super::super::worker::Simulated {
+        let isolation = group.map(|group| super::super::aca::isolation::Isolated {
+            resource_group: format!(
+                "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/{group}"
+            ),
+            actuator_object_id: ACTUATOR.into(),
+            digest: "d".repeat(64),
+        });
+        super::super::worker::Simulated {
+            base: base.into(),
+            identity: (format!("{base}/msi/token"), "hdr-secret".into()),
+            isolation,
+        }
+    }
+
+    /// The token request of the controller [`CLIENT_ID`].
+    #[cfg(target_os = "linux")]
+    fn controller_jwt() -> Step {
+        let mut step = jwt_token();
+        step.line = format!("{TOKEN}&client_id={CLIENT_ID}");
+        step
+    }
+
+    /// ITEM-010 connected rehearsal: `run` gets a simulated environment
+    /// (isolation evidence of `rg-1`) and the controller client ID, and must
+    /// bind the production successor delivery of `intent`'s operation
+    /// through it, to `plan`'s successor body. With no `found` app, exactly
+    /// the controller's JWT, the app's absent read, the identity read of
+    /// `identity` and one 201 PUT are scripted; the parsed sent body is
+    /// returned. With `found`, only the JWT and its read as created by our
+    /// identity; `None` is returned.
     #[cfg(target_os = "linux")]
     pub(in crate::server::tenant_provisioning) fn record_successor_attempt(
         intent: &Intent,
         plan: &Value,
-        files: &[super::super::seed::custody::runtime::FileProjection; 6],
         identity: &super::super::reader_inputs::Identity,
         found: Option<&Value>,
-        run: impl FnOnce(&dyn super::super::seed::custody::delivery::Transport),
+        run: impl FnOnce(&super::super::worker::Simulated, &str),
     ) -> Option<Value> {
         let id = plan["app_resource_id"].as_str().unwrap();
         let body = &plan["body"];
@@ -7564,7 +7687,7 @@ mod tests {
             app["properties"]["provisioningState"] = json!("Succeeded");
             app
         };
-        let mut steps = vec![jwt_token()];
+        let mut steps = vec![controller_jwt()];
         match found {
             Some(app) => steps.push(on(line("GET", id), ok(created(app)))),
             None => {
@@ -7589,13 +7712,7 @@ mod tests {
         }
         let (listener, base) = bind();
         let fake = serve(listener, steps);
-        let arm = adapter(&base, vec![(id.to_owned(), body.clone())], None)
-            .with_bound_creates(&intent.operation_id)
-            .unwrap()
-            .with_actuator(ACTUATOR);
-        let mut delivery = arm.key_delivery(&owner).unwrap();
-        delivery.bind_successor(files).unwrap();
-        run(&delivery);
+        run(&simulated(&base, Some("rg-1")), CLIENT_ID);
         let seen = fake.finish();
         let mut puts = seen.iter().filter(|r| r.line == line("PUT", id));
         let sent = puts
@@ -7606,14 +7723,23 @@ mod tests {
         sent
     }
 
+    /// ITEM-010: `run` gets a simulated environment whose endpoints must
+    /// never be reached, with `group`'s isolation evidence (none without
+    /// one), and the controller client ID; asserts nothing was requested.
     #[cfg(target_os = "linux")]
-    #[test]
-    fn the_successor_recording_scripts_one_put_or_only_the_creator_read() {
-        let files = successor_files();
-        let (body, key) = successor_body(&files);
-        let id = bound_app();
-        let plan = json!({"app_resource_id": id, "body": body});
-        let intent = Intent {
+    pub(in crate::server::tenant_provisioning) fn refuse_successor_attempt(
+        group: Option<&str>,
+        run: impl FnOnce(&super::super::worker::Simulated, &str),
+    ) {
+        let (listener, base) = bind();
+        let fake = serve(listener, vec![]);
+        run(&simulated(&base, group), CLIENT_ID);
+        assert!(fake.finish().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn successor_intent(id: &str) -> Intent {
+        Intent {
             schema: "vlite.tenant-operation/1".into(),
             operation_id: BOUND_OP.into(),
             principal: "admin".into(),
@@ -7625,32 +7751,117 @@ mod tests {
                 max_vectors: None,
                 writer_profile: "a".repeat(64),
                 initialization: "b".repeat(64),
-                resources: vec![id.clone()],
+                resources: vec![id.to_owned()],
                 secret_versions: vec![],
                 archive_target: None,
             },
             contents: vec![],
             created_unix_ms: 1_000,
-        };
+        }
+    }
+
+    /// The successor gate ([`ArmClient::successor_of`]) at `simulated`,
+    /// bound as [`super::super::worker::successor_delivery`] binds it inside
+    /// a proven boundary, pinned to `files`, served to `deliver`. Only the
+    /// connected first-writer rehearsal can reach the reviewed entry point.
+    #[cfg(target_os = "linux")]
+    fn successor_transport<T>(
+        simulated: &super::super::worker::Simulated,
+        controller: &str,
+        body: &Value,
+        files: &[super::super::seed::custody::runtime::FileProjection; 6],
+        deliver: impl FnOnce(
+            &dyn super::super::seed::custody::delivery::Transport,
+        ) -> Result<T, ApiError>,
+    ) -> Result<T, ApiError> {
+        let client = ArmClient::successor_of(
+            &simulated.base,
+            BOUND_OP,
+            &bound_app(),
+            body,
+            simulated.identity(),
+            Some(controller.to_owned()),
+            true,
+        )?;
+        let client = client.with_bound_creates(BOUND_OP)?.with_actuator(ACTUATOR);
+        let mut delivery = client.key_delivery(OWNER)?;
+        delivery.bind_successor(files)?;
+        deliver(&delivery)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_successor_recording_scripts_one_put_or_only_the_creator_read() {
+        let files = successor_files();
+        let (body, key) = successor_body(&files);
+        let id = bound_app();
+        let plan = json!({"app_resource_id": id, "body": body});
+        let intent = successor_intent(&id);
         let expected = successor_put(&body, successor_secrets(&key, &files));
-        let created = record_successor_attempt(&intent, &plan, &files, &mi(), None, |transport| {
-            transport.send(key_request(Method::GET, &id, None)).unwrap();
-            transport
-                .associate(key_request(Method::GET, &id, None).url(), &mi())
-                .unwrap();
-            let reply = transport
-                .send(key_request(Method::PUT, &id, Some(&expected)))
-                .unwrap();
-            assert_eq!(reply.status, 201);
+        let created = record_successor_attempt(&intent, &plan, &mi(), None, |env, controller| {
+            successor_transport(env, controller, &body, &files, |transport| {
+                transport.send(key_request(Method::GET, &id, None), None)?;
+                transport.associate(key_request(Method::GET, &id, None).url(), &mi())?;
+                let reply = transport.send(
+                    key_request(Method::PUT, &id, Some(&expected)),
+                    Some(&|| Ok(())),
+                )?;
+                assert_eq!(reply.status, 201);
+                Ok(())
+            })
+            .unwrap();
         });
         assert_eq!(created, Some(expected));
         let found = bound_found(&id, Some(OWNER), PRINCIPAL);
         let resumed =
-            record_successor_attempt(&intent, &plan, &files, &mi(), Some(&found), |transport| {
-                let reply = transport.send(key_request(Method::GET, &id, None)).unwrap();
-                assert_eq!(reply.status, 200);
+            record_successor_attempt(&intent, &plan, &mi(), Some(&found), |env, controller| {
+                successor_transport(env, controller, &body, &files, |transport| {
+                    let reply = transport.send(key_request(Method::GET, &id, None), None)?;
+                    assert_eq!(reply.status, 200);
+                    Ok(())
+                })
+                .unwrap();
             });
         assert_eq!(resumed, None);
+    }
+
+    /// ITEM-010: the successor transport sends no request at all for any
+    /// body but the exact successor's (whose volumes `aca::reader_delivery`
+    /// itself refuses as a malformed reader layout), or for other files.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_successor_transport_refuses_other_bodies_and_files_before_any_request() {
+        let files = successor_files();
+        let (body, _) = successor_body(&files);
+        assert!(aca::reader_delivery(&body).is_err());
+        let unserved =
+            |_: &dyn super::super::seed::custody::delivery::Transport| -> Result<(), ApiError> {
+                panic!("no transport may be served")
+            };
+        let code =
+            |body: &Value, files: &[super::super::seed::custody::runtime::FileProjection; 6]| {
+                let mut code = None;
+                refuse_successor_attempt(Some("rg-1"), |env, controller| {
+                    code = Some(
+                        successor_transport(env, controller, body, files, unserved)
+                            .unwrap_err()
+                            .code,
+                    );
+                });
+                code.unwrap()
+            };
+        let mut other = body.clone();
+        other["properties"]["template"]["volumes"][2]["secrets"][0]["path"] = json!("other.json");
+        assert_eq!(code(&other, &files), "reader_secret_source_unproven");
+        let mut extra = body.clone();
+        extra["properties"]["template"]["volumes"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name": "extra", "storageType": "Secret"}));
+        assert_eq!(code(&extra, &files), "reader_secret_source_unproven");
+        let mut swapped = successor_files();
+        swapped.swap(0, 1);
+        assert_eq!(code(&body, &swapped), "writer_key_delivery_refused");
     }
 
     #[cfg(target_os = "linux")]
@@ -8991,8 +9202,14 @@ mod tests {
         request: reqwest::blocking::Request,
     ) -> Result<(u16, Vec<u8>), String> {
         use super::super::seed::custody::delivery::Transport;
+        let confirm: Option<&dyn Fn() -> Result<(), ApiError>> =
+            if delivery.successor.is_some() && request.method() == Method::PUT {
+                Some(&|| Ok(()))
+            } else {
+                None
+            };
         delivery
-            .send(request)
+            .send(request, confirm)
             .map(|reply| (reply.status, reply.bytes))
             .map_err(|error| error.code.to_string())
     }
@@ -9849,6 +10066,69 @@ mod tests {
             serde_json::from_slice::<Value>(&seen[3].body).unwrap(),
             good
         );
+    }
+
+    #[test]
+    fn successor_rechecks_pending_after_the_last_token_refresh() {
+        use super::super::seed::custody::delivery::Transport;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let id = bound_app();
+        let files = successor_files();
+        let (body, key) = successor_body(&files);
+        let good = successor_put(&body, successor_secrets(&key, &files));
+        let put = || key_request(Method::PUT, &id, Some(&good));
+        let (listener, base) = bind();
+        let valid = Arc::new(AtomicBool::new(true));
+        let withdraw = valid.clone();
+        let mut refresh = jwt_token();
+        refresh.before_reply = Some(Box::new(move || withdraw.store(false, Ordering::SeqCst)));
+        let expiry = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 120;
+        let short = || {
+            jwt_until(
+                json!({"oid": ACTUATOR,"tid": DIRECTORY,"appid": PRINCIPAL}),
+                expiry,
+            )
+        };
+        let fake = serve(
+            listener,
+            vec![
+                short(),
+                on(line("GET", &id), status(404)),
+                short(),
+                on(mi_line(), ok(mi_found())),
+                refresh,
+            ],
+        );
+        let arm = successor_adapter(&base, &body);
+        let mut delivery = arm.key_delivery(OWNER).unwrap();
+        delivery.bind_successor(&files).unwrap();
+        sent(&delivery, key_request(Method::GET, &id, None)).unwrap();
+        associate(&delivery, &id, &mi()).unwrap();
+        assert!(valid.load(Ordering::SeqCst));
+        assert_eq!(
+            delivery.send(put(), None).err().unwrap().code,
+            "writer_key_delivery_refused"
+        );
+        let confirm = || {
+            valid
+                .load(Ordering::SeqCst)
+                .then_some(())
+                .ok_or_else(super::super::proof_refused)
+        };
+        assert_eq!(
+            delivery.send(put(), Some(&confirm)).err().unwrap().code,
+            super::super::proof_refused().code
+        );
+        assert_eq!(
+            sent(&delivery, put()),
+            Err("writer_key_delivery_refused".into())
+        );
+        assert_eq!(fake.finish().len(), 5);
     }
 
     /// A pinned successor still needs the identity association (never asked,

@@ -90,7 +90,13 @@ pub(in crate::server::tenant_provisioning) trait Transport:
     sealed::Sealed
 {
     fn storage(&self, id: &str) -> Result<Option<Value>, String>;
-    fn send(&self, request: Request) -> Result<Reply, ApiError>;
+    /// A successor PUT must revalidate its consumed intent and Pending
+    /// witness after management-token acquisition, immediately before send.
+    fn send(
+        &self,
+        request: Request,
+        confirm: Option<&dyn Fn() -> Result<(), ApiError>>,
+    ) -> Result<Reply, ApiError>;
 
     /// ITEM-010: proves, by one authenticated GET-only read, that the
     /// writer app `url` addresses declares `identity`, mapped on Azure to
@@ -197,7 +203,9 @@ fn writer_url(writer: &str) -> Result<Url, ApiError> {
 /// A read-only GET: `Some(None)` absent, `Some(Some(app))` present, `None`
 /// unknown.
 fn observe(arm: &dyn Transport, url: &Url) -> Option<Option<Value>> {
-    let reply = arm.send(Request::new(Method::GET, url.clone())).ok()?;
+    let reply = arm
+        .send(Request::new(Method::GET, url.clone()), None)
+        .ok()?;
     match reply.status {
         404 => Some(None),
         200 if reply.bytes.len() <= 4 * 1024 * 1024 => {
@@ -379,13 +387,41 @@ fn common_origin(
             == Some(owner)
 }
 
-pub(super) struct Successor<'a> {
+/// Constructible only within custody, from the already-validated original
+/// operation; outside it, a read-only view of the one reviewed successor
+/// its writer key delivery binds to
+/// ([`crate::server::tenant_provisioning::worker::successor_delivery`]).
+pub(in crate::server::tenant_provisioning) struct Successor<'a> {
     pub(super) original: &'a Original,
     pub(super) loaded: &'a Loaded,
     pub(super) profile: &'a aca::Profile,
     pub(super) body: &'a Value,
     pub(super) files: &'a [runtime::FileProjection; 6],
     pub(super) pending: &'a projection::Pending,
+}
+
+impl<'a> Successor<'a> {
+    pub(in crate::server::tenant_provisioning) fn operation_id(&self) -> &'a str {
+        &self.loaded.intent.operation_id
+    }
+
+    /// The original operation's one writer resource ID.
+    pub(in crate::server::tenant_provisioning) fn writer(&self) -> &'a str {
+        &self.original.writer
+    }
+
+    pub(in crate::server::tenant_provisioning) fn body(&self) -> &'a Value {
+        self.body
+    }
+
+    /// The six materialized runtime files.
+    pub(in crate::server::tenant_provisioning) fn files(&self) -> &'a [runtime::FileProjection; 6] {
+        self.files
+    }
+
+    pub(in crate::server::tenant_provisioning) fn owner(&self) -> String {
+        format!("{}:{}", aca::OWNER_TAG, self.loaded.intent.tenant_id)
+    }
 }
 
 impl Successor<'_> {
@@ -401,7 +437,7 @@ impl Successor<'_> {
         let intent = &self.loaded.intent;
         let op = &intent.operation_id;
         let writer = &self.original.writer;
-        let owner = format!("{}:{}", aca::OWNER_TAG, intent.tenant_id);
+        let owner = self.owner();
         let url = writer_url(writer)?;
         let environments = environments(self.body);
         let [environment] = environments.as_slice() else {
@@ -467,6 +503,7 @@ impl Successor<'_> {
         let launch = Launch::Successor {
             token: &token,
             files: self.files,
+            confirm: &|| confirm(&version),
         };
         match self
             .original
@@ -1431,6 +1468,7 @@ enum Launch<'a> {
     Successor {
         token: &'a str,
         files: &'a [runtime::FileProjection; 6],
+        confirm: &'a dyn Fn() -> Result<(), ApiError>,
     },
 }
 
@@ -1451,8 +1489,8 @@ impl Original {
         let mut body = body.clone();
         body["tags"][aca::OWNER_TAG] = json!(owner);
         let mut secrets = vec![json!({"name": name, "value": "0".repeat(64)})];
-        let (token, files): (_, &[runtime::FileProjection]) = match launch {
-            Launch::KeyOnly => (None, &[]),
+        let (token, files, confirm): (_, &[runtime::FileProjection], _) = match launch {
+            Launch::KeyOnly => (None, &[], None),
             Launch::Installer {
                 bundle,
                 bytes,
@@ -1461,9 +1499,13 @@ impl Original {
             } => {
                 let value = std::str::from_utf8(bytes).map_err(|_| refused())?;
                 secrets.push(json!({"name": bundle, "value": value}));
-                (Some(token), files)
+                (Some(token), files, None)
             }
-            Launch::Successor { token, files } => (Some(token), files),
+            Launch::Successor {
+                token,
+                files,
+                confirm,
+            } => (Some(token), files, Some(confirm)),
         };
         let token_index = token.map(|name| {
             let index = secrets.len();
@@ -1520,6 +1562,6 @@ impl Original {
             reqwest::header::HeaderValue::from_static("application/json"),
         );
         *request.body_mut() = Some(bytes.into());
-        arm.send(request)
+        arm.send(request, confirm)
     }
 }

@@ -1830,6 +1830,27 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
         let retried = arm([reply(404)]);
         assert!(send(&retried).is_err());
         assert_eq!(methods(&retried), ["GET"]);
+        // The final intent read can outlive the Pending observation.
+        // A withdrawal here must still stop the credential-bearing PUT.
+        rest.memory.remove(&dispatch);
+        let (store, key) = (rest.memory.clone(), dispatch.clone());
+        let (projection, path) = (control.clone(), witness.clone());
+        rest.memory.hook(Op::Put, &dispatch, move || {
+            let again = store.clone();
+            let next = key.clone();
+            store.hook(Op::Get, &key, move || {
+                again.hook(Op::Get, &next, move || projection.remove(&path));
+            });
+        });
+        let late = arm([reply(404), reply(201)]);
+        let result = send(&late);
+        assert_eq!(methods(&late), ["GET"], "withdrawn Pending reached ARM");
+        assert_eq!(result.unwrap_err().code, "writer_key_delivery_unconfirmed");
+        assert_eq!(rest.memory.raw(&dispatch).unwrap(), consumed);
+        publish();
+        let retry = arm([reply(404)]);
+        assert!(send(&retry).is_err());
+        assert_eq!(methods(&retry), ["GET"]);
         rest.memory.remove(&dispatch);
         let (review_store, review_name, same) =
             (rest.memory.clone(), name.clone(), retained.clone());
@@ -2442,24 +2463,45 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
     let (record, version) = d.ops.get(&review_name).unwrap().unwrap();
     let dispatch_name = d.ops.name(op, "successor-delivery.json");
     assert!(d.ops.get(&dispatch_name).unwrap().is_none());
+    let digest = sha256_hex(&record);
+    let admin_dir = d.locked_admin.as_ref().unwrap().0.clone();
+    let execute = |simulated: &crate::server::tenant_provisioning::worker::Simulated,
+                   controller: &str| {
+        bootstrap_writer::execute_over(
+            &d,
+            None,
+            op,
+            deliver.to_string().as_bytes(),
+            connect,
+            Some(Admission::simulated(
+                &digest, &version, &admin_dir, controller, simulated,
+            )),
+            || panic!("unexpected probe"),
+        )
+    };
+    // The production binding refuses before any writer request or
+    // delivery intent: without isolation evidence nothing is bound, and
+    // evidence of another resource group does not hold the writer.
+    for (group, code) in [
+        (None, "create_primitive_unproven"),
+        (Some("rg-2"), "isolation_unproven"),
+    ] {
+        crate::server::tenant_provisioning::arm::refuse_successor_attempt(
+            group,
+            |simulated, controller| {
+                assert_eq!(execute(simulated, controller).unwrap_err().code, code);
+            },
+        );
+        assert!(d.ops.get(&dispatch_name).unwrap().is_none());
+    }
     let attempt = |found: Option<&Value>, expected: &str| {
         crate::server::tenant_provisioning::arm::record_successor_attempt(
             &intent,
             desired,
-            &files,
             &archive.writer_identities[0],
             found,
-            |arm| {
-                let result = bootstrap_writer::execute_over(
-                    &d,
-                    None,
-                    op,
-                    deliver.to_string().as_bytes(),
-                    connect,
-                    Some(Admission::rehearsal(arm, &sha256_hex(&record), &version)),
-                    || panic!("unexpected probe"),
-                )
-                .unwrap();
+            |simulated, controller| {
+                let result = execute(simulated, controller).unwrap();
                 let report = &result["bootstrap"];
                 assert_eq!(report["stage"], expected);
                 assert_eq!(report["activated"], false);

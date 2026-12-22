@@ -5,25 +5,72 @@ use super::*;
 const REVIEW: &str = "successor-deployment-approval.json";
 
 /// No production constructor until encrypted capacity and platform
-/// admission can be proven independently of the operator's request.
+/// admission can be proven independently of the operator's request. Its
+/// writer key delivery binds only in its locked `environment`
+/// ([`worker::successor_delivery`]).
 pub(in crate::server::tenant_provisioning) struct Admission<'a> {
-    transport: &'a dyn delivery::Transport,
     digest: &'a str,
     version: &'a str,
+    environment: worker::Environment<'a>,
+    /// Test-only: a recorder serving in place of the bound transport.
+    #[cfg(all(test, target_os = "linux"))]
+    recorded: Option<&'a dyn delivery::Transport>,
 }
 
 #[cfg(all(test, target_os = "linux"))]
 impl<'a> Admission<'a> {
+    /// The recorder `transport` serves; nothing is bound.
     pub(in crate::server::tenant_provisioning) fn rehearsal(
         transport: &'a dyn delivery::Transport,
         digest: &'a str,
         version: &'a str,
     ) -> Self {
         Self {
-            transport,
             digest,
             version,
+            environment: worker::Environment {
+                admin_dir: std::path::Path::new(""),
+                controller: "",
+                simulated: None,
+            },
+            recorded: Some(transport),
         }
+    }
+
+    /// The production binding of the locked `admin_dir` and `controller`,
+    /// with only `simulated`'s endpoints and isolation evidence.
+    pub(in crate::server::tenant_provisioning) fn simulated(
+        digest: &'a str,
+        version: &'a str,
+        admin_dir: &'a std::path::Path,
+        controller: &'a str,
+        simulated: &'a worker::Simulated,
+    ) -> Self {
+        Self {
+            digest,
+            version,
+            environment: worker::Environment {
+                admin_dir,
+                controller,
+                simulated: Some(simulated),
+            },
+            recorded: None,
+        }
+    }
+}
+
+impl Admission<'_> {
+    /// Serves `writer`'s own sealed transport to `deliver`.
+    fn deliver<T>(
+        &self,
+        writer: &delivery::Successor<'_>,
+        deliver: impl FnOnce(&dyn delivery::Transport) -> Result<T, ApiError>,
+    ) -> Result<T, ApiError> {
+        #[cfg(all(test, target_os = "linux"))]
+        if let Some(transport) = self.recorded {
+            return deliver(transport);
+        }
+        worker::successor_delivery(&self.environment, writer, deliver)
     }
 }
 
@@ -152,7 +199,10 @@ impl Reviewed {
             Ok(window)
         };
         check()?;
-        let stage = match writer.deliver(ops, admitted.transport, &self.intent(intent)?, check)? {
+        let record = self.intent(intent)?;
+        let delivered =
+            admitted.deliver(&writer, |arm| writer.deliver(ops, arm, &record, check))?;
+        let stage = match delivered {
             delivery::Delivery::Dispatched => "writer_dispatched",
             delivery::Delivery::NamesPresent => "writer_names_present",
         };

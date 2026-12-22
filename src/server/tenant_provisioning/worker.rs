@@ -223,6 +223,94 @@ pub(super) fn delivery_arm(
     bind(client, operation_id, &bodies, || source.isolation())
 }
 
+/// ITEM-010: where a reviewed successor's writer key delivery binds
+/// ([`successor_delivery`]): the locked admin directory holding the
+/// preflight record, and the controller's managed identity client ID.
+pub(super) struct Environment<'a> {
+    pub(super) admin_dir: &'a std::path::Path,
+    pub(super) controller: &'a str,
+    #[cfg(test)]
+    pub(super) simulated: Option<&'a Simulated>,
+}
+
+/// Test-only overrides of an [`Environment`]: a loopback ARM base, its
+/// identity endpoint (and header), and the isolation evidence standing in
+/// for the record's live proof; the production source is never read, so a
+/// simulated environment cannot reach Azure, and `None` binds nothing.
+#[cfg(test)]
+pub(super) struct Simulated {
+    pub(super) base: String,
+    pub(super) identity: (String, String),
+    pub(super) isolation: Option<aca::isolation::Isolated>,
+}
+
+#[cfg(test)]
+impl Simulated {
+    pub(super) fn identity(&self) -> crate::server::cloud_backup::azure::IdentitySource {
+        crate::server::cloud_backup::azure::IdentitySource::Platform {
+            endpoint: self.identity.0.clone(),
+            header: self.identity.1.clone(),
+        }
+    }
+}
+
+/// ITEM-010: the reviewed `successor`'s sealed writer key delivery, served
+/// to `deliver` and dropped with it: [`delivery_arm`]'s isolation binding
+/// of the original operation's one writer body, built only for the
+/// successor's generated volumes ([`arm::ArmClient::for_successor`]), read
+/// as the controller and pinned to its six runtime files
+/// ([`arm::KeyDelivery::bind_successor`]). Refused before any request
+/// (`create_primitive_unproven`) unless the preflight record under the
+/// locked admin directory declares a boundary that a live RBAC read proves
+/// now, with the writer inside it.
+pub(super) fn successor_delivery<T>(
+    environment: &Environment<'_>,
+    successor: &super::seed::custody::delivery::Successor<'_>,
+    deliver: impl FnOnce(&dyn super::seed::custody::delivery::Transport) -> Result<T, ApiError>,
+) -> Result<T, ApiError> {
+    let controller = Some(environment.controller.to_owned());
+    #[cfg(test)]
+    if let Some(simulated) = environment.simulated {
+        let client = arm::ArmClient::successor_for_test(
+            &simulated.base,
+            successor,
+            simulated.identity(),
+            controller,
+        )?;
+        return bound_successor(environment, client, successor, deliver);
+    }
+    let client = arm::ArmClient::for_successor(
+        successor,
+        crate::server::cloud_backup::azure::IdentitySource::from_env(),
+        controller,
+    )?;
+    bound_successor(environment, client, successor, deliver)
+}
+
+fn bound_successor<T>(
+    environment: &Environment<'_>,
+    client: arm::ArmClient,
+    successor: &super::seed::custody::delivery::Successor<'_>,
+    deliver: impl FnOnce(&dyn super::seed::custody::delivery::Transport) -> Result<T, ApiError>,
+) -> Result<T, ApiError> {
+    let source = aca::preflight_evidence::Source::production(
+        environment.admin_dir,
+        Some(environment.controller.to_owned()),
+    );
+    let isolation = || {
+        #[cfg(test)]
+        if let Some(simulated) = environment.simulated {
+            return Ok(simulated.isolation.clone());
+        }
+        source.isolation()
+    };
+    let bodies = BTreeMap::from([(successor.writer().to_owned(), successor.body().clone())]);
+    let client = bind(client, successor.operation_id(), &bodies, isolation)?;
+    let mut delivery = client.key_delivery(&successor.owner())?;
+    delivery.bind_successor(successor.files())?;
+    deliver(&delivery)
+}
+
 /// Binds `client` to `operation_id`'s creates when `isolation` proves a
 /// boundary containing every body; unbound when none is declared.
 fn bind(

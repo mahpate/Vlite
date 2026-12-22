@@ -2077,11 +2077,25 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   and version. Only a separate test admission currently permits dispatch.
   Require a current Pending witness, the unchanged transfer, original
   reservation and reviews, app absence and identity association. Recheck
-  after consuming the intent. An existing intent permits GET-only
-  reconciliation, including after an ambiguous write. Require the linked
-  claim to reproduce the reviewed projection for renewal, probing and
+  the reviews, source, Pending witness and exact delivery intent ETag
+  before assembling credentials and again after management token and
+  subject verification, immediately before sending. An existing intent
+  permits GET-only reconciliation, even after a late local refusal or an
+  ambiguous write. Require the linked claim to reproduce the reviewed
+  projection for renewal, probing and
   reader planning. Scripted ARM delivery does not prove Azure create
   exclusivity, actuator fencing, encrypted capacity or serving freshness.
+- **Successor ARM binding (partial):** `worker::successor_delivery` takes
+  the original operation, writer, owner, body and six files from custody,
+  not from caller-supplied ARM inputs. Require the generated EmptyDir,
+  token and runtime volumes. Use the controller identity and locked
+  preflight record to verify isolation, bind the operation and actuator
+  and pin the six file digests. The connected Linux rehearsal substitutes
+  loopback identity and ARM endpoints and simulated isolation evidence.
+  Missing or wrong-group evidence prevents both the writer request and
+  delivery intent. Matching evidence permits one eight-secret PUT and
+  read-only retry. Without independent admission, production still returns
+  `encrypted_capacity_unqualified` before contacting ARM.
 - **Successor mount preparation (partial):** derive the six runtime files
   from recorded custody, the reviewed disposable policy and the exact
   capacity file. Check paths, operation-bound references and reviewed

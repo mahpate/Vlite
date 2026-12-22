@@ -2058,7 +2058,14 @@ mod linux {
                 Ok(Some(child.clone()))
             }
 
-            fn send(&self, request: reqwest::blocking::Request) -> Result<Reply, ApiError> {
+            fn send(
+                &self,
+                request: reqwest::blocking::Request,
+                confirm: Option<&dyn Fn() -> Result<(), ApiError>>,
+            ) -> Result<Reply, ApiError> {
+                if let Some(confirm) = confirm {
+                    confirm()?;
+                }
                 self.sent.borrow_mut().push((
                     request.method().to_string(),
                     request.url().to_string(),
@@ -5603,14 +5610,18 @@ mod linux {
                 Ok(child)
             }
 
-            fn send(&self, request: reqwest::blocking::Request) -> Result<Reply, ApiError> {
+            fn send(
+                &self,
+                request: reqwest::blocking::Request,
+                confirm: Option<&dyn Fn() -> Result<(), ApiError>>,
+            ) -> Result<Reply, ApiError> {
                 let race = (self.arm.sent.borrow().len() == self.at)
                     .then(|| self.race.borrow_mut().take())
                     .flatten();
                 if let Some(race) = race {
                     race();
                 }
-                self.arm.send(request)
+                self.arm.send(request, confirm)
             }
 
             fn associate(&self, url: &reqwest::Url, identity: &Identity) -> Result<(), ApiError> {
