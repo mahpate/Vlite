@@ -94,7 +94,7 @@ fn check_follower_capacity<'a>(
     checkpoints: impl Iterator<Item = &'a Checkpoint>,
     header: &[u8],
     capacity_bytes: u64,
-) -> Result<(), ApiError> {
+) -> Result<u64, ApiError> {
     let overhead = segment_overhead(header);
     for checkpoint in checkpoints {
         let frames = checkpoint
@@ -111,7 +111,7 @@ fn check_follower_capacity<'a>(
             "the follower exceeds its capacity ceiling",
         ));
     }
-    Ok(())
+    Ok(bytes)
 }
 
 fn check_follow_space(
@@ -400,25 +400,40 @@ impl HaArchive {
         &self,
         header: &[u8],
         capacity_bytes: u64,
+        replica_bytes: u64,
     ) -> Result<(), ApiError> {
         let manifest = &self.manifest.manifest;
-        let database = self
-            .manifest
-            .entries(&self.set_id, &manifest.installation_id)?
-            .0;
-        if database.bytes != manifest.database.bytes
+        let plan = self.restore_plan()?;
+        if plan.database != manifest.database.bytes
             || manifest.database.header_sha256.as_ref() != Some(&sha_hex(header))
         {
             return Err(corrupt(
                 "the installed database size or encrypted header differs",
             ));
         }
-        check_follower_capacity(
-            database.bytes,
+        let copy = check_follower_capacity(
+            plan.database,
             self.checkpoints().iter().map(|entry| &entry.checkpoint),
             header,
             capacity_bytes,
-        )
+        )?;
+        // Replay budgets encoded segments with the baseline already on disk.
+        // Standby duplicates the finished file. Overflow exceeds every tier.
+        let download = restore_space_needed(plan.database, plan.bundle);
+        let replay = plan
+            .database
+            .saturating_add(restore_space_needed(plan.segments, 0));
+        let duplicate = restore_space_needed(copy, 0);
+        let needed = download.max(replay).max(duplicate);
+        if needed > replica_bytes {
+            return Err(conflict(
+                "reader_storage_insufficient",
+                format!(
+                    "initial reader enrollment needs {needed} bytes; the Consumption replica allows {replica_bytes}"
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// What restoring exactly this opened head needs, from its authenticated
@@ -2104,19 +2119,27 @@ mod tests {
         let bytes = std::fs::metadata(env.dir.path().join("snapshot.vlite"))
             .unwrap()
             .len();
+        let download = 2 * bytes + env.uploads[1].bytes + RESTORE_SPACE_MARGIN;
         installed
-            .check_initial_follower(&env.segment.header, bytes)
+            .check_initial_follower(&env.segment.header, bytes, download)
             .unwrap();
         assert_eq!(
             installed
-                .check_initial_follower(&env.segment.header, bytes - 1)
+                .check_initial_follower(&env.segment.header, bytes, download - 1)
+                .unwrap_err()
+                .code,
+            "reader_storage_insufficient"
+        );
+        assert_eq!(
+            installed
+                .check_initial_follower(&env.segment.header, bytes - 1, download)
                 .unwrap_err()
                 .code,
             "reader_capacity_exceeded"
         );
         assert!(
             installed
-                .check_initial_follower(b"another log", bytes)
+                .check_initial_follower(b"another log", bytes, download)
                 .is_err()
         );
         let mut foreign = record.clone();
@@ -2133,6 +2156,60 @@ mod tests {
                 .installed_manifest(&plain.observed.record)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn encrypted_reader_replica_must_fit_replay_and_both_slots() {
+        let key = EncryptionKey::from_bytes([7; 32]);
+        for extra in [0, 1] {
+            let env = setup_sized(Some(&key), extra);
+            let source = env.dir.path().join("source.vlite");
+            let mut db = Database::open_encrypted(&source, &key).unwrap();
+            db.put(3, &[0.0, 0.0, 1.0], &[3; 8192]).unwrap();
+            let segment = db
+                .export_log(env.archive.next_base(), MAX_SEGMENT_BYTES)
+                .unwrap();
+            db.close().unwrap();
+            env.sets
+                .append_checkpoint_ha_with_key(
+                    &env.archive,
+                    &segment,
+                    &|chain| Ok(bundle_bytes(&env.archive.manifest.manifest, chain)),
+                    3,
+                    &fake::open,
+                    &env.authority,
+                    &env.claim,
+                    Some(&key),
+                )
+                .unwrap();
+            let mut installed = env
+                .sets
+                .installed_archive(&env.authority.read().unwrap().record)
+                .unwrap();
+            let copy = std::fs::metadata(source).unwrap().len();
+            let baseline = env.uploads[0].bytes;
+            let replay = baseline + 2 * segment.to_bytes().len() as u64;
+            let duplicate = 2 * copy;
+            assert_eq!(replay > duplicate, extra == 0);
+            let peak = replay.max(duplicate);
+            assert!(peak > 2 * baseline + env.uploads[1].bytes);
+            let check = |space| installed.check_initial_follower(&segment.header, copy, space);
+            check(peak + RESTORE_SPACE_MARGIN).unwrap();
+            assert_eq!(
+                check(peak + RESTORE_SPACE_MARGIN - 1).unwrap_err().code,
+                "reader_storage_insufficient"
+            );
+            installed.index.as_mut().unwrap().checkpoints[0]
+                .checkpoint
+                .segment_bytes = 1 << 63;
+            assert_eq!(
+                installed
+                    .check_initial_follower(&segment.header, u64::MAX, 8 << 30)
+                    .unwrap_err()
+                    .code,
+                "reader_storage_insufficient"
+            );
+        }
     }
 
     #[test]
@@ -2402,12 +2479,24 @@ mod tests {
         assert!(plan.segments > 0);
         let installed = env.sets.open_archive_ha_at(&latest).unwrap();
         let exact = std::fs::metadata(&source).unwrap().len();
+        let segments = (env.segment.to_bytes().len() + segment.to_bytes().len()) as u64;
+        let peak = (plan.database + 2 * segments)
+            .max(2 * exact)
+            .max(2 * plan.database + plan.bundle)
+            + RESTORE_SPACE_MARGIN;
         installed
-            .check_initial_follower(&segment.header, exact)
+            .check_initial_follower(&segment.header, exact, peak)
             .unwrap();
         assert_eq!(
             installed
-                .check_initial_follower(&segment.header, exact - 1)
+                .check_initial_follower(&segment.header, exact, peak - 1)
+                .unwrap_err()
+                .code,
+            "reader_storage_insufficient"
+        );
+        assert_eq!(
+            installed
+                .check_initial_follower(&segment.header, exact - 1, 1 << 30)
                 .unwrap_err()
                 .code,
             "reader_capacity_exceeded"

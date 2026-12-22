@@ -2793,8 +2793,16 @@ Each reader must fit the current encrypted baseline plus the log frames
 appended by its checkpoints. Repeated segment headers and digests do not
 count toward `capacity_bytes`. An exact fit leaves no room for growth;
 allow headroom for later writes. `reader_capacity_exceeded` means the
-current head already exceeds that limit. This check does not replace the
-reader's own checks for free space during staging and replay.
+current head already exceeds that limit.
+
+`reader_storage_insufficient` means the current head cannot be installed
+within one reader replica's Consumption allowance, even if a single copy
+fits. Planning checks the largest of three requirements, each with a
+64 MiB margin: twice the baseline plus its recovery bundle, the baseline
+plus twice the encoded checkpoint bytes during replay, and two finished
+copies. The check uses the current head, not the configured ceiling.
+It does not measure available space or cover later rollover while an old
+copy is serving. The reader still checks free space at runtime.
 
 The result does not deploy, issue a token or grant approval.
 POST `bootstrap.submission` unchanged

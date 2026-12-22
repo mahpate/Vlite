@@ -1364,6 +1364,7 @@ impl Request<'_> {
                         return Err(approval_mismatch());
                     }
                     let (_, restore) = seed_restore()?;
+                    let allowance = consumption_allowance(&plan["body"])?;
                     let capacity = || {
                         claimed_capacity(
                             &sets,
@@ -1371,7 +1372,7 @@ impl Request<'_> {
                             live.claimed_unix_ms,
                             &restore,
                             growth,
-                            consumption_allowance(&plan["body"])?,
+                            allowance,
                         )
                     };
                     let claimed = capacity()?;
@@ -1394,9 +1395,11 @@ impl Request<'_> {
                     };
                     confirm_delivery()?;
                     if let Some((mut reader_plan, bytes)) = reader_plan {
+                        // FirstReader copies the same CPU and memory pair into each replica.
                         installed.check_initial_follower(
                             header.as_deref().ok_or_else(mismatch)?,
                             bytes,
+                            allowance,
                         )?;
                         verified.reverify(&sets)?;
                         confirm_delivery()?;

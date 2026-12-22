@@ -2132,6 +2132,11 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   unchanged during planning. The authenticated seed header must match the
   installed log. Check the baseline plus actual checkpoint frame bytes
   against the per-reader ceiling, excluding repeated segment envelopes.
+  Separately require the generated Consumption tier to fit each initial
+  enrollment phase: baseline download with bundle, encoded replay with
+  the baseline still present, and standby duplication. Use the installed
+  head, not the configured ceiling or the combined space of all replicas.
+  These are logical floors, not effective quota or rollover evidence.
   Same-claim progress preserves the plan while the head still fits.
   Derive `expected_writer_projection` from the reviewed five configuration
   digests and the capacity file of the verified claim's linked member.
