@@ -357,10 +357,9 @@ impl WriterAuthority {
         // exact base's metadata (no pin, no payload) and the same
         // observation. Slice C: the plan must lie inside the capacity file's
         // measured restore envelope, whose constant peak is reserved below.
-        // Decision 24(e): precheck admits only keyless starts. Like the
-        // permit's download, refuse an encrypted base here, from the same
-        // authenticated metadata, before the nonce, announcement, member,
-        // reservation, history, allocation, pin or payload.
+        // Public precheck admits only keyless starts. Even in a private
+        // keyed rehearsal, require the matching archive encryption profile
+        // from metadata before the nonce, membership or payload.
         let plan = self
             .sets
             .restore_plan_with_key(&base, self.encryption_key.as_ref())
@@ -372,11 +371,8 @@ impl WriterAuthority {
             ));
             format!("{}: {}", error.code, error.message)
         })?;
-        // ITEM-010 (S8 section 6): an encrypted image that could not hold its
-        // first publication and first write beside its restored database is
-        // refused here, from the same plan, policy and one volume sample,
-        // before the nonce or any payload. The claim still admits the
-        // post-restore sample.
+        // Reject an impossible keyed start before registration. The later
+        // restore reservation and post-restore claim still sample again.
         if self.encryption_key.is_some() {
             let growth = self
                 .policy
@@ -396,6 +392,7 @@ impl WriterAuthority {
                 .checked_add(plan.segments)
                 .ok_or_else(|| refuse(Unknown::Capacity))?;
             let sample = volume.sample().map_err(refuse)?;
+            image::capacity::admit(&sample, &peak).map_err(refuse)?;
             ClaimedAttempt::admit_planned(&sample, database, growth).map_err(refuse)?;
         }
         // Review G6: the nonce and the attempt's paths, with no filesystem
@@ -744,7 +741,11 @@ impl ClaimedAttempt {
     /// Before a restore: the database it will materialize is not yet in
     /// `sample`, so it is charged on top of existing use, with its inode,
     /// beside each startup peak.
-    fn admit_planned(sample: &CapacitySample, database: u64, growth: u64) -> Evidence<()> {
+    pub(super) fn admit_planned(
+        sample: &CapacitySample,
+        database: u64,
+        growth: u64,
+    ) -> Evidence<()> {
         for peak in Self::startup_peaks(database, growth)? {
             let charged = Peak {
                 additional_bytes: peak

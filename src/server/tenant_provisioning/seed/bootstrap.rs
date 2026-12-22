@@ -516,14 +516,13 @@ pub(super) fn check_fresh(
     Ok(())
 }
 
-/// Observe the already published seed even after its head became the
-/// successor's base. Return its authenticated log header for sizing the
-/// first followers. No claim, guard transition, upload or local repair.
-pub(super) fn confirmed_seed(
+/// Local receipt only. The capacity trial must reject an incompatible
+/// volume before downloading objects, and confirm the full seed before
+/// returning any measurement.
+pub(super) fn stored_publication(
     input: &Publish<'_>,
     seed: &SeedReceipt,
-    source: &dyn SeedKeySource,
-) -> Result<(PublishReceipt, Vec<u8>), ApiError> {
+) -> Result<PublishReceipt, ApiError> {
     preflight(input)?;
     let receipt = read_publication(input)?;
     if receipt.schema != "vlite.tenant-seed-publish-receipt/1"
@@ -535,6 +534,18 @@ pub(super) fn confirmed_seed(
     {
         return Err(mismatch());
     }
+    Ok(receipt)
+}
+
+/// Observe the already published seed even after its head became the
+/// successor's base. Return its authenticated log header for sizing the
+/// first followers. No claim, guard transition, upload or local repair.
+pub(super) fn confirmed_seed(
+    input: &Publish<'_>,
+    seed: &SeedReceipt,
+    source: &dyn SeedKeySource,
+) -> Result<(PublishReceipt, Vec<u8>), ApiError> {
+    let receipt = stored_publication(input, seed)?;
     let key = resolve_key(input.config, source)?.ok_or_else(unverified)?;
     let (local, bytes) = verified(
         input.staging,

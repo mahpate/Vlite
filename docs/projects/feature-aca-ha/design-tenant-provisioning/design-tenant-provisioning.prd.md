@@ -2019,7 +2019,22 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   another file's inode. Report the local platform,
   executable and sampled allocations alongside the requirements. No
   deployment, qualification, capacity issuance or writer claim follows.
-- **Internal synchronous startup:** before claiming, check the encrypted
+- **Candidate capacity trial (partial):** `measure_capacity` binds the
+  configuration approval, executing binary and exact proposed S8 record
+  bytes by SHA-256. Regenerate the candidate file from the native root
+  measurement using the existing S8 format. Check the spool ceiling,
+  Consumption allowance, reserve, restore and startup peaks before a pin
+  or payload download. Measure allocated scratch against both budgets.
+  Reconfirm the full encrypted seed and approval after the exercise.
+  Return the exact measurement line, file digest and expected six-file
+  writer projection. A caller-provided digest is **not** qualification or
+  deployment authority. Effective replica quota, workload peaks and
+  independent encrypted approval remain outstanding.
+- **Internal synchronous startup:** before registering a keyed attempt,
+  check its restore peak and both startup peaks against one bound volume
+  sample. For each startup peak charge the future database including
+  replay and one inode in addition to existing use and reservations.
+  Before claiming, check the encrypted
   image, keys and policy against the restore. Check the post-restore
   sample against both `first_publication` and `first_write` before publishing
   capacity or a claim request. Neither phase includes the released restore

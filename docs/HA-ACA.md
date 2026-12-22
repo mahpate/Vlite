@@ -2499,8 +2499,40 @@ review; even a rewrite of the same approval bytes during the exercise
 invalidates the result. A `seed_successor_measurement_failed` error includes
 the underlying failure. Inspect any retained pin or scratch files before
 retrying. This measures the **executing binary and scratch volume**, not a
-deployed ACA replica. Both `deployable` and `qualified` remain false. Once
-the writer claims the transfer, neither preclaim step is available.
+deployed ACA replica. Both `deployable` and `qualified` remain false.
+
+**Rehearse a candidate capacity file.** For an approved but unclaimed
+transfer, change `measure_image` to `measure_capacity`. Keep its
+`acknowledgement`, `work_dir` and `scratch_bytes` and supply four more
+required fields in `step`:
+
+- `approval_sha256`: the exact `capacity_requirements` approval digest.
+- `binary_sha256`: the expected SHA-256 of the executing Linux binary.
+- `record`: the exact UTF-8 `vlite.s8-capacity-record/1` JSON **string**
+  (at most 16 KiB), not an embedded object.
+- `record_sha256`: SHA-256 of that string's UTF-8 bytes, including any
+  whitespace, before escaping it for the request.
+
+Before taking a reader pin or downloading seed payloads, the controller
+checks the record against the approved size, restore envelope, growth
+allowance and measured space and inodes. The budget plus free reserve
+must fit both the documented replica allowance and available space. The
+largest spool must cover the restored database plus the full growth
+allowance. The private keyed writer also checks its own volume before
+registering an attempt: the future database and its inode are additional
+to existing use and reservations. It checks the actual volume again at
+restore reservation and claim.
+
+`capacity_measured` returns the same `requirements` and an encrypted
+`exercise`. Retain `exercise.capacity_trial.measurement_line` exactly
+as decoded, without adding a newline. Together with the original record it
+reproduces the capacity file, including its final LF. Compare the file's
+SHA-256 with `exercise.capacity_trial.capacity_file_sha256`.
+`expected_writer_projection` includes that file alongside the five reviewed
+runtime files. This is a candidate for comparison, **not** independent
+approval, effective quota evidence, deployment or a route. `qualified` and
+`deployable` remain false. None of these preclaim steps is available after
+the writer claims the transfer.
 
 **Pending validation is separate from deployment.** The writer reads its
 control projection before claiming. With the configuration approval still

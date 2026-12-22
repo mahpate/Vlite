@@ -2679,6 +2679,7 @@ fn image_samples_report_no_inodes_for_injected_readings_and_keep_injected_failur
         dir: dir.path(),
         budget: 1 << 30,
         payload: 0,
+        candidate: None,
     };
     capacity::inject_measurement(
         dir.path(),
@@ -2719,6 +2720,7 @@ fn native_image_samples_count_distinct_inodes_and_refuse_aliased_spools() {
         dir: dir.path(),
         budget: 1 << 40,
         payload: 0,
+        candidate: None,
     };
     let reading = sample(&scratch, "restored", 1, 4096).unwrap();
     assert_eq!(reading["scratch_used_inodes"], 2, "root and image");

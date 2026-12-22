@@ -4837,6 +4837,7 @@ mod flow {
         sets: crate::server::cloud_backup::Sets,
         policy: crate::server::backup_policy::Policy,
         key: crate::EncryptionKey,
+        candidate: Option<&[u8]>,
         mount: impl FnOnce(&Path) -> Option<crate::server::secret_projection::SecretProjection>,
         live: impl FnOnce(
             &Value,
@@ -4890,7 +4891,10 @@ mod flow {
         let images = tempfile::tempdir().unwrap();
         let config = tempfile::tempdir().unwrap();
         let root = images.path().join("writer-images");
-        let capacity_file = {
+        let capacity_file = config.path().join("writer-image-capacity.json");
+        if let Some(bytes) = candidate {
+            std::fs::write(&capacity_file, bytes).unwrap();
+        } else {
             image::validate_root(&root).unwrap();
             let plan = sets.restore_plan_with_key(&base, Some(&key)).unwrap();
             let measured =
@@ -4898,7 +4902,6 @@ mod flow {
                     .unwrap();
             assert_eq!(measured["volume"]["measured"], "root");
             let overhead = 2u64 << 20;
-            let path = config.path().join("writer-image-capacity.json");
             let envelope = json!({
                 "schema": "vlite.writer-image-capacity/1",
                 "writer_profile": "disposable-v1",
@@ -4917,9 +4920,8 @@ mod flow {
                     "additional_peak_inodes": 64
                 }
             });
-            std::fs::write(&path, serde_json::to_vec(&envelope).unwrap()).unwrap();
-            path
-        };
+            std::fs::write(&capacity_file, serde_json::to_vec(&envelope).unwrap()).unwrap();
+        }
         let capacity = CapacityFile::load(&capacity_file).unwrap();
         let valid = image::validate_root(&root).unwrap();
         capacity.check_platform(&valid).unwrap();
@@ -5276,6 +5278,7 @@ mod flow {
             fixture.env.sets.clone(),
             policy,
             key,
+            None,
             |_| None,
             |ready, _, _, put, snapshot| {
                 assert!(ready.get("secret_projection").is_none());

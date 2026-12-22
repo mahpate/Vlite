@@ -1,5 +1,5 @@
 //! Offline encrypted archive exercise. Only the scratch copy and a reader
-//! pin are writable. No writer attempt, capacity profile or claim is made.
+//! pin are writable. No writer attempt, capacity approval or claim is made.
 
 use super::*;
 use crate::server::{
@@ -60,7 +60,7 @@ pub(super) fn command(
     if observed.record.epoch != epoch || observed.record.revision != revision {
         return Err(conflict());
     }
-    measure_encrypted_image(&sets, &observed, &key, &work, budget, now)
+    measure_encrypted_image(&sets, &observed, &key, &work, budget, now, None)
 }
 
 fn conflict() -> String {
@@ -87,6 +87,94 @@ fn check_scratch(work: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Proposed inputs only. A native probe and an encrypted restore do not
+/// prove the replica quota, the image's provenance or a workload ceiling.
+pub(in crate::server) struct CapacityTrial<'a> {
+    pub record: &'a str,
+    pub record_sha256: &'a str,
+    pub binary_sha256: &'a str,
+    pub growth: u64,
+    pub allowance: u64,
+}
+
+impl CapacityTrial<'_> {
+    fn check(
+        &self,
+        root: &image::Root,
+        plan: RestorePlan,
+        platform: &image::capacity::Platform,
+        volume: image::probe::VolumeMeasurement,
+    ) -> Result<(image::capacity::CapacityFile, Value), String> {
+        use crate::server::image_quarantine::CapacitySample;
+        use image::capacity::{CapacityFile, admit, generator};
+
+        let invalid =
+            || image::capacity_invalid("the candidate record or executable does not match");
+        if self.record.len() as u64 > image::capacity::MAX_CAPACITY_FILE_BYTES
+            || sha_hex(self.record.as_bytes()) != self.record_sha256
+            || platform.binary_sha256 != self.binary_sha256
+            || plan.segments != 0
+        {
+            return Err(invalid());
+        }
+        let line = image::probe::manifest("root", platform, volume).to_string();
+        let (bytes, largest) = generator::trial(self.record.as_bytes(), line.as_bytes())
+            .map_err(image::capacity_invalid)?;
+        let file = CapacityFile::parse(&bytes)?;
+        file.check_platform(root).map_err(|_| invalid())?;
+        let insufficient = || {
+            restore_error(image::space_error(
+                "candidate cannot host the encrypted writer",
+            ))
+        };
+        let restore = file.restore_peak(&plan).map_err(|_| insufficient())?;
+        let usage = image::capacity::measure(root.path())
+            .map_err(|e| image::capacity_refusal("measure candidate root", &e, true))?;
+        // This is an empty scratch root, not the writer's ledger. Use the
+        // smaller free count if the filesystem changed during the probe.
+        let fresh = CapacitySample {
+            writer_profile: "disposable-v1".into(),
+            volume: String::new(),
+            used: usage.used,
+            reserved: 0,
+            reserved_inodes: 0,
+            overhead: file.overhead_bytes,
+            budget: file.budget_bytes,
+            available_bytes: volume.available_bytes.min(usage.available_bytes),
+            available_inodes: volume.available_inodes.min(usage.available_inodes),
+            free_reserve: file.free_reserve_bytes,
+            revision: 0,
+            measurement: Some(file.measurement()),
+        };
+        if file
+            .budget_bytes
+            .checked_add(file.free_reserve_bytes)
+            .is_none_or(|bytes| bytes > self.allowance || bytes > fresh.available_bytes)
+            || plan
+                .database
+                .checked_add(self.growth)
+                .is_none_or(|bytes| bytes > largest)
+            || largest > file.budget_bytes
+        {
+            return Err(insufficient());
+        }
+        admit(&fresh, &restore).map_err(|_| insufficient())?;
+        crate::server::writer_authority::ClaimedAttempt::admit_planned(
+            &fresh,
+            plan.database,
+            self.growth,
+        )
+        .map_err(|_| insufficient())?;
+        let report = json!({
+            "record_sha256":self.record_sha256, "measurement_line":line,
+            "measurement_sha256":file.measurement_sha256, "capacity_file_sha256":file.file_sha256,
+            "largest_spool_bytes":largest, "root_used_bytes":fresh.used,
+            "available_bytes":fresh.available_bytes, "available_inodes":fresh.available_inodes,
+        });
+        Ok((file, report))
+    }
+}
+
 /// Keep the resolved key in custody and use only the caller's archive
 /// connection. Never select a replacement head while preparing scratch.
 pub(in crate::server) fn measure_encrypted_image(
@@ -96,6 +184,7 @@ pub(in crate::server) fn measure_encrypted_image(
     work: &Path,
     budget: u64,
     now: u64,
+    trial: Option<CapacityTrial<'_>>,
 ) -> Result<Value, String> {
     check_scratch(work)?;
     let scratch = cloud::private_dir(work, "encrypted-exercise-").map_err(io("create scratch"))?;
@@ -149,14 +238,21 @@ pub(in crate::server) fn measure_encrypted_image(
             )));
         }
         image::check_space(dir, required)?;
-        let pin = sets
-            .pin_reader(&head.set_id, "encrypted image exercise", now)
-            .map_err(restore_error)?;
+        let candidate = trial
+            .map(|input| input.check(&root, plan, &platform, volume))
+            .transpose()?;
         let scratch = Scratch {
             dir,
             budget,
             payload: required - cloud::RESTORE_SPACE_MARGIN,
+            candidate: candidate.as_ref().map(|(file, _)| file),
         };
+        if candidate.is_some() {
+            scratch.check(scratch.payload, 3)?;
+        }
+        let pin = sets
+            .pin_reader(&head.set_id, "encrypted image exercise", now)
+            .map_err(restore_error)?;
         let measured = exercise(sets, record, head, &pin.id, key, scratch, plan);
         if let Err(error) = sets.release_reader(&head.set_id, &pin.id) {
             return Err(fail(
@@ -182,6 +278,9 @@ pub(in crate::server) fn measure_encrypted_image(
         report["available_inodes"] = json!(volume.available_inodes);
         report["total_bytes"] = json!(volume.total_bytes);
         report["total_inodes"] = json!(volume.total_inodes);
+        if let Some((_, evidence)) = candidate {
+            report["capacity_trial"] = evidence;
+        }
         Ok(report)
     })();
     scratch.close().map_err(io("remove exercise scratch"))?;
@@ -192,6 +291,7 @@ pub(super) struct Scratch<'a> {
     pub(super) dir: &'a Path,
     pub(super) budget: u64,
     pub(super) payload: u64,
+    pub(super) candidate: Option<&'a image::capacity::CapacityFile>,
 }
 
 impl Scratch<'_> {
@@ -200,6 +300,20 @@ impl Scratch<'_> {
     fn check(&self, remaining: u64, inodes: u64) -> Result<image::capacity::Usage, String> {
         let usage = image::capacity::measure(self.dir)
             .map_err(|e| image::capacity_refusal("measure exercise scratch", &e, true))?;
+        if let Some(file) = self.candidate
+            && (usage
+                .used
+                .checked_add(remaining)
+                .and_then(|n| n.checked_add(file.overhead_bytes))
+                .is_none_or(|n| n > file.budget_bytes)
+                || remaining
+                    .checked_add(file.free_reserve_bytes)
+                    .is_none_or(|n| n > usage.available_bytes))
+        {
+            return Err(restore_error(image::space_error(
+                "the candidate budget or free reserve cannot cover the exercise",
+            )));
+        }
         if usage
             .used
             .checked_add(remaining)

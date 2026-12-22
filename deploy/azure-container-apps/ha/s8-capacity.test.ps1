@@ -278,7 +278,8 @@ foreach ($pair in @(@('Input', 'InputFields'), @('Platform', 'PlatformFields'), 
     }
 }
 Check 'drift probe json! top-level and volume keys' {
-    $manifest = [regex]::Match($probeSource, '(?s)Ok\(json!\(\{(.*?)\}\)\)')
+    Assert ($probeSource.Contains('Ok(manifest(measured, &platform, volume))')) 'Probe no longer uses the shared manifest'
+    $manifest = [regex]::Match($probeSource, '(?s)fn manifest\([^)]*\) -> Value \{\s*json!\(\{(.*?)\}\)\s*\}')
     Assert $manifest.Success 'Missing probe json! object'
     $volume = [regex]::Match($manifest.Groups[1].Value, '(?s)"volume"\s*:\s*\{(.*?)\}')
     Assert $volume.Success 'Missing probe volume'

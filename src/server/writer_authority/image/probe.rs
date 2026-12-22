@@ -27,7 +27,15 @@ pub fn command(args: &[OsString]) -> Result<Value, String> {
     let volume = volume(directory)?;
     let platform = capacity::observe_platform(directory)
         .map_err(|_| unavailable("cannot observe the running platform"))?;
-    Ok(json!({
+    Ok(manifest(measured, &platform, volume))
+}
+
+pub(in crate::server::writer_authority) fn manifest(
+    measured: &str,
+    platform: &capacity::Platform,
+    volume: VolumeMeasurement,
+) -> Value {
+    json!({
         "schema": "vlite.writer-image-measurement/1",
         "platform": platform,
         "volume": {
@@ -37,7 +45,7 @@ pub fn command(args: &[OsString]) -> Result<Value, String> {
             "total_inodes": volume.total_inodes,
             "available_inodes": volume.available_inodes,
         }
-    }))
+    })
 }
 
 fn measured_directory(root: &Path) -> Result<(&Path, &'static str), String> {

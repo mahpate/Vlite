@@ -271,6 +271,7 @@ pub(super) fn execute_over<'a>(
         Step::ApproveWriter { .. } => "bootstrap-writer-approve-configuration",
         Step::CapacityRequirements { .. } => "bootstrap-writer-capacity-requirements",
         Step::MeasureImage { .. } => "bootstrap-writer-measure-image",
+        Step::MeasureCapacity { .. } => "bootstrap-writer-measure-capacity",
         Step::PublishPending { .. } => "bootstrap-writer-publish-pending",
         Step::RenewPending { .. } => "bootstrap-writer-renew-pending",
         Step::ProbeWriter { .. } => "bootstrap-writer-probe",

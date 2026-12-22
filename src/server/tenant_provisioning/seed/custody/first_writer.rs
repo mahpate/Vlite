@@ -157,6 +157,15 @@ pub(in crate::server::tenant_provisioning) enum BootstrapStep {
         work_dir: PathBuf,
         scratch_bytes: u64,
     },
+    MeasureCapacity {
+        acknowledgement: TransferAcknowledgement,
+        work_dir: PathBuf,
+        scratch_bytes: u64,
+        approval_sha256: String,
+        binary_sha256: String,
+        record: String,
+        record_sha256: String,
+    },
     PublishPending {
         acknowledgement: TransferAcknowledgement,
     },
@@ -482,6 +491,9 @@ impl Request<'_> {
             | BootstrapStep::RenewPending { acknowledgement }
             | BootstrapStep::ProbeWriter { acknowledgement }
             | BootstrapStep::CapacityRequirements { acknowledgement }
+            | BootstrapStep::MeasureCapacity {
+                acknowledgement, ..
+            }
             | BootstrapStep::MeasureImage {
                 acknowledgement, ..
             }
@@ -500,6 +512,7 @@ impl Request<'_> {
                 | BootstrapStep::ProbeWriter { .. }
                 | BootstrapStep::ApproveWriter { .. }
                 | BootstrapStep::CapacityRequirements { .. }
+                | BootstrapStep::MeasureCapacity { .. }
                 | BootstrapStep::MeasureImage { .. }
                 | BootstrapStep::ReaderPlan { .. }
         );
@@ -742,7 +755,17 @@ impl Request<'_> {
             return Err(mismatch());
         };
         let binding = bound_target()?;
-        let (receipt, header) = bootstrap::confirmed_seed(&input, seed, &original)?;
+        // A capacity trial must not stream the seed just to find out that
+        // it cannot fit. Only this observational step defers payload checks.
+        let read_seed = || {
+            if matches!(step, BootstrapStep::MeasureCapacity { .. }) {
+                bootstrap::stored_publication(&input, seed).map(|receipt| (receipt, None))
+            } else {
+                bootstrap::confirmed_seed(&input, seed, &original)
+                    .map(|(receipt, header)| (receipt, Some(header)))
+            }
+        };
+        let (receipt, header) = read_seed()?;
         let version = owner()?;
         if *observed != digest(&(&receipt, &version, ack))? {
             return Err(mismatch());
@@ -841,7 +864,7 @@ impl Request<'_> {
         else {
             return Err(mismatch());
         };
-        if bootstrap::confirmed_seed(&input, seed, &original)?.0 != receipt {
+        if read_seed()?.0 != receipt {
             return Err(mismatch());
         }
         confirm()?;
@@ -925,6 +948,7 @@ impl Request<'_> {
                 | BootstrapStep::PublishPending { .. }
                 | BootstrapStep::RenewPending { .. }
                 | BootstrapStep::ProbeWriter { .. }
+                | BootstrapStep::MeasureCapacity { .. }
                 | BootstrapStep::MeasureImage { .. }
                 | BootstrapStep::ReaderPlan { .. } => {
                     let approval = ops.get(&name)?.ok_or_else(|| {
@@ -1010,6 +1034,7 @@ impl Request<'_> {
                 | BootstrapStep::PublishPending { .. }
                 | BootstrapStep::RenewPending { .. }
                 | BootstrapStep::CapacityRequirements { .. }
+                | BootstrapStep::MeasureCapacity { .. }
                 | BootstrapStep::MeasureImage { .. }
                     if live == record.as_ref() && live.phase == authority::Phase::Recovering =>
                 {
@@ -1039,7 +1064,12 @@ impl Request<'_> {
                         }
                         let (key, restore) = seed_restore()?;
                         let scratch = match step {
-                            BootstrapStep::MeasureImage {
+                            BootstrapStep::MeasureCapacity {
+                                work_dir,
+                                scratch_bytes,
+                                ..
+                            }
+                            | BootstrapStep::MeasureImage {
                                 work_dir,
                                 scratch_bytes,
                                 ..
@@ -1076,6 +1106,27 @@ impl Request<'_> {
                             "next_step":"retain custody; measure and qualify the encrypted writer against these requirements; no writer was deployed",
                         });
                         if let Some((work_dir, budget)) = scratch {
+                            let trial = if let BootstrapStep::MeasureCapacity {
+                                approval_sha256,
+                                record,
+                                record_sha256,
+                                binary_sha256,
+                                ..
+                            } = step
+                            {
+                                if *approval_sha256 != sha256_hex(&held.0) {
+                                    return Err(approval_mismatch());
+                                }
+                                Some(crate::server::writer_authority::CapacityTrial {
+                                    record,
+                                    record_sha256,
+                                    binary_sha256,
+                                    growth,
+                                    allowance: consumption_allowance(&plan["body"])?,
+                                })
+                            } else {
+                                None
+                            };
                             recheck()?;
                             check_approval()?;
                             let exercise =
@@ -1086,12 +1137,30 @@ impl Request<'_> {
                                     work_dir,
                                     budget,
                                     unix_ms(),
+                                    trial,
                                 )
                                 .map_err(measurement_failed)?;
-                            json!({
+                            let mut report = json!({
                                 "stage":"image_measured", "qualified":false, "deployable":false,
                                 "requirements":requirements, "exercise":exercise,
-                            })
+                            });
+                            if matches!(step, BootstrapStep::MeasureCapacity { .. }) {
+                                if bootstrap::confirmed_seed(&input, seed, &original)?.0 != receipt
+                                {
+                                    return Err(mismatch());
+                                }
+                                let hash = exercise["capacity_trial"]["capacity_file_sha256"]
+                                    .as_str()
+                                    .ok_or_else(mismatch)?;
+                                report["stage"] = json!("capacity_measured");
+                                report["expected_writer_projection"] =
+                                    runtime::successor::expected_projection(
+                                        &plan,
+                                        deployment,
+                                        hash.into(),
+                                    )?;
+                            }
+                            report
                         } else {
                             requirements
                         }
@@ -1178,7 +1247,10 @@ impl Request<'_> {
                     let expected =
                         runtime::successor::expected_projection(&plan, deployment, digest.clone())?;
                     if let Some((mut reader_plan, bytes)) = reader_plan {
-                        installed.check_initial_follower(&header, bytes)?;
+                        installed.check_initial_follower(
+                            header.as_deref().ok_or_else(mismatch)?,
+                            bytes,
+                        )?;
                         reader_plan["expected_writer_projection"] = expected;
                         verified.reverify(&sets)?;
                         reader_plan

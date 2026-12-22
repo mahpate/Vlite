@@ -36,7 +36,9 @@ pub(in crate::server) mod image;
 mod maintenance_job;
 mod planned;
 pub use maintenance_job::maintenance_command;
-pub(in crate::server) use maintenance_job::measure_image::measure_encrypted_image;
+pub(in crate::server) use maintenance_job::measure_image::{
+    CapacityTrial, measure_encrypted_image,
+};
 /// DD-009 decision 22(d): a REST request's fault-barrier site.
 #[cfg(any(test, feature = "ha-fault-barriers"))]
 pub(in crate::server) mod request_site;

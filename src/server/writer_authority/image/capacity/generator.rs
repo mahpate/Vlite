@@ -62,7 +62,6 @@ struct Record {
     overhead_bytes: u64,
     free_reserve_bytes: u64,
     /// Checked as a u64 like every record number, never carried (M:490-500).
-    #[allow(dead_code)]
     largest_spool_bytes: u64,
     restore_envelope: RestoreEnvelope,
 }
@@ -132,6 +131,23 @@ fn generate_with(
     fixtures: Fixtures,
 ) -> Result<Vec<u8>, &'static str> {
     let record = read_record(record, fixtures)?;
+    encode(&record, measurement_line)
+}
+
+/// Keep the separate spool ceiling for the encrypted trial. It is not
+/// encoded in the historical S8 capacity document.
+pub(in crate::server::writer_authority) fn trial(
+    record: &[u8],
+    measurement_line: &[u8],
+) -> Result<(Vec<u8>, u64), &'static str> {
+    let record = read_record(record, Fixtures::Refuse)?;
+    Ok((
+        encode(&record, measurement_line)?,
+        record.largest_spool_bytes,
+    ))
+}
+
+fn encode(record: &Record, measurement_line: &[u8]) -> Result<Vec<u8>, &'static str> {
     let measurement = read_measurement(measurement_line)?;
     let document = CapacityDocument {
         schema: CAPACITY_SCHEMA,

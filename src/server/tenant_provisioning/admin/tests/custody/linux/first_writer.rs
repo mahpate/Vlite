@@ -670,6 +670,49 @@ fn check_successor_https(
     assert_eq!(store.get(&object, 65_536).unwrap().etag, withdrawn);
 }
 
+fn capacity_trial(measure: &Value, measured: &Value) -> Value {
+    let capacity = &measured["requirements"];
+    let restore = &capacity["restore"];
+    let mut trial = measure.clone();
+    trial["step"]["kind"] = json!("measure_capacity");
+    trial["step"]["approval_sha256"] = capacity["approval_sha256"].clone();
+    trial["step"]["binary_sha256"] = measured["exercise"]["platform"]["binary_sha256"].clone();
+    let proposed = json!({
+        "schema":"vlite.s8-capacity-record/1",
+        "measurement_profile_id":"unqualified-test-only.encrypted-trial.item-010",
+        "budget_bytes":128u64 << 20,
+        "overhead_bytes":2u64 << 20,
+        "free_reserve_bytes":8u64 << 20,
+        "largest_spool_bytes":restore["restored_bytes"].as_u64().unwrap()
+            + capacity["first_write"]["growth_bytes"].as_u64().unwrap(),
+        "restore_envelope":{
+            "max_database_bytes":restore["database_bytes"], "max_restored_bytes":restore["restored_bytes"],
+            "max_bundle_bytes":restore["bundle_bytes"], "max_replay_segment_bytes":0,
+            "additional_peak_bytes":restore["floor_bytes"], "additional_peak_inodes":64
+        }
+    }).to_string();
+    trial["step"]["record_sha256"] = json!(sha256_hex(proposed.as_bytes()));
+    trial["step"]["record"] = json!(proposed);
+    trial
+}
+
+fn regenerate_capacity(candidate: &Value, report: &Value) -> Vec<u8> {
+    let evidence = &report["exercise"]["capacity_trial"];
+    let line = evidence["measurement_line"].as_str().unwrap().as_bytes();
+    assert_eq!(evidence["measurement_sha256"], sha256_hex(line));
+    assert_eq!(
+        evidence["record_sha256"],
+        candidate["step"]["record_sha256"]
+    );
+    let bytes = crate::server::writer_authority::image::capacity::generator::generate(
+        candidate["step"]["record"].as_str().unwrap().as_bytes(),
+        line,
+    )
+    .unwrap();
+    assert_eq!(evidence["capacity_file_sha256"], sha256_hex(&bytes));
+    bytes
+}
+
 #[test]
 fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
     let dir = seed_tests::private_dir();
@@ -1198,6 +1241,124 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
     );
     assert_eq!(exercise["restored_bytes"], restore.database);
     assert_eq!(exercise["samples"][2]["files"], 3);
+    assert!(exercise.get("capacity_trial").is_none());
+    let candidate = capacity_trial(&measure, result);
+    let proposed: Value =
+        serde_json::from_str(candidate["step"]["record"].as_str().unwrap()).unwrap();
+    let with_record = |record: &Value| {
+        let mut request = candidate.clone();
+        let text = record.to_string();
+        request["step"]["record_sha256"] = json!(sha256_hex(text.as_bytes()));
+        request["step"]["record"] = json!(text);
+        request
+    };
+    let result = execute(&candidate).unwrap();
+    let report = &result["bootstrap"];
+    assert_eq!(report["stage"], "capacity_measured");
+    assert_eq!(report["requirements"], *capacity);
+    assert_eq!(report["qualified"], false);
+    assert_eq!(report["deployable"], false);
+    let trial_exercise = &report["exercise"];
+    let evidence = &trial_exercise["capacity_trial"];
+    let line = evidence["measurement_line"].as_str().unwrap();
+    let manifest: Value = serde_json::from_str(line).unwrap();
+    assert_eq!(manifest["platform"], trial_exercise["platform"]);
+    for field in [
+        "total_bytes",
+        "total_inodes",
+        "available_bytes",
+        "available_inodes",
+    ] {
+        assert_eq!(manifest["volume"][field], trial_exercise[field]);
+    }
+    regenerate_capacity(&candidate, report);
+    let expected = &report["expected_writer_projection"];
+    assert_eq!(expected["files"].as_array().unwrap().len(), 6);
+    assert!(
+        expected["files"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("writer-image-capacity.json"))
+    );
+    assert_eq!(
+        evidence["largest_spool_bytes"],
+        proposed["largest_spool_bytes"]
+    );
+    assert_eq!(trial_exercise["samples"][2]["scratch_used_inodes"], 4);
+    assert!(
+        !report
+            .to_string()
+            .contains(&scratch.path().display().to_string())
+    );
+    let (sent, downloaded) = std::sync::mpsc::channel();
+    data.hook(Op::Get, "/objects/", move || sent.send(()).unwrap());
+    meta.fault(Op::Put, "reader-pins/", Fault::Refuse, 0, 1);
+    let mut unexpected = candidate.clone();
+    unexpected["step"]["qualified"] = json!(true);
+    assert_eq!(
+        execute(&unexpected).unwrap_err().code,
+        "operation_request_invalid"
+    );
+    for field in [
+        "record",
+        "record_sha256",
+        "binary_sha256",
+        "approval_sha256",
+    ] {
+        let mut missing = candidate.clone();
+        missing["step"].as_object_mut().unwrap().remove(field);
+        assert_eq!(
+            execute(&missing).unwrap_err().code,
+            "operation_request_invalid",
+            "{field}"
+        );
+    }
+    for (field, code) in [
+        ("approval_sha256", "successor_approval_mismatch"),
+        ("record_sha256", "seed_successor_measurement_failed"),
+        ("binary_sha256", "seed_successor_measurement_failed"),
+    ] {
+        let mut stale = candidate.clone();
+        stale["step"][field] = json!(sha256_hex(b"different"));
+        assert_eq!(execute(&stale).unwrap_err().code, code, "{field}");
+    }
+    for (pointer, value) in [
+        (
+            "/largest_spool_bytes",
+            proposed["largest_spool_bytes"].as_u64().unwrap() - 1,
+        ),
+        ("/restore_envelope/max_bundle_bytes", restore.bundle - 1),
+        ("/budget_bytes", restore.needed() + (2u64 << 20)),
+        ("/free_reserve_bytes", 2u64 << 30),
+        ("/free_reserve_bytes", u64::MAX),
+        ("/restore_envelope/additional_peak_inodes", u64::MAX),
+    ] {
+        let mut invalid = proposed.clone();
+        *invalid.pointer_mut(pointer).unwrap() = json!(value);
+        let err = execute(&with_record(&invalid)).unwrap_err();
+        assert_eq!(err.code, "seed_successor_measurement_failed", "{pointer}");
+        assert!(
+            err.message.contains("writer_image_space_insufficient"),
+            "{pointer}"
+        );
+    }
+    assert!(execute(&candidate).is_err(), "the pin fault is still armed");
+    assert!(
+        downloaded.try_recv().is_err(),
+        "no seed payload before admission and pin"
+    );
+    assert!(execute(&candidate).is_ok());
+    downloaded
+        .try_recv()
+        .expect("the admitted exercise downloaded the image");
+    let (approval, name, bytes) = (rest.memory.clone(), approval_name.clone(), saved.clone());
+    meta.hook(Op::Put, "reader-pins/", move || {
+        approval.set_raw(&name, &bytes)
+    });
+    assert_eq!(
+        execute(&candidate).unwrap_err().code,
+        "successor_approval_mismatch"
+    );
     assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 0);
     assert_eq!(stores(), before);
     assert_eq!(record(), second);
@@ -1746,6 +1907,14 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
         assert_eq!(sample[field], sized["bootstrap"]["restore"][field]);
     }
     let restore = &sized["bootstrap"]["restore"];
+    let candidate = capacity_trial(&measure, result);
+    let trial = plan(&candidate).unwrap();
+    let trial = &trial["bootstrap"];
+    assert_eq!(trial["stage"], "capacity_measured");
+    assert_eq!(trial["requirements"], sized["bootstrap"]);
+    assert_eq!(trial["deployable"], false);
+    assert_eq!(trial["qualified"], false);
+    let capacity_bytes = regenerate_capacity(&candidate, trial);
     assert_eq!(
         sample["required_scratch_bytes"],
         restore["floor_bytes"].as_u64().unwrap() + restore["restored_bytes"].as_u64().unwrap()
@@ -1851,6 +2020,7 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
         sets,
         policy,
         key.clone(),
+        Some(&capacity_bytes),
         |mount| {
             // The harness already loaded the real capacity file and wrote
             // the reviewed disposable policy, not the legacy installer's.
@@ -1878,6 +2048,7 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             assert!(plan(&launch).is_err(), "no second launch after a claim");
             assert!(plan(&review).is_err(), "no stale review after a claim");
             assert!(plan(&sizing).is_err(), "no preclaim sizing after a claim");
+            assert!(plan(&candidate).is_err(), "no capacity trial after a claim");
             assert!(
                 plan(&measure).is_err(),
                 "no measurement of a different epoch or head"
@@ -1900,6 +2071,7 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             let planned = plan(&readers).unwrap();
             let witness = &ready["secret_projection"];
             assert_eq!(witness["files"].as_array().unwrap().len(), 6);
+            assert_eq!(trial["expected_writer_projection"], *witness);
             assert_eq!(planned["bootstrap"]["expected_writer_projection"], *witness);
             // The actual pending worker renews the Serving writer's
             // admission, then stops before the manual successor checks.
@@ -2010,6 +2182,7 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             };
             let (original, _) = members.lookup(&claim.attempt.nonce).unwrap();
             let (record, file) = members.capacity_with_file(&original).unwrap().unwrap();
+            assert_eq!(file.bytes(), capacity_bytes);
             // A valid restore and a non-negative balance do not prove room
             // for the required first baseline on this post-restore volume.
             let peak = &sized["bootstrap"]["first_publication"];
@@ -2122,6 +2295,7 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
                 copy.path(),
                 128 << 20,
                 now(),
+                None,
             )
             .unwrap();
             let exact = measured["restored_bytes"].as_u64().unwrap();
