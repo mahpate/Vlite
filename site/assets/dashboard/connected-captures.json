@@ -6,7 +6,7 @@
   "capabilities": {
     "version": "0.7.13"
   },
-  "source_git_sha": "f822e0724b2e1c366414cddc540c4f158a9f8e43",
+  "source_git_sha": "fc23c46856a664a7660fef08d8f039164ef81581",
   "source_git_dirty": false,
   "format_version": 5,
   "source_assets": {
@@ -17,11 +17,11 @@
     "graph.css": "fd125471b3613335c91ec0f9cc68b1499c25a27fbfe1f683a825544cab9efe9c",
     "graph.js": "02976f38ff2a4a23b5621b2639140d9082aea425cf75cb8b0d10925696554795",
     "graph3d.js": "0ef3b257f0304211838dd46417a89197df819da168e4aae465e7b59cd7a323c5",
-    "index.html": "64979bb1472f195f688232370aa3537bb13ca632b6b181988d08ab52596b24bf",
+    "index.html": "bec21d18b972305167b43e00b821abc2eba688e23b8e6ed781f09dc27ad066ef",
     "navigation.js": "a262207d5b933cd1d6fa422cdb00933f5c352624da04cdacfedefd861867ddb6",
     "observability.js": "654e4c4323b566daf0bac4b4b16bfdd1716e8e4ec1375ecad5d7d548e81f075a",
     "style.css": "fa15156e23b486ac43693ea5f5c616f99266db538be6ee7d9424edc5605e0f52",
-    "tenant-deployments.js": "f144ecb4437b225d3baa80485fb9237a2751a094931e3cc9b54431210ac87f6b"
+    "tenant-deployments.js": "e7e5dbac3a4e1c4cf26377f854f9d1786f607e4dd853ce911cc2a95714f1517c"
   },
   "theme_sha256": "4192ff7fd37dcf8221b558863c4a55112557f6e7a3bee90c0a8045207a96987f",
   "shared_assets": {
@@ -33,7 +33,7 @@
     {
       "file": "current-sign-in.png",
       "workspace": "Sign in",
-      "sha256": "92b57a41f017468d3a3018a338a08b408fe553186e37da60c1b21f6ea60c9073"
+      "sha256": "7fc8216e97474d48d4c8bed26d29251a496efce94e4d072ddf1099e8ef23686f"
     },
     {
       "file": "current-overview-light.png",
@@ -78,12 +78,12 @@
     {
       "file": "current-search.png",
       "workspace": "Search",
-      "sha256": "0b1e5d8b66c189cb91a2016f7210f5bd8c73ec532ee22b3519da30c1d41a6a7e"
+      "sha256": "05b2e5c13e0e01679a3915363f6d25183fb9cca48c002d49fa943b0e198a0b5a"
     },
     {
       "file": "current-hybrid.png",
       "workspace": "Search",
-      "sha256": "b3d8ff4afac5eb2bbe2ce798a8eae6d1aa5f8270914a0f63f7dd7a3a92dceb8d"
+      "sha256": "9767c94ef96c12b25d8c9a38ce42e7cd62f54a6926c586fca0bba10b75b800b3"
     },
     {
       "file": "current-retrieval.png",
@@ -123,17 +123,17 @@
     {
       "file": "current-observability.png",
       "workspace": "Observability",
-      "sha256": "34e1c23b8671f8b45a8551891b785b3ae1345ed395df034feab2e425fa58b1ad"
+      "sha256": "395dbf473a71ad573f30e4f219292b2058c9e18513c02654c3e18532b3d73c69"
     },
     {
       "file": "current-feed.png",
       "workspace": "Observability",
-      "sha256": "bfcc5c41b7b4c0afaae82038463e46c1bc7c7f243b2d7a0f16b2f1ed30cefe95"
+      "sha256": "e9357d45965813caaaa1fe55430ec3e26081e3d6fa40f5b4d5209169250368ae"
     },
     {
       "file": "current-administration.png",
       "workspace": "Administration",
-      "sha256": "1c70e91488b428038baa84dd7c78344df22fb6dd945fe1dae9e363e721ab979c"
+      "sha256": "f8fe147c94d8eeb9597f8ec6c515cc491a69f66dd495d70d8387e7ec7b60e98d"
     },
     {
       "file": "current-users.png",
@@ -143,7 +143,7 @@
     {
       "file": "current-backups.png",
       "workspace": "Administration",
-      "sha256": "5cc63b8e5ff401aeb19726474c8da49770eafed965d4a6c9d8e0a9591af2336c"
+      "sha256": "1d7d12d41d664ec746c325959219c058b58ec748988ce7f28e32cf12db483df4"
     },
     {
       "file": "current-compaction.png",
@@ -153,12 +153,12 @@
     {
       "file": "current-credentials.png",
       "workspace": "Administration",
-      "sha256": "0ecd826bd27deda168707ae21679c93f6bf40e7ade111a12cb278b9e063e06c0"
+      "sha256": "5587c1ee357bf98c9d00f5adbe0da26ef735610430a050df2eb259bcd2f1362d"
     },
     {
       "file": "current-tenants.png",
       "workspace": "Administration",
-      "sha256": "f7ac4413c3dd3e1c216545cbf355a40c0226d1c8f562e240159bdd4c20728503"
+      "sha256": "0ee886bf856fe551696ecf288844b017197c35101d7a2347f21af81f4bec084a"
     },
     {
       "file": "current-automation.png",
@@ -178,12 +178,12 @@
     {
       "file": "current-replication.png",
       "workspace": "Administration",
-      "sha256": "035af3c56241277429fac1de65982ce50ff0bb932f8e8af9f541dd5801bbe58b"
+      "sha256": "fd6ecc33e8fd0b9f99e028b02173c8cd225eaebfe032baec6c5e4e56970981e8"
     },
     {
       "file": "current-developer.png",
       "workspace": "Developer Console",
-      "sha256": "f8b924434bf149f487e59aa360ac7b0ad3404e18cd822f89a1e3210fb4b25050"
+      "sha256": "7c9d722fa926c9978a4555b416dacd686c8b2f46e2c2df24544dcc762ad98ba0"
     },
     {
       "file": "current-overview-dark.png",
