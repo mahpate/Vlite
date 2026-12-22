@@ -2036,11 +2036,22 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   binary and six-file witness to a separate create-only review before
   claim. Require exact readback on retry. The record carries no credential
   or file values and does not authorize a PUT or qualify capacity.
+- **Successor delivery (partial):** `deliver_writer` reconstructs the reviewed
+  file set and binds its create-only intent to the deployment review digest
+  and version. Only a separate test admission currently permits dispatch.
+  Require a current Pending witness, the unchanged transfer, original
+  reservation and reviews, app absence and identity association. Recheck
+  after consuming the intent. An existing intent permits GET-only
+  reconciliation, including after an ambiguous write. Require the linked
+  claim to reproduce the reviewed projection for renewal, probing and
+  reader planning. Scripted ARM delivery does not prove Azure create
+  exclusivity, actuator fencing, encrypted capacity or serving freshness.
 - **Successor mount preparation (partial):** derive the six runtime files
   from recorded custody, the reviewed disposable policy and the exact
   capacity file. Check paths, operation-bound references and reviewed
   digests against the reserved app. Report only names, lengths and hashes
-  in `runtime_files`. The private writer rehearsal mounts the entire set
+  in `runtime_files`. The private writer rehearsal mounts the six values
+  from the recorded ARM request
   before restore and claim, without regenerating the policy or capacity
   at startup. This is not an ACA secret write or a deployment receipt.
   A separate identity-free Consumption app in West US 2 verified that

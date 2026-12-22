@@ -16,6 +16,7 @@ use bootstrap::{Publish, PublishReceipt};
 
 mod deployment;
 mod probe;
+pub(in crate::server::tenant_provisioning) use deployment::Admission;
 pub(in crate::server::tenant_provisioning) use probe::Probe;
 
 const BOOTSTRAP: &str = "seed-bootstrap";
@@ -154,6 +155,12 @@ pub(in crate::server::tenant_provisioning) enum BootstrapStep {
         record: String,
         measurement_line: String,
         approval: Box<deployment::Approval>,
+    },
+    DeliverWriter {
+        acknowledgement: TransferAcknowledgement,
+        record: String,
+        measurement_line: String,
+        deployment_approval_sha256: String,
     },
     /// Read-only sizing of the recorded writer configuration approval.
     CapacityRequirements {
@@ -479,7 +486,14 @@ impl Request<'_> {
             },
             None => BootstrapStep::Publish {},
         };
-        self.execute(d, &step, None, connect, || panic!("unexpected ARM probe"))
+        self.execute(
+            d,
+            &step,
+            None,
+            connect,
+            || panic!("unexpected ARM probe"),
+            None,
+        )
     }
 
     pub(in crate::server::tenant_provisioning) fn execute<'a>(
@@ -489,6 +503,7 @@ impl Request<'_> {
         expected_app: Option<&str>,
         connect: impl Fn(&Target) -> Result<Sets, ApiError>,
         open_probe: impl FnOnce() -> Result<Probe<'a>, ApiError>,
+        admission: Option<Admission<'_>>,
     ) -> Result<Outcome, ApiError> {
         let ack = match step {
             BootstrapStep::Publish {} => None,
@@ -510,6 +525,9 @@ impl Request<'_> {
             | BootstrapStep::ApproveDeployment {
                 acknowledgement, ..
             }
+            | BootstrapStep::DeliverWriter {
+                acknowledgement, ..
+            }
             | BootstrapStep::ReaderPlan {
                 acknowledgement, ..
             } => Some(acknowledgement),
@@ -522,6 +540,7 @@ impl Request<'_> {
                 | BootstrapStep::ProbeWriter { .. }
                 | BootstrapStep::ApproveWriter { .. }
                 | BootstrapStep::ApproveDeployment { .. }
+                | BootstrapStep::DeliverWriter { .. }
                 | BootstrapStep::CapacityRequirements { .. }
                 | BootstrapStep::MeasureCapacity { .. }
                 | BootstrapStep::MeasureImage { .. }
@@ -820,8 +839,10 @@ impl Request<'_> {
             _ => return Err(mismatch()),
         }
         let confirm = || {
-            check()?;
-            if bound_target()? != binding || owner()? != version {
+            if check()?.writer_binding() != original.writer_binding()
+                || bound_target()? != binding
+                || owner()? != version
+            {
                 return Err(mismatch());
             }
             Ok(())
@@ -960,6 +981,7 @@ impl Request<'_> {
             let held = match step {
                 BootstrapStep::CapacityRequirements { .. }
                 | BootstrapStep::ApproveDeployment { .. }
+                | BootstrapStep::DeliverWriter { .. }
                 | BootstrapStep::PublishPending { .. }
                 | BootstrapStep::RenewPending { .. }
                 | BootstrapStep::ProbeWriter { .. }
@@ -1047,6 +1069,7 @@ impl Request<'_> {
                 BootstrapStep::WriterPlan { .. }
                 | BootstrapStep::ApproveWriter { .. }
                 | BootstrapStep::ApproveDeployment { .. }
+                | BootstrapStep::DeliverWriter { .. }
                 | BootstrapStep::PublishPending { .. }
                 | BootstrapStep::RenewPending { .. }
                 | BootstrapStep::CapacityRequirements { .. }
@@ -1096,12 +1119,30 @@ impl Request<'_> {
                             Ok::<_, ApiError>((approval, projection))
                         };
                         if let BootstrapStep::ApproveDeployment {
-                            approval,
+                            record,
+                            measurement_line,
+                            ..
+                        }
+                        | BootstrapStep::DeliverWriter {
                             record,
                             measurement_line,
                             ..
                         } = step
                         {
+                            let saved;
+                            let (approval, dispatch) = match step {
+                                BootstrapStep::ApproveDeployment { approval, .. } => {
+                                    (approval.as_ref(), None)
+                                }
+                                BootstrapStep::DeliverWriter {
+                                    deployment_approval_sha256,
+                                    ..
+                                } => {
+                                    saved = deployment::Reviewed::load(ops, intent)?;
+                                    (&saved.approval, Some((&saved, deployment_approval_sha256)))
+                                }
+                                _ => return Err(mismatch()),
+                            };
                             let capacity = approval.reproduce(
                                 record,
                                 measurement_line,
@@ -1109,11 +1150,33 @@ impl Request<'_> {
                                 growth,
                                 consumption_allowance(&plan["body"])?,
                             )?;
-                            prepare(&capacity)?;
+                            let mounted = prepare(&capacity)?;
                             let (review, _) =
                                 deployment_draft(&capacity, &sha256_hex(record.as_bytes()))?;
-                            if review != **approval {
+                            if review != *approval {
                                 return Err(deployment::changed());
+                            }
+                            if let Some((retained, deployment_approval_sha256)) = dispatch {
+                                return retained
+                                    .dispatch(
+                                        ops,
+                                        deployment_approval_sha256,
+                                        admission,
+                                        delivery::Successor {
+                                            original: &original,
+                                            loaded: &loaded,
+                                            profile: &profile,
+                                            body: &plan["body"],
+                                            files: &mounted,
+                                            pending: &self.pending(seed),
+                                        },
+                                        publisher,
+                                        || {
+                                            recheck()?;
+                                            check_approval()
+                                        },
+                                    )
+                                    .map(Outcome::Plan);
                             }
                             recheck()?;
                             check_approval()?;
@@ -1318,18 +1381,32 @@ impl Request<'_> {
                         deployment,
                         claimed.file_sha256.clone(),
                     )?;
+                    let reviewed = deployment::Reviewed::load(ops, intent)?;
+                    let confirm_delivery = || {
+                        reviewed.confirm_claim(
+                            ops,
+                            intent,
+                            held.as_ref().ok_or_else(approval_mismatch)?,
+                            &plan,
+                            &claimed,
+                            &expected,
+                        )
+                    };
+                    confirm_delivery()?;
                     if let Some((mut reader_plan, bytes)) = reader_plan {
                         installed.check_initial_follower(
                             header.as_deref().ok_or_else(mismatch)?,
                             bytes,
                         )?;
-                        reader_plan["expected_writer_projection"] = expected;
                         verified.reverify(&sets)?;
+                        confirm_delivery()?;
+                        reader_plan["expected_writer_projection"] = expected;
                         reader_plan
                     } else {
                         let confirm_writer = || {
                             recheck()?;
                             check_approval()?;
+                            confirm_delivery()?;
                             verified.reverify(&sets)?;
                             if capacity()?.bytes() != claimed.bytes()
                                 || sets.installed_manifest(live)? != installed.head.manifest_sha256

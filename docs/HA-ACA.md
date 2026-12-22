@@ -2580,6 +2580,42 @@ The record holds no runtime values. This step sends nothing to ACA and
 leaves `qualified` and `deployable` false. A reproducible measurement is
 not independent evidence of capacity or platform admission.
 
+**Writer delivery is not enabled on Azure.** The file-only
+`bootstrap-writer` command accepts the following `step` for the original
+unclaimed transfer. Supply the exact strings from `approve_deployment`
+and the digest returned by `deployment_reviewed`, not an approval object:
+
+```json
+{
+  "kind": "deliver_writer",
+  "acknowledgement": {"report_id":"<reviewed-id>","expected_epoch":"1","expected_revision":"<reviewed-revision>"},
+  "record": "<original capacity record text>",
+  "measurement_line": "<original measurement line>",
+  "deployment_approval_sha256": "<reviewed digest>"
+}
+```
+
+Missing or changed review evidence is refused, not repaired. Even with
+matching evidence the command returns `encrypted_capacity_unqualified`
+without writing a delivery intent or contacting ARM. There is no request
+flag to qualify capacity, choose an actuator or supply credentials.
+
+The private rehearsal supplies an independent test transport. It checks
+the original reservation, key, transfer, review versions and current
+Pending witness, reads the app absent and checks the managed identity.
+Only an unambiguous create of `successor-delivery.json` followed by
+successful revalidation permits a single PUT. Reads before and after
+revalidation must match the ETag returned by that create, even if a
+replacement has identical bytes. The final read must finish within the
+Pending window. The intent contains no
+secret values. Once it exists, even after a lost response, retries can
+only read the original app. Never delete the intent to retry a create.
+`writer_dispatched` means ARM accepted the request; `writer_names_present`
+means the expected launch and secret names were observed, not their
+values. Neither means the app has claimed, is ready or serves traffic.
+After claim, renewal, probing and reader planning require the linked
+intent, original reviews and the exact capacity file from the claim.
+
 **ACA mount observation.** In a West US 2 Consumption test on 2026-12-22
 (`745521caf66c4f38b0244a90dd7b63d3`), an isolated app without ingress or
 identity mounted six public JSON markers under `/run/vlite` using the

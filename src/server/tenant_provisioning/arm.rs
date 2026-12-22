@@ -1927,6 +1927,7 @@ impl ArmClient {
             put: std::sync::atomic::AtomicBool::new(false),
             asked: std::sync::atomic::AtomicBool::new(false),
             associated: std::sync::OnceLock::new(),
+            successor: None,
         })
     }
 }
@@ -1950,6 +1951,10 @@ pub(super) struct KeyDelivery<'a> {
     /// Whether the one identity read was asked for.
     asked: std::sync::atomic::AtomicBool,
     associated: std::sync::OnceLock<ManagementSubject>,
+    /// ITEM-010: the pinned successor's six runtime files, in mount order:
+    /// public file name, secret name and SHA-256 of the exact bytes. Only
+    /// [`KeyDelivery::bind_successor`] (test-only) sets it, once.
+    successor: Option<[(&'static str, String, String); 6]>,
 }
 
 fn delivery_refused(detail: &'static str) -> ApiError {
@@ -1971,17 +1976,6 @@ fn declares_only(body: &Value, identity: &super::reader_inputs::Identity) -> boo
             .is_ok_and(|id| id.eq_ignore_ascii_case(&identity.resource_id))
 }
 
-/// Whether `value` holds a `secretRef` naming `name`.
-fn references(value: &Value, name: &str) -> bool {
-    match value {
-        Value::Array(items) => items.iter().any(|v| references(v, name)),
-        Value::Object(map) => map.iter().any(|(k, v)| {
-            (k.eq_ignore_ascii_case("secretRef") && v.as_str() == Some(name)) || references(v, name)
-        }),
-        _ => false,
-    }
-}
-
 fn wipe_secrets(secrets: &mut Value) {
     if let Value::Array(secrets) = secrets {
         for secret in secrets {
@@ -1999,6 +1993,166 @@ fn wipe_value(value: &mut Value) {
 }
 
 impl KeyDelivery<'_> {
+    /// ITEM-010 (test-only for now): pins the successor's six runtime
+    /// `files` of this adapter's operation, once, before anything is
+    /// dispatched. Each must carry its generated public name and secret
+    /// name, in mount order, with nonempty, bounded, duplicate-free JSON
+    /// object bytes; only their hashes are kept. Its create then carries
+    /// exactly those bytes and only for the matching successor profile.
+    #[cfg(test)]
+    pub(in crate::server::tenant_provisioning) fn bind_successor(
+        &mut self,
+        files: &[super::seed::custody::runtime::FileProjection; 6],
+    ) -> Result<(), ApiError> {
+        use std::sync::atomic::Ordering;
+        let dispatched = self.writer.get().is_some()
+            || self.absent.load(Ordering::SeqCst)
+            || self.put.load(Ordering::SeqCst)
+            || self.asked.load(Ordering::SeqCst);
+        if self.successor.is_some() || dispatched {
+            return Err(delivery_refused(
+                "a successor is bound once, before anything is dispatched",
+            ));
+        }
+        let refused = || delivery_refused("not the operation's six bound successor runtime files");
+        let operation = self.arm.bound.as_deref().ok_or_else(refused)?;
+        let json = |bytes: &[u8]| {
+            !bytes.is_empty()
+                && bytes.len() as u64 <= crate::server::gateway_trust::MAX_CONFIG_BYTES
+                && std::str::from_utf8(bytes).is_ok()
+                && serde_json::from_slice::<UniqueJson>(bytes)
+                    .is_ok_and(|v| v.0.as_object().is_some_and(|m| !m.is_empty()))
+        };
+        let mut pinned = Vec::with_capacity(files.len());
+        let layout = super::seed::custody::runtime::successor::references(operation);
+        for (file, (filename, secret)) in files.iter().zip(layout) {
+            if file.filename != filename
+                || file.secret_name != secret
+                || !json(&file.bytes)
+                || (filename == "writer-image-capacity.json"
+                    && file.bytes.len() as u64
+                        > crate::server::writer_authority::image::capacity::MAX_CAPACITY_FILE_BYTES)
+            {
+                return Err(refused());
+            }
+            pinned.push((filename, secret, super::sha256_hex(&file.bytes)));
+        }
+        self.successor = Some(pinned.try_into().map_err(|_| refused())?);
+        Ok(())
+    }
+
+    /// ITEM-010: whether `profile`, the trusted mapped writer at `writer`,
+    /// is exactly the pinned successor launch (no installer, no init
+    /// container, the generated argv, env, mounts and volumes, its runtime
+    /// volume naming exactly the `pinned` refs and paths), and `secrets`
+    /// exactly its key, a fresh distinct token and the pinned file bytes.
+    fn successor_matches(
+        &self,
+        writer: &str,
+        profile: &Value,
+        pinned: &[(&'static str, String, String); 6],
+        secrets: &Value,
+    ) -> bool {
+        let Some(operation) = self.arm.bound.as_deref() else {
+            return false;
+        };
+        let (Ok(reference), Some(token), Some(token_volume), Some((_, app))) = (
+            aca::seed_key_reference(operation),
+            aca::seed_token_name(operation),
+            aca::seed_token_volume(operation),
+            writer.rsplit_once('/'),
+        ) else {
+            return false;
+        };
+        let Some((key, _)) = reference.split_once('@') else {
+            return false;
+        };
+        // `successor_bound` reads a live app: the profile itself, typed,
+        // with its references as a name-only secret inventory.
+        let mut names = Vec::new();
+        if super::seed::custody::delivery::refs(profile, &mut names).is_none() {
+            return false;
+        }
+        let mut shadow = profile.clone();
+        let inventory = names
+            .iter()
+            .map(|name| serde_json::json!({"name": name}))
+            .collect();
+        let Some(configuration) = shadow
+            .pointer_mut("/properties/configuration")
+            .and_then(Value::as_object_mut)
+        else {
+            return false;
+        };
+        configuration.insert("secrets".into(), inventory);
+        let Some(typed) = shadow.as_object_mut() else {
+            return false;
+        };
+        typed.insert("type".into(), Value::from("Microsoft.App/containerApps"));
+        let runtime = serde_json::json!({
+            "name": aca::seed_runtime_mount()["volumeName"],
+            "storageType": "Secret",
+            "secrets": pinned.iter().map(|(path, name, _)| serde_json::json!({"secretRef": name, "path": path})).collect::<Vec<_>>(),
+        });
+        let Ok(args) = super::seed::custody::runtime::successor::launch_args() else {
+            return false;
+        };
+        let template = &profile["properties"]["template"];
+        let main = &template["containers"][0];
+        let env = main["env"].as_array().is_some_and(|env| {
+            env.len() == 5
+                && env[..4]
+                    .iter()
+                    .zip(aca::READER_PROJECTION_ENV)
+                    .all(|(e, name)| {
+                        e.as_object().is_some_and(|o| o.len() == 2)
+                            && e["name"] == name
+                            && e["value"].as_str().is_some_and(|v| !v.is_empty())
+                    })
+                && env[1]["value"] == app
+                && env[2]["value"] == "writer"
+                && env[3]["value"] == "1"
+                && env[4]
+                    == serde_json::json!({"name": "VLITE_ENCRYPTION_KEY_HEX", "secretRef": key})
+        });
+        let launch = aca::seed_install_operation(profile).is_none()
+            && super::seed::custody::delivery::successor_bound(operation, writer, profile, &shadow)
+                .is_some()
+            && env
+            && main["command"] == serde_json::json!(["/usr/local/bin/vlite-server"])
+            && main["args"] == args
+            && main["volumeMounts"]
+                == serde_json::json!([
+                    {"volumeName": "data", "mountPath": aca::READER_DATA_MOUNT},
+                    aca::seed_token_mount(),
+                    aca::seed_runtime_mount()
+                ])
+            && template["volumes"]
+                == serde_json::json!([
+                    {"name": "data", "storageType": "EmptyDir"},
+                    token_volume,
+                    runtime
+                ]);
+        let Some(sent) = secrets.as_array().filter(|s| s.len() == 2 + pinned.len()) else {
+            return false;
+        };
+        let value = |i: usize, name: &str| {
+            sent[i]
+                .as_object()
+                .filter(|o| o.len() == 2 && o.get("name").and_then(Value::as_str) == Some(name))
+                .and_then(|o| o.get("value")?.as_str())
+        };
+        let fresh = value(0, key)
+            .zip(value(1, &token))
+            .is_some_and(|(key, token)| {
+                super::is_hex(key, 64) && super::is_hex(token, 64) && key != token
+            });
+        let files = pinned.iter().enumerate().all(|(i, (_, name, hash))| {
+            value(i + 2, name).is_some_and(|text| super::sha256_hex(text.as_bytes()) == *hash)
+        });
+        launch && fresh && files
+    }
+
     /// The mapped, bound writer app `url` addresses, pinned on first use.
     fn writer(&self, url: &Url) -> Result<&str, ApiError> {
         use super::seed::custody::delivery::{API_VERSION as VERSION, BASE as PUBLIC};
@@ -2094,62 +2248,70 @@ impl KeyDelivery<'_> {
             .as_deref()
             .map(super::seed::custody::runtime::layout);
         let count = files.as_ref().map_or(1, |files| 3 + files.len());
-        let hex64 = |value: &str| {
-            value.len() == 64
-                && value
-                    .bytes()
-                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        };
-        let one = secrets
-            .as_array()
-            .filter(|s| s.len() == count)
-            .and_then(|s| {
-                let secret = s[0].as_object().filter(|o| o.len() == 2)?;
-                let name = secret.get("name")?.as_str()?;
-                let value = secret.get("value")?.as_str()?;
-                let key = !name.is_empty()
-                    && Some(name) != bundle.as_deref()
-                    && Some(name) != token.as_deref()
-                    && hex64(value)
-                    && references(profile, name);
-                let installer = bundle.as_deref().is_none_or(|bundle| {
-                    s[1].as_object().filter(|o| o.len() == 2).is_some_and(|o| {
-                        o.get("name").and_then(Value::as_str) == Some(bundle)
-                            && o.get("value").and_then(Value::as_str).is_some_and(|v| {
-                                (1..=super::seed::install::MAX_BUNDLE).contains(&v.len())
-                            })
-                            && references(profile, bundle)
-                    })
-                });
-                let startup = token.as_deref().is_none_or(|token| {
-                    s[2].as_object().filter(|o| o.len() == 2).is_some_and(|o| {
-                        o.get("name").and_then(Value::as_str) == Some(token)
-                            && o.get("value")
-                                .and_then(Value::as_str)
-                                .is_some_and(|v| hex64(v) && v != value)
-                            && references(profile, token)
-                    })
-                });
-                let runtime = files.as_ref().is_none_or(|files| {
-                    s[3..].iter().zip(files).all(|(secret, (_, expected))| {
-                        expected != name
-                            && secret.as_object().is_some_and(|o| o.len() == 2)
-                            && secret.get("name").and_then(Value::as_str) == Some(expected.as_str())
-                            && references(profile, expected)
-                            && secret
-                                .get("value")
-                                .and_then(Value::as_str)
-                                .is_some_and(|text| {
-                                    text.len() as u64
-                                        <= crate::server::gateway_trust::MAX_CONFIG_BYTES
-                                        && serde_json::from_str::<UniqueJson>(text).is_ok_and(|v| {
-                                            v.0.as_object().is_some_and(|m| !m.is_empty())
-                                        })
+        let one = if let Some(pinned) = &self.successor {
+            // A pinned successor is delivered only as itself: never as a
+            // key-only or installer create.
+            self.successor_matches(writer, profile, pinned, &secrets)
+                .then_some(())
+        } else {
+            let mut refs = Vec::new();
+            let valid_refs = super::seed::custody::delivery::refs(profile, &mut refs).is_some();
+            secrets
+                .as_array()
+                .filter(|s| s.len() == count)
+                .and_then(|s| {
+                    let secret = s[0].as_object().filter(|o| o.len() == 2)?;
+                    let name = secret.get("name")?.as_str()?;
+                    let value = secret.get("value")?.as_str()?;
+                    // An unbound successor must never fall back to key-only.
+                    let key = !name.is_empty()
+                        && Some(name) != bundle.as_deref()
+                        && Some(name) != token.as_deref()
+                        && super::is_hex(value, 64)
+                        && valid_refs
+                        && refs.contains(&name)
+                        && (operation.is_some()
+                            || (!aca::secret_volume(profile) && refs.iter().all(|r| *r == name)));
+                    let installer = bundle.as_deref().is_none_or(|bundle| {
+                        s[1].as_object().filter(|o| o.len() == 2).is_some_and(|o| {
+                            o.get("name").and_then(Value::as_str) == Some(bundle)
+                                && o.get("value").and_then(Value::as_str).is_some_and(|v| {
+                                    (1..=super::seed::install::MAX_BUNDLE).contains(&v.len())
                                 })
-                    })
-                });
-                (key && installer && startup && runtime).then_some(())
-            });
+                                && refs.contains(&bundle)
+                        })
+                    });
+                    let startup = token.as_deref().is_none_or(|token| {
+                        s[2].as_object().filter(|o| o.len() == 2).is_some_and(|o| {
+                            o.get("name").and_then(Value::as_str) == Some(token)
+                                && o.get("value")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|v| super::is_hex(v, 64) && v != value)
+                                && refs.contains(&token)
+                        })
+                    });
+                    let runtime = files.as_ref().is_none_or(|files| {
+                        s[3..].iter().zip(files).all(|(secret, (_, expected))| {
+                            expected != name
+                                && secret.as_object().is_some_and(|o| o.len() == 2)
+                                && secret.get("name").and_then(Value::as_str)
+                                    == Some(expected.as_str())
+                                && refs.contains(&expected.as_str())
+                                && secret
+                                    .get("value")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|text| {
+                                        text.len() as u64
+                                            <= crate::server::gateway_trust::MAX_CONFIG_BYTES
+                                            && serde_json::from_str::<UniqueJson>(text).is_ok_and(
+                                                |v| v.0.as_object().is_some_and(|m| !m.is_empty()),
+                                            )
+                                    })
+                        })
+                    });
+                    (key && installer && startup && runtime).then_some(())
+                })
+        };
         let matched = one.is_some() && expected.as_ref() == Some(&sent);
         wipe_value(&mut sent);
         if let Some(mut expected) = expected {
@@ -2198,11 +2360,12 @@ impl KeyDelivery<'_> {
                 "the management token does not carry the proven isolation actuator; nothing was sent",
             ));
         }
-        if self
-            .arm
-            .body(writer)
-            .and_then(aca::seed_install_operation)
-            .is_some()
+        if (self.successor.is_some()
+            || self
+                .arm
+                .body(writer)
+                .and_then(aca::seed_install_operation)
+                .is_some())
             && !self
                 .associated
                 .get()
@@ -2284,7 +2447,8 @@ impl super::seed::custody::delivery::Transport for KeyDelivery<'_> {
 #[cfg(all(test, target_os = "linux"))]
 pub(super) use tests::{
     ReaderAttempt, record_reader_attempt, record_reader_fleet, record_reader_origins,
-    record_successor_inventory, record_writer_inventory, record_writer_origin,
+    record_successor_attempt, record_successor_inventory, record_writer_inventory,
+    record_writer_origin,
 };
 
 #[cfg(test)]
@@ -7358,6 +7522,121 @@ mod tests {
         result
     }
 
+    /// ITEM-010 connected rehearsal: the sealed key delivery adapter of
+    /// `intent`'s operation, mapped to `plan`'s successor body and pinned to
+    /// `files`, served to `run`. With no `found` app, exactly one JWT, the
+    /// app's absent read, the identity read of `identity` and one 201 PUT
+    /// are scripted; the parsed sent body is returned. With `found`, only
+    /// the JWT and its read as created by our identity; `None` is returned.
+    #[cfg(target_os = "linux")]
+    pub(in crate::server::tenant_provisioning) fn record_successor_attempt(
+        intent: &Intent,
+        plan: &Value,
+        files: &[super::super::seed::custody::runtime::FileProjection; 6],
+        identity: &super::super::reader_inputs::Identity,
+        found: Option<&Value>,
+        run: impl FnOnce(&dyn super::super::seed::custody::delivery::Transport),
+    ) -> Option<Value> {
+        let id = plan["app_resource_id"].as_str().unwrap();
+        let body = &plan["body"];
+        let owner = format!("{OWNER_TAG}:{}", intent.tenant_id);
+        let created = |app: &Value| {
+            let mut app = app.clone();
+            app["id"] = json!(id);
+            app["name"] = json!(id.rsplit('/').next().unwrap());
+            app["systemData"] = json!({"createdBy": PRINCIPAL, "createdByType": "Application"});
+            app["properties"]["provisioningState"] = json!("Succeeded");
+            app
+        };
+        let mut steps = vec![jwt_token()];
+        match found {
+            Some(app) => steps.push(on(line("GET", id), ok(created(app)))),
+            None => {
+                let echo: Value = serde_json::from_slice(&tagged(body, &owner).unwrap()).unwrap();
+                steps.extend([
+                    on(line("GET", id), status(404)),
+                    on(
+                        format!("GET {}?api-version=2023-01-31", identity.resource_id),
+                        ok(json!({
+                            "id": identity.resource_id,
+                            "type": "Microsoft.ManagedIdentity/userAssignedIdentities",
+                            "properties": {"clientId": identity.client_id,
+                                "principalId": MI_PRINCIPAL, "tenantId": DIRECTORY},
+                        })),
+                    ),
+                    on(
+                        line("PUT", id),
+                        reply(201, &[], &created(&echo).to_string()),
+                    ),
+                ]);
+            }
+        }
+        let (listener, base) = bind();
+        let fake = serve(listener, steps);
+        let arm = adapter(&base, vec![(id.to_owned(), body.clone())], None)
+            .with_bound_creates(&intent.operation_id)
+            .unwrap()
+            .with_actuator(ACTUATOR);
+        let mut delivery = arm.key_delivery(&owner).unwrap();
+        delivery.bind_successor(files).unwrap();
+        run(&delivery);
+        let seen = fake.finish();
+        let mut puts = seen.iter().filter(|r| r.line == line("PUT", id));
+        let sent = puts
+            .next()
+            .map(|request| serde_json::from_slice(&request.body).unwrap());
+        assert_eq!(sent.is_some(), found.is_none());
+        assert!(puts.next().is_none());
+        sent
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_successor_recording_scripts_one_put_or_only_the_creator_read() {
+        let files = successor_files();
+        let (body, key) = successor_body(&files);
+        let id = bound_app();
+        let plan = json!({"app_resource_id": id, "body": body});
+        let intent = Intent {
+            schema: "vlite.tenant-operation/1".into(),
+            operation_id: BOUND_OP.into(),
+            principal: "admin".into(),
+            idempotency_key_digest: "0".repeat(64),
+            request_digest: "2".repeat(64),
+            tenant_id: OWNER.rsplit(':').next().unwrap().into(),
+            payload: Payload::Create {
+                name: "contoso".into(),
+                max_vectors: None,
+                writer_profile: "a".repeat(64),
+                initialization: "b".repeat(64),
+                resources: vec![id.clone()],
+                secret_versions: vec![],
+                archive_target: None,
+            },
+            contents: vec![],
+            created_unix_ms: 1_000,
+        };
+        let expected = successor_put(&body, successor_secrets(&key, &files));
+        let created = record_successor_attempt(&intent, &plan, &files, &mi(), None, |transport| {
+            transport.send(key_request(Method::GET, &id, None)).unwrap();
+            transport
+                .associate(key_request(Method::GET, &id, None).url(), &mi())
+                .unwrap();
+            let reply = transport
+                .send(key_request(Method::PUT, &id, Some(&expected)))
+                .unwrap();
+            assert_eq!(reply.status, 201);
+        });
+        assert_eq!(created, Some(expected));
+        let found = bound_found(&id, Some(OWNER), PRINCIPAL);
+        let resumed =
+            record_successor_attempt(&intent, &plan, &files, &mi(), Some(&found), |transport| {
+                let reply = transport.send(key_request(Method::GET, &id, None)).unwrap();
+                assert_eq!(reply.status, 200);
+            });
+        assert_eq!(resumed, None);
+    }
+
     #[cfg(target_os = "linux")]
     pub(in crate::server::tenant_provisioning) fn record_writer_origin(
         intent: &Intent,
@@ -9267,5 +9546,459 @@ mod tests {
             Err("actuator_identity_mismatch".into())
         );
         assert_eq!(fake.finish().len(), 2);
+    }
+
+    // ------------------------------------- ITEM-010 pinned successor delivery
+
+    use super::super::seed::custody::runtime::FileProjection;
+
+    /// Synthetic successor files of `BOUND_OP`, in mount order, their names
+    /// derived independently of the adapter. Each ends in LF.
+    fn successor_files() -> [FileProjection; 6] {
+        let fresh = |prefix: char, filename: &str| {
+            let hash =
+                sha256_hex(format!("vlite.seed-successor/1\0{BOUND_OP}\0{filename}").as_bytes());
+            format!("{prefix}{}-g1", &hash[..16])
+        };
+        let [trust, verify, control, archive, (policy, _)] =
+            super::super::seed::custody::runtime::layout(BOUND_OP);
+        let capacity = "writer-image-capacity.json";
+        let names = [
+            trust,
+            verify,
+            control,
+            archive,
+            (policy, fresh('p', policy)),
+            (capacity, fresh('c', capacity)),
+        ];
+        let mut n = 0;
+        names.map(|(filename, secret_name)| {
+            n += 1;
+            FileProjection {
+                filename,
+                secret_name,
+                bytes: format!("{{\"file\":{n}}}\n").into_bytes(),
+            }
+        })
+    }
+
+    /// The trusted successor profile of `BOUND_OP` mounting `files`, as the
+    /// successor plan renders it, and its key secret's name.
+    fn successor_body(files: &[FileProjection; 6]) -> (Value, String) {
+        let reference = aca::seed_key_reference(BOUND_OP).unwrap();
+        let key = reference.split_once('@').unwrap().0.to_owned();
+        let id = bound_app();
+        let (_, name) = id.rsplit_once('/').unwrap();
+        let mut args = aca::seed_launch_args(true);
+        args.as_array_mut().unwrap().splice(
+            ..1,
+            [
+                "--writer-profile",
+                "disposable-v1",
+                "--writer-image-root",
+                "/data/writer-images",
+                "--writer-image-capacity-file",
+                "/run/vlite/writer-image-capacity.json",
+            ]
+            .map(Value::from),
+        );
+        args.as_array_mut()
+            .unwrap()
+            .push(json!("--archive-before-ack"));
+        let mut env: Vec<Value> = aca::READER_PROJECTION_ENV
+            .into_iter()
+            .zip(["deployment-1", name, "writer", "1"])
+            .map(|(k, v)| json!({"name": k, "value": v}))
+            .collect();
+        env.push(json!({"name": "VLITE_ENCRYPTION_KEY_HEX", "secretRef": key}));
+        let projections: Vec<Value> = files
+            .iter()
+            .map(|f| json!({"secretRef": f.secret_name, "path": f.filename}))
+            .collect();
+        let body = json!({
+            "location": "westus2",
+            "identity": declared(),
+            "properties": {
+                "managedEnvironmentId": format!("{SCOPE}/managedEnvironments/env-1"),
+                "configuration": {"activeRevisionsMode": "Single",
+                    "ingress": {"external": false, "targetPort": 8080, "allowInsecure": false}},
+                "template": {
+                    "scale": {"minReplicas": 1, "maxReplicas": 1},
+                    "containers": [{
+                        "name": "vlite", "image": IMAGE,
+                        "command": ["/usr/local/bin/vlite-server"], "args": args, "env": env,
+                        "resources": {"cpu": 0.5, "memory": "1Gi"},
+                        "volumeMounts": [{"volumeName": "data", "mountPath": "/data"},
+                            aca::seed_token_mount(), aca::seed_runtime_mount()]
+                    }],
+                    "volumes": [{"name": "data", "storageType": "EmptyDir"},
+                        aca::seed_token_volume(BOUND_OP).unwrap(),
+                        {"name": aca::seed_runtime_mount()["volumeName"], "storageType": "Secret",
+                            "secrets": projections}]
+                }
+            }
+        });
+        assert!(aca::seed_install_operation(&body).is_none());
+        (body, key)
+    }
+
+    /// The eight secrets of a successor create: key, token, six files.
+    fn successor_secrets(key: &str, files: &[FileProjection; 6]) -> Vec<Value> {
+        let mut secrets = vec![
+            json!({"name": key, "value": SEED}),
+            json!({"name": aca::seed_token_name(BOUND_OP).unwrap(), "value": "f".repeat(64)}),
+        ];
+        secrets.extend(files.iter().map(
+            |f| json!({"name": f.secret_name, "value": std::str::from_utf8(&f.bytes).unwrap()}),
+        ));
+        secrets
+    }
+
+    fn successor_put(body: &Value, secrets: Vec<Value>) -> Value {
+        let mut sent: Value = serde_json::from_slice(&tagged(body, OWNER).unwrap()).unwrap();
+        sent["properties"]["configuration"]["secrets"] = Value::Array(secrets);
+        sent
+    }
+
+    fn successor_adapter(base: &str, body: &Value) -> ArmClient {
+        adapter(base, vec![(bound_app(), body.clone())], None)
+            .with_bound_creates(BOUND_OP)
+            .unwrap()
+            .with_actuator(ACTUATOR)
+    }
+
+    /// Without a pinned successor, a successor profile (six-file runtime
+    /// volume, no installer) never falls back to a key-only create, and its
+    /// eight secrets are refused too. Nothing is PUT.
+    #[test]
+    fn key_delivery_of_an_unbound_successor_profile_sends_nothing() {
+        let id = bound_app();
+        let files = successor_files();
+        let (body, key) = successor_body(&files);
+        let (listener, base) = bind();
+        let fake = serve(
+            listener,
+            vec![jwt_token(), on(line("GET", &id), status(404))],
+        );
+        let arm = successor_adapter(&base, &body);
+        let delivery = arm.key_delivery(OWNER).unwrap();
+        sent(&delivery, key_request(Method::GET, &id, None)).unwrap();
+        let all = successor_secrets(&key, &files);
+        for secrets in [vec![all[0].clone()], all[..2].to_vec(), all.clone()] {
+            assert_eq!(
+                sent(
+                    &delivery,
+                    key_request(Method::PUT, &id, Some(&successor_put(&body, secrets)))
+                ),
+                Err("writer_key_delivery_refused".into())
+            );
+        }
+        assert_eq!(fake.finish().len(), 2);
+    }
+
+    /// A pinned successor's one create carries exactly the bound key, a
+    /// fresh distinct token and the six pinned files byte for byte, only
+    /// after an absent read and a proven identity association; nothing else.
+    #[test]
+    fn key_delivery_of_a_pinned_successor_sends_exactly_its_eight_secrets() {
+        let id = bound_app();
+        let files = successor_files();
+        let (body, key) = successor_body(&files);
+        let (listener, base) = bind();
+        let fake = serve(
+            listener,
+            vec![
+                jwt_token(),
+                on(line("GET", &id), status(404)),
+                on(mi_line(), ok(mi_found())),
+                on(
+                    line("PUT", &id),
+                    reply(
+                        201,
+                        &[],
+                        &bound_found(&id, Some(OWNER), PRINCIPAL).to_string(),
+                    ),
+                ),
+            ],
+        );
+        let arm = successor_adapter(&base, &body);
+        let mut delivery = arm.key_delivery(OWNER).unwrap();
+        delivery.bind_successor(&files).unwrap();
+        // Pinned once only.
+        assert_eq!(
+            delivery.bind_successor(&files).unwrap_err().code,
+            "writer_key_delivery_refused"
+        );
+        sent(&delivery, key_request(Method::GET, &id, None)).unwrap();
+        associate(&delivery, &id, &mi()).unwrap();
+        let all = successor_secrets(&key, &files);
+        let edit = |f: &dyn Fn(&mut Vec<Value>)| {
+            let mut secrets = all.clone();
+            f(&mut secrets);
+            successor_put(&body, secrets)
+        };
+        let mut bad = vec![
+            // Downgrades and partial inventories.
+            edit(&|s| s.truncate(1)),
+            edit(&|s| s.truncate(2)),
+            edit(&|s| s.truncate(7)),
+            edit(&|s| s.push(json!({"name": "x", "value": "{\"a\":1}"}))),
+            // The key: renamed, not 64 lowercase hex, an extra member.
+            edit(&|s| s[0]["name"] = json!("seed-key")),
+            edit(&|s| s[0]["value"] = json!(SEED.to_ascii_uppercase())),
+            edit(&|s| s[0]["keyVaultUrl"] = json!("https://x")),
+            // The token: the key's value, not fresh hex, misnamed, swapped.
+            edit(&|s| s[1]["value"] = json!(SEED)),
+            edit(&|s| s[1]["value"] = json!("f".repeat(63))),
+            edit(&|s| s[1]["name"] = json!("t0000000000000000-g1")),
+            edit(&|s| s.swap(0, 1)),
+            // Files: reordered, ref-swapped, altered, LF dropped, unexpected.
+            edit(&|s| s.swap(2, 3)),
+            edit(&|s| {
+                let value = s[2]["value"].take();
+                s[2]["value"] = s[3]["value"].take();
+                s[3]["value"] = value;
+            }),
+            edit(&|s| s[4]["value"] = json!("{\"file\":9}\n")),
+            edit(&|s| s[7]["value"] = json!("{\"file\":6}")),
+            edit(&|s| s[7]["value"] = json!("{\"file\":6}\r\n")),
+            edit(&|s| s[7]["name"] = json!("c0000000000000000-g1")),
+            edit(&|s| s[5]["keyVaultUrl"] = json!("https://x")),
+        ];
+        let mut init = successor_put(&body, all.clone());
+        init["properties"]["template"]["initContainers"] =
+            json!([{"name": "foreign", "image": "busybox"}]);
+        bad.push(init);
+        for request in &bad {
+            assert_eq!(
+                sent(&delivery, key_request(Method::PUT, &id, Some(request))),
+                Err("writer_key_delivery_refused".into())
+            );
+        }
+        let good = successor_put(&body, all.clone());
+        assert_eq!(
+            sent(&delivery, key_request(Method::PUT, &id, Some(&good)))
+                .unwrap()
+                .0,
+            201
+        );
+        assert_eq!(
+            sent(&delivery, key_request(Method::PUT, &id, Some(&good))),
+            Err("writer_key_delivery_refused".into())
+        );
+        let seen = fake.finish();
+        assert_eq!(seen.len(), 4);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&seen[3].body).unwrap(),
+            good
+        );
+    }
+
+    /// A pinned successor still needs the identity association (never asked,
+    /// or another subject) and the proven actuator; no PUT is sent.
+    #[test]
+    fn key_delivery_of_a_pinned_successor_needs_its_identity_and_actuator() {
+        let id = bound_app();
+        let files = successor_files();
+        let (body, key) = successor_body(&files);
+        let good = successor_put(&body, successor_secrets(&key, &files));
+        // Never associated.
+        let (listener, base) = bind();
+        let fake = serve(
+            listener,
+            vec![jwt_token(), on(line("GET", &id), status(404))],
+        );
+        let arm = successor_adapter(&base, &body);
+        let mut delivery = arm.key_delivery(OWNER).unwrap();
+        delivery.bind_successor(&files).unwrap();
+        sent(&delivery, key_request(Method::GET, &id, None)).unwrap();
+        assert_eq!(
+            sent(&delivery, key_request(Method::PUT, &id, Some(&good))),
+            Err("identity_association_unproven".into())
+        );
+        assert_eq!(fake.finish().len(), 2);
+        // A failed association (another client ID) refuses the create.
+        for (why, read) in unassociated() {
+            let (listener, base) = bind();
+            let fake = serve(
+                listener,
+                vec![jwt_token(), on(line("GET", &id), status(404)), read],
+            );
+            let arm = successor_adapter(&base, &body);
+            let mut delivery = arm.key_delivery(OWNER).unwrap();
+            delivery.bind_successor(&files).unwrap();
+            sent(&delivery, key_request(Method::GET, &id, None)).unwrap();
+            assert!(associate(&delivery, &id, &mi()).is_err(), "{why}");
+            assert_eq!(
+                sent(&delivery, key_request(Method::PUT, &id, Some(&good))),
+                Err("identity_association_unproven".into()),
+                "{why}"
+            );
+            let seen = fake.finish();
+            assert!(seen.iter().all(|r| !r.line.starts_with("PUT")), "{why}");
+        }
+        // Another actuator: nothing is PUT.
+        let (listener, base) = bind();
+        let fake = serve(
+            listener,
+            vec![jwt_token(), on(line("GET", &id), status(404))],
+        );
+        let arm = adapter(&base, vec![(id.clone(), body.clone())], None)
+            .with_bound_creates(BOUND_OP)
+            .unwrap()
+            .with_actuator("88888888-0000-0000-0000-000000000000");
+        let mut delivery = arm.key_delivery(OWNER).unwrap();
+        delivery.bind_successor(&files).unwrap();
+        sent(&delivery, key_request(Method::GET, &id, None)).unwrap();
+        assert_eq!(
+            sent(&delivery, key_request(Method::PUT, &id, Some(&good))),
+            Err("actuator_identity_mismatch".into())
+        );
+        assert_eq!(fake.finish().len(), 2);
+    }
+
+    /// Only the operation's exact six nonempty JSON files bind, once, before
+    /// anything is dispatched; the trusted profile must mount exactly them
+    /// with no init container or foreign override, and an installer or
+    /// key-only profile never takes the successor branch.
+    #[test]
+    fn a_successor_binds_only_its_six_files_to_a_matching_profile() {
+        let id = bound_app();
+        let files = successor_files();
+        let (body, key) = successor_body(&files);
+        let fresh = || successor_files();
+        let mut cases: Vec<[FileProjection; 6]> = Vec::new();
+        let mut renamed = fresh();
+        renamed[5].filename = "archive-policy.json";
+        cases.push(renamed);
+        let mut swapped = fresh();
+        swapped.swap(4, 5);
+        cases.push(swapped);
+        let mut misnamed = fresh();
+        misnamed[4].secret_name = "p0000000000000000-g1".into();
+        cases.push(misnamed);
+        for bytes in [
+            &b""[..],
+            b"not json",
+            b"{}",
+            b"[1]",
+            b"{\"a\":1,\"a\":2}",
+            b"{\"a\":\"\xff\"}",
+        ] {
+            let mut set = fresh();
+            set[5].bytes = bytes.to_vec();
+            cases.push(set);
+        }
+        let mut large = fresh();
+        large[0].bytes = format!(
+            "{{\"a\":\"{}\"}}",
+            "x".repeat(crate::server::gateway_trust::MAX_CONFIG_BYTES as usize)
+        )
+        .into_bytes();
+        cases.push(large);
+        let arm = successor_adapter("http://127.0.0.1:9", &body);
+        for set in &cases {
+            let mut delivery = arm.key_delivery(OWNER).unwrap();
+            assert_eq!(
+                delivery.bind_successor(set).unwrap_err().code,
+                "writer_key_delivery_refused"
+            );
+            // A refused bind pins nothing: the exact set still binds.
+            delivery.bind_successor(&files).unwrap();
+        }
+        // After any dispatch, nothing binds.
+        let (listener, base) = bind();
+        let fake = serve(
+            listener,
+            vec![jwt_token(), on(line("GET", &id), status(404))],
+        );
+        let arm = successor_adapter(&base, &body);
+        let mut delivery = arm.key_delivery(OWNER).unwrap();
+        sent(&delivery, key_request(Method::GET, &id, None)).unwrap();
+        assert_eq!(
+            delivery.bind_successor(&files).unwrap_err().code,
+            "writer_key_delivery_refused"
+        );
+        fake.finish();
+
+        // Profiles that are not exactly the pinned successor refuse its
+        // eight secrets and the key alone.
+        let profile = |edit: &dyn Fn(&mut Value)| {
+            let mut body = body.clone();
+            edit(&mut body);
+            body
+        };
+        let mut other = fresh();
+        other[5].secret_name = "c0000000000000000-g1".into();
+        let (installer, _) = installer_body();
+        let profiles = [
+            // Ref-swapped and unexpected runtime files.
+            profile(&|b| {
+                let secrets = &mut b["properties"]["template"]["volumes"][2]["secrets"];
+                let first = secrets[0]["path"].take();
+                secrets[0]["path"] = secrets[1]["path"].take();
+                secrets[1]["path"] = first;
+            }),
+            successor_body(&other).0,
+            profile(&|b| {
+                b["properties"]["template"]["volumes"][2]["secrets"][5]["path"] =
+                    json!("../capacity.json")
+            }),
+            // An init container, an extra or literal env override.
+            profile(&|b| {
+                b["properties"]["template"]["initContainers"] =
+                    json!([{"name": "foreign", "image": "busybox"}])
+            }),
+            profile(&|b| {
+                b["properties"]["template"]["containers"][0]["env"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"name": "VLITE_X", "value": "1"}))
+            }),
+            profile(&|b| {
+                b["properties"]["template"]["containers"][0]["env"][4] =
+                    json!({"name": "VLITE_ENCRYPTION_KEY_HEX", "value": SEED})
+            }),
+            profile(&|b| {
+                b["properties"]["template"]["containers"][0]["env"][2]["value"] = json!("reader")
+            }),
+            profile(&|b| {
+                b["properties"]["template"]["containers"][0]["args"][5] =
+                    json!("/tmp/writer-image-capacity.json")
+            }),
+            profile(&|b| {
+                b["properties"]["template"]["containers"][0]["volumeMounts"][2]["mountPath"] =
+                    json!("/tmp")
+            }),
+            installer,
+            key_body(),
+        ];
+        for profile in profiles {
+            let (listener, base) = bind();
+            let fake = serve(
+                listener,
+                vec![jwt_token(), on(line("GET", &id), status(404))],
+            );
+            let arm = successor_adapter(&base, &profile);
+            let mut delivery = arm.key_delivery(OWNER).unwrap();
+            delivery.bind_successor(&files).unwrap();
+            sent(&delivery, key_request(Method::GET, &id, None)).unwrap();
+            let all = successor_secrets(&key, &files);
+            for secrets in [
+                all.clone(),
+                vec![all[0].clone()],
+                vec![json!({"name": "seed-key", "value": SEED})],
+            ] {
+                assert_eq!(
+                    sent(
+                        &delivery,
+                        key_request(Method::PUT, &id, Some(&successor_put(&profile, secrets)))
+                    ),
+                    Err("writer_key_delivery_refused".into()),
+                    "{profile}"
+                );
+            }
+            assert_eq!(fake.finish().len(), 2);
+        }
     }
 }

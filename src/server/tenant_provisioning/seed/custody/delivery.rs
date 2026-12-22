@@ -14,6 +14,8 @@
 //! intent (binding the bundle's digest, never the token) is created before
 //! the body exists; once it exists no value is sent again, only the app is
 //! read back.
+//! A disposable successor uses a separate reviewed intent and admission,
+//! a fresh token and six projected files instead of an installer bundle.
 //!
 //! Delivery follows `seed-writer`: nothing is read or sent until the exact
 //! seed for this writer is published to its configured storage and still
@@ -162,7 +164,10 @@ pub(super) fn environments(app: &Value) -> Vec<&str> {
 }
 
 /// Every `secretRef` anywhere in `value` (`None` if one is not a string).
-fn refs<'a>(value: &'a Value, found: &mut Vec<&'a str>) -> Option<()> {
+pub(in crate::server::tenant_provisioning) fn refs<'a>(
+    value: &'a Value,
+    found: &mut Vec<&'a str>,
+) -> Option<()> {
     match value {
         Value::Array(items) => items.iter().try_for_each(|v| refs(v, found)),
         Value::Object(map) => map.iter().try_for_each(|(k, v)| {
@@ -340,6 +345,20 @@ fn bound(
     environment: &str,
     name: &str,
 ) -> bool {
+    common_origin(found, body, writer, owner, environment)
+        && found.pointer("/properties/configuration/secrets") == Some(&secret_names(name, body))
+        && init_bound(found, body)
+        && matches!((container(found), container(body)), (Some(live), Some(want))
+            if ["name", "image", "command", "args", "env", "volumeMounts"].iter().all(|k| live.get(k) == want.get(k)))
+}
+
+fn common_origin(
+    found: &Value,
+    body: &Value,
+    writer: &str,
+    owner: &str,
+    environment: &str,
+) -> bool {
     let live = environments(found);
     found
         .get("id")
@@ -349,9 +368,7 @@ fn bound(
             .get("type")
             .and_then(Value::as_str)
             .is_some_and(|t| t.eq_ignore_ascii_case("Microsoft.App/containerApps"))
-        && found.pointer("/properties/configuration/secrets") == Some(&secret_names(name, body))
         && !aca::identity_drift(Some(body), found)
-        && init_bound(found, body)
         && found.pointer("/properties/template/volumes")
             == body.pointer("/properties/template/volumes")
         && digest::observed_digest(body, found) == digest::config_digest(body)
@@ -362,9 +379,108 @@ fn bound(
             .and_then(|t| t.get(aca::OWNER_TAG))
             .and_then(Value::as_str)
             == Some(owner)
-        && matches!((container(found), container(body)), (Some(live), Some(want))
-            if ["name", "image", "command", "args", "env", "volumeMounts"].iter().all(|k| live.get(k) == want.get(k)))
 }
+
+pub(super) struct Successor<'a> {
+    pub(super) original: &'a Original,
+    pub(super) loaded: &'a Loaded,
+    pub(super) profile: &'a aca::Profile,
+    pub(super) body: &'a Value,
+    pub(super) files: &'a [runtime::FileProjection; 6],
+    pub(super) pending: &'a projection::Pending,
+}
+
+impl Successor<'_> {
+    /// The original bootstrap already excludes cancellation. Consume a
+    /// separate create-only intent, never a second install or transfer.
+    pub(super) fn deliver(
+        &self,
+        ops: &Operations,
+        arm: &dyn Transport,
+        record: &[u8],
+        recheck: impl Fn() -> Result<projection::Projection, ApiError>,
+    ) -> Result<Delivery, ApiError> {
+        let intent = &self.loaded.intent;
+        let op = &intent.operation_id;
+        let writer = &self.original.writer;
+        let owner = format!("{}:{}", aca::OWNER_TAG, intent.tenant_id);
+        let url = writer_url(writer)?;
+        let environments = environments(self.body);
+        let [environment] = environments.as_slice() else {
+            return Err(launch());
+        };
+        let key = ops.name(op, SUCCESSOR_INTENT);
+        let verify = || {
+            let (saved, version) = ops.get(&key)?.ok_or_else(unconfirmed)?;
+            if saved != record || version.trim().is_empty() {
+                return Err(mismatch());
+            }
+            Ok(version)
+        };
+        let confirm = |version: &str| {
+            let window = recheck()?;
+            if verify()? != version {
+                return Err(mismatch());
+            }
+            window.check_window(crate::server::serve_mode::unix_ms())
+        };
+        let reconcile = || {
+            let version = verify()?;
+            let found = observe(arm, &url).flatten().ok_or_else(unconfirmed)?;
+            if !common_origin(&found, self.body, writer, &owner, environment)
+                || successor_bound(op, writer, self.body, &found).is_none()
+                || found
+                    .pointer("/properties/provisioningState")
+                    .and_then(Value::as_str)
+                    != Some("Succeeded")
+            {
+                return Err(target());
+            }
+            confirm(&version)?;
+            Ok(Delivery::NamesPresent)
+        };
+        if ops.get(&key)?.is_some() {
+            return reconcile();
+        }
+        let reference = aca::seed_key_reference(op)?;
+        let (name, _) = reference.split_once('@').ok_or_else(launch)?;
+        let token = aca::seed_token_name(op).ok_or_else(launch)?;
+        let identity = installer_identity(ops, self.loaded, self.profile, self.body)?;
+        if self.original.reference != reference
+            || identity.nil_client()
+            || !runtime::matches_identity(self.body, &identity)
+        {
+            return Err(launch());
+        }
+        if observe(arm, &url).ok_or_else(target)?.is_some() {
+            return Err(target());
+        }
+        arm.associate(&url, &identity)?;
+        recheck()?;
+        // A lost Blob response that reads back as applied is not permission
+        // to send. Only the caller with an unambiguous create may do so.
+        let Some(version) = ops.create_version(&key, record)? else {
+            return reconcile();
+        };
+        if verify()? != version {
+            return Err(mismatch());
+        }
+        confirm(&version)?;
+        let launch = Launch::Successor {
+            token: &token,
+            files: self.files,
+        };
+        match self
+            .original
+            .create_writer(arm, url, self.body, name, launch, &owner)
+        {
+            Ok(reply) if (200..300).contains(&reply.status) => Ok(Delivery::Dispatched),
+            _ => Err(unconfirmed()),
+        }
+    }
+}
+
+pub(super) const SUCCESSOR_INTENT: &str = "successor-delivery.json";
 
 /// Delivers the retained original to the writer linked to `deployment`, at
 /// most once. Only the locked admin's custody can supply the original;
@@ -689,13 +805,13 @@ pub(in crate::server::tenant_provisioning) fn deliver(
         recheck(pending)?;
     }
     let installer = match (install, bundle.as_deref(), bootstrap.as_ref()) {
-        (Some((bundle, token)), Some(bytes), Some((files, _, _))) => Some(Installer {
+        (Some((bundle, token)), Some(bytes), Some((files, _, _))) => Launch::Installer {
             bundle,
             bytes,
             token,
             files,
-        }),
-        (None, None, None) => None,
+        },
+        (None, None, None) => Launch::KeyOnly,
         _ => return Err(unconfirmed()),
     };
     match original.create_writer(arm, url, body, name, installer, &owner) {
@@ -1291,11 +1407,6 @@ pub(in crate::server::tenant_provisioning) fn provenance(
     }))
 }
 
-/// Where a create's key value and a generated installer's startup token
-/// value sit in the one value-bearing body.
-const KEY_VALUE: &str = "/properties/configuration/secrets/0/value";
-const TOKEN_VALUE: &str = "/properties/configuration/secrets/2/value";
-
 /// A fresh inert startup token (W-AUTH): 32 CSPRNG bytes as 64 lowercase
 /// hex, independent of the key and the bundle. Minted only for the one
 /// create, never returned, logged, stored or derivable afterwards.
@@ -1311,11 +1422,18 @@ fn startup_token() -> Result<String, ApiError> {
     Ok(token)
 }
 
-struct Installer<'a> {
-    bundle: &'a str,
-    bytes: &'a [u8],
-    token: &'a str,
-    files: &'a [runtime::FileProjection; 5],
+enum Launch<'a> {
+    KeyOnly,
+    Installer {
+        bundle: &'a str,
+        bytes: &'a [u8],
+        token: &'a str,
+        files: &'a [runtime::FileProjection; 5],
+    },
+    Successor {
+        token: &'a str,
+        files: &'a [runtime::FileProjection; 6],
+    },
 }
 
 impl Original {
@@ -1329,20 +1447,34 @@ impl Original {
         url: Url,
         body: &Value,
         name: &str,
-        install: Option<Installer<'_>>,
+        launch: Launch<'_>,
         owner: &str,
     ) -> Result<Reply, ApiError> {
         let mut body = body.clone();
         body["tags"][aca::OWNER_TAG] = json!(owner);
         let mut secrets = vec![json!({"name": name, "value": "0".repeat(64)})];
-        if let Some(installer) = &install {
-            let value = std::str::from_utf8(installer.bytes).map_err(|_| refused())?;
-            secrets.push(json!({"name": installer.bundle, "value": value}));
-            secrets.push(json!({"name": installer.token, "value": "0".repeat(64)}));
-            for file in installer.files {
-                let value = std::str::from_utf8(&file.bytes).map_err(|_| refused())?;
-                secrets.push(json!({"name": file.secret_name, "value": value}));
+        let (token, files): (_, &[runtime::FileProjection]) = match launch {
+            Launch::KeyOnly => (None, &[]),
+            Launch::Installer {
+                bundle,
+                bytes,
+                token,
+                files,
+            } => {
+                let value = std::str::from_utf8(bytes).map_err(|_| refused())?;
+                secrets.push(json!({"name": bundle, "value": value}));
+                (Some(token), files)
             }
+            Launch::Successor { token, files } => (Some(token), files),
+        };
+        let token_index = token.map(|name| {
+            let index = secrets.len();
+            secrets.push(json!({"name": name, "value": "0".repeat(64)}));
+            index
+        });
+        for file in files {
+            let value = std::str::from_utf8(&file.bytes).map_err(|_| refused())?;
+            secrets.push(json!({"name": file.secret_name, "value": value}));
         }
         // Size the buffer first so serialization never reallocates a value.
         body["properties"]["configuration"]["secrets"] = Value::Array(secrets);
@@ -1351,14 +1483,16 @@ impl Original {
         let value = String::from_utf8(encoded.to_vec()).map_err(|_| refused());
         crate::crypto::wipe(&mut encoded);
         let wipe = |body: &mut Value| {
-            for at in [KEY_VALUE, TOKEN_VALUE] {
-                if let Some(Value::String(value)) = body.pointer_mut(at).map(Value::take) {
+            for at in std::iter::once(0).chain(token_index) {
+                if let Value::String(value) =
+                    body["properties"]["configuration"]["secrets"][at]["value"].take()
+                {
                     crate::crypto::wipe(&mut value.into_bytes());
                 }
             }
         };
         body["properties"]["configuration"]["secrets"][0]["value"] = Value::String(value?);
-        if install.is_some() {
+        if let Some(index) = token_index {
             let token = match startup_token() {
                 Ok(token) => token,
                 Err(e) => {
@@ -1367,8 +1501,9 @@ impl Original {
                 }
             };
             // Never the key's value (a 2^-256 event, refused all the same).
-            let distinct = body.pointer(KEY_VALUE).and_then(Value::as_str) != Some(&token);
-            body["properties"]["configuration"]["secrets"][2]["value"] = Value::String(token);
+            let secrets = &mut body["properties"]["configuration"]["secrets"];
+            let distinct = secrets[0]["value"].as_str() != Some(&token);
+            secrets[index]["value"] = Value::String(token);
             if !distinct {
                 wipe(&mut body);
                 return Err(refused());

@@ -2041,11 +2041,11 @@ mod linux {
         /// identity association asked (sending nothing) and refuses it when
         /// `unassociated`.
         #[derive(Default)]
-        struct Arm {
+        pub(super) struct Arm {
             replies: RefCell<VecDeque<Result<Reply, ApiError>>>,
             sent: RefCell<Vec<Sent>>,
             associated: RefCell<Vec<(String, Identity)>>,
-            unassociated: bool,
+            pub(super) unassociated: bool,
             storage: Option<Value>,
         }
 
@@ -2085,28 +2085,28 @@ mod linux {
             }
         }
 
-        fn arm(replies: impl IntoIterator<Item = Result<Reply, ApiError>>) -> Arm {
+        pub(super) fn arm(replies: impl IntoIterator<Item = Result<Reply, ApiError>>) -> Arm {
             Arm {
                 replies: RefCell::new(replies.into_iter().collect()),
                 ..Arm::default()
             }
         }
 
-        fn status(status: u16) -> Result<Reply, ApiError> {
+        pub(super) fn status(status: u16) -> Result<Reply, ApiError> {
             Ok(Reply {
                 status,
                 bytes: Vec::new(),
             })
         }
 
-        fn found(app: &Value) -> Result<Reply, ApiError> {
+        pub(super) fn found(app: &Value) -> Result<Reply, ApiError> {
             Ok(Reply {
                 status: 200,
                 bytes: app.to_string().into_bytes(),
             })
         }
 
-        fn methods(arm: &Arm) -> Vec<String> {
+        pub(super) fn methods(arm: &Arm) -> Vec<String> {
             arm.sent.borrow().iter().map(|s| s.0.clone()).collect()
         }
 

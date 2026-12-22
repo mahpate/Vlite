@@ -168,6 +168,13 @@ pub(super) fn active_challenge(
 }
 
 impl Projection {
+    pub(super) fn check_window(&self, now: u64) -> Result<(), ApiError> {
+        if !(self.read_start_unix_ms..self.deadline_unix_ms).contains(&now) {
+            return Err(stale());
+        }
+        Ok(())
+    }
+
     fn valid(&self, tenant: &str, s_ctl_ms: u64) -> bool {
         self.schema == SCHEMA
             && self.tenant_id == tenant
@@ -400,9 +407,7 @@ impl Publisher {
         {
             return Err(super::proof_refused());
         }
-        if !(current.read_start_unix_ms..current.deadline_unix_ms).contains(&wall()) {
-            return Err(stale());
-        }
+        current.check_window(wall())?;
         Ok((current, etag))
     }
 

@@ -4,6 +4,151 @@ use super::*;
 
 const REVIEW: &str = "successor-deployment-approval.json";
 
+/// No production constructor until encrypted capacity and platform
+/// admission can be proven independently of the operator's request.
+pub(in crate::server::tenant_provisioning) struct Admission<'a> {
+    transport: &'a dyn delivery::Transport,
+    digest: &'a str,
+    version: &'a str,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl<'a> Admission<'a> {
+    pub(in crate::server::tenant_provisioning) fn rehearsal(
+        transport: &'a dyn delivery::Transport,
+        digest: &'a str,
+        version: &'a str,
+    ) -> Self {
+        Self {
+            transport,
+            digest,
+            version,
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct Reviewed {
+    pub(super) approval: Approval,
+    digest: String,
+    version: String,
+}
+
+impl Reviewed {
+    pub(super) fn load(ops: &Operations, intent: &Intent) -> Result<Self, ApiError> {
+        let (bytes, version) = ops
+            .get(&ops.name(&intent.operation_id, REVIEW))?
+            .ok_or_else(|| {
+                conflict(
+                    "successor_deployment_missing",
+                    "the original deployment review is required",
+                )
+            })?;
+        let mut stored: Value = serde_json::from_slice(&bytes).map_err(|_| changed())?;
+        let approval: Approval =
+            serde_json::from_value(stored.get_mut("approval").ok_or_else(changed)?.take())
+                .map_err(|_| changed())?;
+        if version.trim().is_empty() || approval.bytes(intent)? != bytes {
+            return Err(changed());
+        }
+        Ok(Self {
+            approval,
+            digest: sha256_hex(&bytes),
+            version,
+        })
+    }
+
+    pub(super) fn check(&self, ops: &Operations, intent: &Intent) -> Result<(), ApiError> {
+        if Self::load(ops, intent)? != *self {
+            return Err(changed());
+        }
+        Ok(())
+    }
+
+    fn intent(&self, intent: &Intent) -> Result<Vec<u8>, ApiError> {
+        serde_json::to_vec(&json!({
+            "schema":"vlite.seed-successor-delivery/1",
+            "operation_id":intent.operation_id, "request_digest":intent.request_digest,
+            "tenant_id":intent.tenant_id, "app_resource_id":self.approval.app_resource_id,
+            "deployment_approval_sha256":self.digest, "deployment_approval_version":self.version,
+            "projection_sha256":self.approval.projection_sha256,
+        }))
+        .map_err(internal)
+    }
+
+    pub(super) fn confirm_claim(
+        &self,
+        ops: &Operations,
+        intent: &Intent,
+        configuration: &(Vec<u8>, String),
+        plan: &Value,
+        file: &CapacityFile,
+        projection: &Value,
+    ) -> Result<(), ApiError> {
+        let draft = Approval::draft(
+            intent,
+            configuration,
+            plan,
+            &self.approval.record_sha256,
+            file,
+            projection,
+        )?;
+        let name = ops.name(&intent.operation_id, delivery::SUCCESSOR_INTENT);
+        let (saved, version) = ops.get(&name)?.ok_or_else(changed)?;
+        if draft != self.approval || saved != self.intent(intent)? || version.trim().is_empty() {
+            return Err(changed());
+        }
+        self.check(ops, intent)
+    }
+
+    pub(super) fn dispatch(
+        &self,
+        ops: &Operations,
+        expected: &str,
+        admission: Option<Admission<'_>>,
+        writer: delivery::Successor<'_>,
+        publisher: impl FnOnce() -> Result<projection::Publisher, ApiError>,
+        recheck: impl Fn() -> Result<(), ApiError>,
+    ) -> Result<Value, ApiError> {
+        if expected != self.digest {
+            return Err(changed());
+        }
+        let admitted = admission.ok_or_else(|| conflict(
+            "encrypted_capacity_unqualified",
+            "operator review cannot replace independent encrypted capacity and platform admission",
+        ))?;
+        if admitted.digest != self.digest || admitted.version != self.version {
+            return Err(changed());
+        }
+        let intent = &writer.loaded.intent;
+        let publisher = publisher()?;
+        let source = publisher.source();
+        let (snapshot, version) = source.read()?;
+        let pending = writer.pending;
+        let inspect = || publisher.observe_pending(&intent.tenant_id, pending, &snapshot, unix_ms);
+        let (_, witness) = inspect()?;
+        let check = || {
+            recheck()?;
+            self.check(ops, intent)?;
+            if version.trim().is_empty() || source.read()?.1 != version {
+                return Err(proof_refused());
+            }
+            let (window, current) = inspect()?;
+            if current != witness {
+                return Err(proof_refused());
+            }
+            Ok(window)
+        };
+        check()?;
+        let stage = match writer.deliver(ops, admitted.transport, &self.intent(intent)?, check)? {
+            delivery::Delivery::Dispatched => "writer_dispatched",
+            delivery::Delivery::NamesPresent => "writer_names_present",
+        };
+        Ok(json!({"stage":stage,"activated":false,"deployable":false,
+            "deployment_approval_sha256":self.digest}))
+    }
+}
+
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(in crate::server::tenant_provisioning) struct Approval {

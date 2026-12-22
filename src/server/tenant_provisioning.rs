@@ -836,11 +836,17 @@ impl Operations {
     /// object already exists (written by someone, possibly an earlier
     /// ambiguous attempt); the caller reads it back.
     fn create(&self, name: &str, bytes: &[u8]) -> Result<bool, ApiError> {
+        Ok(self.create_version(name, bytes)?.is_some())
+    }
+
+    /// Only a direct create response supplies the version this caller wrote.
+    /// A successful read after an ambiguous write never conveys that right.
+    fn create_version(&self, name: &str, bytes: &[u8]) -> Result<Option<String>, ApiError> {
         match self.store.put(name, bytes, Cond::Create) {
-            Ok(_) => Ok(true),
-            Err(StoreError::Conflict) => Ok(false),
+            Ok(version) => Ok(Some(version)),
+            Err(StoreError::Conflict) => Ok(None),
             Err(StoreError::Unknown(_)) => match self.get(name)? {
-                Some(_) => Ok(false),
+                Some(_) => Ok(None),
                 None => Err(indeterminate()),
             },
             Err(_) => Err(unavailable()),

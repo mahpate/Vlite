@@ -5,7 +5,7 @@ use crate::server::{
     cloud_backup::{Sets, Target},
     failover::Loss,
 };
-use seed::custody::first_writer::{Outcome, Request, capacity};
+use seed::custody::first_writer::{Admission, Outcome, Request, capacity};
 
 #[test]
 fn bootstrap_writer_is_an_explicit_file_only_operator_command() {
@@ -480,7 +480,7 @@ fn check_successor_https(
             );
         }
         let origins = Cell::new(0);
-        let result = bootstrap_writer::execute_over(d, None, op, &bytes, &connect, || {
+        let result = bootstrap_writer::execute_over(d, None, op, &bytes, &connect, None, || {
             Ok(Probe {
                 http,
                 origin: Box::new(|id, owner, body| {
@@ -722,6 +722,18 @@ fn deployment_request(candidate: &Value, report: &Value) -> Value {
         "measurement_line":report["exercise"]["capacity_trial"]["measurement_line"],
         "approval":report["deployment_draft"],
     });
+    request
+}
+
+fn delivery_request(decision: &Value, review: &Value) -> Value {
+    let mut request = decision.clone();
+    let step = request["step"].as_object_mut().unwrap();
+    step.remove("approval");
+    step.insert("kind".into(), json!("deliver_writer"));
+    step.insert(
+        "deployment_approval_sha256".into(),
+        review["bootstrap"]["deployment_approval_sha256"].clone(),
+    );
     request
 }
 
@@ -1603,18 +1615,228 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
         assert!(record.get("record").is_none());
         assert!(record.get("measurement_line").is_none());
         assert_eq!(execute(&decision).unwrap(), confirmed);
+        let deliver = delivery_request(&decision, &confirmed);
+        let unchanged = stores();
+        assert_eq!(
+            execute(&deliver).unwrap_err().code,
+            "encrypted_capacity_unqualified"
+        );
+        for field in ["qualified", "actuator", "body", "approval", "secrets"] {
+            let mut injected = deliver.clone();
+            injected["step"][field] = json!(true);
+            assert_eq!(
+                execute(&injected).unwrap_err().code,
+                "operation_request_invalid"
+            );
+        }
+        for field in ["record", "measurement_line", "deployment_approval_sha256"] {
+            let mut drifted = deliver.clone();
+            drifted["step"][field] =
+                json!(format!("{} ", deliver["step"][field].as_str().unwrap()));
+            assert_eq!(
+                execute(&drifted).unwrap_err().code,
+                "successor_deployment_mismatch"
+            );
+        }
+        assert_eq!(stores(), unchanged);
         rest.memory.set_raw(&name, b"{}");
+        assert_eq!(
+            execute(&deliver).unwrap_err().code,
+            "successor_deployment_mismatch"
+        );
         assert_eq!(
             execute(&decision).unwrap_err().code,
             "successor_deployment_conflict"
         );
         assert_eq!(rest.memory.raw(&name).unwrap(), b"{}");
-        rest.memory.set_raw(&name, &retained);
-        assert!(
-            rest.memory
-                .raw(&d.ops.name(op, "successor-delivery.json"))
-                .is_none()
+        rest.memory.remove(&name);
+        assert_eq!(
+            execute(&deliver).unwrap_err().code,
+            "successor_deployment_missing"
         );
+        assert!(rest.memory.raw(&name).is_none());
+        rest.memory.set_raw(&name, &retained);
+        let dispatch = d.ops.name(op, "successor-delivery.json");
+        assert!(rest.memory.raw(&dispatch).is_none());
+        let control = Arc::new(Memory::default());
+        let local = |target: &Target| {
+            if *target == policy.policy.target {
+                return connect(target);
+            }
+            Ok(Sets::new(
+                control.clone(),
+                control.clone(),
+                false,
+                target.prefix.clone(),
+            ))
+        };
+        let admitted = |arm: &delivery::Arm, digest: &str, version: &str| {
+            bootstrap_writer::execute_over(
+                &d,
+                None,
+                op,
+                deliver.to_string().as_bytes(),
+                local,
+                Some(Admission::rehearsal(arm, digest, version)),
+                || panic!("unexpected probe"),
+            )
+        };
+        let digest = sha256_hex(&retained);
+        let version = || d.ops.get(&name).unwrap().unwrap().1;
+        let send = |arm: &delivery::Arm| admitted(arm, &digest, &version());
+        use delivery::{arm, found, methods, status as reply};
+        let absent = arm([]);
+        for (other, etag) in [
+            (sha256_hex(b"other review"), version()),
+            (digest.clone(), "prior-version".into()),
+        ] {
+            assert_eq!(
+                admitted(&absent, &other, &etag).unwrap_err().code,
+                "successor_deployment_mismatch"
+            );
+        }
+        assert_eq!(send(&absent).unwrap_err().code, "projection_missing");
+        assert!(methods(&absent).is_empty());
+        let mut publish = command.clone();
+        publish["step"]["kind"] = json!("publish_pending");
+        let publish = || {
+            bootstrap_writer::execute(&d, None, op, publish.to_string().as_bytes(), local).unwrap()
+        };
+        publish();
+        let mut app = successor_app(&intent, &writer["plan"]);
+        app["properties"]["provisioningState"] = json!("Succeeded");
+        let existing = arm([found(&app)]);
+        assert_eq!(
+            send(&existing).unwrap_err().code,
+            "writer_key_delivery_target_unproven"
+        );
+        assert_eq!(methods(&existing), ["GET"]);
+        let mut denied = arm([reply(404)]);
+        denied.unassociated = true;
+        assert_eq!(
+            send(&denied).unwrap_err().code,
+            "identity_association_unproven"
+        );
+        assert_eq!(methods(&denied), ["GET"]);
+        assert!(rest.memory.raw(&dispatch).is_none());
+        rest.memory.fault(Op::Put, &dispatch, Fault::Before, 0, 1);
+        let refused = arm([reply(404)]);
+        assert!(send(&refused).is_err());
+        assert_eq!(methods(&refused), ["GET"]);
+        assert!(rest.memory.raw(&dispatch).is_none());
+        rest.memory.fault(Op::Put, &dispatch, Fault::After, 0, 1);
+        let lost = arm([reply(404), reply(404)]);
+        assert_eq!(
+            send(&lost).unwrap_err().code,
+            "writer_key_delivery_unconfirmed"
+        );
+        assert_eq!(methods(&lost), ["GET", "GET"]);
+        let consumed = rest.memory.raw(&dispatch).unwrap();
+        let retry = arm([reply(404)]);
+        assert!(send(&retry).is_err());
+        assert_eq!(methods(&retry), ["GET"]);
+        // Independent crash scenarios start from the same pre-dispatch state.
+        // Neither an identical replacement before first readback nor one
+        // during final Pending validation belongs to this create.
+        for before_readback in [true, false] {
+            rest.memory.remove(&dispatch);
+            let (store, key, same) = (rest.memory.clone(), dispatch.clone(), consumed.clone());
+            let next = if before_readback {
+                rest.memory.clone()
+            } else {
+                control.clone()
+            };
+            let on_read = if before_readback {
+                dispatch.clone()
+            } else {
+                "projection.json".into()
+            };
+            rest.memory.hook(Op::Put, &dispatch, move || {
+                next.hook(Op::Get, &on_read, move || store.set_raw(&key, &same));
+            });
+            let replaced = arm([reply(404), reply(201)]);
+            assert_eq!(
+                send(&replaced).unwrap_err().code,
+                "writer_key_delivery_intent_mismatch"
+            );
+            assert_eq!(methods(&replaced), ["GET"]);
+            assert_eq!(rest.memory.raw(&dispatch).unwrap(), consumed);
+        }
+        let [witness]: [String; 1] = control.names().try_into().unwrap();
+        for during_readback in [false, true] {
+            rest.memory.remove(&dispatch);
+            let (store, key) = (rest.memory.clone(), dispatch.clone());
+            let (projection, path) = (control.clone(), witness.clone());
+            rest.memory.hook(Op::Put, &dispatch, move || {
+                let withdraw = move || projection.remove(&path);
+                if during_readback {
+                    store.hook(Op::Get, &key, withdraw);
+                } else {
+                    withdraw();
+                }
+            });
+            let withdrawn = arm([reply(404), reply(201)]);
+            assert_eq!(send(&withdrawn).unwrap_err().code, "projection_missing");
+            assert_eq!(methods(&withdrawn), ["GET"]);
+            assert_eq!(rest.memory.raw(&dispatch).unwrap(), consumed);
+            publish();
+        }
+        let retried = arm([reply(404)]);
+        assert!(send(&retried).is_err());
+        assert_eq!(methods(&retried), ["GET"]);
+        rest.memory.remove(&dispatch);
+        let (review_store, review_name, same) =
+            (rest.memory.clone(), name.clone(), retained.clone());
+        rest.memory.hook(Op::Put, &dispatch, move || {
+            review_store.set_raw(&review_name, &same)
+        });
+        let changed = arm([reply(404)]);
+        assert_eq!(
+            send(&changed).unwrap_err().code,
+            "successor_deployment_mismatch"
+        );
+        assert_eq!(methods(&changed), ["GET"]);
+        assert_eq!(rest.memory.raw(&dispatch).unwrap(), consumed);
+        let changed = arm([]);
+        assert_eq!(
+            send(&changed).unwrap_err().code,
+            "writer_key_delivery_intent_mismatch"
+        );
+        assert!(methods(&changed).is_empty());
+        rest.memory.remove(&dispatch);
+        publish();
+        let lost = arm([reply(404), Err(indeterminate())]);
+        assert_eq!(
+            send(&lost).unwrap_err().code,
+            "writer_key_delivery_unconfirmed"
+        );
+        assert_eq!(methods(&lost), ["GET", "PUT"]);
+        let retry = arm([found(&app)]);
+        assert_eq!(
+            send(&retry).unwrap()["bootstrap"]["stage"],
+            "writer_names_present"
+        );
+        assert_eq!(methods(&retry), ["GET"]);
+        // Reconciliation must also bracket the final Pending check.
+        let (store, key) = (rest.memory.clone(), dispatch.clone());
+        let same = store.raw(&key).unwrap();
+        let projection = control.clone();
+        rest.memory.hook(Op::Get, &dispatch, move || {
+            projection.hook(Op::Get, &witness, move || store.set_raw(&key, &same));
+        });
+        let replaced = arm([found(&app)]);
+        assert_eq!(
+            send(&replaced).unwrap_err().code,
+            "writer_key_delivery_intent_mismatch"
+        );
+        assert_eq!(methods(&replaced), ["GET"]);
+        app["tags"][aca::OWNER_TAG] = json!("foreign");
+        let drift = arm([found(&app)]);
+        assert_eq!(
+            send(&drift).unwrap_err().code,
+            "writer_key_delivery_target_unproven"
+        );
+        assert_eq!(methods(&drift), ["GET"]);
     }
     assert!(
         status(&d, op).unwrap()["next_step"]
@@ -2056,6 +2278,16 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
     assert_eq!(trial["deployable"], false);
     assert_eq!(trial["qualified"], false);
     let capacity_bytes = regenerate_capacity(&candidate, trial);
+    let decision = deployment_request(&candidate, trial);
+    let reviewed = plan(&decision).unwrap();
+    assert_eq!(reviewed["bootstrap"]["stage"], "deployment_reviewed");
+    assert_eq!(reviewed["bootstrap"]["qualified"], false);
+    assert_eq!(reviewed["bootstrap"]["deployable"], false);
+    let deliver = delivery_request(&decision, &reviewed);
+    assert_eq!(
+        plan(&deliver).unwrap_err().code,
+        "encrypted_capacity_unqualified"
+    );
     assert_eq!(
         sample["required_scratch_bytes"],
         restore["floor_bytes"].as_u64().unwrap() + restore["restored_bytes"].as_u64().unwrap()
@@ -2149,6 +2381,60 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
     assert_eq!(plan(&renew).unwrap()["bootstrap"]["witness_revision"], 4);
     assert_eq!(d.ops.journal(op).unwrap(), journal);
     assert_eq!(d.objects.read().unwrap().1, control_version);
+    let desired = &writer["bootstrap"]["plan"];
+    let review_name = d.ops.name(op, "successor-deployment-approval.json");
+    let (record, version) = d.ops.get(&review_name).unwrap().unwrap();
+    let dispatch_name = d.ops.name(op, "successor-delivery.json");
+    assert!(d.ops.get(&dispatch_name).unwrap().is_none());
+    let attempt = |found: Option<&Value>, expected: &str| {
+        crate::server::tenant_provisioning::arm::record_successor_attempt(
+            &intent,
+            desired,
+            &files,
+            &archive.writer_identities[0],
+            found,
+            |arm| {
+                let result = bootstrap_writer::execute_over(
+                    &d,
+                    None,
+                    op,
+                    deliver.to_string().as_bytes(),
+                    connect,
+                    Some(Admission::rehearsal(arm, &sha256_hex(&record), &version)),
+                    || panic!("unexpected probe"),
+                )
+                .unwrap();
+                let report = &result["bootstrap"];
+                assert_eq!(report["stage"], expected);
+                assert_eq!(report["activated"], false);
+                assert_eq!(report["deployable"], false);
+            },
+        )
+    };
+    let sent = attempt(None, "writer_dispatched").unwrap();
+    let delivery_intent = d.ops.get(&dispatch_name).unwrap().unwrap();
+    let found = successor_app(&intent, desired);
+    assert!(attempt(Some(&found), "writer_names_present").is_none());
+    assert_eq!(d.ops.get(&dispatch_name).unwrap().unwrap(), delivery_intent);
+    assert!(
+        sent["properties"]["template"]
+            .get("initContainers")
+            .is_none()
+    );
+    let secrets = sent["properties"]["configuration"]["secrets"]
+        .as_array()
+        .unwrap();
+    assert_eq!(secrets.len(), 8);
+    let original = custody.original(&d.ops, &loaded, &profile, None).unwrap();
+    let encryption = secrets[0]["value"].as_str().unwrap();
+    let token = secrets[1]["value"].as_str().unwrap();
+    assert!(original.writer_binding()["projected_sha256"] == sha256_hex(encryption.as_bytes()));
+    assert!(is_hex(token, 64) && token != encryption);
+    let stored = std::str::from_utf8(&delivery_intent.0).unwrap();
+    assert!(!stored.contains(encryption) && !stored.contains(token));
+    assert_eq!(d.ops.journal(op).unwrap(), journal);
+    assert_eq!(d.objects.read().unwrap().1, control_version);
+    renew_now().unwrap();
     let mut advanced = None;
     // The REST reader submission, its approval and both strict followers
     // run while the transferred writer, its archive runtime and router live.
@@ -2165,7 +2451,11 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
                 assert_eq!(entry["secretRef"], file.secret_name);
                 assert_eq!(entry["bytes"], file.bytes.len());
                 assert_eq!(entry["sha256"], sha256_hex(&file.bytes));
-                fs::write(mount.join(file.filename), &file.bytes).unwrap();
+                let delivered = &secrets[index + 2];
+                assert_eq!(delivered["name"], file.secret_name);
+                let bytes = delivered["value"].as_str().unwrap().as_bytes();
+                assert!(bytes == file.bytes);
+                fs::write(mount.join(file.filename), bytes).unwrap();
             }
             let projection = SecretProjection::for_test(
                 "bootstrap",
@@ -2190,6 +2480,7 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             assert_eq!(serving.record.head.as_ref().unwrap().sequence, 1);
             assert!(plan(&launch).is_err(), "no second launch after a claim");
             assert!(plan(&review).is_err(), "no stale review after a claim");
+            assert!(plan(&deliver).is_err(), "no second create after a claim");
             assert!(plan(&sizing).is_err(), "no preclaim sizing after a claim");
             assert!(plan(&candidate).is_err(), "no capacity trial after a claim");
             assert!(
@@ -2400,7 +2691,11 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
                 assert_eq!(members.capacity(&current).unwrap().unwrap(), evidence);
                 assert_eq!(
                     plan(&readers).err().map(|e| e.code),
-                    (!fits).then_some("seed_successor_capacity_unproven"),
+                    Some(if fits {
+                        "successor_deployment_mismatch"
+                    } else {
+                        "seed_successor_capacity_unproven"
+                    }),
                     "{field}={value}, reserve={reserve}, used={measured}"
                 );
             }
@@ -2408,27 +2703,6 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             replace(&head_name, &head);
             replace(&capacity, &saved_capacity);
             assert_eq!(plan(&readers).unwrap(), planned);
-            let review_name = d.ops.name(op, "successor-approval.json");
-            let (saved, _) = d.ops.get(&review_name).unwrap().unwrap();
-            d.ops.store.delete(&review_name).unwrap();
-            assert_eq!(
-                plan(&readers).unwrap_err().code,
-                "successor_approval_missing"
-            );
-            assert!(d.ops.get(&review_name).unwrap().is_none());
-            let mut foreign: Value = serde_json::from_slice(&saved).unwrap();
-            foreign["approval"]["binding_sha256"] = json!(sha256_hex(b"another claim source"));
-            assert!(
-                d.ops
-                    .create(&review_name, &serde_json::to_vec(&foreign).unwrap())
-                    .unwrap()
-            );
-            assert_eq!(
-                plan(&readers).unwrap_err().code,
-                "successor_approval_mismatch"
-            );
-            d.ops.store.delete(&review_name).unwrap();
-            assert!(d.ops.create(&review_name, &saved).unwrap());
             let current = serving.record.head.as_ref().unwrap();
             let copy = tempfile::tempdir().unwrap();
             let (measured, trial_file) = crate::server::writer_authority::measure_encrypted_image(
@@ -2547,6 +2821,38 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
                 plan(&readers).unwrap(),
                 planned,
                 "same writer after checkpoints"
+            );
+            d.ops.store.delete(&dispatch_name).unwrap();
+            assert_eq!(
+                plan(&readers).unwrap_err().code,
+                "successor_deployment_mismatch"
+            );
+            assert!(d.ops.create(&dispatch_name, &delivery_intent.0).unwrap());
+            assert_eq!(plan(&readers).unwrap(), planned);
+            let review_name = d.ops.name(op, "successor-approval.json");
+            let (saved, _) = d.ops.get(&review_name).unwrap().unwrap();
+            d.ops.store.delete(&review_name).unwrap();
+            assert_eq!(
+                plan(&readers).unwrap_err().code,
+                "successor_approval_missing"
+            );
+            assert!(d.ops.get(&review_name).unwrap().is_none());
+            let mut foreign: Value = serde_json::from_slice(&saved).unwrap();
+            foreign["approval"]["binding_sha256"] = json!(sha256_hex(b"another claim source"));
+            assert!(
+                d.ops
+                    .create(&review_name, &serde_json::to_vec(&foreign).unwrap())
+                    .unwrap()
+            );
+            assert_eq!(
+                plan(&readers).unwrap_err().code,
+                "successor_approval_mismatch"
+            );
+            d.ops.store.delete(&review_name).unwrap();
+            assert!(d.ops.create(&review_name, &saved).unwrap());
+            assert_eq!(
+                plan(&readers).unwrap_err().code,
+                "successor_deployment_mismatch"
             );
             assert_eq!(guards.current().unwrap().as_ref(), Some(&guard));
             assert_eq!(d.objects.read().unwrap().1, control_version);

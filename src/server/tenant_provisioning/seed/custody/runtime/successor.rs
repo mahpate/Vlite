@@ -105,21 +105,7 @@ pub(in super::super) fn plan(
         .map(|(path, reference)| json!({"secretRef":reference,"path":path}))
         .collect();
 
-    let mut args = aca::seed_launch_args(true);
-    let argv = args.as_array_mut().ok_or_else(invalid)?;
-    argv.splice(
-        ..1,
-        [
-            "--writer-profile",
-            "disposable-v1",
-            "--writer-image-root",
-            "/data/writer-images",
-            "--writer-image-capacity-file",
-            "/run/vlite/writer-image-capacity.json",
-        ]
-        .map(Value::from),
-    );
-    argv.push(json!("--archive-before-ack"));
+    let args = launch_args()?;
     let mut configuration = json!({
         "activeRevisionsMode":"Single",
         "ingress":{"external":false,"targetPort":8080,"allowInsecure":false}
@@ -158,10 +144,29 @@ pub(in super::super) fn plan(
     }))
 }
 
+pub(in crate::server::tenant_provisioning) fn launch_args() -> Result<Value, ApiError> {
+    let mut args = aca::seed_launch_args(true);
+    let argv = args.as_array_mut().ok_or_else(invalid)?;
+    argv.splice(
+        ..1,
+        [
+            "--writer-profile",
+            "disposable-v1",
+            "--writer-image-root",
+            "/data/writer-images",
+            "--writer-image-capacity-file",
+            "/run/vlite/writer-image-capacity.json",
+        ]
+        .map(Value::from),
+    );
+    argv.push(json!("--archive-before-ack"));
+    Ok(args)
+}
+
 /// The six operation-bound mount references, in mount order. The policy and
 /// capacity are fresh successor secrets; the installer's legacy archive
 /// policy reference is never reused.
-fn references(op: &str) -> [(&'static str, String); 6] {
+pub(in crate::server::tenant_provisioning) fn references(op: &str) -> [(&'static str, String); 6] {
     let fresh = |prefix: char, filename: &str| {
         let hash = sha256_hex(format!("vlite.seed-successor/1\0{op}\0{filename}").as_bytes());
         format!("{prefix}{}-g1", &hash[..16])

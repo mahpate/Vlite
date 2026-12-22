@@ -4,7 +4,7 @@ use crate::server::{
     backup_policy::{Admitted, Policy},
     cloud_backup::{AuthMode, Sets, Target, azure},
 };
-use seed::custody::first_writer::{BootstrapStep as Step, Outcome, Probe, Request};
+use seed::custody::first_writer::{Admission, BootstrapStep as Step, Outcome, Probe, Request};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -111,6 +111,7 @@ pub(super) fn renew(
             None,
             connect,
             || Err(proof_refused()),
+            None,
         )
         .map(drop)
 }
@@ -160,6 +161,7 @@ pub(super) fn ready(
             }
             Probe::managed(operation, controller)
         },
+        None,
     )?;
     match result {
         Outcome::Plan(report) => Ok(report),
@@ -221,6 +223,7 @@ pub(super) fn managed(
         operation,
         bytes,
         |target| archive(target, controller),
+        None,
         || Probe::managed(operation, controller),
     )
 }
@@ -233,7 +236,7 @@ pub(super) fn execute(
     bytes: &[u8],
     connect: impl Fn(&Target) -> Result<Sets, ApiError>,
 ) -> Result<Value, ApiError> {
-    execute_over(d, log, operation, bytes, connect, || {
+    execute_over(d, log, operation, bytes, connect, None, || {
         panic!("unexpected ARM probe")
     })
 }
@@ -244,6 +247,7 @@ pub(super) fn execute_over<'a>(
     operation: &str,
     bytes: &[u8],
     connect: impl Fn(&Target) -> Result<Sets, ApiError>,
+    admission: Option<Admission<'_>>,
     open_probe: impl FnOnce() -> Result<Probe<'a>, ApiError>,
 ) -> Result<Value, ApiError> {
     let input: Input = serde_json::from_slice(bytes)
@@ -270,6 +274,7 @@ pub(super) fn execute_over<'a>(
         Step::WriterPlan { .. } => "bootstrap-writer-plan",
         Step::ApproveWriter { .. } => "bootstrap-writer-approve-configuration",
         Step::ApproveDeployment { .. } => "bootstrap-writer-approve-deployment",
+        Step::DeliverWriter { .. } => "bootstrap-writer-deliver",
         Step::CapacityRequirements { .. } => "bootstrap-writer-capacity-requirements",
         Step::MeasureImage { .. } => "bootstrap-writer-measure-image",
         Step::MeasureCapacity { .. } => "bootstrap-writer-measure-capacity",
@@ -281,7 +286,7 @@ pub(super) fn execute_over<'a>(
     if !audit_event(log, action_event(CLI_ACTOR, operation, action)) {
         return Err(internal("cannot audit the bootstrap-writer request"));
     }
-    let outcome = request.execute(d, &input.step, None, connect, open_probe)?;
+    let outcome = request.execute(d, &input.step, None, connect, open_probe, admission)?;
     let result = match outcome {
         Outcome::Published(report) => json!({
             "stage": "published", "report": report,
