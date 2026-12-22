@@ -8,13 +8,163 @@ use seed::custody::first_writer::{BootstrapStep as Step, Outcome, Probe, Request
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Input {
+pub(super) struct Input {
     request_digest: String,
     expected_lifecycle_generation: u64,
     validator: String,
     policy: Policy,
     ack_irreversible: bool,
     step: Step,
+}
+
+/// One operator-configured `renew_pending` request, retained typed so the
+/// pending worker can repeat exactly that step and nothing else.
+pub(super) struct Renewal {
+    pub(super) request_digest: String,
+    generation: u64,
+    validator: String,
+    policy: Admitted,
+    acknowledgement: TransferAcknowledgement,
+}
+
+impl Renewal {
+    /// Only an acknowledged `renew_pending` request for a dedicated
+    /// managed writer identity on the default Azure endpoint.
+    pub(super) fn new(input: Input) -> Result<Self, &'static str> {
+        let Step::RenewPending { acknowledgement } = input.step else {
+            return Err("the request step must be renew_pending");
+        };
+        if !input.ack_irreversible
+            || !is_hex(&input.request_digest, 64)
+            || input.expected_lifecycle_generation == 0
+            || !ready::validator_valid(&input.validator)
+            || !is_hex(&acknowledgement.report_id, 64)
+            || acknowledgement.expected_epoch != DecimalU64::from(1)
+            || !is_hex(&acknowledgement.expected_revision, 32)
+            || input.policy.disposable_writer.is_none()
+            || input.policy.validate().is_err()
+        {
+            return Err(
+                "renew_pending needs the original create, validator, disposable policy and epoch-one acknowledgement",
+            );
+        }
+        Ok(Self {
+            request_digest: input.request_digest,
+            generation: input.expected_lifecycle_generation,
+            validator: input.validator,
+            policy: Admitted {
+                policy: input.policy,
+                revision: None,
+            },
+            acknowledgement,
+        })
+    }
+
+    pub(super) fn managed_writer(&self) -> Option<&str> {
+        let target = &self.policy.policy.target;
+        let client = target.client_id.as_deref()?;
+        (target.auth == AuthMode::ManagedIdentity
+            && target.endpoint.is_none()
+            && reader_inputs::guid(client)
+            && client != "00000000-0000-0000-0000-000000000000")
+            .then_some(client)
+    }
+
+    fn request<'a>(&'a self, intent: &'a Intent) -> Result<Request<'a>, ApiError> {
+        if intent.request_digest != self.request_digest {
+            return Err(state_invalid());
+        }
+        Ok(Request {
+            intent,
+            generation: self.generation,
+            validator: &self.validator,
+            policy: &self.policy,
+        })
+    }
+}
+
+const RENEWAL_ACTOR: &str = "worker:writer-renewal";
+
+/// The pending worker's renewal: the operator's exact request through the
+/// same checked step, never a probe, publication, transfer or installer.
+pub(super) fn renew(
+    d: &Deployments,
+    log: Option<&audit::Log>,
+    operation: &str,
+    renewal: &Renewal,
+    connect: impl Fn(&Target) -> Result<Sets, ApiError>,
+) -> Result<(), ApiError> {
+    let intent = load(d, operation)?;
+    let request = renewal.request(&intent)?;
+    if !audit_event(
+        log,
+        action_event(RENEWAL_ACTOR, operation, "bootstrap-writer-renew-pending"),
+    ) {
+        return Err(internal("cannot audit the pending writer renewal"));
+    }
+    request
+        .execute(
+            d,
+            &Step::RenewPending {
+                acknowledgement: renewal.acknowledgement.clone(),
+            },
+            None,
+            connect,
+            || Err(proof_refused()),
+        )
+        .map(drop)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) struct Loopback {
+    pub(super) connect: fn(&Target) -> Result<Sets, ApiError>,
+    pub(super) probe: Box<dyn Fn() -> Probe<'static> + Send + Sync>,
+}
+
+pub(super) fn ready(
+    d: &Deployments,
+    operation: &str,
+    input: &ReadyRequest,
+) -> Result<Value, ApiError> {
+    let unbound = || {
+        conflict(
+            "ready_successor_unbound",
+            "the server has no matching pending writer renewal for this operation and validator",
+        )
+    };
+    let (controller, grants) = d.writer_renewals.as_ref().ok_or_else(unbound)?;
+    let renewal = grants
+        .get(operation)
+        .filter(|r| r.validator == input.validator)
+        .ok_or_else(unbound)?;
+    let intent = load(d, operation)?;
+    let request = renewal.request(&intent)?;
+    let step = Step::ProbeWriter {
+        acknowledgement: renewal.acknowledgement.clone(),
+    };
+    let result = request.execute(
+        d,
+        &step,
+        Some(&input.writer_app),
+        |target| {
+            #[cfg(all(test, target_os = "linux"))]
+            if let Some(local) = d.loopback.get() {
+                return (local.connect)(target);
+            }
+            archive(target, controller)
+        },
+        || {
+            #[cfg(all(test, target_os = "linux"))]
+            if let Some(local) = d.loopback.get() {
+                return Ok((local.probe)());
+            }
+            Probe::managed(operation, controller)
+        },
+    )?;
+    match result {
+        Outcome::Plan(report) => Ok(report),
+        _ => Err(proof_refused()),
+    }
 }
 
 // The store and the controller identity come from the same file read.
@@ -129,7 +279,7 @@ pub(super) fn execute_over<'a>(
     if !audit_event(log, action_event(CLI_ACTOR, operation, action)) {
         return Err(internal("cannot audit the bootstrap-writer request"));
     }
-    let outcome = request.execute(d, &input.step, connect, open_probe)?;
+    let outcome = request.execute(d, &input.step, None, connect, open_probe)?;
     let result = match outcome {
         Outcome::Published(report) => json!({
             "stage": "published", "report": report,

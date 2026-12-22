@@ -167,7 +167,15 @@
   const READY_HINTS = {
     ...DEPLOY_HINTS,
     operation_request_invalid: "The server refused a field (the first line says which): only a create can be checked, with its writer app's resource ID and a 12-character validator credential ID. Nothing was published.",
-    tenant_deployments_ready_not_configured: "Readiness checks are off on this server: its --tenant-deployments-file has no ready object (gateway trust file and authority target file). Nothing was published.",
+    tenant_deployments_ready_not_configured: "Readiness checks are off on this server: its --tenant-deployments-file has no ready setting. Nothing was published.",
+    ready_successor_unbound: "Check the operation ID and validator credential ID. If both are correct, ask the server operator to check the configured pending writer renewals.",
+    seed_bootstrap_mismatch: "The reserved create, seed, validator or archive policy no longer matches the original handoff. Ask the server operator to reconcile the operation.",
+    successor_approval_missing: "The writer configuration has no recorded approval. Ask the server operator to review the original handoff.",
+    successor_approval_mismatch: "The writer no longer matches its approved configuration. Ask the server operator to check the approval and claim.",
+    seed_successor_capacity_unproven: "The writer claim does not prove enough storage for this database. Ask the server operator to check the original capacity record.",
+    seed_successor_capacity_unsupported: "The writer size has no supported storage allowance. Ask the server operator to review the writer configuration.",
+    projection_stale: "The pending admission is stale. Check status and have the server operator verify renewal before checking readiness again.",
+    projection_pending_changed: `The expected pending admission is missing, withdrawn or different. ${READY_STATUS_FIRST} ${READY_NO_RETRY}`,
     ready_trust_invalid: "The server's configured gateway trust file is not readable or valid. Nothing was published; report it to the server operator.",
     ready_trust_unbound: "The server's configured gateway trust file is not this tenant's control projection. Nothing was published; report it to the server operator.",
     ready_projection_unbound: "The server's configured stores are not the ones this create is bound to. Nothing was published; report it to the server operator.",
@@ -178,7 +186,7 @@
     writer_unready: "The writer did not report ready as a writer yet. Wait and select Check writer readiness again.",
     readiness_unproven: "The writer, archive, authority or policy state does not prove readiness yet. Wait and try again; if it persists, check the server log.",
     served_endpoint_unproven: "The writer app has no internal-only, HTTPS-only ingress at its own name, so its endpoint is not proven. Nothing was routed.",
-    projection_freshness_unproven: "The writer has not yet echoed the pending admission just published. Wait and select Check writer readiness again.",
+    projection_freshness_unproven: "The writer has not yet confirmed the pending admission. Wait and select Check writer readiness again.",
     seed_mismatch: "A different first database (seed) is already recorded for this operation. Nothing was routed; check the server log.",
     authority_identity_mismatch: "The authority store belongs to another installation, scope, lineage or writer profile. Nothing was routed; check the server log.",
     step_conflict: "The operation's step record changed at the same moment. Check its status, then try again.",
@@ -207,13 +215,19 @@
   // The readiness report, checked before it is shown. Activation is reported, never attempted, by this route.
   function deploymentReadyReport(value, id) {
     const proof = value?.proof, activation = value?.activation;
+    const successor = value?.stage === "writer_observed";
     if (!object(value) || value.operation_id !== id || !object(proof) || typeof proof.digest !== "string"
       || !Number.isSafeInteger(proof.epoch) || !["causal", "clock"].includes(proof.freshness)
-      || !object(activation) || !["refused", "eligible"].includes(activation.state)) {
+      || !object(activation) || !["refused", "eligible"].includes(activation.state)
+      || (successor && (value.admission !== "pending" || value.activated !== false || value.deployable !== false
+        || proof.epoch !== value.epoch || proof.validation !== "authenticated" || proof.freshness !== "causal"
+        || activation.state !== "refused" || activation.code !== "serving_freshness_unproven"))) {
       throw new Error("The server's answer did not confirm a readiness proof for this operation.");
     }
     return [
-      `The writer of operation ${id} is ready (proof ${proof.digest}, authority epoch ${proof.epoch}, ${proof.freshness} freshness).`,
+      successor
+        ? `The successor writer for operation ${id} authenticated the validator under pending admission (proof ${proof.digest}, authority epoch ${proof.epoch}). This is not deployment approval.`
+        : `The writer of operation ${id} is ready (proof ${proof.digest}, authority epoch ${proof.epoch}, ${proof.freshness} freshness).`,
       activation.state === "refused"
         ? `Route activation is refused: ${typeof activation.code === "string" ? activation.code : "--"}${typeof activation.message === "string" ? ` (${activation.message})` : ""}. The tenant is not routed.`
         : "Route activation is eligible, but this check never activates the route.",
@@ -1232,7 +1246,7 @@
       }
       show(TD_MESSAGES.tdOperation, deploymentTerminal(op) ? "This operation has ended; it cannot be cancelled." : `Next step: ${typeof op.next_step === "string" ? op.next_step : "--"}`);
     }, deploymentExplain);
-    // Check writer readiness: publishes this create's pending admission and reads its writer back; it never routes the tenant.
+    // A successor check only observes the existing admission.
     on(TD("ready"), "tdReady", async (mark) => {
       need("tenantDeployments");
       const id = tdOperationId();
@@ -1240,7 +1254,7 @@
       if (!await ctx.confirm([
         `Check the writer readiness of operation ${id}?`,
         `Writer app: ${body.writer_app}. Validator credential ID: ${body.validator}.`,
-        "The server publishes this create's pending admission and reads the writer back. It does not route the tenant or change any app.",
+        "The server checks the writer and may publish or renew pending admission. For a successor it only observes admission. It does not route the tenant or change any app.",
       ].join("\n"))) { if (current(mark)) show(TD_MESSAGES.tdReady, "Nothing was sent."); return; }
       if (!current(mark)) return;
       show(TD_MESSAGES.tdReady, "Checking…");

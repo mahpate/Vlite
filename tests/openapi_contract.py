@@ -167,8 +167,16 @@ class OpenApiTests(unittest.TestCase):
         self.assertTrue({"200", "401", "403", "404", "409", "422", "503"} <= set(ready["responses"]))
         report = ready["responses"]["200"]["content"]["application/json"]["schema"]
         self.assertEqual(report["properties"]["activation"]["properties"]["state"]["enum"], ["refused", "eligible"])
+        self.assertFalse(report["additionalProperties"])
+        self.assertEqual(set(report["required"]), {"operation_id", "proof", "route", "activation"})
+        for name, value in (("stage", "writer_observed"), ("admission", "pending"),
+                            ("deployable", False), ("activated", False)):
+            self.assertEqual(report["properties"][name]["enum"], [value])
+        self.assertTrue({"app_resource_id", "revision", "epoch", "claim_receipt_sha256",
+                         "generation", "witness_revision", "secret_projection"} <= set(report["properties"]))
         self.assertIn("serving_freshness_unproven", ready["description"])
-        for code in ("tenant_deployments_ready_not_configured", "ready_target_unbound", "writer_unbound"):
+        for code in ("tenant_deployments_ready_not_configured", "ready_target_unbound", "writer_unbound",
+                     "ready_successor_unbound", "seed_successor_capacity_unproven", "readiness_unproven"):
             self.assertIn(code, ready["responses"]["409"]["description"])
         # ITEM-010: the in-process writer stages name only the linked deployment.
         for stage, answer in (("seed-writer", "writer_seed"), ("deliver-writer-key", "writer_key_delivery")):

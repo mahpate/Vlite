@@ -1443,6 +1443,10 @@ does not establish serving freshness.
 Without a `ready` configuration the route answers 409
 `tenant_deployments_ready_not_configured`.
 
+For an encrypted disposable successor, use
+[`"ready":"successor"`](#successor-renewal-and-readiness). This mode
+observes an existing Pending admission; it never uses installer evidence.
+
 For generated encrypted installers, set `"ready": "installed"` instead
 of configuring files for one tenant. The server derives the archive and
 control projection from each create's retained launch. It uses the
@@ -2519,17 +2523,58 @@ cannot initialize a missing projection. Neither operation can replace a
 withdrawn or different admission. A concurrent change or a lost write
 response requires checking the current projection before retrying.
 
-After the first head, use `"kind":"probe_writer"` with the same
+#### Successor renewal and readiness
+
+Run `publish_pending` explicitly **before** starting the controller. The
+running controller holds `VLITE_ADMIN_DIR`; another command using that
+directory will fail with `admin_dir_busy`. To keep an existing admission
+fresh, add `pending_writer_renewals` to `--tenant-deployments-file` and
+restart the controller. Each entry has exactly two fields:
+
+- `operation_id`: the original reserved Create's 32 lowercase hex digits.
+- `request`: the complete reviewed `bootstrap-writer` JSON object, not a
+  path. Keep `request_digest`, `expected_lifecycle_generation`, `validator`,
+  `policy`, `ack_irreversible: true` and the original epoch-one transfer
+  acknowledgement. Change only `step.kind` to `renew_pending`.
+
+Use distinct controller and writer managed identities at the default Azure
+endpoints. The controller identity comes from the same read as the control
+store. Duplicate operations, overlap with `installer_delivery_approvals`
+and other steps fail startup. Omitting the array or setting it to `[]`
+disables successor renewal. It does not enable `refresh_pending_installers`.
+
+The worker runs through at most eight candidates per batch, stops starting
+new work after one second and waits one second between batches. It checks
+the original reservation, seed, validator and approval on each renewal.
+After claim it also needs the verified first head, installed policy and
+claim-time capacity record. Watch for `tenant_pending_refresh_failed`.
+Slow store reads or a long readiness check can outlast the ten-second
+witness. The worker does not extend that deadline or restore a withdrawal.
+
+With at least one renewal configured, set `"ready":"successor"` to check
+the writer from the same controller after its first head. Use the dashboard
+or authenticated `POST /v1/admin/tenant-deployment-operations/{operation}/ready`
+with only `{"writer_app":"<original ARM resource ID>","validator":"<acknowledged credential ID>"}`.
+An unmatched operation or validator returns `ready_successor_unbound`;
+another app returns `writer_unbound`. The check and renewal use the same
+per-operation lock. The check does not publish or renew admission.
+
+Alternatively, with the controller stopped, use `"kind":"probe_writer"` with the same
 acknowledgement for a **read-only** check. Run it from a controller with
-access to the internal ACA hostname. It derives the origin from ARM, checks
-the latest ready revision, and matches `/ready` against the exact Pending
+access to the internal ACA hostname. Both checks derive the origin from ARM
+and require a complete revision inventory: only the latest ready revision
+may be active, with one replica and the reviewed launch. An older revision
+still running disqualifies the observation. `/ready` must match the exact Pending
 witness, epoch, six-file mount and SHA-256 of the writer's claim receipt.
 A signed `GET /v1/collections` must confirm the same claim. The app,
 approval, authority, validator and projection must remain stable through
 the check. The probe never renews the ten-second witness. A renewal
 during the check invalidates the observation; start a fresh check.
 
-`writer_observed` is not a deployment receipt or proof of Active freshness.
+`writer_observed` includes an authenticated causal proof and a proposed
+WriterOnly route. `activation.state` is `refused` with
+`serving_freshness_unproven`. This is not a deployment receipt or proof
+of Active freshness.
 None of these steps dispatches an app, qualifies capacity, releases the
 reservation or routes customers. `activated` and `deployable` remain false.
 

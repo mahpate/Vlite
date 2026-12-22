@@ -2049,12 +2049,24 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   predecessor and also accepts a verified Serving E2 with its first head.
   Check custody, approval, guard, authority and the reserved source around
   the conditional write. Neither action restores a withdrawn admission.
+- **Controller renewal:** `pending_writer_renewals` repeats only exact,
+  acknowledged `renew_pending` inputs for distinct reserved operations.
+  Bind the managed controller identity when opening the control store,
+  separate it from the writer and reject overlapping installer approvals.
+  The bounded worker and authenticated REST readiness check share the
+  admin-directory lock and serialize on the same Create. Renewal cannot
+  authorize initial publication, transfer or delivery.
 - **Successor observation:** `probe_writer` requires the verified claim,
   first head, installed policy, reviewed capacity linkage and an existing
   Pending witness. Check the internal ARM origin and latest ready revision
   around a signed HTTPS collection listing. The listing and `/ready` must
   agree with the claim receipt digest. Require the exact six-file projection,
   epoch, operation, source generation and witness revision on `/ready`.
+  With `"ready":"successor"`, the existing REST route accepts only the
+  configured operation, validator and original app. Require complete ARM
+  inventory with exactly one active, single-replica revision matching the
+  approved launch. Return the authenticated causal proof and proposed
+  WriterOnly route with activation refused (`serving_freshness_unproven`).
   Neither the probe nor its result `writer_observed` can publish admission,
   authorize deployment, activate a route or release the Create. Connected
   coverage uses real TLS, a configured writer and Azurite with scripted

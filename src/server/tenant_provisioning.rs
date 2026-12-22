@@ -3089,18 +3089,7 @@ fn ready_create(
         return Err(proof_refused());
     }
     let archive_manifest_sha256 = archive_manifest(&record)?;
-    let route = Route {
-        tenant: intent.tenant_id.clone(),
-        kind: control_state::Kind::Dedicated,
-        writer: format!("https://{}", served.fqdn),
-        reader: None,
-        audience: audience.to_owned(),
-        lineage: seed.lineage,
-        epoch: Some(record.epoch),
-        authority_mode: None,
-        binding_generation: 0,
-        read_routing: control_state::ReadRouting::WriterOnly,
-    };
+    let route = served.writer_route(intent, audience, seed.lineage, record.epoch);
     let readiness = Readiness {
         archive_manifest_sha256,
         writer,
@@ -3119,6 +3108,23 @@ fn ready_create(
         confirm(&readiness.served)?;
     }
     Ok((proof, readiness.route))
+}
+
+impl Served {
+    fn writer_route(&self, intent: &Intent, audience: &str, lineage: u64, epoch: u64) -> Route {
+        Route {
+            tenant: intent.tenant_id.clone(),
+            kind: control_state::Kind::Dedicated,
+            writer: format!("https://{}", self.fqdn),
+            reader: None,
+            audience: audience.to_owned(),
+            lineage,
+            epoch: Some(epoch),
+            authority_mode: None,
+            binding_generation: 0,
+            read_routing: control_state::ReadRouting::WriterOnly,
+        }
+    }
 }
 
 /// The pending admission names only this operation's current candidate:

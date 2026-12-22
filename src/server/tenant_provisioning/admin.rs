@@ -50,12 +50,18 @@ pub(in crate::server) struct Deployments {
     auto_seed_installer: bool,
     pending_refresh: Option<control_state::PollThread>,
     installer_delivery_approvals: BTreeMap<String, String>,
+    /// Whether the pending worker runs the legacy installer refresh at all.
+    legacy_refresh: bool,
+    /// Configured `pending_writer_renewals` and the controller identity
+    /// read with the control store; never installer delivery authority.
+    writer_renewals: Option<(String, BTreeMap<String, bootstrap_writer::Renewal>)>,
+    #[cfg(all(test, target_os = "linux"))]
+    loopback: std::sync::OnceLock<bootstrap_writer::Loopback>,
     /// The control target a serving process was opened over, whose
     /// managed identity `deliver-writer-key` authenticates to ARM as.
     control: Option<control_state::Source>,
     /// The `ready` route's control target and readiness source, from the
-    /// `--tenant-deployments-file`'s optional `ready` (bound files, or
-    /// `"installed"`: a generated installer's retained binding).
+    /// `--tenant-deployments-file`'s optional `ready`.
     ready: Option<(control_state::Source, super::ready::Config)>,
     /// The immutable seed handoffs beside the operation records,
     /// `{ops_prefix}-seed-handoff/{operation_id}/`; `None` when that name
@@ -79,6 +85,10 @@ impl Deployments {
             auto_seed_installer: false,
             pending_refresh: None,
             installer_delivery_approvals: BTreeMap::new(),
+            legacy_refresh: false,
+            writer_renewals: None,
+            #[cfg(all(test, target_os = "linux"))]
+            loopback: std::sync::OnceLock::new(),
             control: None,
             ready: None,
         }
@@ -159,35 +169,44 @@ impl Deployments {
         self: &Arc<Self>,
         log: Option<Arc<audit::Log>>,
     ) -> std::io::Result<()> {
-        self.start_pending_with(move |d, intent| {
-            let client_id = d.client_id()?;
-            if !seed::custody::delivery::recorded(&d.ops, &intent.operation_id)? {
-                let (directory, _) = d.locked_admin.as_ref().ok_or_else(state_invalid)?;
-                let proofs = worker::Proofs::production(directory, client_id.clone(), now());
-                return d.deliver_approved(intent, &proofs, |deployment, approval| {
-                    deliver_writer_key(
-                        d,
-                        log.as_deref(),
-                        "worker:installer",
-                        deployment,
-                        Some(&intent.operation_id),
-                        client_id,
-                        Some(approval),
-                    )
-                    .map(drop)
-                });
-            }
-            seed::custody::delivery::refresh_pending(
-                d,
-                intent,
-                client_id.clone(),
-                |target| cloud_backup::azure::connect(target, None),
-                |evidence| {
+        let renewal_log = log.clone();
+        self.start_pending_over(
+            move |d, intent| {
+                let client_id = d.client_id()?;
+                if !seed::custody::delivery::recorded(&d.ops, &intent.operation_id)? {
                     let (directory, _) = d.locked_admin.as_ref().ok_or_else(state_invalid)?;
-                    evidence.read_bound_writer(directory, client_id)
-                },
-            )
-        })
+                    let proofs = worker::Proofs::production(directory, client_id.clone(), now());
+                    return d.deliver_approved(intent, &proofs, |deployment, approval| {
+                        deliver_writer_key(
+                            d,
+                            log.as_deref(),
+                            "worker:installer",
+                            deployment,
+                            Some(&intent.operation_id),
+                            client_id,
+                            Some(approval),
+                        )
+                        .map(drop)
+                    });
+                }
+                seed::custody::delivery::refresh_pending(
+                    d,
+                    intent,
+                    client_id.clone(),
+                    |target| cloud_backup::azure::connect(target, None),
+                    |evidence| {
+                        let (directory, _) = d.locked_admin.as_ref().ok_or_else(state_invalid)?;
+                        evidence.read_bound_writer(directory, client_id)
+                    },
+                )
+            },
+            move |d, op, renewal| {
+                let (controller, _) = d.writer_renewals.as_ref().ok_or_else(state_invalid)?;
+                bootstrap_writer::renew(d, renewal_log.as_deref(), op, renewal, |target| {
+                    bootstrap_writer::archive(target, controller)
+                })
+            },
+        )
     }
 
     /// An acknowledgement is not authority to create an app. Require a
@@ -262,9 +281,18 @@ impl Deployments {
         })
     }
 
+    #[cfg(all(test, target_os = "linux"))]
     fn start_pending_with(
         self: &Arc<Self>,
         refresh: impl Fn(&Self, &Intent) -> Result<(), ApiError> + Send + 'static,
+    ) -> std::io::Result<()> {
+        self.start_pending_over(refresh, |_, _, _| Err(state_invalid()))
+    }
+
+    fn start_pending_over(
+        self: &Arc<Self>,
+        refresh: impl Fn(&Self, &Intent) -> Result<(), ApiError> + Send + 'static,
+        renew: impl Fn(&Self, &str, &bootstrap_writer::Renewal) -> Result<(), ApiError> + Send + 'static,
     ) -> std::io::Result<()> {
         let Some(worker) = &self.pending_refresh else {
             return Ok(());
@@ -273,7 +301,7 @@ impl Deployments {
         let mut after = String::new();
         worker.start("tenant-pending-refresh", PENDING_INTERVAL, move || {
             if let Some(d) = deployments.upgrade()
-                && let Err(error) = d.refresh_next(&mut after, &refresh)
+                && let Err(error) = d.refresh_next_with(&mut after, &refresh, &renew)
             {
                 Self::log_refresh_failure(&error);
             }
@@ -288,15 +316,34 @@ impl Deployments {
         );
     }
 
-    /// The snapshot is a scheduling hint, never dispatch or renewal authority.
-    /// Bound serial work between shutdown checks without racing ARM requests.
+    #[cfg(all(test, target_os = "linux"))]
     fn refresh_next(
         &self,
         after: &mut String,
+        refresh: impl FnMut(&Self, &Intent) -> Result<(), ApiError>,
+    ) -> Result<(), ApiError> {
+        self.refresh_next_with(after, refresh, |_, _, _| Err(state_invalid()))
+    }
+
+    /// The snapshot is a scheduling hint, never dispatch or renewal authority.
+    /// Bound serial work between shutdown checks without racing ARM requests.
+    fn refresh_next_with(
+        &self,
+        after: &mut String,
         mut refresh: impl FnMut(&Self, &Intent) -> Result<(), ApiError>,
+        mut renew: impl FnMut(&Self, &str, &bootstrap_writer::Renewal) -> Result<(), ApiError>,
     ) -> Result<(), ApiError> {
         let (snapshot, _) = self.objects.read()?;
-        let mut candidates: Vec<_> = snapshot.pending_candidates().collect();
+        let mut candidates: Vec<_> = snapshot
+            .pending_candidates()
+            .filter(|op| {
+                self.legacy_refresh
+                    || self
+                        .writer_renewals
+                        .as_ref()
+                        .is_some_and(|(_, grants)| grants.contains_key(*op))
+            })
+            .collect();
         candidates.sort_unstable();
         candidates.dedup();
         let (wrapped, next) =
@@ -305,7 +352,7 @@ impl Deployments {
         let mut failure = None;
         for &op in next.iter().chain(wrapped).take(PENDING_BATCH) {
             op.clone_into(after);
-            if let Err(error) = self.refresh_candidate(&snapshot, op, &mut refresh)
+            if let Err(error) = self.refresh_candidate(&snapshot, op, &mut refresh, &mut renew)
                 && let Some(previous) = failure.replace(error)
             {
                 Self::log_refresh_failure(&previous);
@@ -322,11 +369,31 @@ impl Deployments {
         snapshot: &Snapshot,
         op: &str,
         refresh: impl FnOnce(&Self, &Intent) -> Result<(), ApiError>,
+        renew: impl FnOnce(&Self, &str, &bootstrap_writer::Renewal) -> Result<(), ApiError>,
     ) -> Result<(), ApiError> {
         if !self
             .ops
             .delivery(op)?
             .is_some_and(|record| record.acknowledged)
+        {
+            return Ok(());
+        }
+        // A configured renewal only repeats its exact request over the
+        // original reserved slot after the disposable writer transfer.
+        if let Some(renewal) = self.writer_renewals.as_ref().and_then(|(_, r)| r.get(op)) {
+            let loaded = self.ops.load(op)?;
+            let intent = &loaded.intent;
+            if !reserved_create(snapshot, intent)
+                || snapshot.writer_profile(&intent.tenant_id)
+                    != Some(crate::server::authority::WriterProfile::DisposableV1)
+                || intent.request_digest != renewal.request_digest
+                || aca::Profile::resolve(&loaded)?.installer_body(op).is_none()
+            {
+                return Err(state_invalid());
+            }
+            return renew(self, op, renewal);
+        }
+        if !self.legacy_refresh
             || (!self.installer_delivery_approvals.contains_key(op)
                 && !seed::custody::delivery::recorded(&self.ops, op)?)
         {
@@ -382,13 +449,14 @@ impl Service {
 /// `control-state` CLI's inputs), and optionally what the `ready` route
 /// proves over: the files it reads (`ready: {gateway_trust_file,
 /// authority_target_file, authority_shared_key_file?}`, the `ready` CLI's)
-/// or exactly `ready: "installed"`, a generated encrypted installer's
-/// retained binding. Nothing is contacted yet.
+/// `ready: "installed"` for a generated installer or `ready: "successor"`
+/// for an explicitly configured disposable writer. Nothing is contacted yet.
 pub struct TenantDeploymentsConfig {
     source: control_state::Source,
     auto_seed_installer: bool,
     refresh_pending_installers: bool,
     installer_delivery_approvals: BTreeMap<String, String>,
+    pending_writer_renewals: BTreeMap<String, bootstrap_writer::Renewal>,
     ready: Option<super::ready::Config>,
 }
 
@@ -405,6 +473,13 @@ struct InstallerApproval {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct WriterRenewal {
+    operation_id: String,
+    request: bootstrap_writer::Input,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ConfigFile {
     target_file: PathBuf,
     object: String,
@@ -414,6 +489,8 @@ struct ConfigFile {
     refresh_pending_installers: bool,
     #[serde(default)]
     installer_delivery_approvals: Vec<InstallerApproval>,
+    #[serde(default)]
+    pending_writer_renewals: Vec<WriterRenewal>,
     #[serde(default)]
     shared_key_file: Option<PathBuf>,
     #[serde(default)]
@@ -446,11 +523,30 @@ impl TenantDeploymentsConfig {
                 ));
             }
         }
+        let mut renewals = BTreeMap::new();
+        for entry in file.pending_writer_renewals {
+            let renewal = bootstrap_writer::Renewal::new(entry.request).map_err(runtime_invalid)?;
+            if !is_hex(&entry.operation_id, 32)
+                || approvals.contains_key(&entry.operation_id)
+                || renewal.managed_writer().is_none()
+                || renewals.insert(entry.operation_id, renewal).is_some()
+            {
+                return Err(runtime_invalid(
+                    "pending writer renewals need unique operation IDs without installer approvals and a dedicated managed writer identity",
+                ));
+            }
+        }
+        if matches!(file.ready, Some(super::ready::Config::Successor)) && renewals.is_empty() {
+            return Err(runtime_invalid(
+                "successor readiness requires pending_writer_renewals",
+            ));
+        }
         Ok(Self {
             source,
             auto_seed_installer: file.auto_seed_installer,
             refresh_pending_installers: file.refresh_pending_installers,
             installer_delivery_approvals: approvals,
+            pending_writer_renewals: renewals,
             ready: file.ready,
         })
     }
@@ -477,8 +573,28 @@ impl TenantDeploymentsConfig {
             "admin_dir_busy: another process holds this admin directory's control-state lock"
                 .to_owned()
         })?;
-        let deployments = Deployments::connect(&self.source)
-            .map_err(|error| format!("{}: {}", error.code, error.message))?;
+        // Renewal reuses bootstrap-writer's single read of the control
+        // target: a dedicated managed controller on the default endpoint.
+        let (deployments, writer_renewals) = if self.pending_writer_renewals.is_empty() {
+            let deployments = Deployments::connect(&self.source)
+                .map_err(|error| format!("{}: {}", error.code, error.message))?;
+            (deployments, None)
+        } else {
+            let (deployments, controller) = bootstrap_writer::connect(&self.source)?;
+            if self.pending_writer_renewals.values().any(|renewal| {
+                renewal
+                    .managed_writer()
+                    .is_none_or(|writer| writer.eq_ignore_ascii_case(&controller))
+            }) {
+                return Err(runtime_invalid(
+                    "the controller must not be a pending writer renewal's writer identity",
+                ));
+            }
+            (
+                deployments,
+                Some((controller, self.pending_writer_renewals)),
+            )
+        };
         let deployments = match self.ready {
             Some(config) => deployments.with_ready(self.source.clone(), config),
             None => deployments,
@@ -487,9 +603,10 @@ impl TenantDeploymentsConfig {
             locked_admin: Some((directory, lock)),
             auto_seed_installer: self.auto_seed_installer,
             installer_delivery_approvals: self.installer_delivery_approvals,
-            pending_refresh: self
-                .refresh_pending_installers
+            pending_refresh: (self.refresh_pending_installers || writer_renewals.is_some())
                 .then(control_state::PollThread::default),
+            legacy_refresh: self.refresh_pending_installers,
+            writer_renewals,
             control: Some(self.source),
             ..deployments
         })))
@@ -2022,13 +2139,8 @@ pub(super) struct ReadyRequest {
     validator: String,
 }
 
-/// ITEM-010: publishes only the create's pending validation admission,
-/// proves its bound writer's readiness and reports the proof, with its
-/// activation refused until serving freshness is proven. The same work as
-/// `tenant-deployment ready`, over the files the server's
-/// `--tenant-deployments-file` names under `ready`; under `"installed"`,
-/// over the stores a generated encrypted installer's retained binding
-/// names, reached as the controller's identity ([`super::ready::installed`]).
+/// ITEM-010: prove the bound writer's readiness, never activate it. Files
+/// can publish Pending, installed can renew it, successor only observes it.
 pub(super) async fn operation_ready(
     State(service): State<Service>,
     Path(operation): Path<String>,
@@ -2045,16 +2157,17 @@ pub(super) async fn operation_ready(
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "tenant_deployments_ready_not_configured",
-            "this server's tenant deployments file names no ready files",
+            "this server's tenant deployments file has no ready configuration",
         ));
     };
     let result = {
         let operation = operation.clone();
         blocking(move || {
-            let client_id =
+            let client_id = || {
                 cloud_recovery::target_client_id(&control.target_file).map_err(|error| {
                     ApiError::new(StatusCode::SERVICE_UNAVAILABLE, error.code, error.message)
-                })?;
+                })
+            };
             match &config {
                 super::ready::Config::Files(files) => super::ready::ready(
                     &deployments.ops,
@@ -2063,7 +2176,7 @@ pub(super) async fn operation_ready(
                     &input.writer_app,
                     &input.validator,
                     files,
-                    client_id,
+                    client_id()?,
                     deployments.handoff.as_ref(),
                     deployments.custody().ok().as_ref(),
                 ),
@@ -2072,9 +2185,12 @@ pub(super) async fn operation_ready(
                     &operation,
                     &input.writer_app,
                     &input.validator,
-                    client_id,
+                    client_id()?,
                     |target| cloud_backup::azure::connect(target, None),
                 ),
+                super::ready::Config::Successor => {
+                    bootstrap_writer::ready(&deployments, &operation, &input)
+                }
             }
         })
         .await?
@@ -4767,7 +4883,7 @@ mod tests {
         // refused before any is contacted, and a request still names none.
         let deployments = f
             .deployments()
-            .with_ready(control, super::super::ready::Config::Installed);
+            .with_ready(control.clone(), super::super::ready::Config::Installed);
         f.service = f
             .service
             .clone()
@@ -4776,11 +4892,25 @@ mod tests {
         let (status, body) = f.call("POST", &path, Some(input.clone())).await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(body["error"]["code"], "ready_installer_unbound", "{body}");
-        let mut named = input;
+        let mut named = input.clone();
         named["authority_target_file"] = json!("authority.json");
         let (status, body) = f.call("POST", &path, Some(named)).await;
         assert!(status.is_client_error(), "{status} {body}");
         assert_ne!(body["error"]["code"], "ready_installer_unbound", "{body}");
+
+        // No fallback to the legacy target, even if it becomes unreadable.
+        std::fs::remove_file(&control.target_file).unwrap();
+        let deployments = f
+            .deployments()
+            .with_ready(control, super::super::ready::Config::Successor);
+        f.service = f
+            .service
+            .clone()
+            .with_tenant_deployments(Arc::new(deployments));
+        f.app = crate::server::configured_routes(f.service.clone());
+        let (status, body) = f.call("POST", &path, Some(input)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "ready_successor_unbound");
     }
 
     #[tokio::test]
@@ -7869,7 +7999,7 @@ mod tests {
             TenantDeploymentsConfig::read(&config).unwrap().ready,
             Some(super::super::ready::Config::Files(_))
         ));
-        // The one alternative: readiness from a generated installer's
+        // Readiness from a generated installer's
         // retained binding, with no operator store or trust files.
         ready["ready"] = json!("installed");
         std::fs::write(&config, ready.to_string()).unwrap();
@@ -7903,6 +8033,7 @@ mod tests {
             json!({"ready": {"gateway_trust_file": "trust.json"}}),
             json!({"ready": {"gateway_trust_file": "t", "authority_target_file": "a", "writer_app": "w"}}),
             json!({"ready": "Installed"}),
+            json!({"ready": "successor"}),
             json!({"ready": "installed "}),
             json!({"ready": "files"}),
             json!({"ready": ""}),
@@ -7927,6 +8058,145 @@ mod tests {
             .err()
             .unwrap();
         assert!(error.starts_with("tenant_deployments_invalid"), "{error}");
+    }
+
+    #[test]
+    fn pending_writer_renewals_are_exact_typed_and_bound_to_a_dedicated_controller() {
+        let directory = tempfile::tempdir().unwrap();
+        let (config, base) = runtime_files(directory.path());
+        let writer = "11111111-2222-4333-8444-555555555555";
+        let controller = "66666666-7777-4888-8999-aaaaaaaaaaaa";
+        let request = renewal_request(writer, &"b".repeat(64));
+        let renewal = |change: Value| {
+            let mut request = request.clone();
+            for (name, field) in change.as_object().unwrap() {
+                request[name] = field.clone();
+            }
+            json!({"operation_id":"a".repeat(32),"request":request})
+        };
+        let write = |change: Value| {
+            let mut value = base.clone();
+            for (name, field) in change.as_object().unwrap() {
+                value[name] = field.clone();
+            }
+            std::fs::write(&config, value.to_string()).unwrap();
+            TenantDeploymentsConfig::read(&config)
+        };
+        // Absent or empty: nothing changes, and renewal alone never
+        // enables legacy installer refresh or delivery.
+        let parsed = write(json!({"pending_writer_renewals": []})).unwrap();
+        assert!(parsed.pending_writer_renewals.is_empty());
+        let parsed = write(json!({"pending_writer_renewals": [renewal(json!({}))]})).unwrap();
+        assert!(!parsed.refresh_pending_installers);
+        assert!(parsed.installer_delivery_approvals.is_empty());
+        assert_eq!(
+            parsed.pending_writer_renewals[&"a".repeat(32)].request_digest,
+            "b".repeat(64)
+        );
+        let other = json!({"operation_id":"c".repeat(32),"request_digest":"b".repeat(64)});
+        let both = write(json!({"refresh_pending_installers": true,
+            "installer_delivery_approvals": [other],
+            "pending_writer_renewals": [renewal(json!({}))]}))
+        .unwrap();
+        assert_eq!(both.installer_delivery_approvals.len(), 1);
+        assert_eq!(both.pending_writer_renewals.len(), 1);
+        let mut extra = renewal(json!({}));
+        extra["note"] = json!(1);
+        let mut step = renewal(json!({}));
+        step["request"]["step"]["extra"] = json!(1);
+        let mut unnamed = renewal(json!({}));
+        unnamed["operation_id"] = json!("A".repeat(32));
+        let same = json!({"operation_id":"a".repeat(32),"request_digest":"b".repeat(64)});
+        let target = |field: &str, value: Value| {
+            let mut policy = request["policy"].clone();
+            policy["target"][field] = value;
+            renewal(json!({"policy": policy}))
+        };
+        for change in [
+            json!({"pending_writer_renewals": null}),
+            json!({"pending_writer_renewals": {}}),
+            json!({"pending_writer_renewals": [extra]}),
+            json!({"pending_writer_renewals": [step]}),
+            json!({"pending_writer_renewals": [unnamed]}),
+            json!({"pending_writer_renewals": [{"operation_id":"a".repeat(32)}]}),
+            json!({"pending_writer_renewals": [renewal(json!({})), renewal(json!({}))]}),
+            json!({"refresh_pending_installers": true, "installer_delivery_approvals": [same],
+                "pending_writer_renewals": [renewal(json!({}))]}),
+            json!({"pending_writer_renewals": [renewal(json!({"step": {"kind":"publish_pending",
+                "acknowledgement": request["step"]["acknowledgement"]}}))]}),
+            json!({"pending_writer_renewals": [renewal(json!({"step": {"kind":"probe_writer",
+                "acknowledgement": request["step"]["acknowledgement"]}}))]}),
+            json!({"pending_writer_renewals": [renewal(json!({"step": {"kind":"publish"}}))]}),
+            json!({"pending_writer_renewals": [renewal(json!({"ack_irreversible": false}))]}),
+            json!({"pending_writer_renewals": [renewal(json!({"validator": "v"}))]}),
+            json!({"pending_writer_renewals": [renewal(json!({"expected_lifecycle_generation": 0}))]}),
+            json!({"pending_writer_renewals": [renewal(json!({"policy":{"target":request["policy"]["target"]}}))]}),
+            json!({"pending_writer_renewals": [renewal(json!({"step":{"kind":"renew_pending",
+                "acknowledgement":{"report_id":"d".repeat(64),"expected_epoch":"2","expected_revision":"e".repeat(32)}}}))]}),
+            json!({"pending_writer_renewals": [renewal(json!({"request_digest": "*"}))]}),
+            json!({"pending_writer_renewals": [renewal(json!({"unknown": 1}))]}),
+            json!({"pending_writer_renewals": [target("client_id", Value::Null)]}),
+            json!({"pending_writer_renewals": [target("client_id", json!("writer"))]}),
+            json!({"pending_writer_renewals": [target("client_id",
+                json!("00000000-0000-0000-0000-000000000000"))]}),
+            json!({"pending_writer_renewals": [target("endpoint",
+                json!("http://127.0.0.1:10000/devstoreaccount1"))]}),
+            json!({"pending_writer_renewals": [target("auth", json!("emulator_shared_key"))]}),
+        ] {
+            let error = write(change).err().unwrap();
+            assert!(error.starts_with("tenant_deployments_invalid"), "{error}");
+        }
+        // Opening reuses bootstrap-writer's control read: the emulator,
+        // shared-key fixture is refused, as is a writer acting as controller.
+        let admin = directory.path().join("admin");
+        let renewals = json!({"ready":"successor","pending_writer_renewals": [renewal(json!({}))]});
+        let error = write(renewals.clone()).unwrap().open(&admin).err().unwrap();
+        assert!(error.starts_with("invalid_target"), "{error}");
+        let managed = directory.path().join("managed.json");
+        let open = |client: &str| {
+            std::fs::write(
+                &managed,
+                json!({"account":"acct","container":"control","prefix":"ops/","client_id":client})
+                    .to_string(),
+            )
+            .unwrap();
+            let mut change = renewals.clone();
+            change["target_file"] = json!(managed);
+            change["shared_key_file"] = Value::Null;
+            write(change).unwrap().open(&admin)
+        };
+        let error = open(&writer.to_uppercase()).err().unwrap();
+        assert!(error.starts_with("tenant_deployments_invalid"), "{error}");
+        let opened = open(controller).unwrap();
+        assert!(matches!(
+            opened.0.ready,
+            Some((_, super::super::ready::Config::Successor))
+        ));
+        let (bound, renewals) = opened.0.writer_renewals.as_ref().unwrap();
+        assert_eq!(bound, controller);
+        assert_eq!(renewals.len(), 1);
+        assert!(opened.0.pending_refresh.is_some() && !opened.0.legacy_refresh);
+        drop(opened);
+        // Without renewals the legacy settings open exactly as before.
+        let legacy = write(json!({"refresh_pending_installers": true}))
+            .unwrap()
+            .open(&admin)
+            .unwrap();
+        assert!(legacy.0.writer_renewals.is_none());
+        assert!(legacy.0.pending_refresh.is_some() && legacy.0.legacy_refresh);
+        drop(legacy);
+        let plain = write(json!({})).unwrap().open(&admin).unwrap();
+        assert!(plain.0.pending_refresh.is_none());
+    }
+
+    fn renewal_request(writer: &str, digest: &str) -> Value {
+        json!({"request_digest":digest,"expected_lifecycle_generation":3,
+            "validator":"abcdefgh2345","ack_irreversible":true,
+            "policy":{"target":{"account":"acct","container":"data","prefix":"tenants/test/","client_id":writer},
+              "enabled":true,"drill_every":0,"archive":{"enabled":true},
+              "disposable_writer":{"max_unarchived_commits":8,"max_unarchived_bytes":1048576}},
+            "step":{"kind":"renew_pending","acknowledgement":
+                {"report_id":"d".repeat(64),"expected_epoch":"1","expected_revision":"e".repeat(32)}}})
     }
 
     #[cfg(target_os = "linux")]

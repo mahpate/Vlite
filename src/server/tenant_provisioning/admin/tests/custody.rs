@@ -3562,7 +3562,8 @@ mod linux {
         fn pending_cursor_advances_past_a_failed_candidate_and_wraps() {
             let dir = seed_tests::private_dir();
             let memory = Arc::new(Memory::default());
-            let d = open(&memory, dir.path());
+            let mut d = open(&memory, dir.path());
+            d.legacy_refresh = true;
             let op = Operations::operation_id(CLI_ACTOR, "contoso");
             let intent = reserved_with(&d, "contoso", |p| bound_installer(p, &op)).intent;
             seed_reserved_installer(&d, None, CLI_ACTOR, &intent).unwrap();
@@ -3597,6 +3598,73 @@ mod linux {
             }
         }
 
+        #[test]
+        fn writer_renewal_never_authorizes_legacy_refresh_or_a_pending_installer() {
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let mut d = open(&memory, dir.path());
+            let op = Operations::operation_id(CLI_ACTOR, "contoso");
+            let intent = reserved_with(&d, "contoso", |p| bound_installer(p, &op)).intent;
+            seed_reserved_installer(&d, None, CLI_ACTOR, &intent).unwrap();
+            issue_validator(&d, &intent);
+            run(&d, &arm([status(404), status(201)])).unwrap();
+            let candidate = d.ops.delivery(&op).unwrap().unwrap();
+            d.ops
+                .acknowledge_delivery(&op, candidate.generation, &candidate.credential_id)
+                .unwrap();
+            let other = staged_other(&d);
+            let renewal = |digest: &str| {
+                bootstrap_writer::Renewal::new(
+                    serde_json::from_value(renewal_request(
+                        "11111111-2222-4333-8444-555555555555",
+                        digest,
+                    ))
+                    .unwrap(),
+                )
+                .unwrap()
+            };
+            // Renewal-only configuration: an approved installer and a
+            // recorded delivery are never refreshed by the legacy path.
+            d.legacy_refresh = false;
+            d.installer_delivery_approvals
+                .insert(op.clone(), intent.request_digest.clone());
+            let renewals = BTreeMap::from([(other.clone(), renewal(&"0".repeat(64)))]);
+            d.writer_renewals = Some(("controller".into(), renewals));
+            let mut renewed = Vec::new();
+            let refuse = |_: &Deployments, _: &Intent| -> Result<(), ApiError> {
+                panic!("no legacy refresh")
+            };
+            // A listed operation whose slot is still a pending installer,
+            // not a disposable writer, or whose digest is stale, is refused.
+            let result = d.refresh_next_with(&mut String::new(), refuse, |_, op, _| {
+                renewed.push(op.to_owned());
+                Ok(())
+            });
+            assert_eq!(result.unwrap_err().code, state_invalid().code);
+            let renewals = BTreeMap::from([(op.clone(), renewal(&intent.request_digest))]);
+            d.writer_renewals = Some(("controller".into(), renewals));
+            let result = d.refresh_next_with(&mut String::new(), refuse, |_, op, _| {
+                renewed.push(op.to_owned());
+                Ok(())
+            });
+            assert_eq!(result.unwrap_err().code, state_invalid().code);
+            assert!(renewed.is_empty());
+            // Legacy behaviour is unchanged when enabled.
+            d.legacy_refresh = true;
+            d.writer_renewals = None;
+            let mut refreshed = Vec::new();
+            d.refresh_next_with(
+                &mut String::new(),
+                |_, next| {
+                    refreshed.push(next.operation_id.clone());
+                    Ok(())
+                },
+                |_, _, _| panic!("no renewal configured"),
+            )
+            .unwrap();
+            assert!(refreshed.contains(&op));
+        }
+
         fn staged_other(d: &Deployments) -> String {
             let other = reserved(d, "fabrikam").intent;
             seed_writer(d, None, CLI_ACTOR, "fabrikam", None).unwrap();
@@ -3614,6 +3682,7 @@ mod linux {
             let dir = seed_tests::private_dir();
             let memory = Arc::new(Memory::default());
             let mut d = open(&memory, dir.path());
+            d.legacy_refresh = true;
             for index in 0..=PENDING_BATCH {
                 let key = format!("tenant-{index}");
                 let op = Operations::operation_id(CLI_ACTOR, &key);
@@ -3657,6 +3726,7 @@ mod linux {
             let dir = seed_tests::private_dir();
             let memory = Arc::new(Memory::default());
             let mut d = open(&memory, dir.path());
+            d.legacy_refresh = true;
             let op = Operations::operation_id(CLI_ACTOR, "contoso");
             let intent = reserved_with(&d, "contoso", |p| bound_installer(p, &op)).intent;
             seed_reserved_installer(&d, None, CLI_ACTOR, &intent).unwrap();
@@ -3881,7 +3951,8 @@ mod linux {
             use crate::server::tenant_provisioning::seed::custody::runtime;
             let dir = seed_tests::private_dir();
             let memory = Arc::new(Memory::default());
-            let d = open(&memory, dir.path());
+            let mut d = open(&memory, dir.path());
+            d.legacy_refresh = true;
             let op = Operations::operation_id(CLI_ACTOR, "contoso");
             let intent = reserved_with(&d, "contoso", |p| bound_installer(p, &op)).intent;
             seed_reserved_installer(&d, None, CLI_ACTOR, &intent).unwrap();

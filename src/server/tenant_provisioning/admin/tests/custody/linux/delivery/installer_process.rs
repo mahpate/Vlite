@@ -292,6 +292,7 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
     rest.app = Router::new();
     drop(rt);
     let mut d = Arc::try_unwrap(routed).ok().unwrap();
+    d.legacy_refresh = true;
     let key = std::env::var("VLITE_AZURITE_ACCOUNT_KEY").unwrap();
     let connect = |target: &Target| {
         azure::connect_with(

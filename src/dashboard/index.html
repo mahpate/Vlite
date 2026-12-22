@@ -820,7 +820,7 @@
     <summary>Check the dedicated writer's readiness</summary>
     <fieldset class="tenant-deployment-schedule td-form">
       <legend>Check writer readiness (create requests only)</legend>
-      <p class="field-help">Acts on the create operation in <strong>Operation ID</strong> above. The server publishes that create's pending admission, reads its writer app back and checks it reports ready as this tenant's writer. It never creates, changes or routes anything: route activation stays refused (<code>serving_freshness_unproven</code>) until serving freshness can be proven.</p>
+      <p class="field-help">Checks the writer for the create in <strong>Operation ID</strong> above. Depending on its configuration, the server publishes or renews pending admission, or only observes it for a successor. This check never changes the app or routes the tenant. Route activation stays refused (<code>serving_freshness_unproven</code>) until serving freshness can be proven.</p>
       <div class="tenant-deployment-grid">
         <label>Writer app (its Azure resource ID)<input id="tenant-deployment-ready-app" data-admin maxlength="512" spellcheck="false" autocapitalize="none" autocomplete="off" placeholder="/subscriptions/…/resourceGroups/…/providers/Microsoft.App/containerApps/…"></label>
         <label>Validator credential ID (12 characters)<input id="tenant-deployment-ready-validator" data-admin maxlength="12" spellcheck="false" autocapitalize="none" autocomplete="off"></label>

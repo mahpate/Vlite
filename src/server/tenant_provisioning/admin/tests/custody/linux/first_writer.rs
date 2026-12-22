@@ -230,6 +230,30 @@ fn check_successor_origin(intent: &Intent, plan: &Value) {
     let observe =
         |app: &Value| arm::record_writer_origin(intent, &plan["body"], app, DOMAIN).is_some();
     assert!(observe(&app));
+    let current = successor_revision(&app);
+    let inventory =
+        |revisions| arm::record_successor_inventory(intent, &plan["body"], &app, revisions);
+    assert!(inventory(vec![current.clone()]).is_some());
+    assert!(inventory(vec![]).is_none());
+    let mut old = current.clone();
+    old["name"] = json!(format!(
+        "{}--old",
+        aca::bound_app_name(&intent.operation_id, "writer").unwrap()
+    ));
+    assert!(inventory(vec![old.clone()]).is_none());
+    assert!(inventory(vec![current.clone(), old.clone()]).is_none());
+    old["properties"]["active"] = json!(false);
+    assert!(inventory(vec![current.clone(), old.clone()]).is_none());
+    old["properties"]["replicas"] = json!(0);
+    assert!(inventory(vec![current.clone(), old]).is_some());
+    for replicas in [0, 2] {
+        let mut changed = current.clone();
+        changed["properties"]["replicas"] = json!(replicas);
+        assert!(inventory(vec![changed]).is_none());
+    }
+    let mut drift = current.clone();
+    drift["properties"]["template"]["containers"][0]["env"][4]["value"] = json!("override");
+    assert!(inventory(vec![drift]).is_none());
     let mut defaults = app.clone();
     defaults["properties"]["template"]["containers"][0]["resources"]["ephemeralStorage"] =
         json!("2Gi");
@@ -281,8 +305,23 @@ fn check_successor_origin(intent: &Intent, plan: &Value) {
     assert!(!observe(&app));
 }
 
+fn successor_revision(app: &Value) -> Value {
+    json!({"name":app["properties"]["latestReadyRevisionName"],
+        "properties":{"active":true, "replicas":1, "template":app["properties"]["template"]}})
+}
+
+fn local_sets(target: &Target) -> Result<Sets, ApiError> {
+    use crate::server::cloud_backup::azure;
+    let key = std::env::var("VLITE_AZURITE_ACCOUNT_KEY").unwrap();
+    azure::connect_with(
+        &delivery::installer_process::local(target.clone()),
+        Some(base64::prelude::BASE64_STANDARD.decode(key).unwrap()),
+        azure::IdentitySource::Imds,
+    )
+}
+
 fn check_successor_https(
-    d: &Deployments,
+    d: &Arc<Deployments>,
     intent: &Intent,
     input: &Value,
     plan: &Value,
@@ -481,10 +520,113 @@ fn check_successor_https(
                     } else {
                         DOMAIN
                     };
-                    arm::record_writer_origin(intent, body, &live, domain)
+                    let found = arm::record_writer_origin(intent, body, &live, domain)?;
+                    let inventory = arm::record_successor_inventory(
+                        intent,
+                        body,
+                        &found,
+                        vec![successor_revision(&live)],
+                    )?;
+                    Some((found, inventory))
                 }),
             })
         });
+        if case == Case::Valid {
+            let http = site.trust(https::builder(), host).build().unwrap();
+            let intended = intent.clone();
+            let live = app.clone();
+            let weak = Arc::downgrade(d);
+            assert!(
+                d.loopback
+                    .set(bootstrap_writer::Loopback {
+                        connect: local_sets,
+                        probe: Box::new(move || {
+                            let intended = intended.clone();
+                            let live = live.clone();
+                            let controller = weak.upgrade().unwrap();
+                            Probe {
+                                http: http.clone(),
+                                origin: Box::new(move |_, _, body| {
+                                    let lock =
+                                        controller.seed_lock(&intended.operation_id).unwrap();
+                                    assert!(matches!(
+                                        lock.try_lock(),
+                                        Err(std::sync::TryLockError::WouldBlock)
+                                    ));
+                                    let found =
+                                        arm::record_writer_origin(&intended, body, &live, DOMAIN)?;
+                                    let inventory = arm::record_successor_inventory(
+                                        &intended,
+                                        body,
+                                        &found,
+                                        vec![successor_revision(&live)],
+                                    )?;
+                                    Some((found, inventory))
+                                }),
+                            }
+                        }),
+                    })
+                    .is_ok()
+            );
+            let mut rest = fixture_with(false, Some(TOKEN));
+            rest.app = crate::server::configured_routes(
+                rest.service.clone().with_tenant_deployments(d.clone()),
+            );
+            let admin = d.locked_admin.as_ref().unwrap().0.clone();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .on_thread_start(move || model_overlay(&admin))
+                .enable_all()
+                .build()
+                .unwrap();
+            let path = format!("/v1/admin/tenant-deployment-operations/{op}/ready");
+            let body =
+                json!({"writer_app":plan["app_resource_id"], "validator":input["validator"]});
+            assert_eq!(
+                rt.block_on(rest.call_as(None, "POST", &path, Some(body.clone())))
+                    .0,
+                StatusCode::UNAUTHORIZED
+            );
+            let post = |path: &str, body: Value| rt.block_on(rest.call("POST", path, Some(body)));
+            assert_eq!(
+                post(&path.replace(op, &"a".repeat(32)), body.clone()).1["error"]["code"],
+                "ready_successor_unbound"
+            );
+            for (field, value, code) in [
+                (
+                    "validator",
+                    json!("aaaaaaaaaaaa"),
+                    "ready_successor_unbound",
+                ),
+                (
+                    "writer_app",
+                    json!(format!("{}-wrong", body["writer_app"].as_str().unwrap())),
+                    "writer_unbound",
+                ),
+            ] {
+                let mut wrong = body.clone();
+                wrong[field] = value;
+                assert_eq!(post(&path, wrong).1["error"]["code"], code);
+            }
+            let mut injected = body.clone();
+            injected["step"] = json!({"kind":"publish_pending"});
+            assert!(post(&path, injected).0.is_client_error());
+            assert_eq!(reads.load(Ordering::SeqCst), 1);
+            let (status, report) = post(&path, body);
+            assert_eq!(status, StatusCode::OK, "{}", report["error"]["code"]);
+            assert_eq!(report["operation_id"], *op);
+            assert_eq!(report["stage"], "writer_observed");
+            assert_eq!(report["proof"]["validation"], "authenticated");
+            assert_eq!(report["proof"]["freshness"], "causal");
+            assert_eq!(report["proof"]["epoch"], 2);
+            assert_eq!(report["activation"]["state"], "refused");
+            assert_eq!(report["activation"]["code"], "serving_freshness_unproven");
+            assert_eq!(report["witness_revision"], witness["witness_revision"]);
+            assert_eq!(report["activated"], false);
+            assert_eq!(
+                report["proof"],
+                result.as_ref().unwrap()["bootstrap"]["proof"]
+            );
+        }
         drop(site);
         trust.stop();
         assert_eq!(
@@ -498,7 +640,7 @@ fn check_successor_https(
         );
         assert_eq!(
             reads.load(Ordering::SeqCst),
-            usize::from(signed),
+            usize::from(signed) + usize::from(case == Case::Valid),
             "{case:?}"
         );
         if matches!(case, Case::Denied | Case::Listing) {
@@ -516,6 +658,11 @@ fn check_successor_https(
         }
     }
     let withdrawn = store.get(&object, 65_536).unwrap().etag;
+    let request = ReadyRequest {
+        writer_app: plan["app_resource_id"].as_str().unwrap().to_owned(),
+        validator: input["validator"].as_str().unwrap().to_owned(),
+    };
+    assert!(bootstrap_writer::ready(d, op, &request).is_err());
     assert_eq!(
         pending_step("renew_pending").unwrap_err().code,
         "projection_pending_changed"
@@ -1405,24 +1552,12 @@ fn writer_capacity_is_bounded_to_supported_consumption_sizes() {
 #[ignore = "tests/ha_tenant_installer.py supplies isolated loopback Blob containers"]
 fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
     use crate::server::{
-        cloud_backup::{Cond, azure},
+        cloud_backup::Cond,
         secret_projection::SecretProjection,
         writer_authority::image::{self, membership::Membership},
     };
-    use delivery::installer_process::local;
     use seed::{SeedKeySource, custody::runtime};
-    let emulator_key = std::env::var("VLITE_AZURITE_ACCOUNT_KEY").unwrap();
-    let connect = |target: &Target| {
-        azure::connect_with(
-            &local(target.clone()),
-            Some(
-                base64::prelude::BASE64_STANDARD
-                    .decode(&emulator_key)
-                    .unwrap(),
-            ),
-            azure::IdentitySource::Imds,
-        )
-    };
+    let connect = local_sets;
     let control: Target = serde_json::from_value(json!({
         "account":"controlaccount","container":"control-projection",
         "coordination_container":"control-coordination","prefix":"bootstrap/"
@@ -1455,7 +1590,25 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
     let transferred = execute(&input);
     assert_eq!(transferred["bootstrap"]["epoch"], 2);
     assert_eq!(transferred, execute(&input));
-    let d = Arc::new(reopen());
+    let mut renew = input.clone();
+    renew["step"]["kind"] = json!("renew_pending");
+    let mut d = reopen().with_ready(
+        control_state::Source {
+            target_file: dir.path().join("must-not-reread.json"),
+            object: "state.json".into(),
+            shared_key_file: None,
+        },
+        crate::server::tenant_provisioning::ready::Config::Successor,
+    );
+    d.pending_refresh = Some(control_state::PollThread::default());
+    let renewal = |request: &Value| {
+        bootstrap_writer::Renewal::new(serde_json::from_value(request.clone()).unwrap()).unwrap()
+    };
+    d.writer_renewals = Some((
+        "66666666-7777-4888-8999-aaaaaaaaaaaa".into(),
+        BTreeMap::from([(op.clone(), renewal(&renew))]),
+    ));
+    let d = Arc::new(d);
     let mut readers = input.clone();
     readers["step"]["kind"] = json!("reader_plan");
     readers["step"]["reader"] = json!({
@@ -1478,8 +1631,6 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
     probe["step"]["kind"] = json!("probe_writer");
     let mut publish = launch.clone();
     publish["step"]["kind"] = json!("publish_pending");
-    let mut renew = launch.clone();
-    renew["step"]["kind"] = json!("renew_pending");
     assert_eq!(
         plan(&publish).unwrap_err().code,
         "successor_approval_missing"
@@ -1656,6 +1807,43 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
         .coordination();
     let name = format!("{root}{}", runtime::CONTROL_OBJECT);
     assert!(!projections.get(&name, 65_536).unwrap().etag.is_empty());
+    // The configured renewal runs through the pending scheduler: only the
+    // exact request, over the original reserved disposable slot.
+    let etag = || projections.get(&name, 65_536).unwrap().etag;
+    let renew_now = || {
+        d.refresh_next_with(
+            &mut String::new(),
+            |_, _| panic!("no legacy refresh"),
+            |d, op, renewal| bootstrap_writer::renew(d, None, op, renewal, connect),
+        )
+    };
+    let renewed = etag();
+    renew_now().unwrap();
+    assert_ne!(etag(), renewed);
+    let mut stale = Vec::new();
+    for (field, value) in [
+        ("expected_lifecycle_generation", json!(2)),
+        ("validator", json!("aaaaaaaaaaaa")),
+        ("request_digest", json!("0".repeat(64))),
+    ] {
+        let mut request = renew.clone();
+        request[field] = value;
+        stale.push(request);
+    }
+    let mut request = renew.clone();
+    request["step"]["acknowledgement"]["expected_revision"] = json!("0".repeat(32));
+    stale.push(request);
+    let mut request = renew.clone();
+    request["policy"]["target"]["prefix"] = json!("elsewhere/");
+    stale.push(request);
+    let unchanged = etag();
+    for request in &stale {
+        assert!(bootstrap_writer::renew(&d, None, op, &renewal(request), connect).is_err());
+        assert_eq!(etag(), unchanged);
+    }
+    assert_eq!(plan(&renew).unwrap()["bootstrap"]["witness_revision"], 4);
+    assert_eq!(d.ops.journal(op).unwrap(), journal);
+    assert_eq!(d.objects.read().unwrap().1, control_version);
     let mut advanced = None;
     // The REST reader submission, its approval and both strict followers
     // run while the transferred writer, its archive runtime and router live.
@@ -1713,6 +1901,29 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             let witness = &ready["secret_projection"];
             assert_eq!(witness["files"].as_array().unwrap().len(), 6);
             assert_eq!(planned["bootstrap"]["expected_writer_projection"], *witness);
+            // The actual pending worker renews the Serving writer's
+            // admission, then stops before the manual successor checks.
+            let serving_etag = etag();
+            let admin = dir.path().to_owned();
+            d.start_pending_over(
+                |_, _| panic!("no legacy refresh"),
+                move |d, op, renewal| {
+                    model_overlay(&admin);
+                    bootstrap_writer::renew(d, None, op, renewal, local_sets)
+                },
+            )
+            .unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while etag() == serving_etag {
+                assert!(std::time::Instant::now() < deadline, "no scheduled renewal");
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            d.stop_pending();
+            let stopped = etag();
+            std::thread::sleep(std::time::Duration::from_millis(1_500));
+            assert_eq!(etag(), stopped);
+            assert_eq!(d.ops.journal(op).unwrap(), journal);
+            assert_eq!(reopened.read_authority().unwrap().unwrap(), serving);
             check_successor_https(
                 &d,
                 &intent,
@@ -1722,6 +1933,10 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
                 mount,
                 connect,
             );
+            // Withdrawn: the scheduler refuses, writing nothing.
+            let withdrawn = etag();
+            assert_eq!(renew_now().unwrap_err().code, "projection_pending_changed");
+            assert_eq!(etag(), withdrawn);
             assert_eq!(d.objects.read().unwrap().1, control_version);
             assert_eq!(d.ops.journal(op).unwrap(), journal);
             assert_eq!(reopened.read_authority().unwrap().unwrap(), serving);

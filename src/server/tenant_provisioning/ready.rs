@@ -43,13 +43,13 @@ pub(super) struct Files {
     pub(super) validator_signer: Option<PathBuf>,
 }
 
-/// What the REST route proves readiness over: the operator's [`Files`],
-/// or exactly `"installed"`: the stores and publisher a generated encrypted
-/// installer's retained binding names ([`installed`]), with no file.
+/// The REST readiness source. A disposable successor is observed against
+/// its configured renewal grant, never a legacy installer receipt.
 #[derive(Clone, Debug)]
 pub(super) enum Config {
     Files(Files),
     Installed,
+    Successor,
 }
 
 impl<'de> Deserialize<'de> for Config {
@@ -57,11 +57,12 @@ impl<'de> Deserialize<'de> for Config {
         use serde::de::Error;
         match crate::server::unique_json::UniqueJson::deserialize(deserializer)?.0 {
             Value::String(mode) if mode == "installed" => Ok(Self::Installed),
+            Value::String(mode) if mode == "successor" => Ok(Self::Successor),
             files @ Value::Object(_) => Files::deserialize(files)
                 .map(Self::Files)
                 .map_err(D::Error::custom),
             _ => Err(D::Error::custom(
-                "ready must be \"installed\" or a ready files object",
+                "ready must be \"installed\", \"successor\" or a ready files object",
             )),
         }
     }
@@ -139,14 +140,17 @@ pub(super) fn request_valid(
             "the writer app must be a Container App resource ID /subscriptions/<sub>/resourceGroups/<group>/providers/Microsoft.App/containerApps/<app>",
         );
     }
-    if validator.len() != 12
-        || !validator
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b))
-    {
+    if !validator_valid(validator) {
         return Err("the validator must be a 12-character credential ID");
     }
     Ok(())
+}
+
+pub(super) fn validator_valid(validator: &str) -> bool {
+    validator.len() == 12
+        && validator
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b))
 }
 
 /// One store's location as an archive-target record binds it.
@@ -491,7 +495,7 @@ fn ready_over(
 
 /// The proof, its route and the activation decision: a causal proof is
 /// refused for freshness first, then an unauthenticated one.
-fn report(proof: &Proof, route: &Route) -> Value {
+pub(super) fn report(proof: &Proof, route: &Route) -> Value {
     let refusal = if !proof.clocked {
         Some(serving_freshness_unproven())
     } else if !proof.authenticated {

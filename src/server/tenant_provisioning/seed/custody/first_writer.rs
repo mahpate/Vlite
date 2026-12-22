@@ -463,13 +463,14 @@ impl Request<'_> {
             },
             None => BootstrapStep::Publish {},
         };
-        self.execute(d, &step, connect, || panic!("unexpected ARM probe"))
+        self.execute(d, &step, None, connect, || panic!("unexpected ARM probe"))
     }
 
     pub(in crate::server::tenant_provisioning) fn execute<'a>(
         &self,
         d: &Deployments,
         step: &BootstrapStep,
+        expected_app: Option<&str>,
         connect: impl Fn(&Target) -> Result<Sets, ApiError>,
         open_probe: impl FnOnce() -> Result<Probe<'a>, ApiError>,
     ) -> Result<Outcome, ApiError> {
@@ -537,6 +538,12 @@ impl Request<'_> {
         };
         let fence = admin::seed_fence(ops, op)?;
         let handoff = published(ops, d.handoff()?, op)?;
+        if expected_app.is_some_and(|id| id != handoff.destination.writer) {
+            return Err(conflict(
+                "writer_unbound",
+                "the writer app is not the original reserved successor",
+            ));
+        }
         let seed = &handoff.receipt;
         let custody = d.custody()?;
         let check = || {
@@ -1192,6 +1199,8 @@ impl Request<'_> {
                         }
                         let signer = custody.recorded_validator(ops, tenant)?;
                         let evidence = probe::Expected {
+                            authority: &authority,
+                            manifest: &installed.head.manifest_sha256,
                             app: &draft.app_resource_id,
                             body: &plan["body"],
                             epoch: live.epoch,

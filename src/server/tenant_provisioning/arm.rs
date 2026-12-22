@@ -818,13 +818,17 @@ impl ArmClient {
         id: &str,
         token: &str,
         app: &Value,
-        writer: Option<&KeyProvenance>,
+        writer: Option<WriterLaunch<'_>>,
         observation: Option<&Observation>,
     ) -> Option<Vec<Listed>> {
         let (_, own) = resource_id::parse(id)?;
         // App names never contain `--`, so no other app's revision has this prefix.
         let prefix = format!("{own}--");
-        let body = writer.map(KeyProvenance::body).or_else(|| self.body(id));
+        let body = match writer {
+            Some(WriterLaunch::Installer(p)) => Some(p.body()),
+            Some(WriterLaunch::Successor(desired)) => Some(desired),
+            None => self.body(id),
+        };
         let mut shadow = app.clone();
         let mut revisions: Vec<Listed> = Vec::new();
         let api = observation.map_or(API_VERSION, |context| context.envelope.api.as_str());
@@ -840,8 +844,22 @@ impl ArmClient {
             let page = reply.json()?;
             for item in page.get("value")?.as_array()? {
                 let (listed, flagged) = revision(item, id, &prefix, &mut shadow, body)?;
-                if listed.active && writer.is_some_and(|p| !p.observed(&shadow)) {
-                    return None;
+                if listed.active {
+                    match writer {
+                        Some(WriterLaunch::Installer(p)) if !p.observed(&shadow) => return None,
+                        Some(WriterLaunch::Successor(desired)) => {
+                            if !flagged || item.pointer("/properties/replicas")?.as_f64()? != 1.0 {
+                                return None;
+                            }
+                            super::seed::custody::delivery::successor_bound(
+                                self.bound.as_deref()?,
+                                id,
+                                desired,
+                                &shadow,
+                            )?;
+                        }
+                        _ => {}
+                    }
                 }
                 let name = &listed.name;
                 if revisions
@@ -1267,6 +1285,45 @@ impl ArmClient {
         Some(found)
     }
 
+    /// Inventory the same app just verified by `installed_writer`. The
+    /// reviewed launch is a comparison input, not a dispatchable ARM body.
+    pub(super) fn successor_inventory(
+        &self,
+        id: &str,
+        desired: &Value,
+        found: &Value,
+    ) -> Option<Observed> {
+        let listed = self.inventory_during(
+            id,
+            &self.token()?,
+            found,
+            Some(WriterLaunch::Successor(desired)),
+            None,
+        )?;
+        let mut active = listed.iter().filter(|(revision, ..)| revision.active);
+        let (only, _, mounted) = active.next()?;
+        let config_digest = digest::config_digest(desired);
+        if active.next().is_some()
+            || *mounted
+            || only.config_digest != config_digest
+            || found
+                .pointer("/properties/latestReadyRevisionName")?
+                .as_str()?
+                != only.name
+        {
+            return None;
+        }
+        Some(Observed {
+            owner: owner_tag(found).ok()?,
+            config_digest,
+            succeeded: state(found).eq_ignore_ascii_case("Succeeded"),
+            revisions: Revisions::Complete(
+                listed.into_iter().map(|(revision, ..)| revision).collect(),
+            ),
+            mounts: false,
+        })
+    }
+
     fn app_environment(desired: &Value) -> Option<&str> {
         let properties = desired.get("properties")?;
         let env = properties
@@ -1388,9 +1445,13 @@ impl ArmClient {
             || aca::identity_drift(body, &found)
             || aca::secret_drift(body, &found);
         let revisions = match kind {
-            Type::ContainerApp => match self
-                .inventory_during(resource, &token, &found, provenance, None)
-            {
+            Type::ContainerApp => match self.inventory_during(
+                resource,
+                &token,
+                &found,
+                provenance.map(WriterLaunch::Installer),
+                None,
+            ) {
                 Some(listed) => {
                     // An inactive zero-replica revision serves nothing.
                     mounts |= listed
@@ -1415,6 +1476,12 @@ impl ArmClient {
             mounts,
         }))
     }
+}
+
+#[derive(Clone, Copy)]
+enum WriterLaunch<'a> {
+    Installer(&'a KeyProvenance),
+    Successor(&'a Value),
 }
 
 /// A listed revision, whether ARM flags it active, and whether its listed
@@ -2217,7 +2284,7 @@ impl super::seed::custody::delivery::Transport for KeyDelivery<'_> {
 #[cfg(all(test, target_os = "linux"))]
 pub(super) use tests::{
     ReaderAttempt, record_reader_attempt, record_reader_fleet, record_reader_origins,
-    record_writer_inventory, record_writer_origin,
+    record_successor_inventory, record_writer_inventory, record_writer_origin,
 };
 
 #[cfg(test)]
@@ -7260,6 +7327,33 @@ mod tests {
             .with_bound_creates(operation)
             .unwrap();
         let result = client.read_against(id, Some((provenance, fqdn)));
+        fake.finish();
+        result
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::server::tenant_provisioning) fn record_successor_inventory(
+        intent: &Intent,
+        desired: &Value,
+        found: &Value,
+        revisions: Vec<Value>,
+    ) -> Option<Observed> {
+        let id = found["id"].as_str().unwrap();
+        let (listener, base) = bind();
+        let fake = serve(
+            listener,
+            vec![
+                jwt_token(),
+                on(
+                    line("GET", &format!("{id}/revisions")),
+                    page(revisions, None),
+                ),
+            ],
+        );
+        let client = adapter(&base, vec![], None)
+            .with_bound_creates(&intent.operation_id)
+            .unwrap();
+        let result = client.successor_inventory(id, desired, found);
         fake.finish();
         result
     }

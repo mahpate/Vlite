@@ -3,7 +3,7 @@
 use super::*;
 use aca::evidence::https;
 
-type ReadOrigin<'a> = dyn Fn(&str, &str, &Value) -> Option<Value> + 'a;
+type ReadOrigin<'a> = dyn Fn(&str, &str, &Value) -> Option<(Value, aca::Observed)> + 'a;
 
 pub(in crate::server::tenant_provisioning) struct Probe<'a> {
     pub(in crate::server::tenant_provisioning) http: reqwest::blocking::Client,
@@ -11,6 +11,8 @@ pub(in crate::server::tenant_provisioning) struct Probe<'a> {
 }
 
 pub(super) struct Expected<'a> {
+    pub authority: &'a AuthorityStore,
+    pub manifest: &'a str,
     pub app: &'a str,
     pub body: &'a Value,
     pub epoch: u64,
@@ -32,7 +34,11 @@ impl Probe<'_> {
         .with_bound_creates(operation)?;
         Ok(Self {
             http: https::builder().build().map_err(|_| proof_refused())?,
-            origin: Box::new(move |id, owner, body| arm.installed_writer(id, owner, body)),
+            origin: Box::new(move |id, owner, body| {
+                let app = arm.installed_writer(id, owner, body)?;
+                let inventory = arm.successor_inventory(id, body, &app)?;
+                Some((app, inventory))
+            }),
         })
     }
 
@@ -59,9 +65,10 @@ impl Probe<'_> {
         let owner = format!("{}:{tenant}", aca::OWNER_TAG);
         let origin =
             || (self.origin)(expected.app, &owner, expected.body).ok_or_else(proof_refused);
-        let app = origin()?;
-        let host = Served::fqdn_of(expected.app, &app).ok_or_else(proof_refused)?;
-        let revision = aca::at(&app, &["properties", "latestReadyRevisionName"])
+        let observed = origin()?;
+        let (app, writer) = &observed;
+        let host = Served::fqdn_of(expected.app, app).ok_or_else(proof_refused)?;
+        let revision = aca::at(app, &["properties", "latestReadyRevisionName"])
             .ok()
             .flatten()
             .and_then(Value::as_str)
@@ -76,7 +83,7 @@ impl Probe<'_> {
                             .bytes()
                             .all(|b| b.is_ascii_alphanumeric() || b == b'-')
                 })
-            || aca::at(&app, &["properties", "latestRevisionName"])
+            || aca::at(app, &["properties", "latestRevisionName"])
                 .ok()
                 .flatten()
                 .and_then(Value::as_str)
@@ -87,7 +94,7 @@ impl Probe<'_> {
         let url =
             reqwest::Url::parse(&format!("https://{host}/ready")).map_err(|_| proof_refused())?;
         let ready = Served::ready_get_with(&self.http, &url).map_err(|_| proof_refused())?;
-        let served = Served::observe(expected.app, &app, &ready).ok_or_else(proof_refused)?;
+        let served = Served::observe(expected.app, app, &ready).ok_or_else(proof_refused)?;
         if served.epoch != expected.epoch
             || served.pending_operation.as_ref() != Some(&intent.operation_id)
             || served.generation != witness.source_generation()
@@ -101,7 +108,7 @@ impl Probe<'_> {
         // Never send a validator envelope based only on the earlier ARM
         // read. The same app and Pending version must bracket the signed GET.
         let confirm = || {
-            if origin()? != app {
+            if origin()? != observed {
                 return Err(proof_refused());
             }
             recheck()?;
@@ -132,13 +139,30 @@ impl Probe<'_> {
                 Ok(status)
             },
         )?;
+        let readiness = Readiness {
+            archive_manifest_sha256: expected.manifest.to_owned(),
+            writer: writer.clone(),
+            policy_generation_required: witness.source_generation(),
+            policy_generation_observed: served.minimum,
+            projection_generation: witness.source_generation(),
+            route: served.writer_route(intent, &pending.audience, pending.lineage, expected.epoch),
+            served,
+            authenticated: true,
+        };
+        let proof = prove(ops, expected.authority, intent, &readiness, None)?;
         confirm()?;
-        Ok(json!({
-            "stage":"writer_observed", "admission":"pending", "deployable":false,
-            "activated":false, "app_resource_id":expected.app, "revision":revision,
-            "epoch":served.epoch, "claim_receipt_sha256":expected.claim,
-            "generation":served.generation, "witness_revision":witness.witness_revision(),
-            "secret_projection":expected.projection
-        }))
+        let mut report = ready::report(&proof, &readiness.route);
+        report["stage"] = json!("writer_observed");
+        report["admission"] = json!("pending");
+        report["deployable"] = json!(false);
+        report["activated"] = json!(false);
+        report["app_resource_id"] = json!(expected.app);
+        report["revision"] = json!(revision);
+        report["epoch"] = json!(expected.epoch);
+        report["claim_receipt_sha256"] = json!(expected.claim);
+        report["generation"] = json!(readiness.served.generation);
+        report["witness_revision"] = json!(witness.witness_revision());
+        report["secret_projection"] = expected.projection.clone();
+        Ok(report)
     }
 }

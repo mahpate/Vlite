@@ -2,14 +2,14 @@ use super::*;
 use crate::server::principal_envelope::tests as env;
 use archive_target::tests::bound;
 
-/// `ready` configures either the operator's files or, exactly, the
-/// generated installer's retained binding; nothing else parses.
+/// File-free modes are explicit and cannot carry connection overrides.
 #[test]
-fn ready_config_is_files_or_exactly_installed() {
+fn ready_config_is_files_or_an_exact_named_mode() {
     let parse = |value: Value| serde_json::from_value::<Config>(value);
     let duplicate = r#"{"gateway_trust_file":"first","gateway_trust_file":"second","authority_target_file":"authority.json"}"#;
     assert!(serde_json::from_str::<Config>(duplicate).is_err());
     assert!(matches!(parse(json!("installed")), Ok(Config::Installed)));
+    assert!(matches!(parse(json!("successor")), Ok(Config::Successor)));
     let files = parse(json!({"gateway_trust_file": "trust.json",
         "authority_target_file": "authority.json"}));
     assert!(matches!(
@@ -20,6 +20,10 @@ fn ready_config_is_files_or_exactly_installed() {
         }))
     ));
     for wrong in [
+        json!("Successor"),
+        json!("successor "),
+        json!(["successor"]),
+        json!({"successor":true}),
         json!("Installed"),
         json!(" installed"),
         json!("files"),

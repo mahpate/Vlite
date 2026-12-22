@@ -1800,6 +1800,7 @@ async function tenantDeploymentWriteTests() {
   assert.match(READY_HINTS.seed_install_unobserved, /validator signer[\s\S]*wait and select Check writer readiness again/);
   assert.match(READY_HINTS.validator_signer_unscoped, /validator signer[\s\S]*server operator/);
   assert.match(READY_HINTS.seed_install_unauthorized, /Do not edit records by hand/);
+  assert.match(READY_HINTS.ready_successor_unbound, /operation ID.*validator.*server operator/);
   assert.match(deploymentExplain(fail(409, "validator_unbound"), READY_HINTS), /^HTTP 409: validator_unbound: x\nThat validator credential ID is not/);
   // The explicit pending publisher's refusals are checked as the readiness form shows them (Wiring, below).
   // The panel does not call the custody verbs or request paired installer trust.
@@ -1818,6 +1819,13 @@ async function tenantDeploymentWriteTests() {
     `The writer of operation ${readyOp} is ready (proof d1, authority epoch 3, causal freshness).\nRoute activation is refused: serving_freshness_unproven (needs a clock proof). The tenant is not routed.`);
   assert.match(utils.deploymentReadyReport({ operation_id: readyOp, proof: { ...readyProof, freshness: "clock" }, activation: { state: "eligible" } }, readyOp),
     /eligible, but this check never activates the route/);
+  const successor = { operation_id: readyOp, stage: "writer_observed", admission: "pending", activated: false, deployable: false,
+    epoch: 2, proof: { ...readyProof, epoch: 2, validation: "authenticated" }, activation: { state: "refused", code: "serving_freshness_unproven" } };
+  assert.match(utils.deploymentReadyReport(successor, readyOp), /authenticated.*pending admission[\s\S]*tenant is not routed/i);
+  for (const changed of [{ activated: true }, { deployable: true }, { admission: "active" }, { epoch: 3 },
+    { proof: { ...successor.proof, validation: "unauthenticated" } }, { activation: { state: "eligible" } }]) {
+    assert.throws(() => utils.deploymentReadyReport({ ...successor, ...changed }, readyOp), /did not confirm a readiness proof/);
+  }
   for (const bad of [null, { operation_id: "f".repeat(32), proof: readyProof, activation: { state: "refused" } },
     { operation_id: readyOp, proof: { ...readyProof, freshness: "assumed" }, activation: { state: "refused" } },
     { operation_id: readyOp, proof: readyProof, activation: { state: "activated" } }]) {
