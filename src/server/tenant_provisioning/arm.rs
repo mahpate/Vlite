@@ -848,7 +848,12 @@ impl ArmClient {
                     match writer {
                         Some(WriterLaunch::Installer(p)) if !p.observed(&shadow) => return None,
                         Some(WriterLaunch::Successor(desired)) => {
-                            if !flagged || item.pointer("/properties/replicas")?.as_f64()? != 1.0 {
+                            // The shadow inherits the app's workload profile, not
+                            // the one reported on the revision itself.
+                            if !flagged
+                                || item.pointer("/properties/replicas")?.as_f64()? != 1.0
+                                || !aca::replica_storage_matches(desired, item)
+                            {
                                 return None;
                             }
                             super::seed::custody::delivery::successor_bound(
@@ -9953,6 +9958,13 @@ mod tests {
             profile(&|b| {
                 b["properties"]["template"]["volumes"][2]["secrets"][5]["path"] =
                     json!("../capacity.json")
+            }),
+            // A generated successor never selects a custom profile or
+            // declares its own ephemeral storage allowance.
+            profile(&|b| b["properties"]["workloadProfileName"] = json!("D4")),
+            profile(&|b| {
+                b["properties"]["template"]["containers"][0]["resources"]["ephemeralStorage"] =
+                    json!("2Gi")
             }),
             // An init container, an extra or literal env override.
             profile(&|b| {

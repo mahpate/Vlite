@@ -257,10 +257,37 @@ fn check_successor_origin(intent: &Intent, plan: &Value) {
     drift["properties"]["template"]["containers"][0]["env"][4]["value"] = json!("override");
     assert!(inventory(vec![drift]).is_none());
     let mut defaults = app.clone();
+    defaults["properties"]["workloadProfileName"] = json!("Consumption");
     defaults["properties"]["template"]["containers"][0]["resources"]["ephemeralStorage"] =
         json!("2Gi");
     defaults["properties"]["configuration"]["secrets"][0]["value"] = Value::Null;
     assert!(observe(&defaults));
+    assert!(
+        arm::record_successor_inventory(intent, &plan["body"], &defaults, vec![current.clone()])
+            .is_some()
+    );
+    for (key, value) in [
+        ("workloadProfileName", json!("D4")),
+        ("WorkloadProfileName", json!("Consumption")),
+        ("workloadProfileName", Value::Null),
+    ] {
+        let mut changed = defaults.clone();
+        changed["properties"][key] = value.clone();
+        assert!(!observe(&changed), "writer app {key}: {value}");
+        let mut changed = current.clone();
+        changed["properties"][key] = value;
+        assert!(inventory(vec![changed]).is_none(), "writer revision {key}");
+    }
+    for (key, value) in [
+        ("EphemeralStorage", json!("2Gi")),
+        ("CPU", json!(0.25)),
+        ("Memory", json!("0.5Gi")),
+    ] {
+        let mut changed = defaults.clone();
+        changed["properties"]["template"]["containers"][0]["resources"][key] = value;
+        assert!(!observe(&changed), "writer resource {key}");
+        assert!(inventory(vec![successor_revision(&changed)]).is_none());
+    }
     for i in 0..names.len() {
         let mut missing = app.clone();
         missing["properties"]["configuration"]["secrets"]
@@ -1990,6 +2017,8 @@ fn writer_capacity_is_bounded_to_supported_consumption_sizes() {
         json!({"cpu": "0.5", "memory": "1Gi"}),
         json!({"cpu": 4, "memory": "8Gi"}),
         json!({"cpu": 0.5}),
+        json!({"cpu": 0.5, "memory": "1Gi", "ephemeralStorage": "1Gi"}),
+        json!({"cpu": 0.5, "memory": "1Gi", "CPU": 0.25}),
     ] {
         assert_eq!(
             unsupported(&body(resources)),
@@ -1999,6 +2028,9 @@ fn writer_capacity_is_bounded_to_supported_consumption_sizes() {
     let supported = body(json!({"cpu": 0.5, "memory": "1Gi"}));
     let mut changed = supported.clone();
     changed["properties"]["workloadProfileName"] = json!("D4");
+    assert_eq!(unsupported(&changed), "seed_successor_capacity_unsupported");
+    changed = supported.clone();
+    changed["properties"]["WorkloadProfileName"] = json!("D4");
     assert_eq!(unsupported(&changed), "seed_successor_capacity_unsupported");
     changed = supported.clone();
     changed["properties"]["template"]["initContainers"] = json!([{"name":"restore"}]);

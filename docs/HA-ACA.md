@@ -2681,6 +2681,27 @@ and drained to zero replicas before deletion. This checks the observed
 mount layout, not maximum secret sizes, a deployed writer or capacity.
 Keep the regular-file requirement: a symlinked capacity file still fails.
 
+**Bounded EmptyDir observation.** On 2026-12-22, a separate West US 2
+Consumption replica (`7f783e807e2742f684ab9b55935321ed`, 0.5 CPU, 1 GiB
+memory) allocated and read back 136 MiB of random data as UID 10001.
+The probe verified the content hash, exclusive locking, file and directory
+sync, and no-replace rename. It removed the payload; the revision drained
+to zero before deletion. The app reported `Consumption` and `2Gi` of
+ephemeral storage, while the revision reported CPU and memory without a
+storage size. These observations used ARM API `2025-01-01`, not the
+controller's `2026-07-01`. The filesystem reported 21,039,001,600 total
+bytes, far more than the app allowance. Neither that number nor the
+successful allocation establishes the effective quota, crash durability
+or capacity for an encrypted writer.
+
+For a generated successor or managed reader, size only the declared CPU
+and memory pair. Check the app and each serving revision separately:
+`workloadProfileName` may be absent or exactly `Consumption`, and
+`ephemeralStorage` may be absent or exactly the CPU-derived default.
+Explicit nulls, other values and ambiguous key casing (including CPU and
+memory) invalidate the observation. Never infer the revision's reported
+profile from the app.
+
 **Pending validation is separate from deployment.** The writer reads its
 control projection before claiming. With the configuration approval still
 intact and the original epoch-2 transfer unclaimed, use the same
@@ -2879,8 +2900,8 @@ The driver checks again after ARM pre-reads, before creating or withdrawing
 the endpoint for an update. A moved authority requires a fresh observation.
 An already dispatched action can still reconcile by readback after growth;
 it cannot send another create or update. The app and revision inventory
-reject unexpected storage, including a reported `ephemeralStorage` value
-different from the expected default. A matching echo is not proof of free
+reject unexpected storage or a workload profile inconsistent with the
+approved reader size. A matching echo is not proof of free
 disk space or a guarantee that the head will not advance after the check.
 
 Before the first managed reader create, the worker records the original

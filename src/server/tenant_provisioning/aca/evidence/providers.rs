@@ -1295,20 +1295,51 @@ mod tests {
     }
 
     #[test]
+    fn an_explicit_reader_profile_is_not_replaced_by_the_consumption_default() {
+        let mut body = desired();
+        body["properties"]["workloadProfileName"] = json!("D4");
+        let mut item = revision_item(REVISION, true, 1);
+        assert!(!aca::storage_drift(Some(&body), &item));
+        item["properties"]["workloadProfileName"] = json!("D4");
+        assert!(!aca::storage_drift(Some(&body), &item));
+        item["properties"]["workloadProfileName"] = json!("Consumption");
+        assert!(aca::storage_drift(Some(&body), &item));
+    }
+
+    #[test]
     fn reader_storage_echo_must_match_on_the_app_and_revision() {
-        fn template(i: &mut Inventory, revision: bool) -> &mut Value {
+        fn properties(i: &mut Inventory, revision: bool) -> &mut Value {
             let item = if revision {
                 &mut i.revisions[0]
             } else {
                 &mut i.app
             };
-            &mut item["properties"]["template"]
+            &mut item["properties"]
+        }
+        fn template(i: &mut Inventory, revision: bool) -> &mut Value {
+            &mut properties(i, revision)["template"]
         }
         for revision in [false, true] {
             let mut inventory = Inventory::new();
+            inventory.app["properties"]["workloadProfileName"] = json!("Consumption");
+            if revision {
+                properties(&mut inventory, true)["workloadProfileName"] = json!("Consumption");
+            }
             template(&mut inventory, revision)["containers"][0]["resources"]["ephemeralStorage"] =
                 json!("2Gi");
             read(&inventory.arm()).unwrap();
+            refuses("unexpected workload profile", |i| {
+                properties(i, revision)["workloadProfileName"] = json!("D4");
+            });
+            refuses("ambiguous workload profile", |i| {
+                properties(i, revision)["WorkloadProfileName"] = json!("Consumption");
+            });
+            refuses("null workload profile", |i| {
+                properties(i, revision)["workloadProfileName"] = Value::Null;
+            });
+            refuses("ambiguous cpu", |i| {
+                template(i, revision)["containers"][0]["resources"]["CPU"] = json!(0.25);
+            });
             refuses("wrong default", |i| {
                 template(i, revision)["containers"][0]["resources"]["ephemeralStorage"] =
                     json!("1Gi");

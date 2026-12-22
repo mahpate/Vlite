@@ -1511,13 +1511,24 @@ pub(super) fn secret_volume(body: &Value) -> bool {
 pub(super) fn storage_drift(desired: Option<&Value>, found: &Value) -> bool {
     declarations(found) != desired.map(declarations).unwrap_or_default()
         || desired.is_some_and(|body| {
-            matches!(reader_delivery(body), Ok(Some(_))) && !reader_storage_matches(body, found)
+            matches!(reader_delivery(body), Ok(Some(_))) && !replica_storage_matches(body, found)
         })
 }
 
-// The subset digest misses extra consumers of the replica allowance and
-// a provider-reported storage size not stated in the approved template.
-fn reader_storage_matches(body: &Value, found: &Value) -> bool {
+/// Supplement the subset digest for single-container readers and successor
+/// writers. ACA can omit both defaults on a revision even when the app
+/// reports them. An explicit reader profile is not a Consumption default.
+pub(super) fn replica_storage_matches(body: &Value, found: &Value) -> bool {
+    let profile = &["properties", "workloadProfileName"];
+    match at(found, profile) {
+        Ok(None) => {}
+        Ok(Some(Value::String(live))) => match at(body, profile) {
+            Ok(None) if live == "Consumption" => {}
+            Ok(Some(Value::String(stated))) if live == stated => {}
+            _ => return false,
+        },
+        _ => return false,
+    }
     let Ok(Some(template)) = at(found, &["properties", "template"]) else {
         return false;
     };
@@ -1532,6 +1543,12 @@ fn reader_storage_matches(body: &Value, found: &Value) -> bool {
     let [container] = containers.as_slice() else {
         return false;
     };
+    if ["cpu", "memory"]
+        .iter()
+        .any(|key| at(container, &["resources", key]).is_err())
+    {
+        return false;
+    }
     let resources = body.pointer("/properties/template/containers/0/resources");
     let expected = resources.and_then(|r| r.get("ephemeralStorage"));
     match at(container, &["resources", "ephemeralStorage"]) {

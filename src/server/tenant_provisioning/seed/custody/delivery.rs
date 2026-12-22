@@ -313,17 +313,13 @@ pub(in crate::server::tenant_provisioning) fn successor_bound(
     refs(found, &mut observed)?;
     let main = container(found)?;
     let stated = container(body)?;
-    let template = aca::at(found, &["properties", "template"]).ok()??;
+    first_writer::consumption_allowance(body).ok()?;
     if !aca::is_bound_app_name(operation, name)
         || !aca::at(found, &["type"]).ok()??.as_str()?.eq_ignore_ascii_case("Microsoft.App/containerApps")
-        || aca::at(template, &["containers"]).is_err()
-        || aca::at(template, &["initContainers"]).ok()?.is_some_and(|v| {
-            !v.is_null() && !v.as_array().is_some_and(Vec::is_empty)
-        })
+        || !aca::replica_storage_matches(body, found)
         || ["name", "image", "command", "args", "env", "volumeMounts"].iter().any(|field| {
             !matches!(aca::at(main, &[field]), Ok(Some(value)) if value == &stated[field])
         })
-        || (names_storage(main) && !defaulted(main, stated))
         || names.len() != 8
         || want.len() != names.len()
         || !want.contains(key.split_once('@')?.0)

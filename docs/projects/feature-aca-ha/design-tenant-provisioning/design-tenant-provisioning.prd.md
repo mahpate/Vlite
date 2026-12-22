@@ -2094,6 +2094,9 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   the six public marker files were readable as regular files by UID
   10001, including the exact trailing LF on the capacity marker. The
   [operator guide](../../../HA-ACA.md) records the scope of the observation.
+  A second isolated replica allocated, synchronized and verified 136 MiB
+  of synthetic data on EmptyDir. This establishes a lower bound for that
+  run only, not the effective replica quota or encrypted workload fit.
 - **Internal synchronous startup:** before registering a keyed attempt,
   check its restore peak and both startup peaks against one bound volume
   sample. For each startup peak charge the future database including
@@ -2118,6 +2121,11 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   path uses test-only capacity; it does not qualify encrypted CLI startup.
 - **Successor ARM readback:** verify the original operation-bound app,
   environment, internal origin, main container launch and exact mounts.
+  Apply the same single-container Consumption sizing constraints before
+  dispatch as at review. For successors and managed readers, check the
+  raw app and serving revision independently. Allow omitted defaults, but
+  require any reported profile to be `Consumption` and any storage size
+  to match the CPU tier. Reject nulls and ambiguous resource keys.
   Refuse extra init containers, literal overrides and any missing, duplicate
   or unexpected secret among the key, token and six projected files.
   Name-only inventory does not prove delivery or authorize activation.

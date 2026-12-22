@@ -335,7 +335,23 @@ fn claimed_capacity(
     Ok(file)
 }
 
-fn consumption_tier(resources: &Value) -> Option<u64> {
+fn consumption_tier(body: &Value) -> Option<u64> {
+    if aca::at(body, &["properties", "workloadProfileName"])
+        .ok()?
+        .is_some()
+    {
+        return None;
+    }
+    let containers = aca::at(body, &["properties", "template", "containers"])
+        .ok()??
+        .as_array()?;
+    let [main] = containers.as_slice() else {
+        return None;
+    };
+    let resources = aca::at(main, &["resources"]).ok()??;
+    if resources.as_object()?.len() != 2 {
+        return None;
+    }
     let (cpu, memory) = (&resources["cpu"], &resources["memory"]);
     CONSUMPTION
         .into_iter()
@@ -350,35 +366,31 @@ fn reader_allowance(body: &Value) -> Result<u64, ApiError> {
             "the reader needs a supported single-container Consumption size and its replica-local data volume",
         )
     };
-    let resources = &body["properties"]["template"]["containers"][0]["resources"];
-    if aca::at(body, &["properties", "workloadProfileName"])?.is_some()
-        || aca::at(body, &["properties", "template", "initContainers"])?
-            .is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty))
-        || resources.as_object().is_none_or(|r| r.len() != 2)
+    if aca::at(body, &["properties", "template", "initContainers"])?
+        .is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty))
         || aca::reader_delivery(body)?.is_none()
     {
         return Err(unsupported());
     }
-    consumption_tier(resources).ok_or_else(unsupported)
+    consumption_tier(body).ok_or_else(unsupported)
 }
 
-fn consumption_allowance(body: &Value) -> Result<u64, ApiError> {
+pub(super) fn consumption_allowance(body: &Value) -> Result<u64, ApiError> {
     let template = &body["properties"]["template"];
     let main = &template["containers"][0];
-    let allowance = consumption_tier(&main["resources"]);
-    let only_data = template["volumes"]
-        .as_array()
+    let only_data = aca::at(template, &["volumes"])
+        .ok()
+        .flatten()
+        .and_then(Value::as_array)
         .and_then(|volumes| volumes.split_first())
         .is_some_and(|(data, rest)| {
             *data == json!({"name":"data","storageType":"EmptyDir"})
                 && rest.iter().all(|volume| volume["storageType"] == "Secret")
         });
-    let (Some(allowance), Some(_), Some(1), None, None, true) = (
-        allowance,
+    let (Some(allowance), Some(_), Ok(None), true) = (
+        consumption_tier(body),
         main["image"].as_str(),
-        template["containers"].as_array().map(Vec::len),
-        template.get("initContainers"),
-        body["properties"].get("workloadProfileName"),
+        aca::at(template, &["initContainers"]),
         only_data,
     ) else {
         return Err(conflict(
