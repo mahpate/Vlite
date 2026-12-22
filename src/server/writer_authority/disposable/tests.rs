@@ -147,6 +147,14 @@ impl Fixture {
     }
 
     fn encrypted_base(key: &crate::EncryptionKey, checkpoint: bool) -> Self {
+        Self::encrypted_payloads(key, b"one", checkpoint.then_some(b"two"))
+    }
+
+    fn encrypted_payloads(
+        key: &crate::EncryptionKey,
+        first: &[u8],
+        checkpoint: Option<&[u8]>,
+    ) -> Self {
         use crate::server::{
             cloud_backup::{
                 HA_ENCRYPTED_MANIFEST_SCHEMA, HaIdentity, HaManifest, Manifest, ROLE_BUNDLE,
@@ -164,7 +172,7 @@ impl Fixture {
             ..Default::default()
         };
         let mut database = crate::Database::create_with_options(&source, 3, options).unwrap();
-        database.put(1, &[1.0, 0.0, 0.0], b"one").unwrap();
+        database.put(1, &[1.0, 0.0, 0.0], first).unwrap();
         database.close().unwrap();
         let snapshot = dir.join("encrypted-snapshot.vlite");
         crate::maintenance::backup_with_key(&source, &snapshot, key).unwrap();
@@ -230,10 +238,10 @@ impl Fixture {
             )
             .unwrap();
         env.set_id = manifest.manifest.set_id;
-        if checkpoint {
+        if let Some(tail) = checkpoint {
             let archive = env.sets.open_archive_ha(&store, &claim).unwrap();
             let mut db = crate::Database::open_encrypted(&source, key).unwrap();
-            db.put(2, &[0.0, 1.0, 0.0], b"two").unwrap();
+            db.put(2, &[0.0, 1.0, 0.0], tail).unwrap();
             let segment = db
                 .export_log(
                     archive.next_base(),
@@ -1260,6 +1268,9 @@ pub(in crate::server) use flow::exercise_transferred_writer;
 
 #[cfg(any(target_os = "linux", feature = "ha-fault-barriers"))]
 mod flow {
+    #[cfg(target_os = "linux")]
+    mod pressure;
+
     use std::time::Duration;
 
     use axum::http::StatusCode;

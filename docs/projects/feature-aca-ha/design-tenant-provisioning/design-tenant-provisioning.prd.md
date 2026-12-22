@@ -2030,6 +2030,16 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   writer projection. A caller-provided digest is **not** qualification or
   deployment authority. Effective replica quota, workload peaks and
   independent encrypted approval remain outstanding.
+- **Local disk pressure (partial):** `tests/ha_encrypted_capacity.py`
+  exercises a checkpointed encrypted restore on a bounded private tmpfs.
+  One block short refuses before registration or payload reads; the exact
+  threshold succeeds. Real ENOSPC during download leaves the failed
+  reservation charged even if quarantine cannot be persisted. Reopening
+  the ledger refuses at the former threshold, then restores under a new
+  nonce with more space, preserving both prior images and the charge.
+  A separate writer recovers the last synchronous update after repeated
+  snapshot replacements. Phase samples on a local test binary and
+  in-memory archive do not establish an ACA capacity ceiling.
 - **Deployment review (partial):** `approve_deployment` reproduces the
   exact capacity file from the proposed record and root measurement.
   Bind the operation, configuration approval bytes and ETag, pinned image,

@@ -2099,6 +2099,33 @@ with a test clock. The running processes serve signed Pending requests;
 Azure management responses, identity permissions and fleet inventory are
 modeled. A pass does **not** qualify storage or enable customer routing.
 
+**Exercise encrypted restore under disk pressure (local only).** On Linux
+x64 with Python 3.11+, Cargo and local Docker with cgroup v2, run
+`python3 tests/ha_encrypted_capacity.py` from the repository root. Use the
+runner, not the ignored Rust tests directly. Each case runs without a
+network as UID 10001 in a fresh read-only container with half a CPU, 1 GiB
+of memory and no swap. It checks the limits, private tmpfs sizes, 4 KiB
+blocks and test executable digest before starting. Do not substitute a
+host directory or shared volume.
+
+On the 192 MiB pressure mount the restore refuses one block below its
+startup requirement plus reserve, before fetching payloads, and succeeds
+at the threshold. Filling the mount during a later download leaves a
+partial file and can prevent quarantine from being recorded. Reopening
+the ledger still charges that attempt: the old threshold no longer
+suffices. After releasing only the test filler, a **new** attempt restores
+the same encrypted database. It neither resumes nor removes the partial
+download. Never clear a reservation just because free space increased.
+
+The second case uses the separate 256 MiB temporary filesystem for a
+writer that acknowledges writes after archival, replaces snapshots and
+recovers through sequence 19. The JSON report
+`vlite.encrypted-writer-local-exercise/1` includes phase samples and
+cgroup memory events. It always reports `qualified:false`: the executable
+is a test binary, the archive is in memory, tmpfs consumes memory and
+samples can miss transient disk peaks. This is not an ACA quota measurement
+or a deployment approval.
+
 **Installer startup on ACA (TEST only).** An isolated `seed-install` init
 container read its generated bundle from a Secret volume and its key from
 an app secret. On the same replica, a non-root witness verified the database
