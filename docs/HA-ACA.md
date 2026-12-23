@@ -2763,14 +2763,14 @@ The record holds no runtime values. This step sends nothing to ACA and
 leaves `qualified` and `deployable` false. A reproducible measurement is
 not independent evidence of capacity or platform admission.
 
-**Writer delivery is not enabled on Azure.** The file-only
-`bootstrap-writer` command accepts the following `step` for the original
-unclaimed transfer. Supply the exact strings from `approve_deployment`
+**Check the reviewed writer's compute budget before delivery.** For the
+original unclaimed transfer, use the following `step` with the file-only
+`bootstrap-writer` command. Supply the exact strings from `approve_deployment`
 and the digest returned by `deployment_reviewed`, not an approval object:
 
 ```json
 {
-  "kind": "deliver_writer",
+  "kind": "preflight_writer",
   "acknowledgement": {"report_id":"<reviewed-id>","expected_epoch":"1","expected_revision":"<reviewed-revision>"},
   "record": "<original capacity record text>",
   "measurement_line": "<original measurement line>",
@@ -2778,10 +2778,26 @@ and the digest returned by `deployment_reviewed`, not an approval object:
 }
 ```
 
-Missing or changed review evidence is refused, not repaired. Even with
-matching evidence the command returns `encrypted_capacity_unqualified`
-without writing a delivery intent or contacting ARM. There is no request
-flag to qualify capacity, choose an actuator or supply credentials.
+This checks the regenerated `EmptyDir` writer, not the Azure Files installer.
+The locked admin directory's `tenant-provisioning/preflight.json` must
+cover the pinned image, environment, subscription and peak budget. The
+controller identity reads the environment's `/usages` once. An incomplete
+page or ambiguous Consumption core meter gives `quota_unproven`. The
+operator supplies the app allowance; memory headroom follows the
+Consumption CPU ratio. No usage value here establishes a replica disk limit.
+
+`writer_preflight_checked` reports `peak.apps`, `peak.cores_milli` and
+`peak.memory_mib`, including revision overlap. It does not reserve quota,
+send credentials, create an app or write a delivery intent. An existing
+delivery intent, a changed review version or a changed or expired preflight
+record invalidates the check. Both `qualified` and `deployable` stay false.
+
+**Writer delivery is not enabled on Azure.** The separate `deliver_writer`
+step uses the same fields with only `kind` changed. Missing or changed
+review evidence is refused, not repaired. Even after a successful preflight,
+delivery returns `encrypted_capacity_unqualified` without writing a delivery
+intent or contacting ARM. There is no request flag to qualify capacity,
+choose an actuator or supply credentials.
 
 The connected rehearsal supplies test admission, loopback ARM and identity
 endpoints, and simulated isolation evidence. The writer adapter binds the

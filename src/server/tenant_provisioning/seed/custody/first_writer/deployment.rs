@@ -160,6 +160,39 @@ impl Reviewed {
         Ok((sha256_hex(&saved), version))
     }
 
+    pub(super) fn preflight(
+        &self,
+        ops: &Operations,
+        expected: &str,
+        source: &aca::preflight_evidence::Source,
+        writer: &delivery::Successor<'_>,
+        recheck: impl Fn() -> Result<(), ApiError>,
+    ) -> Result<Value, ApiError> {
+        let intent = &writer.loaded.intent;
+        let check = || {
+            recheck()?;
+            self.check(ops, intent)?;
+            if ops
+                .get(&ops.name(writer.operation_id(), delivery::SUCCESSOR_INTENT))?
+                .is_some()
+            {
+                return Err(changed());
+            }
+            Ok(())
+        };
+        if expected != self.digest || self.approval.app_resource_id != writer.writer() {
+            return Err(changed());
+        }
+        check()?;
+        let peak = source.check_successor(writer, check)?;
+        Ok(json!({
+            "stage":"writer_preflight_checked", "qualified":false, "deployable":false,
+            "deployment_approval_sha256":self.digest,
+            "peak":{"apps":peak.apps,"cores_milli":peak.cores_milli,"memory_mib":peak.memory_mib},
+            "next_step":"retain custody; environment quota and budget do not prove encrypted storage capacity or platform admission",
+        }))
+    }
+
     pub(super) fn dispatch(
         &self,
         ops: &Operations,

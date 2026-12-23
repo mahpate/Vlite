@@ -147,6 +147,26 @@ pub(in crate::server::tenant_provisioning) struct Request<'a> {
     pub policy: &'a Admitted,
 }
 
+pub(in crate::server::tenant_provisioning) enum Platform<'a> {
+    Preflight(&'a aca::preflight_evidence::Source),
+    Delivery(Admission<'a>),
+}
+
+impl<'a> From<Admission<'a>> for Platform<'a> {
+    fn from(admission: Admission<'a>) -> Self {
+        Self::Delivery(admission)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::server::tenant_provisioning) struct ReviewedWriter {
+    acknowledgement: TransferAcknowledgement,
+    record: String,
+    measurement_line: String,
+    deployment_approval_sha256: String,
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(in crate::server::tenant_provisioning) enum BootstrapStep {
@@ -174,12 +194,8 @@ pub(in crate::server::tenant_provisioning) enum BootstrapStep {
         measurement_line: String,
         approval: Box<deployment::Approval>,
     },
-    DeliverWriter {
-        acknowledgement: TransferAcknowledgement,
-        record: String,
-        measurement_line: String,
-        deployment_approval_sha256: String,
-    },
+    PreflightWriter(ReviewedWriter),
+    DeliverWriter(ReviewedWriter),
     /// Read-only sizing of the recorded writer configuration approval.
     CapacityRequirements {
         acknowledgement: TransferAcknowledgement,
@@ -590,7 +606,7 @@ impl Request<'_> {
         expected_app: Option<&str>,
         connect: impl Fn(&Target) -> Result<Sets, ApiError>,
         open_probe: impl FnOnce() -> Result<Probe<'a>, ApiError>,
-        admission: Option<Admission<'_>>,
+        platform: Option<Platform<'_>>,
     ) -> Result<Outcome, ApiError> {
         let ack = match step {
             BootstrapStep::Publish {}
@@ -617,12 +633,12 @@ impl Request<'_> {
             | BootstrapStep::ApproveDeployment {
                 acknowledgement, ..
             }
-            | BootstrapStep::DeliverWriter {
-                acknowledgement, ..
-            }
             | BootstrapStep::ReaderPlan {
                 acknowledgement, ..
             } => Some(acknowledgement),
+            BootstrapStep::PreflightWriter(input) | BootstrapStep::DeliverWriter(input) => {
+                Some(&input.acknowledgement)
+            }
         };
         let planning = matches!(
             step,
@@ -633,7 +649,8 @@ impl Request<'_> {
                 | BootstrapStep::ProbeWriter { .. }
                 | BootstrapStep::ApproveWriter { .. }
                 | BootstrapStep::ApproveDeployment { .. }
-                | BootstrapStep::DeliverWriter { .. }
+                | BootstrapStep::PreflightWriter(_)
+                | BootstrapStep::DeliverWriter(_)
                 | BootstrapStep::CapacityRequirements { .. }
                 | BootstrapStep::MeasureCapacity { .. }
                 | BootstrapStep::MeasureImage { .. }
@@ -1115,7 +1132,8 @@ impl Request<'_> {
             let held = match step {
                 BootstrapStep::CapacityRequirements { .. }
                 | BootstrapStep::ApproveDeployment { .. }
-                | BootstrapStep::DeliverWriter { .. }
+                | BootstrapStep::PreflightWriter(_)
+                | BootstrapStep::DeliverWriter(_)
                 | BootstrapStep::PublishPending { .. }
                 | BootstrapStep::InitializePending { .. }
                 | BootstrapStep::RenewPending { .. }
@@ -1208,7 +1226,8 @@ impl Request<'_> {
                 BootstrapStep::WriterPlan { .. }
                 | BootstrapStep::ApproveWriter { .. }
                 | BootstrapStep::ApproveDeployment { .. }
-                | BootstrapStep::DeliverWriter { .. }
+                | BootstrapStep::PreflightWriter(_)
+                | BootstrapStep::DeliverWriter(_)
                 | BootstrapStep::PublishPending { .. }
                 | BootstrapStep::InitializePending { .. }
                 | BootstrapStep::RenewPending { .. }
@@ -1306,72 +1325,78 @@ impl Request<'_> {
                             )?;
                             Ok::<_, ApiError>((approval, projection))
                         };
+                        let reproduce =
+                            |approval: &deployment::Approval,
+                             record: &str,
+                             measurement_line: &str| {
+                                let capacity = approval.reproduce(
+                                    record,
+                                    measurement_line,
+                                    restore,
+                                    growth,
+                                    consumption_allowance(&plan["body"])?,
+                                )?;
+                                let mounted = prepare(&capacity)?;
+                                let (review, _) =
+                                    deployment_draft(&capacity, &sha256_hex(record.as_bytes()))?;
+                                if review != *approval {
+                                    return Err(deployment::changed());
+                                }
+                                Ok(mounted)
+                            };
+                        let confirm = || {
+                            recheck()?;
+                            check_approval()
+                        };
                         if let BootstrapStep::ApproveDeployment {
                             record,
                             measurement_line,
-                            ..
-                        }
-                        | BootstrapStep::DeliverWriter {
-                            record,
-                            measurement_line,
+                            approval,
                             ..
                         } = step
                         {
-                            let saved;
-                            let (approval, dispatch) = match step {
-                                BootstrapStep::ApproveDeployment { approval, .. } => {
-                                    (approval.as_ref(), None)
-                                }
-                                BootstrapStep::DeliverWriter {
-                                    deployment_approval_sha256,
-                                    ..
-                                } => {
-                                    saved = deployment::Reviewed::load(ops, intent)?;
-                                    (&saved.approval, Some((&saved, deployment_approval_sha256)))
-                                }
-                                _ => return Err(mismatch()),
-                            };
-                            let capacity = approval.reproduce(
-                                record,
-                                measurement_line,
-                                restore,
-                                growth,
-                                consumption_allowance(&plan["body"])?,
+                            reproduce(approval, record, measurement_line)?;
+                            confirm()?;
+                            let result = approval.record(ops, intent)?;
+                            confirm()?;
+                            return Ok(Outcome::Plan(result));
+                        }
+                        if let BootstrapStep::PreflightWriter(input)
+                        | BootstrapStep::DeliverWriter(input) = step
+                        {
+                            let retained = deployment::Reviewed::load(ops, intent)?;
+                            let mounted = reproduce(
+                                &retained.approval,
+                                &input.record,
+                                &input.measurement_line,
                             )?;
-                            let mounted = prepare(&capacity)?;
-                            let (review, _) =
-                                deployment_draft(&capacity, &sha256_hex(record.as_bytes()))?;
-                            if review != *approval {
-                                return Err(deployment::changed());
-                            }
-                            if let Some((retained, deployment_approval_sha256)) = dispatch {
+                            let writer = delivery::Successor {
+                                original: &original,
+                                loaded: &loaded,
+                                profile: &profile,
+                                body: &plan["body"],
+                                files: &mounted,
+                                pending: &self.pending(seed),
+                            };
+                            let expected = &input.deployment_approval_sha256;
+                            if matches!(step, BootstrapStep::PreflightWriter(_)) {
+                                let Some(Platform::Preflight(source)) = platform else {
+                                    return Err(conflict(
+                                        "qualification_missing",
+                                        "no successor preflight source",
+                                    ));
+                                };
                                 return retained
-                                    .dispatch(
-                                        ops,
-                                        deployment_approval_sha256,
-                                        admission,
-                                        delivery::Successor {
-                                            original: &original,
-                                            loaded: &loaded,
-                                            profile: &profile,
-                                            body: &plan["body"],
-                                            files: &mounted,
-                                            pending: &self.pending(seed),
-                                        },
-                                        publisher,
-                                        || {
-                                            recheck()?;
-                                            check_approval()
-                                        },
-                                    )
+                                    .preflight(ops, expected, source, &writer, confirm)
                                     .map(Outcome::Plan);
                             }
-                            recheck()?;
-                            check_approval()?;
-                            let result = review.record(ops, intent)?;
-                            recheck()?;
-                            check_approval()?;
-                            return Ok(Outcome::Plan(result));
+                            let admission = match platform {
+                                Some(Platform::Delivery(admission)) => Some(admission),
+                                _ => None,
+                            };
+                            return retained
+                                .dispatch(ops, expected, admission, writer, publisher, confirm)
+                                .map(Outcome::Plan);
                         }
                         let scratch = match step {
                             BootstrapStep::MeasureCapacity {

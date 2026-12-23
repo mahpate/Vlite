@@ -800,6 +800,135 @@ fn delivery_request(decision: &Value, review: &Value) -> Value {
     request
 }
 
+fn check_writer_preflight(
+    d: &Deployments,
+    intent: &Intent,
+    plan: &Value,
+    deliver: &Value,
+    connect: impl Fn(&Target) -> Result<Sets, ApiError>,
+    memory: &Arc<Memory>,
+) {
+    use aca::preflight_evidence::{RECORD, Source, Usages};
+    use seed::custody::first_writer::Platform;
+
+    struct Meter {
+        environment: String,
+        current: f64,
+        on_read: Box<dyn Fn()>,
+    }
+    impl Usages for Meter {
+        fn environment_usages(&self, environment: &str) -> Result<Value, String> {
+            assert_eq!(environment, self.environment);
+            (self.on_read)();
+            Ok(
+                json!({"value":[{"name":{"value":"ManagedEnvironmentConsumptionCores"},
+                "currentValue":self.current,"limit":5}]}),
+            )
+        }
+    }
+
+    let op = &intent.operation_id;
+    let path = d.locked_admin.as_ref().unwrap().0.join(RECORD);
+    let environment = plan["body"]["properties"]["managedEnvironmentId"]
+        .as_str()
+        .unwrap();
+    let image = &plan["body"]["properties"]["template"]["containers"][0]["image"];
+    let record = json!({
+        "schema":"vlite.tenant-preflight/1", "environment":environment,
+        "qualification":{"images":[image],"evidence_sha256":"a".repeat(64),
+            "qualified_by":"test","expires_unix_ms":now()+DAY},
+        "quota":{"apps_per_environment":1},
+        "budget":{"approved_by":"test","subscription":environment.split('/').nth(2).unwrap(),
+            "max_apps":1,"max_cores_milli":1000,"max_memory_mib":2048}
+    });
+    let run = |value: &Value, current, on_read: Box<dyn Fn()>| {
+        let source = Source::for_test(
+            path.clone(),
+            Box::new(Meter {
+                environment: environment.into(),
+                current,
+                on_read,
+            }),
+        );
+        bootstrap_writer::execute_over(
+            d,
+            None,
+            op,
+            value.to_string().as_bytes(),
+            &connect,
+            Some(Platform::Preflight(&source)),
+            || panic!("unexpected readiness probe"),
+        )
+    };
+    let mut request = deliver.clone();
+    request["step"]["kind"] = json!("preflight_writer");
+    let no_read = || {
+        run(&request, 0.0, Box::new(|| panic!("unexpected quota read")))
+            .unwrap_err()
+            .code
+    };
+    assert_eq!(no_read(), "qualification_missing");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, record.to_string()).unwrap();
+    let checked = run(&request, 4.0, Box::new(|| {})).unwrap();
+    let result = &checked["bootstrap"];
+    assert_eq!(result["stage"], "writer_preflight_checked");
+    assert_eq!(
+        result["peak"],
+        json!({"apps":1,"cores_milli":1000,"memory_mib":2048})
+    );
+    assert_eq!(
+        result["deployment_approval_sha256"],
+        deliver["step"]["deployment_approval_sha256"]
+    );
+    assert_eq!(result["qualified"], false);
+    assert_eq!(result["deployable"], false);
+    assert_eq!(
+        run(&request, 4.25, Box::new(|| {})).unwrap_err().code,
+        "quota_exceeded"
+    );
+    let mut changed = request.clone();
+    changed["step"]["deployment_approval_sha256"] = json!("b".repeat(64));
+    assert_eq!(
+        run(&changed, 0.0, Box::new(|| panic!())).unwrap_err().code,
+        "successor_deployment_mismatch"
+    );
+    changed = request.clone();
+    changed["step"]["qualified"] = json!(true);
+    assert_eq!(
+        run(&changed, 0.0, Box::new(|| panic!())).unwrap_err().code,
+        "operation_request_invalid"
+    );
+    assert_eq!(
+        run(deliver, 0.0, Box::new(|| panic!())).unwrap_err().code,
+        "encrypted_capacity_unqualified"
+    );
+
+    let other = path.clone();
+    let revoked = run(
+        &request,
+        0.0,
+        Box::new(move || fs::remove_file(&other).unwrap()),
+    );
+    assert_eq!(revoked.unwrap_err().code, "qualification_missing");
+    fs::write(&path, record.to_string()).unwrap();
+    let review = d.ops.name(op, "successor-deployment-approval.json");
+    let store = memory.clone();
+    let saved = store.raw(&review).unwrap();
+    let replaced = run(
+        &request,
+        0.0,
+        Box::new(move || store.set_raw(&review, &saved)),
+    );
+    assert_eq!(replaced.unwrap_err().code, "successor_deployment_mismatch");
+    let dispatch = d.ops.name(op, "successor-delivery.json");
+    assert!(memory.raw(&dispatch).is_none());
+    memory.set_raw(&dispatch, b"{}");
+    assert_eq!(no_read(), "successor_deployment_mismatch");
+    memory.remove(&dispatch);
+    fs::remove_file(path).unwrap();
+}
+
 #[test]
 fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
     let dir = seed_tests::private_dir();
@@ -1992,6 +2121,15 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
         assert_eq!(execute(&decision).unwrap(), confirmed);
         let deliver = delivery_request(&decision, &confirmed);
         let unchanged = stores();
+        check_writer_preflight(
+            &d,
+            &intent,
+            &writer["plan"],
+            &deliver,
+            connect,
+            &rest.memory,
+        );
+        assert_eq!(stores(), unchanged);
         assert_eq!(
             execute(&deliver).unwrap_err().code,
             "encrypted_capacity_unqualified"
@@ -2052,7 +2190,7 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
                 op,
                 deliver.to_string().as_bytes(),
                 local,
-                Some(Admission::rehearsal(arm, digest, version)),
+                Some(Admission::rehearsal(arm, digest, version).into()),
                 || panic!("unexpected probe"),
             )
         };
@@ -2969,9 +3107,7 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             op,
             deliver.to_string().as_bytes(),
             connect,
-            Some(Admission::simulated(
-                &digest, &version, &admin_dir, controller, simulated,
-            )),
+            Some(Admission::simulated(&digest, &version, &admin_dir, controller, simulated).into()),
             || panic!("unexpected probe"),
         )
     };

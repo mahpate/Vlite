@@ -2120,6 +2120,17 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   binary and six-file witness to a separate create-only review before
   claim. Require exact readback on retry. The record carries no credential
   or file values and does not authorize a PUT or qualify capacity.
+- **Successor compute preflight (partial):** `preflight_writer` accepts the
+  same strict reviewed inputs as delivery, before any delivery intent.
+  Reproduce the six-file projection and calculate peak rollout demand for
+  the generated app only, not the retained installer. Check the existing
+  operator record and a complete, unambiguous Consumption core usage read.
+  Revalidate custody, both approval versions, the unclaimed transfer,
+  absence of dispatch and the current operator record after the read.
+  Return only a diagnostic, never a deployable profile or capacity grant.
+  The test environment's `2026-07-01` usages endpoint reported core and
+  GPU meters, not effective ephemeral storage. A separate read with the
+  operator's identity does not prove the controller's permissions.
 - **Successor delivery (partial):** `deliver_writer` reconstructs the reviewed
   file set and binds its create-only intent to the deployment review digest
   and version. Only a separate test admission currently permits dispatch.

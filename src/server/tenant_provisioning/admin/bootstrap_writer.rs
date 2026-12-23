@@ -4,7 +4,7 @@ use crate::server::{
     backup_policy::{Admitted, Policy},
     cloud_backup::{AuthMode, Sets, Target, azure},
 };
-use seed::custody::first_writer::{Admission, BootstrapStep as Step, Outcome, Probe, Request};
+use seed::custody::first_writer::{BootstrapStep as Step, Outcome, Platform, Probe, Request};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -420,13 +420,16 @@ pub(super) fn managed(
     bytes: &[u8],
     controller: &str,
 ) -> Result<Value, ApiError> {
+    let (directory, _) = d.locked_admin.as_ref().ok_or_else(state_invalid)?;
+    let source =
+        aca::preflight_evidence::Source::production(directory, Some(controller.to_owned()));
     execute_over(
         d,
         log,
         operation,
         bytes,
         |target| archive(target, controller),
-        None,
+        Some(Platform::Preflight(&source)),
         || Probe::managed(operation, controller),
     )
 }
@@ -450,7 +453,7 @@ pub(super) fn execute_over<'a>(
     operation: &str,
     bytes: &[u8],
     connect: impl Fn(&Target) -> Result<Sets, ApiError>,
-    admission: Option<Admission<'_>>,
+    platform: Option<Platform<'_>>,
     open_probe: impl FnOnce() -> Result<Probe<'a>, ApiError>,
 ) -> Result<Value, ApiError> {
     let input: Input = serde_json::from_slice(bytes)
@@ -480,7 +483,8 @@ pub(super) fn execute_over<'a>(
         Step::WriterPlan { .. } => "bootstrap-writer-plan",
         Step::ApproveWriter { .. } => "bootstrap-writer-approve-configuration",
         Step::ApproveDeployment { .. } => "bootstrap-writer-approve-deployment",
-        Step::DeliverWriter { .. } => "bootstrap-writer-deliver",
+        Step::PreflightWriter(_) => "bootstrap-writer-preflight",
+        Step::DeliverWriter(_) => "bootstrap-writer-deliver",
         Step::CapacityRequirements { .. } => "bootstrap-writer-capacity-requirements",
         Step::MeasureImage { .. } => "bootstrap-writer-measure-image",
         Step::MeasureCapacity { .. } => "bootstrap-writer-measure-capacity",
@@ -492,7 +496,7 @@ pub(super) fn execute_over<'a>(
     if !audit_event(log, action_event(CLI_ACTOR, operation, action)) {
         return Err(internal("cannot audit the bootstrap-writer request"));
     }
-    let outcome = request.execute(d, &input.step, None, connect, open_probe, admission)?;
+    let outcome = request.execute(d, &input.step, None, connect, open_probe, platform)?;
     let result = match outcome {
         Outcome::Published(report) => json!({
             "stage": "published", "report": report,

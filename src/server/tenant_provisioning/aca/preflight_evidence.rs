@@ -296,6 +296,10 @@ impl Source {
     }
 
     fn read(&self) -> Result<Option<Record>, ApiError> {
+        Ok(self.read_version()?.map(|(record, _)| record))
+    }
+
+    fn read_version(&self) -> Result<Option<(Record, String)>, ApiError> {
         let metadata = match std::fs::symlink_metadata(&self.record) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -305,7 +309,46 @@ impl Source {
             return Err(record_invalid());
         }
         let bytes = std::fs::read(&self.record).map_err(|_| record_invalid())?;
-        Record::parse(&bytes).map(Some)
+        Ok(Some((Record::parse(&bytes)?, sha256_hex(&bytes))))
+    }
+
+    /// Evaluate only the regenerated successor, not its Azure Files installer.
+    /// Never expose a dispatchable profile for this credential-bearing launch.
+    pub(in super::super) fn check_successor(
+        &self,
+        writer: &seed::custody::delivery::Successor<'_>,
+        confirm: impl FnOnce() -> Result<(), ApiError>,
+    ) -> Result<Demand, ApiError> {
+        use crate::server::serve_mode::unix_ms;
+        let profile = Profile::build(serde_json::json!({"resources":[{
+            "id":writer.writer(), "ownership":"owned", "body":writer.body(),
+        }]}))?;
+        profile.require_bound_creates(writer.operation_id())?;
+        let peak = profile.peak;
+        let missing = || {
+            conflict(
+                "qualification_missing",
+                "the successor needs current preflight evidence",
+            )
+        };
+        let (record, version) = self.read_version()?.ok_or_else(missing)?;
+        let qualified = record.qualification.as_ref().ok_or_else(missing)?;
+        let proofs = self.resolve_record(&profile, unix_ms(), &record)?;
+        preflight(
+            profile,
+            proofs.qualification.as_ref(),
+            proofs.quota.as_ref(),
+            proofs.budget.as_ref(),
+        )?;
+        confirm()?;
+        if self
+            .read_version()?
+            .is_none_or(|(_, current)| current != version)
+            || qualified.expires_unix_ms <= unix_ms()
+        {
+            return Err(missing());
+        }
+        Ok(peak)
     }
 
     /// The proofs that cover `profile` at `now_ms`. Quota is read only once
@@ -322,12 +365,21 @@ impl Source {
         let Some(record) = self.read()? else {
             return Ok(Resolved::default());
         };
+        self.resolve_record(profile, now_ms, &record)
+    }
+
+    fn resolve_record(
+        &self,
+        profile: &Profile,
+        now_ms: u64,
+        record: &Record,
+    ) -> Result<Resolved, ApiError> {
         let binding = profile.binding();
         let owned = owned_apps(profile);
         let Some(qualified) = &record.qualification else {
             return Ok(Resolved::default());
         };
-        if !qualifies(&record, qualified, &owned, now_ms)? {
+        if !qualifies(record, qualified, &owned, now_ms)? {
             return Ok(Resolved::default());
         }
         let mut resolved = Resolved {
@@ -445,22 +497,26 @@ fn qualifies(
 /// [`CORES`] entry with finite, non-negative values and a limit at least
 /// its current value.
 fn headroom(usages: Option<Value>, apps: u32) -> Option<Demand> {
-    let list = usages?.get("value")?.as_array()?.clone();
-    let mut found = list.iter().filter(|usage| {
-        usage
-            .get("name")
-            .and_then(|name| name.get("value"))
-            .and_then(Value::as_str)
-            == Some(CORES)
-    });
-    let usage = match (found.next(), found.next()) {
-        (Some(usage), None) => usage,
+    let usages = usages?;
+    // The environment reader makes one GET. A later page could repeat the meter.
+    match at(&usages, &["nextLink"]).ok()? {
+        None | Some(Value::Null) => {}
+        Some(Value::String(link)) if link.is_empty() => {}
         _ => return None,
-    };
+    }
+    let list = at(&usages, &["value"]).ok()??.as_array()?;
+    let mut found = None;
+    for usage in list {
+        let name = at(usage, &["name", "value"]).ok()??.as_str()?;
+        if name == CORES && found.replace(usage).is_some() {
+            return None;
+        }
+    }
+    let usage = found?;
     let number = |key| {
-        usage
-            .get(key)
-            .and_then(Value::as_f64)
+        at(usage, &[key])
+            .ok()??
+            .as_f64()
             .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 1e9)
     };
     let (current, limit) = (number("currentValue")?, number("limit")?);
@@ -745,6 +801,15 @@ mod tests {
         let entry = twice["value"][1].clone();
         twice["value"].as_array_mut().unwrap().push(entry);
         assert_eq!(outcome(Some(record()), Ok(twice), p()), "quota_unproven");
+        let mut partial = cores(0.0, 10.0);
+        partial["nextLink"] = json!("https://example.invalid/more");
+        assert_eq!(outcome(Some(record()), Ok(partial), p()), "quota_unproven");
+        let mut ambiguous = cores(0.0, 10.0);
+        ambiguous["value"][1]["CurrentValue"] = json!(10);
+        assert_eq!(
+            outcome(Some(record()), Ok(ambiguous), p()),
+            "quota_unproven"
+        );
         let mut text = cores(0.0, 10.0);
         text["value"][1]["limit"] = json!("10");
         assert_eq!(outcome(Some(record()), Ok(text), p()), "quota_unproven");
