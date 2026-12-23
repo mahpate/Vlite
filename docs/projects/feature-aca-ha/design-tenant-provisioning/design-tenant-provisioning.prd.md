@@ -2038,6 +2038,16 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   but per-phase cgroup readings were not. Both scoped Blob prefixes
   were empty after cleanup and the terminal Job was retired. This was
   one replica, not a `DisposableV1` launch or independent quota proof.
+- **Memory attribution and storage visibility (partial):** resolve the
+  process's v1 memory or v2 membership relative to a unique matching
+  controller mount root, at path-component boundaries. Verify the PID
+  before and after sampling; ambiguous or missing evidence yields null.
+  Separate ACA diagnostic Job `1b121107a5f44e1c9251c4629e454aa8` observed
+  the exact-root v1 layout: direct concatenation failed, mount-relative
+  sampling verified the PID. Job `10cf524298064fa7be2654aa9ecf442b`
+  found neither a dedicated project nor inheritance on EmptyDir and its
+  child. Both were retired. These probes neither measure the updated
+  server in ACA nor establish effective storage quota (OD-006).
 - **Candidate capacity trial (partial):** `measure_capacity` binds the
   configuration approval, executing binary and exact proposed S8 record
   bytes by SHA-256. Regenerate the candidate file from the native root

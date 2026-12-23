@@ -1,8 +1,6 @@
 use super::*;
 use crate::server::writer_authority::image::capacity;
-use serde_json::Value;
-#[cfg(any(target_os = "linux", feature = "ha-fault-barriers"))]
-use serde_json::json;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{fs, path::PathBuf};
 
@@ -33,15 +31,21 @@ fn keys(value: &Value) -> Vec<&str> {
         .collect()
 }
 
+const V1_ROOT: &str =
+    "30 25 0:27 / /sys/fs/cgroup/memory rw,nosuid shared:12 - cgroup cgroup rw,memory\n";
+const V2_ROOT: &str = "26 25 0:24 / /sys/fs/cgroup rw,nosuid shared:4 - cgroup2 cgroup2 rw\n";
+
 #[test]
 fn memory_samples_distinguish_cgroup_versions_and_preserve_missing_counters() {
     let pid = std::process::id().to_string();
+    let mountinfo = format!("1 0 8:1 / / rw - ext4 /dev/sda1 rw\n{V2_ROOT}{V1_ROOT}");
     let read = |membership: &str| {
         memory_from(|path| {
             Some(
                 match path {
                     "/proc/self/status" => "VmHWM:\t300 kB\nVmRSS:\t200 kB\n",
                     "/proc/self/cgroup" => membership,
+                    "/proc/self/mountinfo" => &mountinfo,
                     "/sys/fs/cgroup/cgroup.procs"
                     | "/sys/fs/cgroup/memory/cgroup.procs"
                     | "/sys/fs/cgroup/tenant/cgroup.procs" => &pid,
@@ -71,7 +75,15 @@ fn memory_samples_distinguish_cgroup_versions_and_preserve_missing_counters() {
     let nested = read("0::/tenant\n");
     assert_eq!(nested["cgroup"]["current_bytes"], 0);
     assert_eq!(nested["cgroup"].get("peak_bytes"), Some(&Value::Null));
-    for membership in ["0::/other", "5:memory:/other\n0::/", "0::/../", ""] {
+    for membership in [
+        "0::/other",
+        "5:memory:/other\n0::/",
+        "0::/../",
+        "0:://",
+        "0::/\n0::/tenant",
+        "5:memory:/\n6:memory:/other\n0::/",
+        "",
+    ] {
         assert_eq!(read(membership).get("cgroup"), Some(&Value::Null));
     }
     let missing = memory_from(|path| {
@@ -81,6 +93,208 @@ fn memory_samples_distinguish_cgroup_versions_and_preserve_missing_counters() {
     for field in ["rss_bytes", "hwm_bytes", "cgroup"] {
         assert_eq!(missing.get(field), Some(&Value::Null));
     }
+}
+
+fn subtree(membership: &str, mountinfo: &str, member: impl Fn(&str) -> bool) -> Value {
+    let pid = std::process::id().to_string();
+    memory_from(|path| match path {
+        "/proc/self/cgroup" => Some(membership.into()),
+        "/proc/self/mountinfo" => Some(mountinfo.into()),
+        _ => match path.rsplit_once('/')? {
+            (dir, "cgroup.procs") if member(dir) => Some(format!("{pid}\n")),
+            (_, "memory.usage_in_bytes" | "memory.current") => Some("42\n".into()),
+            (_, "memory.max_usage_in_bytes" | "memory.peak") => Some("77\n".into()),
+            _ => None,
+        },
+    })["cgroup"]
+        .clone()
+}
+
+#[test]
+fn memory_cgroups_resolve_through_a_component_prefix_mount_root() {
+    let v1 = |root: &str| {
+        format!(
+            "30 25 0:27 {root} /sys/fs/cgroup/memory rw,nosuid shared:12 - cgroup cgroup rw,memory\n"
+        )
+    };
+    let v2 = |root: &str| format!("26 25 0:24 {root} /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n");
+    for (membership, mountinfo, dir, version) in [
+        (
+            "4:memory:/docker/ab\n0::/\n",
+            v1("/docker/ab"),
+            "/sys/fs/cgroup/memory",
+            1,
+        ),
+        (
+            "4:memory:/docker/ab/child\n0::/\n",
+            v1("/docker/ab"),
+            "/sys/fs/cgroup/memory/child",
+            1,
+        ),
+        (
+            "4:memory:/docker/ab/\n",
+            v1("/docker/ab"),
+            "/sys/fs/cgroup/memory",
+            1,
+        ),
+        (
+            "4:cpu,memory:/docker/ab\n",
+            v1("/docker/ab").replace("rw,memory", "rw,cpu,memory"),
+            "/sys/fs/cgroup/memory",
+            1,
+        ),
+        ("0::/pods/p1\n", v2("/pods/p1"), "/sys/fs/cgroup", 2),
+        (
+            "0::/pods/p1/child\n",
+            v2("/pods/p1"),
+            "/sys/fs/cgroup/child",
+            2,
+        ),
+        ("0::/pods/p1\n", v2("/"), "/sys/fs/cgroup/pods/p1", 2),
+        ("0::/\n", v2("/"), "/sys/fs/cgroup", 2),
+        ("4:memory:/\n", v1("/"), "/sys/fs/cgroup/memory", 1),
+    ] {
+        let mountinfo = format!("1 0 8:1 / / rw - ext4 /dev/sda1 rw\n{mountinfo}");
+        assert_eq!(
+            subtree(membership, &mountinfo, |d| d == dir),
+            json!({"version":version, "current_bytes":42, "peak_bytes":77}),
+            "{membership:?} {mountinfo:?}"
+        );
+        // Only our own cgroup counts, never a listed parent or sibling.
+        assert_eq!(
+            subtree(membership, &mountinfo, |d| d != dir),
+            Value::Null,
+            "{membership:?}"
+        );
+        assert_eq!(subtree(membership, "", |_| true), Value::Null);
+    }
+}
+
+#[test]
+fn memory_cgroup_mounts_that_do_not_prove_membership_are_refused() {
+    let v1 = |root: &str, options: &str| {
+        format!("30 25 0:27 {root} /sys/fs/cgroup/memory rw shared:12 - cgroup cgroup {options}\n")
+    };
+    let v2 = |root: &str, fstype: &str| {
+        format!("26 25 0:24 {root} /sys/fs/cgroup rw - {fstype} {fstype} rw\n")
+    };
+    let refused = [
+        // Wrong controller or filesystem on the conventional mountpoint.
+        ("4:memory:/docker/ab\n", v1("/docker/ab", "rw,cpu,cpuacct")),
+        ("4:memory:/docker/ab\n", v1("/docker/ab", "rw,memory_x")),
+        (
+            "4:memory:/docker/ab\n",
+            v2("/docker/ab", "cgroup2").replace("/sys/fs/cgroup ", "/sys/fs/cgroup/memory "),
+        ),
+        ("0::/pods/p1\n", v2("/pods/p1", "tmpfs")),
+        ("0::/pods/p1\n", v2("/pods/p1", "cgroup")),
+        (
+            "0::/pods/p1\n",
+            v2("/pods/p1", "cgroup2").replace("/sys/fs/cgroup ", "/sys/fs/cgroup/unified "),
+        ),
+        // Ambiguous: stacked or duplicated mounts of the mountpoint.
+        (
+            "0::/pods/p1\n",
+            format!("{}{}", v2("/pods/p1", "cgroup2"), v2("/", "cgroup2")),
+        ),
+        (
+            "0::/pods/p1\n",
+            format!("{}{}", v2("/pods/p1", "cgroup2"), v2("/pods/p1", "tmpfs")),
+        ),
+        (
+            "4:memory:/docker/ab\n",
+            format!(
+                "{}{}",
+                v1("/docker/ab", "rw,memory"),
+                v1("/docker/ab", "rw,memory")
+            ),
+        ),
+        // Traversal or unsupported escapes in the mount root or membership.
+        (
+            "4:memory:/docker/ab\n",
+            v1("/docker/../docker/ab", "rw,memory"),
+        ),
+        ("4:memory:/docker/ab\n", v1("/..", "rw,memory")),
+        ("4:memory:/docker/ab\n", v1("/docker/./ab", "rw,memory")),
+        ("4:memory:/docker/ab\n", v1("docker/ab", "rw,memory")),
+        ("4:memory:/docker/ab\n", v1("/docker//ab", "rw,memory")),
+        (
+            "4:memory:/docker/ab\\040x\n",
+            v1("/docker/ab\\040x", "rw,memory"),
+        ),
+        ("0::/pods/p1/../p1\n", v2("/pods/p1", "cgroup2")),
+        ("0::/pods//p1\n", v2("/pods", "cgroup2")),
+        ("0::pods/p1\n", v2("/", "cgroup2")),
+        // A string prefix that is not a whole path component.
+        ("4:memory:/docker/abc\n", v1("/docker/ab", "rw,memory")),
+        ("4:memory:/docker/ab\n", v1("/docker/abc", "rw,memory")),
+        ("4:memory:/docker\n", v1("/docker/ab", "rw,memory")),
+        ("0::/pods/p1c\n", v2("/pods/p1", "cgroup2")),
+        ("0::/pods/p\n", v2("/pods/p1", "cgroup2")),
+        // Malformed mountinfo lines.
+        (
+            "0::/\n",
+            "26 25 0:24 / /sys/fs/cgroup rw cgroup2 cgroup2 rw\n".into(),
+        ),
+        (
+            "0::/\n",
+            "26 25 0:24 / /sys/fs/cgroup rw - cgroup2 cgroup2\n".into(),
+        ),
+        (
+            "0::/\n",
+            "26 25 0:24 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw extra\n".into(),
+        ),
+        ("0::/\n", "/ /sys/fs/cgroup - cgroup2 cgroup2 rw\n".into()),
+        // No conventional mount at all.
+        ("0::/\n", "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n".into()),
+        // v1 takes precedence and never falls back to v2.
+        ("4:memory:/docker/ab\n0::/\n", v2("/", "cgroup2")),
+    ];
+    for (membership, mountinfo) in refused {
+        assert_eq!(
+            subtree(membership, &mountinfo, |_| true),
+            Value::Null,
+            "{membership:?} {mountinfo:?}"
+        );
+    }
+}
+
+#[test]
+fn a_memory_cgroup_sample_is_refused_if_our_pid_moves_while_reading() {
+    use std::cell::Cell;
+    let pid = std::process::id().to_string();
+    for listed in [[true, false], [false, true]] {
+        let reads = Cell::new(0);
+        let cgroup = memory_from(|path| match path {
+            "/proc/self/cgroup" => Some("0::/pods/p1\n".into()),
+            "/proc/self/mountinfo" => {
+                Some("26 25 0:24 /pods/p1 /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n".into())
+            }
+            "/sys/fs/cgroup/cgroup.procs" => {
+                let read = reads.replace(reads.get() + 1);
+                Some(if listed[read] {
+                    pid.clone()
+                } else {
+                    "0\n".into()
+                })
+            }
+            "/sys/fs/cgroup/memory.current" | "/sys/fs/cgroup/memory.peak" => Some("7\n".into()),
+            _ => None,
+        })["cgroup"]
+            .clone();
+        assert_eq!(cgroup, Value::Null, "{listed:?}");
+    }
+    let cgroup = memory_from(|path| match path {
+        "/proc/self/cgroup" => Some("0::/pods/p1\n".into()),
+        "/proc/self/mountinfo" => {
+            Some("26 25 0:24 /pods/p1 /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n".into())
+        }
+        "/sys/fs/cgroup/cgroup.procs" => Some(format!("{pid}0\n")),
+        "/sys/fs/cgroup/memory.current" => Some("7\n".into()),
+        _ => None,
+    })["cgroup"]
+        .clone();
+    assert_eq!(cgroup, Value::Null);
 }
 
 #[test]

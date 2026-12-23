@@ -109,25 +109,18 @@ fn memory_from(read: impl Fn(&str) -> Option<String>) -> Value {
         }
         kib.checked_mul(1024)
     };
-    let cgroup = read("/proc/self/cgroup").and_then(|membership| {
-        // On a hybrid hierarchy the memory controller can still be on v1.
-        let v1 = membership.lines().find_map(|line| {
-            let (_, rest) = line.split_once(':')?;
-            let (controllers, path) = rest.split_once(':')?;
-            controllers.split(',').any(|c| c == "memory").then_some(path)
-        });
-        let (version, mount, path, current, peak) = match v1 {
-            Some(path) => (1, "/sys/fs/cgroup/memory", path, "memory.usage_in_bytes", "memory.max_usage_in_bytes"),
-            None => (2, "/sys/fs/cgroup", membership.lines().find_map(|line| line.strip_prefix("0::"))?, "memory.current", "memory.peak"),
+    let cgroup = cgroup_dir(&read).and_then(|(version, dir)| {
+        let (current, peak) = match version {
+            1 => ("memory.usage_in_bytes", "memory.max_usage_in_bytes"),
+            _ => ("memory.current", "memory.peak"),
         };
-        if !path.starts_with('/') || path.split('/').any(|s| matches!(s, ".." | ".")) {
-            return None;
-        }
-        // A container's cgroup namespace and visible mounts may have
-        // different roots. Never substitute an ancestor's counters.
-        let dir = format!("{mount}{}", path.trim_end_matches('/'));
         let pid = std::process::id().to_string();
-        let member = || read(&format!("{dir}/cgroup.procs"))?.lines().any(|p| p == pid).then_some(());
+        let member = || {
+            read(&format!("{dir}/cgroup.procs"))?
+                .lines()
+                .any(|p| p == pid)
+                .then_some(())
+        };
         member()?;
         let counter = |name: &str| read(&format!("{dir}/{name}"))?.trim().parse::<u64>().ok();
         let sample = json!({"version":version, "current_bytes":counter(current), "peak_bytes":counter(peak)});
@@ -135,6 +128,80 @@ fn memory_from(read: impl Fn(&str) -> Option<String>) -> Value {
         Some(sample)
     });
     json!({"rss_bytes":bytes("VmRSS:"), "hwm_bytes":bytes("VmHWM:"), "cgroup":cgroup})
+}
+
+/// A container may mount just a subtree of the memory hierarchy. Map the
+/// process's exact membership relative to that root; never try ancestors.
+fn cgroup_dir(read: &impl Fn(&str) -> Option<String>) -> Option<(u8, String)> {
+    fn relative(path: &str) -> Option<&str> {
+        if path == "/" {
+            return Some("");
+        }
+        let path = path.strip_prefix('/')?;
+        let path = path.strip_suffix('/').unwrap_or(path);
+        path.split('/')
+            .all(|s| !matches!(s, "" | "." | "..") && !s.contains('\\'))
+            .then_some(path)
+    }
+    let membership = read("/proc/self/cgroup")?;
+    let (mut v1, mut v2) = (None, None);
+    for line in membership.lines() {
+        let (id, rest) = line.split_once(':')?;
+        let (controllers, path) = rest.split_once(':')?;
+        let slot = if controllers.split(',').any(|c| c == "memory") {
+            &mut v1
+        } else if id == "0" && controllers.is_empty() {
+            &mut v2
+        } else {
+            continue;
+        };
+        if slot.replace(path).is_some() {
+            return None;
+        }
+    }
+    // On a hybrid hierarchy the memory controller can still be on v1.
+    let (version, mount, path) = match v1 {
+        Some(path) => (1, "/sys/fs/cgroup/memory", path),
+        None => (2, "/sys/fs/cgroup", v2?),
+    };
+    let path = relative(path)?;
+    let mountinfo = read("/proc/self/mountinfo")?;
+    let mut mounts = mountinfo
+        .lines()
+        .filter(|line| line.split(' ').nth(4) == Some(mount));
+    let line = mounts.next()?;
+    if mounts.next().is_some() {
+        return None;
+    }
+    // id parent major:minor root mountpoint options [optional...] - fstype source super
+    let mut fields = line.split(' ');
+    let root = relative(fields.nth(3)?)?;
+    if fields.nth(1)?.is_empty() || !fields.any(|f| f == "-") {
+        return None;
+    }
+    let fstype = fields.next()?;
+    let options = fields.nth(1)?;
+    if fields.next().is_some()
+        || (version == 1 && (fstype != "cgroup" || !options.split(',').any(|o| o == "memory")))
+        || (version == 2 && fstype != "cgroup2")
+    {
+        return None;
+    }
+    let below = if root.is_empty() {
+        path
+    } else if path == root {
+        ""
+    } else {
+        path.strip_prefix(root)?.strip_prefix('/')?
+    };
+    Some((
+        version,
+        if below.is_empty() {
+            mount.to_owned()
+        } else {
+            format!("{mount}/{below}")
+        },
+    ))
 }
 
 #[cfg(any(test, feature = "ha-fault-barriers"))]

@@ -526,9 +526,13 @@ is cumulative Linux boot-clock time from pin verification, including
 intervening checks and sampling, not total startup or request latency.
 `rss_bytes` and `hwm_bytes` are process RSS and process high-water RSS.
 `cgroup` reports `version`, `current_bytes` and `peak_bytes` from the
-standard v1 or v2 memory files only when `cgroup.procs` confirms the
-process in its reported group before and after the reads. Unverified
-membership yields null, not the parent's counters.
+standard Linux memory controller (v1 memory takes precedence over v2).
+The probe resolves `/proc/self/cgroup` relative to the controller root
+in `/proc/self/mountinfo`. If the mount already starts at the process's
+group, it reads there; otherwise it descends only by the remaining path
+components. Missing or ambiguous mounts, a mismatched root or controller,
+or failure to find the process in `cgroup.procs` both before and after
+sampling yields null, not the parent's counters.
 Unavailable readings are null, not zero. Peaks can predate the exercise;
 group counters can include other processes and file cache. No counters are
 reset. These readings are separate from the capacity measurement digest.
@@ -561,6 +565,14 @@ Eight vector reads, including all five new records, and exact and
 approximate searches succeeded. Both test prefixes were verified empty
 and the Job was removed. This tests a fresh path within one replica,
 not loss of the replica, an effective storage quota or a managed deployment.
+
+**Container memory layout.** A separate diagnostic Job in the same region
+(`1b121107a5f44e1c9251c4629e454aa8`) found a v1 memory mount rooted at
+the process's own two-component cgroup path. Appending the full path
+returned `ENOENT`. Reading at the mountpoint verified membership and
+reported a 2 GiB memory limit. This was a Python layout probe, not a
+measurement by the updated server. It does not fill in the missing
+samples from the earlier recovery run.
 
 ## Planned or unplanned writer failover
 
@@ -2761,6 +2773,14 @@ controller's `2026-07-01`. The filesystem reported 21,039,001,600 total
 bytes, far more than the app allowance. Neither that number nor the
 successful allocation establishes the effective quota, crash durability
 or capacity for an encrypted writer.
+
+The memory-layout Job also saw `prjquota` on ext4. A separate Consumption
+Job (`10cf524298064fa7be2654aa9ecf442b`, 1 CPU, 2 GiB memory) read the
+project attributes of `/data` and a newly created private subdirectory
+as UID 10001. Both reported project ID zero without project inheritance.
+There was no dedicated project to query, so the probe did not allocate
+a test payload. A mount option alone does not prove a per-replica quota
+or absence of a platform limit. Both diagnostic Jobs were removed.
 
 For a generated successor or managed reader, size only the declared CPU
 and memory pair. Check the app and each serving revision separately:
