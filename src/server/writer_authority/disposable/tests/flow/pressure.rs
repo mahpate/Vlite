@@ -44,24 +44,7 @@ async fn restart_at_limit(spare: u64, accepted: bool) {
         file["restore_envelope"] = json!(envelope);
     });
     let file = CapacityFile::load(&f.capacity).unwrap();
-    let restore = |f: &Fixture| {
-        let mut authority = f.authority(BUDGET);
-        authority.set_encryption_key(Some(key.clone()));
-        let root = image::validate_root(&f.root).unwrap();
-        file.check_platform(&root).unwrap();
-        let volume = Volume::open(&root, &file).unwrap();
-        let usage = image::capacity::measure(&f.root).unwrap();
-        assert!(usage.used_inodes.is_some() && usage.used > 0);
-        let observed = f.store.read().unwrap();
-        let base = observed.record.base.clone().unwrap();
-        authority.image = Some(
-            authority
-                .restore_attempt(root, volume, observed, base)
-                .unwrap()
-                .0,
-        );
-        authority
-    };
+    let restore = |f: &Fixture| restore_native(f, &key, &file);
     let (service, router) = start_synchronous(&f, restore(&f), &key, true).await;
     // Leave room for frame encoding but less than the new ledger alone.
     let payload = vec![3; growth as usize - 1024];
@@ -121,6 +104,25 @@ async fn restart_at_limit(spare: u64, accepted: bool) {
     service.close().await.unwrap();
 }
 
+fn restore_native(f: &Fixture, key: &crate::EncryptionKey, file: &CapacityFile) -> WriterAuthority {
+    let mut authority = f.authority(BUDGET);
+    authority.set_encryption_key(Some(key.clone()));
+    let root = image::validate_root(&f.root).unwrap();
+    file.check_platform(&root).unwrap();
+    let volume = Volume::open(&root, file).unwrap();
+    let usage = image::capacity::measure(&f.root).unwrap();
+    assert!(usage.used_inodes.is_some() && usage.used > 0);
+    let observed = f.store.read().unwrap();
+    let base = observed.record.base.clone().unwrap();
+    authority.image = Some(
+        authority
+            .restore_attempt(root, volume, observed, base)
+            .unwrap()
+            .0,
+    );
+    authority
+}
+
 fn fixture(key: &crate::EncryptionKey) -> Fixture {
     Fixture::encrypted_payloads(key, &vec![1; 1 << 20], Some(&vec![2; 1 << 18]))
 }
@@ -178,9 +180,7 @@ fn encrypted_writer_serves_at_the_download_threshold() {
     bounded_restore(true);
 }
 
-fn bounded_restore(serve: bool) {
-    let start = Instant::now();
-    let mount = Path::new(MOUNT);
+fn empty_pressure_mount(mount: &Path) {
     assert_eq!(
         std::env::var("VLITE_PRESSURE_TEST").as_deref(),
         Ok("isolated-tmpfs")
@@ -194,11 +194,18 @@ fn bounded_restore(serve: bool) {
         fs::read_to_string("/proc/self/mountinfo")
             .unwrap()
             .lines()
-            .any(|line| line.split_whitespace().nth(4) == Some(MOUNT)
+            .any(|line| line.split_whitespace().nth(4) == mount.to_str()
                 && line.contains(" - tmpfs tmpfs "))
     );
-    assert_eq!(free(), LIMIT);
+    let volume = image::probe::volume(mount).unwrap();
+    assert_eq!((volume.total_bytes, volume.available_bytes), (LIMIT, LIMIT));
     assert!(tree(mount).is_empty());
+}
+
+fn bounded_restore(serve: bool) {
+    let start = Instant::now();
+    let mount = Path::new(MOUNT);
+    empty_pressure_mount(mount);
     let key = crate::EncryptionKey::from_bytes([7; 32]);
     let mut f = fixture(&key);
     // Do not use the fixture's injected volume. Only the archive is shared.
@@ -522,5 +529,172 @@ fn encrypted_writer_with_repeated_rollover() {
     println!(
         "VLITE_CAPACITY {}",
         json!({"samples":samples, "recovered_sequence":19})
+    );
+}
+
+fn vector(id: u64) -> Vec<f32> {
+    let mut values = vec![id as f32, 1.0];
+    values.extend((2..64).map(|j| (id % j) as f32));
+    values
+}
+
+async fn search(router: &axum::Router, mode: &str, id: u64, count: u64) {
+    let mut query = json!({"vector":vector(id), "mode":mode, "k":3});
+    if mode != "exact" {
+        query["ef_search"] = json!(100);
+    }
+    let (status, _, body) = call(router, "POST", "/v1/search", &query.to_string()).await;
+    assert_eq!(status, StatusCode::OK, "{}", body["error"]["code"]);
+    let hits = body["hits"].as_array().unwrap();
+    let mut ids = std::collections::BTreeSet::new();
+    for hit in hits {
+        let result = hit["id"].as_str().unwrap().parse::<u64>().unwrap();
+        assert!((1..=count).contains(&result) && ids.insert(result));
+    }
+    assert_eq!(ids.len(), 3);
+    if mode == "exact" {
+        assert_eq!(hits[0]["id"], id.to_string());
+        assert_eq!(hits[0]["distance"].as_f64(), Some(0.0));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires two separate bounded Docker mounts in tests/ha_encrypted_capacity.py"]
+async fn encrypted_writer_rebuilds_search_after_checkpoint_recovery() {
+    use base64::{Engine as _, prelude::BASE64_STANDARD};
+    const ROWS: u64 = 32_000;
+    const BATCH: u64 = 500;
+    const TAIL: u64 = 5;
+    let start = Instant::now();
+    let first = Path::new(MOUNT);
+    let second = Path::new("/replacement");
+    empty_pressure_mount(first);
+    empty_pressure_mount(second);
+    assert_ne!(
+        fs::metadata(first).unwrap().dev(),
+        fs::metadata(second).unwrap().dev()
+    );
+    let key = crate::EncryptionKey::from_bytes([7; 32]);
+    let mut f = Fixture::encrypted_seed(&key, 64, None, |db| {
+        for batch in 0..ROWS / BATCH {
+            let operations: Vec<_> = (batch * BATCH + 1..=batch * BATCH + BATCH)
+                .map(|id| crate::Mutation::Put {
+                    id,
+                    vector: vector(id),
+                    payload: id.to_le_bytes().repeat(8),
+                })
+                .collect();
+            db.write_batch(&operations).unwrap();
+        }
+    });
+    f.root = first.join("writer-images");
+    image::validate_root(&f.root).unwrap();
+    let measurement =
+        image::probe::command(&["--writer-image-root".into(), f.root.clone().into()]).unwrap();
+    let baseline = hash_file(&f.env.dir.path().join("encrypted-snapshot.vlite")).unwrap();
+    f.edit_capacity(|file| {
+        file["platform"] = measurement["platform"].clone();
+        file["measurement_sha256"] = json!(sha_hex(&serde_json::to_vec(&measurement).unwrap()));
+        file["budget_bytes"] = json!(LIMIT - 8 * MIB);
+        file["overhead_bytes"] = json!(2 * MIB);
+        file["free_reserve_bytes"] = json!(8 * MIB);
+        file["restore_envelope"] = json!(ClaimedAttempt::trial_envelope(
+            baseline.1,
+            0,
+            BUDGET.unwrap().1
+        ));
+    });
+    let file = CapacityFile::load(&f.capacity).unwrap();
+    let mut samples = vec![sample(start, "seed", &f.root)];
+    let authority = restore_native(&f, &key, &file);
+    let (path, _) = authority.image_paths().unwrap();
+    assert_eq!(hash_file(&path).unwrap(), baseline);
+    samples.push(sample(start, "restored", &f.root));
+    let (service, router) = start_synchronous(&f, authority, &key, true).await;
+    assert_eq!(call(&router, "GET", "/ready", "").await.0, StatusCode::OK);
+    let initial = f.record().head.unwrap();
+    assert_eq!((initial.epoch, initial.sequence), (2, ROWS / BATCH));
+    samples.push(sample(start, "ready", &f.root));
+    search(&router, "exact", ROWS / 2, ROWS).await;
+    search(&router, "approximate", ROWS / 2, ROWS).await;
+    samples.push(sample(start, "indexed", &f.root));
+    for n in 1..=TAIL {
+        let id = ROWS + n;
+        let body = json!({"vector":vector(id), "payload_base64":BASE64_STANDARD.encode(id.to_le_bytes().repeat(8))});
+        let (status, _, result) = call(
+            &router,
+            "PUT",
+            &format!("/v1/vectors/{id}"),
+            &body.to_string(),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::NO_CONTENT,
+            "{}",
+            result["error"]["code"]
+        );
+        let head = f.record().head.unwrap();
+        assert_eq!(head.set_id, initial.set_id);
+        assert!(head.index_sha256.is_some());
+        assert_eq!(head.sequence, initial.sequence + n);
+        samples.push(sample(start, "ack", &f.root));
+    }
+    let before = f.store.read().unwrap();
+    let head = before.record.head.as_ref().unwrap();
+    let plan = f.env.sets.restore_plan_with_key(head, Some(&key)).unwrap();
+    assert!(plan.segments > 0);
+    let acknowledged = hash_file(&path).unwrap();
+    assert_eq!(f.ledger()["reservations"], json!([]));
+    service.close().await.unwrap();
+    drop(router);
+    drop(service);
+    f.store
+        .prepare_transfer(&before, 2, &before.record.revision)
+        .unwrap();
+    empty_pressure_mount(second);
+    f.root = second.join("writer-images");
+    let authority = restore_native(&f, &key, &file);
+    let (replacement, _) = authority.image_paths().unwrap();
+    assert_eq!(hash_file(&replacement).unwrap(), acknowledged);
+    assert!(crate::Database::open_read_only(&replacement).is_err());
+    samples.push(sample(start, "replayed", &f.root));
+    let (service, router) = start_synchronous(&f, authority, &key, true).await;
+    assert_eq!(call(&router, "GET", "/ready", "").await.0, StatusCode::OK);
+    let fresh = f.record().head.unwrap();
+    assert_eq!((fresh.epoch, fresh.sequence), (3, head.sequence));
+    assert_ne!(fresh.set_id, initial.set_id);
+    assert!(fresh.index_sha256.is_none());
+    samples.push(sample(start, "replacement_ready", &f.root));
+    {
+        let owner = service.database.read().unwrap();
+        let db = owner.as_ref().unwrap();
+        assert_eq!(db.len(), (ROWS + TAIL) as usize);
+        for id in 1..=ROWS + TAIL {
+            let record = db.get(id).unwrap().unwrap();
+            assert_eq!(record.vector, vector(id));
+            assert_eq!(record.payload, id.to_le_bytes().repeat(8));
+        }
+    }
+    search(&router, "exact", ROWS + TAIL, ROWS + TAIL).await;
+    let cold =
+        json!({"vector":vector(ROWS / 2), "mode":"approximate_ready", "k":3, "ef_search":100});
+    let (status, _, body) = call(&router, "POST", "/v1/search", &cold.to_string()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "index_not_ready");
+    search(&router, "approximate", ROWS / 2, ROWS + TAIL).await;
+    search(&router, "approximate_ready", ROWS / 2, ROWS + TAIL).await;
+    samples.push(sample(start, "replacement_indexed", &f.root));
+    assert_eq!(f.record().head.unwrap(), fresh);
+    assert_eq!(hash_file(&path).unwrap(), acknowledged);
+    assert_eq!(hash_file(&replacement).unwrap(), acknowledged);
+    assert_eq!(f.ledger()["reservations"], json!([]));
+    assert_eq!(f.env.pins(), 0);
+    service.close().await.unwrap();
+    println!(
+        "VLITE_CAPACITY {}",
+        json!({"samples":samples, "baseline_bytes":baseline.1, "segment_bytes":plan.segments,
+            "restored_bytes":acknowledged.1, "records":ROWS + TAIL, "acknowledged_sequence":head.sequence,
+            "recovered_epoch":fresh.epoch, "recovered_sequence":fresh.sequence})
     );
 }

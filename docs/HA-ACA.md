@@ -2201,7 +2201,8 @@ modeled. A pass does **not** qualify storage or enable customer routing.
 **Exercise encrypted restore under disk pressure (local only).** On Linux
 x64 with Python 3.11+, Cargo and local Docker with cgroup v2, run
 `python3 tests/ha_encrypted_capacity.py` from the repository root. Use the
-runner, not the ignored Rust tests directly. Each case runs without a
+runner, not the ignored Rust tests directly. It builds the optimized
+(`--release`) server test binary. Each case runs without a
 network as UID 10001 in a fresh read-only container with half a CPU, 1 GiB
 of memory and no swap. It checks the limits, private tmpfs sizes, 4 KiB
 blocks and test executable digest before starting. Do not substitute a
@@ -2227,7 +2228,20 @@ through claim, initial snapshot, `/ready` and the first synchronous
 write. It checks the acknowledged archive head and the empty reservation
 ledger. The third case uses the separate 256 MiB temporary filesystem for a
 writer that acknowledges writes after archival, replaces snapshots and
-recovers through sequence 19. The JSON report
+recovers through sequence 19.
+
+The fourth case seeds 32,000 encrypted 64-dimensional vectors in batches
+of 500, builds the HNSW index and checks five synchronous acknowledgements
+against the epoch 2 archive head. After a clean stop and manual transfer,
+the epoch 3 writer replays the checkpoints on a different empty 192 MiB
+tmpfs using the original key and capacity file. It must publish a fresh
+baseline at sequence 69 and serve all 32,005 vectors and payloads unchanged.
+Exact search works before the in-memory HNSW index is rebuilt:
+`approximate_ready` must return `409 index_not_ready` until `approximate`
+builds it. The test checks both encrypted files after the searches.
+This case tests replacement, not a process crash or automatic failover.
+
+The JSON report
 `vlite.encrypted-writer-local-exercise/1` includes phase samples and
 cgroup memory events. Each phase must see the configured 1 GiB memory
 limit, no OOM events or kills, and a peak no greater than the final

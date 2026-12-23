@@ -155,6 +155,22 @@ impl Fixture {
         first: &[u8],
         checkpoint: Option<&[u8]>,
     ) -> Self {
+        Self::encrypted_seed(
+            key,
+            3,
+            checkpoint.map(|tail| (&[0.0, 1.0, 0.0][..], tail)),
+            |db| {
+                db.put(1, &[1.0, 0.0, 0.0], first).unwrap();
+            },
+        )
+    }
+
+    fn encrypted_seed(
+        key: &crate::EncryptionKey,
+        dimensions: usize,
+        checkpoint: Option<(&[f32], &[u8])>,
+        seed: impl FnOnce(&mut crate::Database),
+    ) -> Self {
         use crate::server::{
             cloud_backup::{
                 HA_ENCRYPTED_MANIFEST_SCHEMA, HaIdentity, HaManifest, Manifest, ROLE_BUNDLE,
@@ -171,8 +187,9 @@ impl Fixture {
             encryption: Some(key.clone()),
             ..Default::default()
         };
-        let mut database = crate::Database::create_with_options(&source, 3, options).unwrap();
-        database.put(1, &[1.0, 0.0, 0.0], first).unwrap();
+        let mut database =
+            crate::Database::create_with_options(&source, dimensions, options).unwrap();
+        seed(&mut database);
         database.close().unwrap();
         let snapshot = dir.join("encrypted-snapshot.vlite");
         crate::maintenance::backup_with_key(&source, &snapshot, key).unwrap();
@@ -238,10 +255,10 @@ impl Fixture {
             )
             .unwrap();
         env.set_id = manifest.manifest.set_id;
-        if let Some(tail) = checkpoint {
+        if let Some((vector, tail)) = checkpoint {
             let archive = env.sets.open_archive_ha(&store, &claim).unwrap();
             let mut db = crate::Database::open_encrypted(&source, key).unwrap();
-            db.put(2, &[0.0, 1.0, 0.0], tail).unwrap();
+            db.put(2, vector, tail).unwrap();
             let segment = db
                 .export_log(
                     archive.next_base(),

@@ -2206,8 +2206,14 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   On that same volume, pressure during the new attempt's baseline upload
   must prevent binding without losing the earlier failed reservation.
   A separate writer recovers the last synchronous update after repeated
-  snapshot replacements. Phase samples on a local test binary and
-  in-memory archive do not establish an ACA capacity ceiling.
+  snapshot replacements. The optimized Docker suite also moves a private
+  DisposableV1 writer between two distinct 192 MiB tmpfs volumes after
+  32,000 encrypted 64-dimensional vectors and five synchronous writes.
+  After clean shutdown and manual transfer, verify the epoch 3 baseline
+  at sequence 69, identical ciphertext and every vector and payload.
+  Exact search must work cold; ready-only ANN must refuse until lazy
+  search rebuilds HNSW. Phase samples on a local test binary and in-memory
+  archive do not establish an ACA capacity ceiling or enable a route.
 - **Deployment review (partial):** `approve_deployment` reproduces the
   exact capacity file from the proposed record and root measurement.
   Bind the operation, configuration approval bytes and ETag, pinned image,

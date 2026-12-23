@@ -14,6 +14,7 @@ CASES = (
     "encrypted_restore_on_bounded_tmpfs",
     "encrypted_writer_serves_at_the_download_threshold",
     "encrypted_writer_with_repeated_rollover",
+    "encrypted_writer_rebuilds_search_after_checkpoint_recovery",
 )
 
 # The write-pressure mount is separate from the store fixture and all host files.
@@ -23,6 +24,7 @@ test "$(cat /sys/fs/cgroup/memory.max)" = 1073741824
 test "$(cat /sys/fs/cgroup/memory.swap.max)" = 0
 test "$(cat /sys/fs/cgroup/cpu.max)" = '50000 100000'
 test "$(stat -fc '%T %S %b %a' /pressure)" = 'tmpfs 4096 49152 49152'
+test "$(stat -fc '%T %S %b %a' /replacement)" = 'tmpfs 4096 49152 49152'
 test "$(stat -fc '%T %S %b %a' /tmp)" = 'tmpfs 4096 65536 65536'
 test "$(sha256sum /vlite-test | cut -d' ' -f1)" = "$2"
 timeout -k 5s 180s /vlite-test --ignored --exact "$1" --test-threads=1 --nocapture
@@ -39,6 +41,7 @@ def exercise(binary, digest, case):
         "--memory=1g", "--memory-swap=1g", "--cpus=0.5",
         "--tmpfs", "/tmp:rw,size=256m,noexec,nosuid,nodev,mode=1777",
         "--tmpfs", "/pressure:rw,size=192m,noexec,nosuid,nodev,mode=0700,uid=10001,gid=10001",
+        "--tmpfs", "/replacement:rw,size=192m,noexec,nosuid,nodev,mode=0700,uid=10001,gid=10001",
         "--mount", f"type=bind,src={binary},dst=/vlite-test,readonly",
         "-e", "CONTAINER_APP_REPLICA_NAME=writer-local", "-e", "VLITE_PRESSURE_TEST=isolated-tmpfs",
         UBUNTU, "sh", "-ec", RUN, "sh", PREFIX + case, digest,
@@ -47,6 +50,8 @@ def exercise(binary, digest, case):
     if result.returncode or "test result: ok. 1 passed; 0 failed; 0 ignored;" not in result.stdout:
         panic = re.search(r"panicked at ([\w/]+\.rs:\d+:\d+)", result.stderr)
         where = panic[1] if panic else "check Docker, cgroup v2 and private tmpfs limits"
+        if result.returncode == 124:
+            where = "exceeded the 180-second case timeout"
         raise RuntimeError(f"{case} failed ({result.returncode}): {where}")
     line, = re.findall(r"VLITE_CAPACITY (\{[^\n]+\})", result.stdout)
     readings = json.loads(line)
@@ -75,8 +80,9 @@ def exercise(binary, digest, case):
 
 
 def main():
+    # Build both 32k HNSW indexes within the same half-core deadline as the smaller cases.
     build = subprocess.check_output([
-        "cargo", "test", "--locked", "--features", "server", "--lib", "--no-run",
+        "cargo", "test", "--release", "--locked", "--features", "server", "--lib", "--no-run",
         "--message-format=json-render-diagnostics",
     ], cwd=ROOT, text=True)
     binary, = (Path(item["executable"]) for item in map(json.loads, build.splitlines())
