@@ -165,6 +165,152 @@ fn publication_decision(intent: &Intent, request: &Value) -> Value {
     })
 }
 
+fn configuration_decision(intent: &Intent, grant: &str, transfer: &str, review: &Value) -> Value {
+    json!({
+        "schema":"vlite.local-writer-configuration/1",
+        "operation_id":intent.operation_id, "tenant_id":intent.tenant_id,
+        "principal":intent.principal, "request_digest":intent.request_digest,
+        "publication_sha256":sha256_hex(grant.as_bytes()),
+        "transfer_sha256":sha256_hex(transfer.as_bytes()),
+        "controller_pending":true, "writer_review":review
+    })
+}
+
+#[test]
+fn watched_configuration_requires_current_private_review_and_preserves_the_first_decision() {
+    use bootstrap_writer::PublicationWatch;
+    let dir = seed_tests::private_dir();
+    let mut rest = fixture_with(false, Some(TOKEN));
+    let d = Arc::new(with_publication_watch(open(&rest.memory, dir.path())));
+    let log = audit::Log::open(dir.path()).unwrap();
+    let meta = Arc::new(Memory::default());
+    let data = Arc::new(Memory::default());
+    let archive = data.clone();
+    assert!(
+        d.loopback
+            .set(bootstrap_writer::Loopback {
+                connect: Box::new(move |t| Ok(Sets::new(
+                    meta.clone(),
+                    archive.clone(),
+                    false,
+                    t.prefix.clone()
+                ))),
+                probe: Box::new(|| panic!("configuration cannot contact ARM")),
+            })
+            .is_ok()
+    );
+    let (intent, request) = issue_running(&mut rest, d.clone(), "reviewed");
+    let op = &intent.operation_id;
+    let approval = d.ops.name(op, "successor-approval.json");
+    let path = |kind| dir.path().join(format!("tenant-{kind}-{op}.json"));
+    let write = |kind, value: &Value| {
+        fs::write(path(kind), value.to_string()).unwrap();
+        fs::set_permissions(path(kind), fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    let preview =
+        |kind| bootstrap_writer::publication_review(&d, &intent, &intent.principal, kind).unwrap();
+    let mut watch = PublicationWatch::default();
+    let mut grant = publication_decision(&intent, &request);
+    grant["watch_configuration"] = json!(true);
+    grant["watch_transfer"] = json!(false);
+    write("publication", &grant);
+    assert_eq!(
+        PublicationWatch::default()
+            .poll(&d, Some(&log))
+            .unwrap_err()
+            .code,
+        "local_writer_publication_invalid"
+    );
+    grant["watch_transfer"] = json!(true);
+    write("publication", &grant);
+    watch.poll(&d, Some(&log)).unwrap();
+    let transfer = transfer_decision(&intent, &preview(StatusReview::Seed)["acknowledgement"]);
+    write("transfer", &transfer);
+    watch.poll(&d, Some(&log)).unwrap();
+    let review = preview(StatusReview::Writer);
+    let decision =
+        configuration_decision(&intent, &grant.to_string(), &transfer.to_string(), &review);
+    let journal = d.ops.read_journal(op).unwrap();
+    let control = d.objects.read().unwrap().1;
+    watch.poll(&d, Some(&log)).unwrap();
+    assert!(d.ops.get(&approval).unwrap().is_none());
+    let rearm = |watch: &mut PublicationWatch| {
+        write("configuration", &decision);
+        watch.poll(&d, Some(&log)).unwrap();
+        assert!(
+            d.ops.get(&approval).unwrap().is_none(),
+            "editing does not rearm"
+        );
+        fs::remove_file(path("configuration")).unwrap();
+        watch.poll(&d, Some(&log)).unwrap();
+    };
+    for (field, value) in [
+        ("principal", json!("other")),
+        ("publication_sha256", json!("f".repeat(64))),
+        ("transfer_sha256", json!("0".repeat(64))),
+        ("controller_pending", json!("true")),
+        ("deployable", json!(true)),
+    ] {
+        let mut wrong = decision.clone();
+        wrong[field] = value;
+        write("configuration", &wrong);
+        assert_eq!(
+            watch.poll(&d, Some(&log)).unwrap_err().code,
+            "local_writer_configuration_invalid"
+        );
+        rearm(&mut watch);
+    }
+    let mut wrong = decision.clone();
+    wrong["writer_review"]["projection_sha256"]["trust.json"] = json!("a".repeat(64));
+    write("configuration", &wrong);
+    assert_eq!(
+        watch.poll(&d, Some(&log)).unwrap_err().code,
+        "successor_approval_mismatch"
+    );
+    rearm(&mut watch);
+    write("configuration", &decision);
+    assert!(watch.poll(&d, None).is_err(), "synchronous audit required");
+    rearm(&mut watch);
+    for (kind, code) in [
+        ("configuration", "local_writer_configuration_invalid"),
+        ("transfer", "local_writer_transfer_invalid"),
+        ("publication", "local_writer_publication_invalid"),
+    ] {
+        write("configuration", &decision);
+        let file = path(kind);
+        data.hook(Op::Get, "", move || {
+            let saved = file.with_extension("previous");
+            fs::rename(&file, &saved).unwrap();
+            fs::copy(saved, file).unwrap();
+        });
+        assert_eq!(watch.poll(&d, Some(&log)).unwrap_err().code, code);
+        rearm(&mut watch);
+    }
+    write("configuration", &decision);
+    watch.poll(&d, Some(&log)).unwrap();
+    let recorded = d.ops.get(&approval).unwrap().unwrap();
+    let stored: Value = serde_json::from_slice(&recorded.0).unwrap();
+    assert_eq!(stored["approval"], review["approval_draft"]);
+    assert_eq!(stored["schema"], "vlite.seed-successor-approval/2");
+    assert_eq!(stored["controller_pending"], true);
+    let restart = || {
+        let mut watch = PublicationWatch::default();
+        watch.poll(&d, Some(&log)).unwrap();
+        watch.poll(&d, Some(&log)).unwrap();
+        watch.poll(&d, Some(&log))
+    };
+    restart().unwrap();
+    let mut manual = decision.clone();
+    manual["controller_pending"] = json!(false);
+    write("configuration", &manual);
+    assert_eq!(restart().unwrap_err().code, "successor_approval_conflict");
+    assert_eq!(d.ops.get(&approval).unwrap().unwrap(), recorded);
+    assert_eq!(d.ops.read_journal(op).unwrap(), journal);
+    assert_eq!(d.objects.read().unwrap().1, control);
+    assert!(seed::custody::first_writer::initialization_unused(&d.ops, op).unwrap());
+    assert!(!seed::custody::delivery::recorded(&d.ops, op).unwrap());
+}
+
 #[test]
 fn live_publication_watch_needs_private_custody_but_no_preexisting_tenant() {
     let dir = seed_tests::private_dir();
@@ -466,6 +612,23 @@ fn watched_publication_needs_private_current_consent_and_separate_transfer() {
     );
     let expected = preview(&intent.principal).unwrap();
     assert_eq!(expected["deployable"], false);
+    let configuration = dir.path().join(format!("tenant-configuration-{op}.json"));
+    let doc = configuration_decision(
+        &intent,
+        &decision.to_string(),
+        &fs::read_to_string(&transfer).unwrap(),
+        &expected,
+    );
+    fs::write(&configuration, doc.to_string()).unwrap();
+    fs::set_permissions(&configuration, fs::Permissions::from_mode(0o600)).unwrap();
+    resumed.poll(&d, Some(&log)).unwrap();
+    assert!(
+        d.ops
+            .get(&d.ops.name(op, "successor-approval.json"))
+            .unwrap()
+            .is_none(),
+        "transfer opt-in is not configuration consent"
+    );
     for (file, error) in [
         (&transfer, "local_writer_transfer_invalid"),
         (&path, "local_writer_publication_invalid"),
@@ -825,6 +988,7 @@ fn issue_running(rest: &mut Fixture, d: Arc<Deployments>, name: &str) -> (Intent
         ("step", json!({"kind":"publish_paired"})),
         ("step", json!({"kind":"review_paired"})),
         ("step", json!({"kind":"review_writer_paired"})),
+        ("step", json!({"kind":"approve_writer_paired"})),
         ("step", json!({"kind":"transfer_paired"})),
         ("step", json!({"kind":"transfer"})),
         (
@@ -3406,6 +3570,7 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
     let tenant;
     let published;
     let writer_review;
+    let live_approval;
     {
         let d = Arc::new(with_publication_watch(admin));
         assert!(
@@ -3448,7 +3613,9 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
         );
         assert_eq!(d.ops.journal(op).unwrap().steps.len(), 1);
         assert!(matches!(hold_admin_dir(dir.path(), ""), Err(e) if e.code == "admin_dir_busy"));
-        let grant = publication_decision(&intent, &input).to_string();
+        let mut grant = publication_decision(&intent, &input);
+        grant["watch_configuration"] = json!(true);
+        let grant = grant.to_string();
         let approval = dir.path().join(format!("tenant-publication-{op}.json"));
         let temp = dir.path().join("publication.tmp");
         fs::write(&temp, &grant).unwrap();
@@ -3575,12 +3742,43 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
         assert!(preview.get("seed_review").is_none());
         writer_review = preview["writer_review"].clone();
         assert_eq!(d.ops.read_journal(op).unwrap(), settled);
-        assert!(
-            d.ops
-                .get(&d.ops.name(op, "successor-approval.json"))
-                .unwrap()
-                .is_none()
-        );
+        let name = d.ops.name(op, "successor-approval.json");
+        assert!(d.ops.get(&name).unwrap().is_none());
+        for kind in ["publish_pending", "probe_writer"] {
+            let mut step = input.clone();
+            step["step"] = json!({"kind":kind, "acknowledgement":inspected["acknowledgement"]});
+            assert_eq!(
+                bootstrap_writer::execute(&d, None, op, step.to_string().as_bytes(), connect)
+                    .unwrap_err()
+                    .code,
+                "successor_approval_missing"
+            );
+        }
+        let configuration =
+            configuration_decision(&intent, &grant, &decision, &writer_review).to_string();
+        let temp = dir.path().join("configuration.tmp");
+        fs::write(&temp, &configuration).unwrap();
+        fs::set_permissions(&temp, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::rename(
+            temp,
+            dir.path().join(format!("tenant-configuration-{op}.json")),
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        live_approval = loop {
+            if let Some(record) = d.ops.get(&name).unwrap() {
+                break record;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no configuration approval"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        };
+        assert!(!live_approval.1.trim().is_empty());
+        assert_eq!(d.ops.read_journal(op).unwrap(), settled);
+        assert_eq!(rt.block_on(rest.status(op)), status);
+        assert!(seed::custody::first_writer::initialization_unused(&d.ops, op).unwrap());
         check_locked();
         assert!(!seed::custody::delivery::recorded(&d.ops, op).unwrap());
         assert_eq!(
@@ -3595,6 +3793,33 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
         );
         std::thread::sleep(PENDING_INTERVAL + std::time::Duration::from_millis(500));
         d.stop_pending();
+        let approvals: Vec<_> = log
+            .tail(20)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e["actor"] == "operator:local-writer-configuration")
+            .collect();
+        assert_eq!(approvals.len(), 1);
+        let mut event = approvals[0].clone();
+        assert!(
+            event
+                .as_object_mut()
+                .unwrap()
+                .remove("unix_ms")
+                .unwrap()
+                .is_u64()
+        );
+        assert_eq!(
+            event,
+            json!({
+                "event":"tenant_deployment_action", "operation_id":op,
+                "actor":"operator:local-writer-configuration",
+                "action":"bootstrap-writer-approve-configuration",
+                "approval_sha256":sha256_hex(configuration.as_bytes()),
+                "transfer_sha256":sha256_hex(decision.as_bytes()),
+                "publication_sha256":sha256_hex(grant.as_bytes())
+            })
+        );
         let events: Vec<_> = log
             .tail(20)
             .unwrap()
@@ -3686,10 +3911,14 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
     let mut publish = launch.clone();
     publish["step"]["kind"] = json!("publish_pending");
     assert_eq!(
-        plan(&publish).unwrap_err().code,
-        "successor_approval_missing"
+        live_approval.0,
+        serde_json::to_vec(&json!({
+            "schema":"vlite.seed-successor-approval/2",
+            "operation_id":op, "request_digest":intent.request_digest,
+            "tenant_id":tenant, "approval":draft["approval_draft"], "controller_pending":true
+        }))
+        .unwrap()
     );
-    assert_eq!(plan(&probe).unwrap_err().code, "successor_approval_missing");
     for field in ["url", "controller", "body", "secret_projection", "approval"] {
         let mut supplied = probe.clone();
         supplied["step"][field] = json!("unexpected");
@@ -3724,6 +3953,13 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
     );
     assert_eq!(approved["bootstrap"]["deployable"], false);
     assert_eq!(plan(&review).unwrap(), approved);
+    assert_eq!(
+        d.ops
+            .get(&d.ops.name(op, "successor-approval.json"))
+            .unwrap()
+            .unwrap(),
+        live_approval
+    );
     assert!(plan(&probe).is_err(), "no probe before the writer claims");
     let policy: crate::server::backup_policy::Policy =
         serde_json::from_value(input["policy"].clone()).unwrap();

@@ -192,6 +192,13 @@ pub(in crate::server::tenant_provisioning) enum BootstrapStep {
     TransferPaired(LocalTransfer),
     #[serde(skip)]
     ReviewWriterPaired(LocalTransfer),
+    #[serde(skip)]
+    ApproveWriterPaired {
+        transfer: LocalTransfer,
+        file: DecisionFile,
+        review: Value,
+        controller_pending: bool,
+    },
     Transfer {
         acknowledgement: TransferAcknowledgement,
     },
@@ -633,7 +640,10 @@ impl Request<'_> {
             | BootstrapStep::PublishPaired
             | BootstrapStep::ReviewPaired => None,
             BootstrapStep::TransferPaired(approval)
-            | BootstrapStep::ReviewWriterPaired(approval) => Some(&approval.acknowledgement),
+            | BootstrapStep::ReviewWriterPaired(approval)
+            | BootstrapStep::ApproveWriterPaired {
+                transfer: approval, ..
+            } => Some(&approval.acknowledgement),
             BootstrapStep::Transfer { acknowledgement }
             | BootstrapStep::WriterPlan { acknowledgement }
             | BootstrapStep::PublishPending { acknowledgement }
@@ -711,6 +721,7 @@ impl Request<'_> {
                 | BootstrapStep::ReviewPaired
                 | BootstrapStep::TransferPaired(_)
                 | BootstrapStep::ReviewWriterPaired(_)
+                | BootstrapStep::ApproveWriterPaired { .. }
         );
         let check = || {
             let (current, state) = candidate_seed(ops, d.objects(), intent)?;
@@ -735,12 +746,18 @@ impl Request<'_> {
         };
         let confirm_decisions = || {
             if let BootstrapStep::TransferPaired(approval)
-            | BootstrapStep::ReviewWriterPaired(approval) = step
+            | BootstrapStep::ReviewWriterPaired(approval)
+            | BootstrapStep::ApproveWriterPaired {
+                transfer: approval, ..
+            } = step
             {
                 if let Some(file) = self.local_publication {
                     file.confirm(&d.custody()?, op)?;
                 }
                 approval.confirm(&custody, intent)?;
+            }
+            if let BootstrapStep::ApproveWriterPaired { file, .. } = step {
+                file.confirm(&custody, op)?;
             }
             Ok::<_, ApiError>(())
         };
@@ -1263,6 +1280,7 @@ impl Request<'_> {
             let plan = match step {
                 BootstrapStep::WriterPlan { .. }
                 | BootstrapStep::ReviewWriterPaired(_)
+                | BootstrapStep::ApproveWriterPaired { .. }
                 | BootstrapStep::ApproveWriter { .. }
                 | BootstrapStep::ApproveDeployment { .. }
                 | BootstrapStep::PreflightWriter(_)
@@ -1276,18 +1294,42 @@ impl Request<'_> {
                     if live == record.as_ref() && live.phase == authority::Phase::Recovering =>
                 {
                     let draft = review(&before.etag)?;
-                    if let BootstrapStep::ApproveWriter {
-                        approval,
-                        controller_pending,
-                        ..
-                    } = step
-                    {
-                        if *approval != draft {
-                            return Err(approval_mismatch());
+                    let preview = || {
+                        json!({
+                            "epoch":done.epoch, "deployable":false,
+                            "authority_revision":live.revision, "approval_draft":draft,
+                            "projection_sha256":plan["projection_sha256"],
+                        })
+                    };
+                    let approval_mode = match step {
+                        BootstrapStep::ApproveWriter {
+                            approval,
+                            controller_pending,
+                            ..
+                        } => {
+                            if *approval != draft {
+                                return Err(approval_mismatch());
+                            }
+                            Some(*controller_pending)
                         }
+                        BootstrapStep::ApproveWriterPaired {
+                            review,
+                            controller_pending,
+                            ..
+                        } => {
+                            if self.local_publication.is_none() || *review != preview() {
+                                return Err(approval_mismatch());
+                            }
+                            Some(*controller_pending)
+                        }
+                        _ => None,
+                    };
+                    if let Some(controller_pending) = approval_mode {
                         recheck()?;
-                        draft.record(ops, intent, *controller_pending)?;
+                        confirm_decisions()?;
+                        draft.record(ops, intent, controller_pending)?;
                         recheck()?;
+                        confirm_decisions()?;
                         return Ok(Outcome::ConfigurationApproved);
                     }
                     if let Some(held) = &held {
@@ -1551,11 +1593,7 @@ impl Request<'_> {
                             requirements
                         }
                     } else if matches!(step, BootstrapStep::ReviewWriterPaired(_)) {
-                        json!({
-                            "epoch":done.epoch, "deployable":false,
-                            "authority_revision":live.revision, "approval_draft":draft,
-                            "projection_sha256":plan["projection_sha256"],
-                        })
+                        preview()
                     } else {
                         json!({
                             "stage":"writer_plan","epoch":done.epoch,"phase_two_id":done.phase_two_id,

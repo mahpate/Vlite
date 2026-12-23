@@ -2535,7 +2535,11 @@ credentials or a loss acknowledgement.
 
 `watch_transfer` is optional and defaults to `false` (publication only).
 Set it to `true` to watch for a **separate** transfer decision after
-publication. In the locked admin directory, use a new private regular
+publication. To also let the controller record a separate operator review
+of the transferred writer, include `"watch_configuration":true` alongside
+`"watch_transfer":true` in this original file. It defaults to `false`
+and is refused without transfer opt-in. Neither flag approves a decision.
+In the locked admin directory, use a new private regular
 file (mode `0600`, one link, at most 4096 bytes) and install it without
 overwriting any prior approval. Here `op` is the original Create ID and
 `approval` is the temporary filename in the same directory:
@@ -2662,7 +2666,49 @@ digest, transfer receipt and binding hash), `authority_revision` and the
 five `projection_sha256` values with the offline plan below. The preview
 is `deployable: false`. It omits the ARM body and phase-two ID. It does
 not record approval, send credentials, initialize Pending or route traffic.
-When moving on to other grants, preserve both decisions outside their
+
+**Record a reviewed configuration without stopping the controller.** This
+option applies only to dynamic publications with both watches enabled.
+After independent review, keep the original publication and transfer files
+unchanged. Prepare a third private file using the same directory, size,
+ownership and single-link rules. Use the lowercase SHA-256 of each original
+file's exact bytes (including any final newline). Copy the entire
+`writer_review` object from the authenticated GET, not the enclosing
+response, a CLI body or a deployment approval. Replace the illustrative
+empty object below; an empty or partial review is refused.
+
+```json
+{
+  "schema":"vlite.local-writer-configuration/1",
+  "operation_id":"<create-id>", "tenant_id":"<tenant-id>",
+  "principal":"<original-create-actor>", "request_digest":"<create-digest>",
+  "publication_sha256":"<publication-file-sha256>",
+  "transfer_sha256":"<transfer-file-sha256>",
+  "controller_pending":false,
+  "writer_review":{}
+}
+```
+
+Choose `controller_pending` explicitly: `false` for manual Pending, `true`
+for separately granted controller initialization. The first recorded choice
+is immutable. Install the reviewed file without overwriting an existing one:
+
+```sh
+mv -nT -- "$configuration" "tenant-configuration-$op.json" && test ! -e "$configuration"
+```
+
+The controller audits the three file hashes, checks the current unclaimed
+writer against the review and records the same create-only approval as
+`approve_writer`. `tenant_writer_configuration_approved` confirms readback,
+not deployment. The audit records an attempt, not success. This does not
+initialize Pending, qualify capacity, contact ARM or change routing.
+On `tenant_writer_configuration_failed`, inspect the operation before
+retrying. Move the configuration decision out of its watched name and wait
+for `tenant_writer_configuration_waiting`. Editing in place does not rearm
+the watch. A restart checks retained files again. After an uncertain write,
+reconcile only the same decision; removal cannot undo it.
+
+When moving on to other grants, preserve the decisions outside their
 watched names and remove the operation's startup entries. Offline commands
 still require stopping the controller.
 

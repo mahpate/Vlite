@@ -2029,6 +2029,15 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   and evidence before and after recording; a stale record never establishes
   deployment authority. No legacy approval, deployment intent, capacity
   qualification, credential delivery or installation receipt is inferred.
+- **Live configuration decision:** only a dynamic publication with explicit
+  `watch_transfer` and `watch_configuration` may consume a separate private
+  `tenant-configuration-<operation>.json` decision. Bind the original Create,
+  actor, tenant, request digest, publication and transfer file hashes, exact
+  `writer_review` and explicit Pending mode. Require synchronous audit,
+  pin all three files under the operation lock and revalidate around the
+  immutable approval write. Reuse CLI approval bytes and conflict handling.
+  Refusal waits for withdrawal or restart. No HTTP approval, automatic
+  Pending initialization, ARM access or change to the reservation or route.
 - **Capacity requirements (partial):** `capacity_requirements` takes only
   the original acknowledgement. It rederives the review against the
   unclaimed E2 and requires the exact recorded approval with a version,

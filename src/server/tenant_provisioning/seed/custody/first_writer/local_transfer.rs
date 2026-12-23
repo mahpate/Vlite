@@ -15,6 +15,7 @@ fn invalid() -> ApiError {
 pub(in crate::server::tenant_provisioning) enum DecisionKind {
     Publication,
     Transfer,
+    Configuration,
 }
 
 pub(in crate::server::tenant_provisioning) struct DecisionFile {
@@ -32,6 +33,10 @@ impl DecisionKind {
                 "local_writer_publication_invalid",
                 "the private publication approval must match the original paired create",
             ),
+            Self::Configuration => conflict(
+                "local_writer_configuration_invalid",
+                "the private writer configuration must match the original create and local decisions",
+            ),
         }
     }
 
@@ -42,6 +47,7 @@ impl DecisionKind {
         let kind = match self {
             Self::Publication => "publication",
             Self::Transfer => "transfer",
+            Self::Configuration => "configuration",
         };
         Ok(directory.path.join(format!("tenant-{kind}-{op}.json")))
     }

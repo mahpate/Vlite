@@ -5,7 +5,8 @@ use crate::server::{
     cloud_backup::{AuthMode, Sets, Target, azure},
 };
 use seed::custody::first_writer::{
-    BootstrapStep as Step, DecisionFile, DecisionKind, Outcome, Platform, Probe, Request,
+    BootstrapStep as Step, DecisionFile, DecisionKind, LocalTransfer, Outcome, Platform, Probe,
+    Request,
 };
 
 #[derive(Deserialize)]
@@ -94,6 +95,8 @@ struct PublicationDocument {
     request: Input,
     #[serde(default)]
     watch_transfer: bool,
+    #[serde(default)]
+    watch_configuration: bool,
 }
 
 struct LocalApproval {
@@ -101,6 +104,21 @@ struct LocalApproval {
     tenant_id: String,
     principal: String,
     watch_transfer: bool,
+    watch_configuration: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfigurationDocument {
+    schema: String,
+    operation_id: String,
+    tenant_id: String,
+    principal: String,
+    request_digest: String,
+    publication_sha256: String,
+    transfer_sha256: String,
+    controller_pending: bool,
+    writer_review: Value,
 }
 
 impl Publication {
@@ -140,6 +158,7 @@ impl Publication {
         let mut publication = Self::new(doc.request).map_err(|_| kind.invalid())?;
         if doc.schema != "vlite.local-writer-publication/1"
             || doc.operation_id != op
+            || (doc.watch_configuration && !doc.watch_transfer)
             || publication
                 .review
                 .managed_writer()
@@ -152,8 +171,24 @@ impl Publication {
             tenant_id: doc.tenant_id,
             principal: doc.principal,
             watch_transfer: doc.watch_transfer,
+            watch_configuration: doc.watch_configuration,
         });
         Ok(Some(publication))
+    }
+
+    fn pinned(
+        d: &Deployments,
+        grants: &WriterPublications,
+        op: &str,
+        digest: &str,
+    ) -> Result<Self, ApiError> {
+        Self::local(d, grants, op)?
+            .filter(|p| {
+                p.local
+                    .as_ref()
+                    .is_some_and(|g| g.watch_transfer && g.file.digest == digest)
+            })
+            .ok_or_else(|| DecisionKind::Publication.invalid())
     }
 
     fn request<'a>(&'a self, intent: &'a Intent) -> Result<Request<'a>, ApiError> {
@@ -213,6 +248,10 @@ pub(super) struct PublicationWatch {
 enum Watched {
     Refused,
     Transfer(TransferWatch),
+    Configuration {
+        publication_sha256: String,
+        refused: bool,
+    },
     Done,
 }
 
@@ -226,12 +265,11 @@ impl PublicationWatch {
             ),
             Ok((snapshot, _)) => {
                 if let Err(error) = self.next(d, log, &snapshot) {
-                    let event =
-                        if matches!(self.states.get(&self.after), Some(Watched::Transfer(_))) {
-                            "tenant_writer_transfer_failed"
-                        } else {
-                            "tenant_writer_publication_failed"
-                        };
+                    let event = match self.states.get(&self.after) {
+                        Some(Watched::Transfer(_)) => "tenant_writer_transfer_failed",
+                        Some(Watched::Configuration { .. }) => "tenant_writer_configuration_failed",
+                        _ => "tenant_writer_publication_failed",
+                    };
                     log_stderr(
                         "warn",
                         "tenant_provisioning",
@@ -280,6 +318,44 @@ impl PublicationWatch {
         match self.states.get_mut(op) {
             Some(Watched::Transfer(watch)) => {
                 if watch.poll(d, log, op, |t| controller_archive(d, t, &grants.controller))? {
+                    let next = if watch.watch_configuration {
+                        Watched::Configuration {
+                            publication_sha256: watch
+                                .publication_sha256
+                                .take()
+                                .ok_or_else(state_invalid)?,
+                            refused: false,
+                        }
+                    } else {
+                        Watched::Done
+                    };
+                    self.states.insert(op.to_owned(), next);
+                }
+            }
+            Some(Watched::Configuration {
+                publication_sha256,
+                refused,
+            }) => {
+                if *refused {
+                    if DecisionKind::Configuration.absent(&d.custody()?, op)? {
+                        *refused = false;
+                        log_stderr(
+                            "info",
+                            "tenant_provisioning",
+                            json!({"event":"tenant_writer_configuration_waiting","operation_id":op}).to_string(),
+                        );
+                    }
+                    return Ok(());
+                }
+                let result = local_configuration(d, grants, log, op, publication_sha256);
+                *refused = result.is_err();
+                if result? {
+                    log_stderr(
+                        "info",
+                        "tenant_provisioning",
+                        json!({"event":"tenant_writer_configuration_approved","operation_id":op})
+                            .to_string(),
+                    );
                     self.states.insert(op.to_owned(), Watched::Done);
                 }
             }
@@ -330,6 +406,7 @@ impl PublicationWatch {
         Ok(Some(if local.watch_transfer {
             Watched::Transfer(TransferWatch {
                 publication_sha256: Some(local.file.digest.clone()),
+                watch_configuration: local.watch_configuration,
                 refused: false,
             })
         } else {
@@ -344,6 +421,7 @@ impl PublicationWatch {
 pub(super) struct TransferWatch {
     refused: bool,
     publication_sha256: Option<String>,
+    watch_configuration: bool,
 }
 
 impl TransferWatch {
@@ -394,21 +472,14 @@ fn local_transfer(
     if publication_sha256.is_none() && !grants.local_transfers.contains(operation) {
         return Err(state_invalid());
     }
-    let Some(approval) = seed::custody::first_writer::LocalTransfer::read(directory, operation)?
-    else {
+    let Some(approval) = LocalTransfer::read(directory, operation)? else {
         return Ok(false);
     };
     let intent = load(d, operation)?;
     approval.check(&intent)?;
     let local;
     let grant = if let Some(digest) = publication_sha256 {
-        local = Publication::local(d, grants, operation)?
-            .filter(|p| {
-                p.local
-                    .as_ref()
-                    .is_some_and(|g| g.watch_transfer && g.file.digest == digest)
-            })
-            .ok_or_else(|| DecisionKind::Publication.invalid())?;
+        local = Publication::pinned(d, grants, operation, digest)?;
         &local
     } else {
         grants.approvals.get(operation).ok_or_else(state_invalid)?
@@ -436,6 +507,66 @@ fn local_transfer(
         None,
     )? {
         Outcome::Transferred(_) => Ok(true),
+        _ => Err(state_invalid()),
+    }
+}
+
+fn local_configuration(
+    d: &Deployments,
+    grants: &WriterPublications,
+    log: Option<&audit::Log>,
+    op: &str,
+    publication_sha256: &str,
+) -> Result<bool, ApiError> {
+    let directory = d.custody()?;
+    let kind = DecisionKind::Configuration;
+    let Some((file, value)) = kind.read(&directory, op)? else {
+        return Ok(false);
+    };
+    let doc: ConfigurationDocument = serde_json::from_value(value).map_err(|_| kind.invalid())?;
+    let intent = load(d, op)?;
+    let grant = Publication::pinned(d, grants, op, publication_sha256)?;
+    let transfer =
+        LocalTransfer::read(&directory, op)?.ok_or_else(|| DecisionKind::Transfer.invalid())?;
+    transfer.check(&intent)?;
+    if !grant.local.as_ref().is_some_and(|g| g.watch_configuration)
+        || doc.schema != "vlite.local-writer-configuration/1"
+        || doc.operation_id != *op
+        || doc.tenant_id != intent.tenant_id
+        || doc.principal != intent.principal
+        || doc.request_digest != intent.request_digest
+        || doc.publication_sha256 != publication_sha256
+        || doc.transfer_sha256 != transfer.file.digest
+    {
+        return Err(kind.invalid());
+    }
+    let request = grant.request(&intent)?;
+    let mut event = action_event(
+        "operator:local-writer-configuration",
+        op,
+        "bootstrap-writer-approve-configuration",
+    );
+    event["approval_sha256"] = json!(file.digest);
+    event["publication_sha256"] = json!(publication_sha256);
+    event["transfer_sha256"] = json!(transfer.file.digest);
+    let audit_failed = || internal("cannot audit the local writer configuration");
+    log.ok_or_else(audit_failed)?
+        .append(event, true)
+        .map_err(|_| audit_failed())?;
+    match request.execute(
+        d,
+        &Step::ApproveWriterPaired {
+            transfer,
+            file,
+            review: doc.writer_review,
+            controller_pending: doc.controller_pending,
+        },
+        None,
+        |t| controller_archive(d, t, &grants.controller),
+        || Err(proof_refused()),
+        None,
+    )? {
+        Outcome::ConfigurationApproved => Ok(true),
         _ => Err(state_invalid()),
     }
 }
@@ -598,7 +729,7 @@ pub(super) fn publication_review(
             {
                 return Err(unbound());
             }
-            let decision = seed::custody::first_writer::LocalTransfer::read(&d.custody()?, op)
+            let decision = LocalTransfer::read(&d.custody()?, op)
                 .map_err(|_| unbound())?
                 .ok_or_else(unbound)?;
             decision.check(intent).map_err(|_| unbound())?;
@@ -830,6 +961,7 @@ pub(super) fn execute_over<'a>(
         Step::PublishPaired
         | Step::ReviewPaired
         | Step::ReviewWriterPaired(_)
+        | Step::ApproveWriterPaired { .. }
         | Step::TransferPaired(_)
         | Step::InitializePending { .. } => {
             return Err(state_invalid());
