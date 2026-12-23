@@ -1473,8 +1473,8 @@ fn status(deployments: &Deployments, operation_id: &str) -> Result<Value, ApiErr
 }
 
 /// The CLI status: [`status`] and, for a transfer, its phase two
-/// (`transfer::view`) or why that could not be read. The HTTPS status is
-/// [`status`] alone.
+/// (`transfer::view`) or why that could not be read. HTTPS never exposes
+/// phase two through the status view.
 fn cli_status(deployments: &Deployments, operation_id: &str) -> Result<Value, ApiError> {
     let intent = load(deployments, operation_id)?;
     let mut status = json!({"operation": view(deployments, &intent)?});
@@ -2155,16 +2155,42 @@ pub(super) async fn retire(
     submit(service, actor, Kind::Retire, Some(tenant), input, false).await
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct StatusQuery {
+    #[serde(default)]
+    seed_review: bool,
+}
+
 pub(super) async fn operation_status(
     State(service): State<Service>,
     Path(operation): Path<String>,
     role: Option<Extension<Role>>,
     principal: Option<Extension<users::Principal>>,
+    query: Result<Query<StatusQuery>, QueryRejection>,
 ) -> Result<Json<Value>, ApiError> {
-    rest_actor(&service, role, principal)?;
+    let actor = rest_actor(&service, role, principal)?;
+    let Query(query) = query.map_err(|_| invalid_query("invalid seed_review option"))?;
     let deployments = configured(&service)?;
-    let view = blocking(move || status(&deployments, &operation)).await?;
-    Ok(Json(json!({"operation": view})))
+    blocking(move || {
+        if !query.seed_review {
+            return Ok(Json(
+                json!({"operation": status(&deployments, &operation)?}),
+            ));
+        }
+        let intent = load(&deployments, &operation)?;
+        let (_, version) = deployments.ops.read_journal(&operation)?;
+        let review = bootstrap_writer::seed_review(&deployments, &intent, &actor)?;
+        let status = view(&deployments, &intent)?;
+        if version.is_none() || deployments.ops.read_journal(&operation)?.1 != version {
+            return Err(conflict(
+                "seed_review_stale",
+                "the journal changed during seed review",
+            ));
+        }
+        Ok(Json(json!({"operation": status, "seed_review": review})))
+    })
+    .await
 }
 
 /// ITEM-023: the query of `GET /v1/admin/tenant-deployment-operations`.
@@ -5228,6 +5254,22 @@ mod tests {
         }
         assert_eq!(body["operation"]["desired"]["secret_versions"], 1);
         assert_eq!(body["operation"]["desired"]["writer_profile"], sha(PROFILE));
+        assert!(body.get("seed_review").is_none());
+        let get = |query: &str| format!("{path}?{query}");
+        let (status, denied) = f.call("GET", &get("seed_review=true"), None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{denied}");
+        assert_eq!(denied["error"]["code"], "seed_review_unbound");
+        assert!(denied.get("seed_review").is_none());
+        assert_eq!(f.call("GET", &get("seed_review=false"), None).await.1, body);
+        for query in [
+            "seed_review=publish",
+            "seed_review=true&seed_review=true",
+            "seed_review=true&step=transfer",
+        ] {
+            let (status, denied) = f.call("GET", &get(query), None).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(denied["error"]["code"], "invalid_query");
+        }
         let (status, body) = f
             .call(
                 "GET",

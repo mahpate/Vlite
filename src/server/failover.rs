@@ -388,6 +388,12 @@ pub(super) struct LossReport {
 }
 
 impl LossReport {
+    /// Keep the ID of the original integer-valued report, but never send a
+    /// potentially rounded sequence number to a browser.
+    pub(super) fn decimal_view(&self) -> impl Serialize {
+        api::Report::from(self)
+    }
+
     fn digest(&self) -> Result<String, FailoverError> {
         let mut canonical = self.clone();
         canonical.report_id.clear();
@@ -689,7 +695,8 @@ fn transfer_rebinding(
     .inspect_err(refused)
 }
 
-/// Offline DTO contract only; deliberately not connected to routes or the CLI.
+/// The decimal report is also used by read-only seed review. The failover
+/// operation and acknowledgement contracts remain offline.
 #[allow(dead_code)]
 pub(super) mod api {
     use serde::{Deserialize, Serialize};

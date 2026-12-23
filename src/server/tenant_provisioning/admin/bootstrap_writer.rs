@@ -1,4 +1,4 @@
-//! Operator-only first writer selection. Never an HTTP transfer route.
+//! Operator-only first writer selection. HTTP review never authorizes transfer.
 use super::*;
 use crate::server::{
     backup_policy::{Admitted, Policy},
@@ -184,6 +184,59 @@ pub(super) struct Loopback {
     pub(super) probe: Box<dyn Fn() -> Probe<'static> + Send + Sync>,
 }
 
+fn controller_archive(
+    _d: &Deployments,
+    target: &Target,
+    controller: &str,
+) -> Result<Sets, ApiError> {
+    #[cfg(all(test, target_os = "linux"))]
+    if let Some(local) = _d.loopback.get() {
+        return (local.connect)(target);
+    }
+    archive(target, controller)
+}
+
+pub(super) fn seed_review(
+    d: &Deployments,
+    intent: &Intent,
+    actor: &str,
+) -> Result<Value, ApiError> {
+    let unbound = || {
+        conflict(
+            "seed_review_unbound",
+            "review requires the original administrator and a matching writer publication approval",
+        )
+    };
+    let op = &intent.operation_id;
+    let grants = d.writer_publications.as_ref().ok_or_else(unbound)?;
+    let grant = grants
+        .approvals
+        .get(op)
+        .filter(|g| intent.principal == actor && intent.request_digest == g.review.request_digest)
+        .ok_or_else(unbound)?;
+    let request = grant.review.request(intent)?;
+    let result = request
+        .execute(
+            d,
+            &Step::ReviewPaired,
+            None,
+            |target| controller_archive(d, target, &grants.controller),
+            || Err(proof_refused()),
+            None,
+        )
+        .map_err(|error| {
+            ApiError::new(
+                error.status,
+                error.code,
+                "could not verify the settled first writer publication",
+            )
+        })?;
+    match result {
+        Outcome::Plan(review) => Ok(review),
+        _ => Err(state_invalid()),
+    }
+}
+
 pub(super) fn ready(
     d: &Deployments,
     operation: &str,
@@ -209,13 +262,7 @@ pub(super) fn ready(
         d,
         &step,
         Some(&input.writer_app),
-        |target| {
-            #[cfg(all(test, target_os = "linux"))]
-            if let Some(local) = d.loopback.get() {
-                return (local.connect)(target);
-            }
-            archive(target, controller)
-        },
+        |target| controller_archive(d, target, controller),
         || {
             #[cfg(all(test, target_os = "linux"))]
             if let Some(local) = d.loopback.get() {
@@ -332,7 +379,7 @@ pub(super) fn execute_over<'a>(
     };
     let action = match &input.step {
         Step::Publish {} => "bootstrap-writer-publish",
-        Step::PublishPaired => return Err(state_invalid()),
+        Step::PublishPaired | Step::ReviewPaired => return Err(state_invalid()),
         Step::Transfer { .. } => "bootstrap-writer-transfer",
         Step::WriterPlan { .. } => "bootstrap-writer-plan",
         Step::ApproveWriter { .. } => "bootstrap-writer-approve-configuration",

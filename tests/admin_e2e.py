@@ -999,7 +999,7 @@ def exercise_tenant_deployments(browser):
         fake = TenantDeploymentApi(advertised=advertised)
         context, page, errors = mocked_page(browser, fake)
         control(page, "#admin-tenant-deployments")
-        for selector in ("#tenant-deployment-refresh", "#tenant-deployment-next", "#tenant-deployment-check",
+        for selector in ("#tenant-deployment-refresh", "#tenant-deployment-next", "#tenant-deployment-check", "#tenant-deployment-seed-review",
                          "#tenant-deployment-cancel", "#tenant-deployment-create", "#tenant-deployment-readers",
                          "#tenant-deployment-retire", "#tenant-deployment-name", "#tenant-deployment-writer-file",
                          "#tenant-deployment-issue", "#tenant-deployment-acknowledge", "#tenant-deployment-replace",
@@ -1016,7 +1016,7 @@ def exercise_tenant_deployments(browser):
     fake = TenantDeploymentApi("read_only")
     context, page, errors = mocked_page(browser, fake)
     control(page, "#admin-tenant-deployments")
-    for selector in ("#tenant-deployment-refresh", "#tenant-deployment-next", "#tenant-deployment-check",
+    for selector in ("#tenant-deployment-refresh", "#tenant-deployment-next", "#tenant-deployment-check", "#tenant-deployment-seed-review",
                      "#tenant-deployment-cancel", "#tenant-deployment-create", "#tenant-deployment-readers",
                      "#tenant-deployment-retire", "#tenant-deployment-name", "#tenant-deployment-writer-file",
                      "#tenant-deployment-issue", "#tenant-deployment-acknowledge", "#tenant-deployment-replace",
@@ -1153,7 +1153,20 @@ class TenantDeploymentWriteApi(TenantDeploymentApi):
         if method == "POST" and (path == DEPLOY_SUBMIT or path.startswith(DEPLOY_SUBMIT + "/")):
             return self.submit(path, body)
         if path.startswith(DEPLOY_OPS + "/"):
-            return self.act(method, path[len(DEPLOY_OPS) + 1:].split("/"), body)
+            status, result, headers = self.act(method, path[len(DEPLOY_OPS) + 1:].split("/"), body)
+            if method == "GET" and status == 200 and query == "seed_review=true":
+                op = result["operation"]
+                result["seed_review"] = {
+                    "report": {"report_id": "e" * 64, "scope_id": op["tenant_id"], "lineage": "a" * 16,
+                               "epoch": "1", "revision": "b" * 32, "phase": "serving", "writer_id_prefix": "c" * 8,
+                               "archived": {"epoch": "1", "set_id": "20261223T012345Z-0123456789abcdef",
+                                            "manifest_sha256": "d" * 64, "index_sha256": None,
+                                            "sequence": "9007199254740993", "chain_sha256": "f" * 64},
+                               "archived_unix_ms": None, "archive_status": None, "observation": None,
+                               "loss": {"kind": "unknown"}},
+                    "acknowledgement": {"report_id": "e" * 64, "expected_epoch": "1", "expected_revision": "b" * 32},
+                }
+            return status, result, headers
         return super().api(method, path, query, body, headers)
 
 
@@ -1434,6 +1447,18 @@ def exercise_tenant_deployment_requests(browser):
     expect(operation_message).to_contain_text("has no saved copy of the earlier cancel")
     expect(page.locator("#tenant-deployment-cancel")).to_be_enabled()
     assert len(posts(f"{DEPLOY_OPS}/{held_id}/cancel")) == 1
+    review = deployment(99, request_digest="a" * 64)
+    review["observed"]["credential_delivery"] = {"generation": 1, "credential_id": "abcdefghijkl", "acknowledged": True}
+    fake.operations.append(review)
+    control(page, "#tenant-deployment-operation").fill(review["operation_id"])
+    control(page, "#tenant-deployment-check").click()
+    control(page, "#tenant-deployment-seed-review").click()
+    report = page.locator("#tenant-deployment-seed-report")
+    expect(report).to_contain_text("Possible data loss: unknown")
+    expect(report).to_contain_text("Archived sequence: 9007199254740993")
+    expect(page.locator("#inspector")).not_to_contain_text("9007199254740993")
+    assert [item["query"] for item in calls(fake, f"{DEPLOY_OPS}/{review['operation_id']}", "GET")] == ["", "seed_review=true"]
+    deployment_overflow(page)
     # Losing authentication during a real form submission leaves no inspector contents in the hidden dashboard.
     control(page, "#tenant-deployment-name").fill("Session boundary")
     control(page, "#tenant-deployment-writer-text").fill(WRITER)
@@ -1444,6 +1469,7 @@ def exercise_tenant_deployment_requests(browser):
     confirm(page, "Submission does not issue credentials")
     expect(page.locator("#app-shell")).to_be_hidden()
     expect(page.locator("#inspector")).to_have_text("")
+    expect(report).to_have_text("")
     expect(page.locator("#tenant-deployment-writer-text")).to_have_value("")
     expect(page.locator("#tenant-deployment-secrets")).to_have_value("")
     assert not [item for item in fake.log if "/migrations" in item["path"]]

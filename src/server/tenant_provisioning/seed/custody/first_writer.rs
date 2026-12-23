@@ -145,6 +145,8 @@ pub(in crate::server::tenant_provisioning) enum BootstrapStep {
     /// The controller may only archive a Create with pre-existing paired trust.
     #[serde(skip)]
     PublishPaired,
+    #[serde(skip)]
+    ReviewPaired,
     Transfer {
         acknowledgement: TransferAcknowledgement,
     },
@@ -547,7 +549,9 @@ impl Request<'_> {
         admission: Option<Admission<'_>>,
     ) -> Result<Outcome, ApiError> {
         let ack = match step {
-            BootstrapStep::Publish {} | BootstrapStep::PublishPaired => None,
+            BootstrapStep::Publish {}
+            | BootstrapStep::PublishPaired
+            | BootstrapStep::ReviewPaired => None,
             BootstrapStep::Transfer { acknowledgement }
             | BootstrapStep::WriterPlan { acknowledgement }
             | BootstrapStep::PublishPending { acknowledgement }
@@ -630,7 +634,10 @@ impl Request<'_> {
         }
         let seed = &handoff.receipt;
         let custody = d.custody()?;
-        let paired = matches!(step, BootstrapStep::PublishPaired);
+        let paired = matches!(
+            step,
+            BootstrapStep::PublishPaired | BootstrapStep::ReviewPaired
+        );
         let check = || {
             let (current, state) = candidate_seed(ops, d.objects(), intent)?;
             self.check_slot(ops, &state, seed)?;
@@ -744,6 +751,37 @@ impl Request<'_> {
         let Some(ack) = ack else {
             if journal.steps.len() > 2 || guards.current()?.is_some() || phase()? != Stage::Absent {
                 return Err(mismatch());
+            }
+            // Inspection must never enter the journal, claim, repair or
+            // settlement paths, even when an interrupted publish could resume.
+            if matches!(step, BootstrapStep::ReviewPaired) {
+                let Some(StepOutcome::Settled { observed }) = bootstrap.map(|s| &s.outcome) else {
+                    return Err(mismatch());
+                };
+                check_fence(&journal, &action, Some(fence.epoch), Some(observed))?;
+                let binding = bound_target()?;
+                let version = owner()?;
+                let before = authority.read()?;
+                let (receipt, _) = bootstrap::confirmed_seed(&input, seed, &original)?;
+                let report = seed_report(&before, &target, &receipt)?;
+                let acknowledgement = TransferAcknowledgement::from(&report);
+                if *observed != digest(&(&receipt, &version, &acknowledgement))? {
+                    return Err(mismatch());
+                }
+                check()?;
+                if bound_target()? != binding
+                    || owner()? != version
+                    || phase()? != Stage::Absent
+                    || guards.current()?.is_some()
+                    || authority.read()? != before
+                    || ops.journal(op)? != journal
+                {
+                    return Err(mismatch());
+                }
+                return Ok(Outcome::Plan(json!({
+                    "report": report.decimal_view(),
+                    "acknowledgement": acknowledgement,
+                })));
             }
             let existing = sets.read_authority()?;
             let binding = ops.binding(op)?;

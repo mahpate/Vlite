@@ -1744,6 +1744,9 @@ operation records, not live Azure state. Linked creates also expose
 `request_digest` in status and list entries. This is the SHA-256 of the
 retained typed payload, **not** a profile hash, a hash of the submitted JSON
 text, the operation ID or the lifecycle receipt.
+For a paired Create, [reviewing its archived seed](#rehearse-the-first-encrypted-writer)
+is a separate, explicit read. Normal status and list requests do not inspect
+the encrypted archive.
 
 **Resume and cancel.** Each action is
 `{"idempotency_key", "expected_operation_generation",
@@ -2475,17 +2478,43 @@ of Pending renewal. Audit actor `worker:writer-publication` records attempts,
 not success. Watch for `tenant_writer_publication_failed` and check the
 Create's `next_step` for loss review. A failed journal
 write after profile selection can be reconciled with the same approval.
-The worker stops processing that entry after verified publication. Remove
-the entry before transfer. To retrieve the report, stop the controller and
-run the CLI above with the **unchanged** `publish` request. This rechecks
-the archived seed; it does not create another one.
+The worker stops processing that entry after verified publication.
+
+**Review while the controller runs.** Leave the publication approval in
+place. In **Tenants**, enter the original Create ID, select **Check status**,
+then **Review seed loss report**. Sign in as the administrator who created
+the tenant (all holders of the same bootstrap admin token share one identity).
+The button requests
+`GET /v1/admin/tenant-deployment-operations/{operation}?seed_review=true`.
+The controller verifies the original custody, paired trust, acknowledged
+validator, settled journal, owner version and current epoch-1 authority.
+It reads the encrypted archive to compare the database and bundle with
+the original seed. This can take longer than a status check.
+
+The response adds `seed_review.report` and `seed_review.acknowledgement`
+beside `operation`. The report ID is the CLI's original ID; epochs and
+archive sequence are decimal strings to preserve precision. Do not hash
+this presentation to reconstruct the ID. The acknowledgement contains
+the values for a **separate** manual decision, not a record of approval.
+Unauthenticated requests return 401. A different administrator or missing
+or mismatched approval gives 409 `seed_review_unbound`. If the journal
+changes during review (`seed_review_stale`), check status again. An interrupted,
+damaged or transferred publication cannot be reviewed or repaired by GET.
+Omit `seed_review` or use `false` for status only; malformed, repeated
+or unknown parameters give 400 `invalid_query`.
+
+Before transfer, remove the approval from the startup file and stop the
+controller to release its administrator lock. To retrieve the report offline,
+run the CLI above with the **unchanged** `publish` request. For a settled
+publication this rechecks the archived seed without creating another one.
 
 `published` means the encrypted epoch-1 seed is archived, not that an app is
-serving. Review `bootstrap.report` independently. Loss is **unknown**, not
-zero, without a source observation. `ack_irreversible` selects the path; it
-does not accept loss. Only after approval replace `step` with the following,
-using the returned `bootstrap.acknowledgement` values, and run the command
-again. The epoch is a decimal **string**.
+serving. Review `seed_review.report` or the CLI's `bootstrap.report`
+independently. Loss is **unknown**, not zero, without a source observation.
+`ack_irreversible` selects the path; it does not accept loss. Only after
+approval replace `step` with the following, using the matching
+`seed_review.acknowledgement` or `bootstrap.acknowledgement` values, and
+run the command again. The epoch is a decimal **string**.
 
 ```json
 {"kind":"transfer","acknowledgement":{"report_id":"<reviewed-id>","expected_epoch":"1","expected_revision":"<reviewed-revision>"}}

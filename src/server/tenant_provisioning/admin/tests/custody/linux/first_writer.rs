@@ -204,6 +204,7 @@ fn issue(rest: &mut Fixture, mut d: Deployments, name: &str) -> (Intent, Value) 
         ("request_digest", json!(sha256_hex(b"another"))),
         ("step", json!({"kind":"publish","acknowledgement":{}})),
         ("step", json!({"kind":"publish_paired"})),
+        ("step", json!({"kind":"review_paired"})),
         ("step", json!({"kind":"transfer"})),
         (
             "step",
@@ -844,6 +845,23 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
             approval.publish(d, None, op, connect)
         })
     };
+    let review = || {
+        request.execute(
+            &d,
+            &seed::custody::first_writer::BootstrapStep::ReviewPaired,
+            None,
+            connect,
+            || panic!("review cannot probe"),
+            None,
+        )
+    };
+    assert!(review().is_err(), "a GET cannot publish a fresh seed");
+    assert_eq!(
+        bootstrap_writer::seed_review(&d, &intent, "another-admin")
+            .unwrap_err()
+            .code,
+        "seed_review_unbound"
+    );
     let delivery = d.ops.name(op, "delivery.json");
     let acknowledged = rest.memory.raw(&delivery).unwrap();
     rest.memory.remove(&delivery);
@@ -935,6 +953,10 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
     );
     assert!(schedule().is_err());
     let published = record();
+    assert!(
+        review().is_err(),
+        "a GET cannot settle an interrupted publication"
+    );
     assert_eq!(published.record.epoch, 1);
     assert_eq!(
         rest.snapshot().writer_profile(tenant),
@@ -998,12 +1020,60 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
     );
     let journal = d.ops.journal(op).unwrap();
     assert_eq!(run(None).unwrap(), Outcome::Published(report.clone()));
+    let versions = || {
+        [&rest.memory, &meta, &data].map(|store| {
+            store
+                .names()
+                .into_iter()
+                .map(|name| {
+                    let blob = store.get(&name, u64::MAX).unwrap();
+                    (name, blob.etag)
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    let before = versions();
+    let Outcome::Plan(inspected) = review().unwrap() else {
+        panic!()
+    };
+    assert_eq!(inspected["report"], json!(report.decimal_view()));
+    assert_eq!(
+        inspected["acknowledgement"],
+        result["bootstrap"]["acknowledgement"]
+    );
+    assert_eq!(
+        versions(),
+        before,
+        "no control, coordination or archive writes"
+    );
+    assert_eq!(fs::read(&key).unwrap(), original);
+    let journal_name = d.ops.name(op, "journal.json");
+    let stored = rest.memory.raw(&journal_name).unwrap();
+    let mut wrong = journal.clone();
+    wrong.steps[1].outcome = StepOutcome::Settled {
+        observed: "f".repeat(64),
+    };
+    rest.memory
+        .set_raw(&journal_name, &serde_json::to_vec(&wrong).unwrap());
+    assert!(
+        review().is_err(),
+        "a shaped but false witness is not evidence"
+    );
+    assert_eq!(d.ops.journal(op).unwrap(), wrong);
+    rest.memory.set_raw(&journal_name, &stored);
+    let control = rest.memory.clone();
+    let withdrawn = trust.clone();
+    data.hook(Op::Get, "", move || control.remove(&withdrawn));
+    assert!(review().is_err(), "trust must survive archive inspection");
+    assert!(rest.memory.raw(&trust).is_none());
+    rest.memory.set_raw(&trust, &pin);
     let publication = dir
         .path()
         .join("tenant-seeds")
         .join(format!("{op}.seed-publish-receipt.json"));
     let saved = publication.with_extension("saved");
     fs::rename(&publication, &saved).unwrap();
+    assert!(review().is_err());
     assert!(
         run(None).is_err(),
         "a settled step cannot recreate a lost receipt"
@@ -1053,8 +1123,17 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
     );
     let bytes = data.raw(&object).unwrap();
     data.remove(&object);
+    assert!(
+        review().is_err(),
+        "review must not replace a missing object"
+    );
     assert!(run(None).is_err() && run(Some(&ack)).is_err());
     assert!(data.raw(&object).is_none());
+    let mut damaged = bytes.clone();
+    damaged[0] ^= 1;
+    data.set_raw(&object, &damaged);
+    assert!(review().is_err(), "matching length does not prove the seed");
+    assert_eq!(data.raw(&object).unwrap(), damaged);
     data.set_raw(&object, &bytes);
     let mut stale = ack.clone();
     stale.report_id = sha256_hex(b"stale");
@@ -1063,6 +1142,7 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
     assert_eq!(d.ops.journal(op).unwrap(), journal);
     let backup = key.with_extension("held");
     fs::rename(&key, &backup).unwrap();
+    assert!(review().is_err());
     assert_eq!(
         run(Some(&ack)).unwrap_err().code,
         "seed_key_custody_unproven"
@@ -1072,6 +1152,7 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
     let storage = d.ops.name(op, "writer-storage.json");
     let held = rest.memory.raw(&storage).unwrap();
     rest.memory.remove(&storage);
+    assert!(review().is_err());
     assert!(run(Some(&ack)).is_err());
     assert!(rest.memory.raw(&storage).is_none());
     rest.memory.set_raw(&storage, &held);
@@ -1178,6 +1259,7 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
     assert_eq!(second, landed);
     assert_eq!(second.record.base, first.record.head);
     assert_eq!(second.record.epoch, 2);
+    assert!(review().is_err(), "a transferred seed is not reviewable");
     assert!(
         schedule().is_err(),
         "a publication grant cannot follow transfer"
@@ -2274,8 +2356,35 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
     let (intent, mut input) = issue(&mut rest, admin, "bootstrap");
     let op = &intent.operation_id;
     let tenant = &intent.tenant_id;
+    let inspected;
     {
         let d = Arc::new(with_publication(reopen(), op, &input));
+        assert!(
+            d.loopback
+                .set(bootstrap_writer::Loopback {
+                    connect: local_sets,
+                    probe: Box::new(|| panic!("no probe during review")),
+                })
+                .is_ok()
+        );
+        rest.app = crate::server::configured_routes(
+            rest.service.clone().with_tenant_deployments(d.clone()),
+        );
+        let admin = dir.path().to_owned();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .on_thread_start(move || model_overlay(&admin))
+            .enable_all()
+            .build()
+            .unwrap();
+        let path = format!("/v1/admin/tenant-deployment-operations/{op}?seed_review=true");
+        assert_eq!(
+            rt.block_on(rest.call_as(None, "GET", &path, None)).0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            rt.block_on(rest.call("GET", &path, None)).0,
+            StatusCode::CONFLICT
+        );
         let log = Arc::new(audit::Log::open(dir.path()).unwrap());
         let worker_log = log.clone();
         let admin = dir.path().to_owned();
@@ -2297,6 +2406,23 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         std::thread::sleep(PENDING_INTERVAL + std::time::Duration::from_millis(500));
+        let before = d.ops.read_journal(op).unwrap();
+        let (status, reply) = rt.block_on(rest.call("GET", &path, None));
+        assert_eq!(status, StatusCode::OK, "{}", reply["error"]);
+        assert_eq!(reply["operation"], rt.block_on(rest.status(op)));
+        inspected = reply["seed_review"].clone();
+        assert_eq!(inspected["report"]["scope_id"], *tenant);
+        assert_eq!(
+            reply["operation"]["observed"]["credential_delivery"]["acknowledged"],
+            true
+        );
+        assert_eq!(inspected["report"]["archived"]["sequence"], "0");
+        assert_eq!(inspected["report"]["epoch"], "1");
+        assert_eq!(inspected["report"]["archived"]["epoch"], "1");
+        assert_eq!(inspected["report"]["loss"], json!({"kind":"unknown"}));
+        assert_eq!(rt.block_on(rest.call("GET", &path, None)).1, reply);
+        assert_eq!(d.ops.read_journal(op).unwrap(), before);
+        rest.app = Router::new();
         d.stop_pending();
         let entries = log.tail(20).unwrap();
         let events: Vec<_> = entries
@@ -2343,6 +2469,14 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             .unwrap()
     };
     let published = execute(&input);
+    let mut expected = published["bootstrap"]["report"].clone();
+    expected["epoch"] = json!("1");
+    expected["archived"]["epoch"] = json!("1");
+    expected["archived"]["sequence"] = json!("0");
+    assert_eq!(
+        inspected,
+        json!({"report":expected, "acknowledgement":published["bootstrap"]["acknowledgement"]})
+    );
     assert_eq!(published, execute(&input));
     assert_eq!(published["bootstrap"]["report"]["loss"]["kind"], "unknown");
     assert_eq!(published["bootstrap"]["report"]["scope_id"], *tenant);

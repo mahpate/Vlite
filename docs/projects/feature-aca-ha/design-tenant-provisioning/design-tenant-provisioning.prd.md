@@ -1956,6 +1956,14 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   renewal thread. Retire a grant from the queue after verified publication;
   a marked slot with an unsettled action still needs reconciliation.
   Approval does not acknowledge loss, transfer, dispatch, activate or route.
+- **Read-only review:** the original authenticated Create principal can
+  request `?seed_review=true` on operation status from Tenants while the
+  publication approval remains configured. Verify both settled actions,
+  retained custody and trust, encrypted archive contents, owner version
+  and current untransferred E1 authority under the controller's seed lock.
+  Return the original report ID, exact decimal positions and Unknown loss.
+  No repair, publication, loss acceptance or HTTP transfer. Ordinary status
+  does not read the archive. Acknowledgement remains an explicit CLI step.
 - **Replay:** reject prior history before selection. Verify settled evidence
   rather than recreating it, including the owner ETag and archived payload.
   Reconcile a lost journal settlement, guard hold or phase-two seal without

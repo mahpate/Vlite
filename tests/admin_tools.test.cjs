@@ -37,7 +37,7 @@ const ids = ["tenant-list", "tenant-name", "tenant-max-vectors", "tenant-create"
   "cloud-backup-pin-id", "cloud-backup-force", "cloud-backup-unpin", "cloud-backup-sets-help", "cloud-backup-result",
   "auto-failover-status", "auto-failover-facts", "auto-failover-refresh", "auto-failover-toggle", "auto-failover-help", "auto-failover-result",
   "tenant-deployment-status", "tenant-deployment-list", "tenant-deployment-refresh", "tenant-deployment-next", "tenant-deployment-help", "tenant-deployment-result",
-  ...["operation", "operation-status", "operation-facts", "operation-help", "operation-message", "check", "cancel",
+  ...["operation", "operation-status", "operation-facts", "operation-help", "operation-message", "check", "seed-review", "seed-report", "cancel",
     "name", "max-vectors", "resources", "secrets", "archive-target", "archive-request-id", "reader-trust", "reader-trust-bundle", "create", "create-message",
     "readers-tenant", "readers-mode", "readers-present", "readers-request-id", "readers-origin", "readers-plan-help", "readers-min", "readers-max", "readers-routing", "readers", "readers-message",
     "retire-tenant", "retire-receipt", "retire-reason", "retire", "retire-message",
@@ -2109,6 +2109,68 @@ async function tenantDeploymentWriteTests() {
   assert.equal(el("operation-status").textContent, "No operation selected.");
   assert.match(el("operation-help").textContent, /^Check status reads/);
   const listed = (ops = []) => ({ operations: ops, next_after: null });
+
+  // A review is an explicit, read-only check of this particular paired Create.
+  {
+    const selected = op(A, { request_digest: RC, observed: {
+      reserved: true, routed: false, terminal: false, release_pending: false, cancellation_requested: false,
+      journal_steps: 2, uncertain_steps: 0, credential_delivery: { generation: 1, credential_id: "abcdefghijkl", acknowledged: true },
+    } });
+    const sequence = "18446744073709551615";
+    const review = {
+      report: {
+        report_id: RC, scope_id: T, lineage: "1".repeat(16), epoch: "1", revision: B, phase: "serving", writer_id_prefix: "1234abcf",
+        archived: { epoch: "1", set_id: "20261223T012345Z-0123456789abcdef", manifest_sha256: RC, index_sha256: null,
+          sequence, chain_sha256: RC },
+        archived_unix_ms: null, archive_status: null, observation: null, loss: { kind: "unknown" },
+      },
+      acknowledgement: { report_id: RC, expected_epoch: "1", expected_revision: B },
+    };
+    const response = { operation: selected, seed_review: review };
+    assert.ok(el("seed-review").hidden);
+    el("operation").value = A; el("operation").input();
+    ctx.responses.push({ operation: selected }, response);
+    await el("check").click();
+    assert.equal(el("seed-review").hidden, false);
+    assert.equal(el("seed-report").textContent, "");
+    await el("seed-review").click();
+    assert.deepEqual(plain(ctx.calls.at(-1)), { method: "GET", path: `/v1/admin/tenant-deployment-operations/${A}?seed_review=true`,
+      options: { data: false, inspectorSummary: { action: "seed-review", operation: A } } });
+    assert.equal(ctx.confirms.length, 0);
+    assert.ok(el("seed-report").textContent.includes(sequence));
+    assert.match(el("seed-report").textContent, /unknown[\s\S]*No loss was accepted/);
+    for (const bad of [
+      { operation: selected },
+      { ...response, operation: { ...selected, tenant_id: B } },
+      { ...response, operation: { ...selected, request_digest: A + A } },
+      { ...response, seed_review: { ...review, acknowledgement: { ...review.acknowledgement, expected_revision: A } } },
+      ...[{ loss: { kind: "known", commits: "0" } }, { scope_id: B }, { observation: {} },
+        ...[1, "01", "18446744073709551616"].map((sequence) => ({ archived: { ...review.report.archived, sequence } })),
+      ].map((override) => ({ ...response, seed_review: { ...review, report: { ...review.report, ...override } } })),
+    ]) {
+      ctx.responses.push(bad);
+      await el("seed-review").click();
+      assert.equal(el("seed-report").textContent, "");
+      assert.match(el("operation-message").textContent, /did not return a matching/);
+    }
+    ctx.responses.push(() => { el("operation").value = B; el("operation").input(); return response; });
+    await el("seed-review").click();
+    assert.ok(el("seed-review").hidden);
+    assert.equal(el("seed-report").textContent, "");
+    el("operation").value = A; el("operation").input();
+    const errors = ctx.errors.length;
+    ctx.responses.push(() => { el("operation").value = B; el("operation").input(); throw fail(409, "seed_review_stale"); });
+    await el("seed-review").click();
+    assert.equal(ctx.errors.length, errors, "a late failure belongs to the old selection");
+    el("operation").value = A; el("operation").input();
+    ctx.responses.push(response);
+    await el("seed-review").click();
+    assert.ok(el("seed-report").textContent.includes(sequence));
+    tools.disconnect();
+    assert.equal(el("seed-report").textContent, "");
+    tools.capabilities(caps);
+    ctx.calls.length = ctx.errors.length = 0;
+  }
 
   // Create: a declined confirmation sends nothing.
   el("name").value = "acme"; el("max-vectors").value = "1000";

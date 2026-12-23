@@ -78,6 +78,9 @@
     operation_store_unavailable: "The operation store could not be read or written right now. Try again shortly.",
     operation_indeterminate: "The operation store did not give a definite answer. Try again shortly.",
     operation_state_invalid: "A stored operation record is damaged. Nothing changed; check the server log.",
+    seed_review_unbound: "Use the administrator account that created this tenant. The controller needs the matching writer publication approval.",
+    seed_review_stale: "The operation changed during review. Check status again before reviewing the report.",
+    seed_bootstrap_mismatch: "The reserved create, seed, validator or archive policy no longer matches the original handoff. Ask the server operator to reconcile the operation.",
     operation_input_unavailable: "A profile file stored with this operation is missing or damaged. Do not edit operation records by hand; check the server log.",
     seed_key_custody_unproven: "The server cannot verify the original writer key. Check the operation and contact the administrator. Do not generate a replacement key.",
     writer_storage_conflict: "The writer needs its own storage mapping and file share. The request may already be recorded. Select Load operations and have the administrator check both reservations. Do not reuse or delete the share.",
@@ -172,7 +175,6 @@
     operation_request_invalid: "The server refused a field (the first line says which): only a create can be checked, with its writer app's resource ID and a 12-character validator credential ID. Nothing was published.",
     tenant_deployments_ready_not_configured: "Readiness checks are off on this server: its --tenant-deployments-file has no ready setting. Nothing was published.",
     ready_successor_unbound: "Check the operation ID and validator credential ID. If both are correct, ask the server operator to check the configured pending writer renewals.",
-    seed_bootstrap_mismatch: "The reserved create, seed, validator or archive policy no longer matches the original handoff. Ask the server operator to reconcile the operation.",
     successor_approval_missing: "The writer configuration has no recorded approval. Ask the server operator to review the original handoff.",
     successor_approval_mismatch: "The writer no longer matches its approved configuration. Ask the server operator to check the approval and claim.",
     seed_successor_capacity_unproven: "The writer claim does not prove enough storage for this database. Ask the server operator to check the original capacity record.",
@@ -519,9 +521,47 @@
       throw refuse("needs each writer identity's real client_id, not the zero GUID");
     }
   }
+  const exact = (item, keys) => object(item) && Object.keys(item).length === keys.length && keys.every((key) => Object.hasOwn(item, key));
+  function seedReviewCandidate(op) {
+    const seen = op?.observed;
+    return op?.kind === "create" && op.phase === "reserved" && op.receipt_digest === null
+      && typeof op.tenant_id === "string" && OPERATION_ID.test(op.tenant_id)
+      && typeof op.request_digest === "string" && HEX64.test(op.request_digest)
+      && seen?.reserved === true && seen.terminal === false && seen.routed === false
+      && seen.release_pending === false && seen.cancellation_requested === false
+      && seen.journal_steps === 2 && seen.uncertain_steps === 0 && deliveryState(op).delivery?.acknowledged === true;
+  }
+  function seedReviewText(value, selected) {
+    const op = value?.operation, review = value?.seed_review;
+    const report = review?.report, ack = review?.acknowledgement, head = report?.archived;
+    const valid = (value, pattern) => typeof value === "string" && pattern.test(value);
+    if (!seedReviewCandidate(op) || op.operation_id !== selected.operation_id || op.tenant_id !== selected.tenant_id
+      || op.request_digest !== selected.request_digest || !exact(review, ["report", "acknowledgement"])
+      || !exact(report, ["report_id", "scope_id", "lineage", "epoch", "revision", "phase", "writer_id_prefix", "archived",
+        "archived_unix_ms", "archive_status", "observation", "loss"])
+      || report.scope_id !== op.tenant_id || report.epoch !== "1" || report.phase !== "serving"
+      || !valid(report.report_id, HEX64) || !valid(report.revision, OPERATION_ID) || !valid(report.lineage, /^[0-9a-f]{16}$/)
+      || !valid(report.writer_id_prefix, /^[0-9a-f]{8}$/) || report.archived_unix_ms !== null || report.archive_status !== null
+      || report.observation !== null || !exact(report.loss, ["kind"]) || report.loss.kind !== "unknown"
+      || !exact(head, ["epoch", "set_id", "manifest_sha256", "index_sha256", "sequence", "chain_sha256"])
+      || head.epoch !== report.epoch || head.index_sha256 !== null || !valid(head.set_id, /^\d{8}T\d{6}Z-[0-9a-f]{16}$/)
+      || !valid(head.manifest_sha256, HEX64) || !valid(head.chain_sha256, HEX64)
+      || !valid(head.sequence, /^(0|[1-9]\d{0,19})$/) || BigInt(head.sequence) > U64_MAX
+      || !exact(ack, ["report_id", "expected_epoch", "expected_revision"]) || ack.report_id !== report.report_id
+      || ack.expected_epoch !== report.epoch || ack.expected_revision !== report.revision) {
+      throw new Error("The server did not return a matching seed loss report. Check status before reviewing again.");
+    }
+    return [
+      "Possible data loss: unknown. There is no independent source observation. This does not mean zero loss.",
+      `Tenant ${report.scope_id} · Lineage ${report.lineage} · Writer prefix ${report.writer_id_prefix}`,
+      `Archived sequence: ${head.sequence} · Set: ${head.set_id}`,
+      `Manifest SHA-256: ${head.manifest_sha256}`, `Chain SHA-256: ${head.chain_sha256}`,
+      `Report ID: ${report.report_id}`, `Epoch: ${report.epoch} · Revision: ${report.revision}`,
+      "Review only. No loss was accepted and no writer was transferred or deployed. Transfer requires explicit approval on the command line.",
+    ].join("\n");
+  }
   // A matching terminal replay carries no bundle. A reserved Create must include both public keys.
   function deploymentPairedReceipt(value, request) {
-    const exact = (item, keys) => object(item) && Object.keys(item).length === keys.length && keys.every((key) => Object.hasOwn(item, key));
     const op = value?.operation;
     const observed = op?.observed;
     if (!object(op) || op.kind !== "create" || typeof op.tenant_id !== "string" || !OPERATION_ID.test(op.tenant_id)
@@ -919,7 +959,7 @@
   const TD_FIELDS = ["operation", "name", "max-vectors", "resources", "secrets", "archive-target", "archive-request-id", "reader-trust", "readers-tenant", "readers-mode", "readers-min", "readers-max",
     "readers-routing", "readers-request-id", "readers-origin", "retire-tenant", "retire-receipt", "retire-reason", "ready-app", "ready-validator",
     ...TD_PROFILES.flatMap((p) => [`${p}-file`, `${p}-text`])].map(TD);
-  const TD_BUTTONS = ["check", "cancel", "create", "readers", "retire", "ready"].map(TD);
+  const TD_BUTTONS = ["check", "seed-review", "cancel", "create", "readers", "retire", "ready"].map(TD);
   // Delivery (DD-002): grant fields, consent boxes, action buttons and the one-time token box.
   const TD_GRANT_FIELDS = ["grant-name", "grant-days", "grant-graphs", ...DELIVERY_OPS.map((op) => `grant-op-${op}`)].map(TD);
   const TD_DELIVERY = ["issue", "ack-confirm", "acknowledge", "replace-confirm", "replace", "token-copy", "token-dismiss",
@@ -947,7 +987,7 @@
       "tenant-deployment-status", "tenant-deployment-list", "tenant-deployment-refresh", "tenant-deployment-next", "tenant-deployment-help", "tenant-deployment-result",
       ...TD_FIELDS, ...TD_BUTTONS, ...TD_NOTES, ...Object.values(TD_MESSAGES), ...TD_GRANT_FIELDS, ...TD_DELIVERY,
       "tenant-deployment-operation-status", "tenant-deployment-operation-facts", "tenant-deployment-operation-help",
-      TD("readers-present"), TD("readers-plan-help"), TD("reader-trust-bundle"),
+      TD("readers-present"), TD("readers-plan-help"), TD("reader-trust-bundle"), TD("seed-report"),
     ];
     for (const name of controls) if (!$(name)) throw new Error(`admin markup is missing control #${name}`);
     const readersPresent = $(TD("readers-present")), readerRequestId = $(TD("readers-request-id")), readerPlanHelp = $(TD("readers-plan-help"));
@@ -1050,8 +1090,14 @@
       $("tenant-deployment-status").setAttribute?.("data-tone", tone);
     }
     const tdOperationField = () => $(TD("operation")).value.trim().toLowerCase();
+    let reviewRevision = 0;
+    function clearSeedReport() {
+      reviewRevision++;
+      show(TD("seed-report"), "");
+    }
     function tdUse(view) {
       if (!tenantGate().allowed) return;
+      clearSeedReport();
       if (view.operation) {
         if (tdCancelPending?.operation !== view.operation) tdCancelPending = null;
         $(TD("operation")).value = view.operation;
@@ -1084,6 +1130,7 @@
       return item;
     };
     function tdShowOperation(op) {
+      clearSeedReport();
       const view = deploymentView(op);
       tdOp = op;
       $(TD("operation")).value = view.operation ?? "";
@@ -1101,6 +1148,8 @@
         : `Load operations shows the first ${DEPLOY_PAGE}. Nothing loads automatically.`;
       for (const id of [...TD_FIELDS, ...TD_BUTTONS]) $(id).disabled = !allowed;
       const shown = tdOp !== null && tdOperationField() === tdOp.operation_id;
+      const reviewable = allowed && shown && seedReviewCandidate(tdOp);
+      $(TD("seed-review")).disabled = $(TD("seed-review")).hidden = !reviewable;
       const releasing = shown && deploymentReleasePending(tdOp);
       const resend = releasing && tdCancelSavedFor(tdOp.operation_id) !== null;
       const refused = releasing && !resend && tdCancelRefused === tdOp.operation_id;
@@ -1109,6 +1158,7 @@
       $(TD("operation-help")).textContent = !allowed ? tenantGate().reason
         : releasing ? (resend ? tdResendHelp(tdCancelSavedFor(tdOp.operation_id), " ") : refused ? RELEASE_REFUSED : RELEASE_LOST)
         : ended ? "This operation has ended, so it cannot be cancelled. Enter another operation ID to cancel a different one."
+        : reviewable ? "Review seed loss report checks the encrypted archive with the original administrator's publication approval. It does not accept loss or transfer the writer."
         : "Check status reads the operation's current state. Cancel reads it again, shows what will be cancelled and asks you to confirm.";
       gateDelivery(allowed, shown);
     }
@@ -1326,6 +1376,7 @@
     }
     // Always reads the operation first: Cancel must quote its current tokens.
     async function tdRead(mark, id) {
+      clearSeedReport();
       const value = await ctx.api("GET", `/v1/admin/tenant-deployment-operations/${id}`, undefined, { data: false });
       if (!current(mark)) return null;
       if (!object(value?.operation) || value.operation.operation_id !== id) throw new Error("The server sent an unexpected operation status. Select Check status to try again.");
@@ -1343,6 +1394,26 @@
         return;
       }
       show(TD_MESSAGES.tdOperation, deploymentTerminal(op) ? "This operation has ended; it cannot be cancelled." : `Next step: ${typeof op.next_step === "string" ? op.next_step : "--"}`);
+    }, deploymentExplain);
+    on(TD("seed-review"), "tdOperation", async (mark) => {
+      need("tenantDeployments");
+      clearSeedReport();
+      const id = tdOperationId(), selected = tdOp, revision = reviewRevision;
+      if (selected?.operation_id !== id || !seedReviewCandidate(selected)) throw new Error("Check the Create status before reviewing its archived seed.");
+      const selectedNow = () => current(mark) && revision === reviewRevision && tdOperationField() === id;
+      let value;
+      try {
+        value = await ctx.api("GET", `/v1/admin/tenant-deployment-operations/${id}?seed_review=true`, undefined,
+          { data: false, inspectorSummary: { action: "seed-review", operation: id } });
+      } catch (error) {
+        if (!selectedNow()) return;
+        throw error;
+      }
+      if (!selectedNow()) return;
+      const text = seedReviewText(value, selected);
+      tdShowOperation(value.operation);
+      show(TD_MESSAGES.tdOperation, "");
+      show(TD("seed-report"), text);
     }, deploymentExplain);
     // A successor check only observes the existing admission.
     on(TD("ready"), "tdReady", async (mark) => {
@@ -1544,10 +1615,12 @@
     tdShowReadersPlan();
     $(TD("readers-mode")).addEventListener("change", () => { readersPresent.hidden = $(TD("readers-mode")).value !== "present"; });
     $(TD("operation")).addEventListener("input", () => {
+      clearSeedReport();
       if (tdCancelPending?.operation !== tdOperationField()) tdCancelPending = null;
       gateTenantDeployments();
     });
     function reset() {
+      clearSeedReport();
       tdAfter = null; tdPage = 0;
       tdStatus("Tenant deployment operations not loaded.", "idle");
       cList("tenant-deployment-list", [], () => null);

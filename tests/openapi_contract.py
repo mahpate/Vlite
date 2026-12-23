@@ -193,8 +193,30 @@ class OpenApiTests(unittest.TestCase):
         self.assertIn("create_primitive_unproven", paths[
             "/v1/admin/tenant-deployment-operations/{operation}/deliver-writer-key"]["post"]["responses"]["409"]["description"])
         operation = "/v1/admin/tenant-deployment-operations/{operation}"
-        self.assertTrue({"200", "401", "403", "404", "409", "503"}
-                        <= set(paths[operation]["get"]["responses"]))
+        status = paths[operation]["get"]
+        self.assertTrue({"200", "400", "401", "403", "404", "409", "503"} <= set(status["responses"]))
+        self.assertEqual([(p["name"], p["in"], p["schema"]) for p in status["parameters"]],
+                         [("seed_review", "query", {"type": "boolean", "default": False})])
+        self.assertFalse(status["parameters"][0].get("required", False))
+        self.assertNotIn("requestBody", status)
+        reply = status["responses"]["200"]["content"]["application/json"]["schema"]
+        self.assertEqual(reply["required"], ["operation"])
+        self.assertEqual(reply["properties"]["seed_review"], {"$ref": "#/components/schemas/TenantSeedReview"})
+        review = schemas["TenantSeedReview"]
+        self.assertEqual(set(review["required"]), {"report", "acknowledgement"})
+        acknowledgement = review["properties"]["acknowledgement"]
+        self.assertEqual(set(acknowledgement["required"]), {"report_id", "expected_epoch", "expected_revision"})
+        self.assertEqual(acknowledgement["properties"]["expected_epoch"]["const"], "1")
+        report = review["properties"]["report"]["properties"]
+        for obj in (review, review["properties"]["report"], acknowledgement, report["archived"]):
+            self.assertFalse(obj["additionalProperties"])
+            self.assertEqual(set(obj["required"]), set(obj["properties"]))
+        self.assertEqual(report["epoch"]["const"], "1")
+        self.assertEqual(report["loss"]["const"], {"kind": "unknown"})
+        sequence = report["archived"]["properties"]["sequence"]
+        self.assertEqual(sequence["type"], "string")
+        self.assertEqual(sequence["x-maximum"], str(2**64 - 1))
+        self.assertNotRegex("01", sequence["pattern"])
         # ITEM-023: the list is GET-only, paged by limit and an exclusive after.
         listing = "/v1/admin/tenant-deployment-operations"
         self.assertIn((listing, "get"), served)
