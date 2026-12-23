@@ -3057,6 +3057,18 @@ must be exactly `"Count"`, not null or a different unit. The
 operator supplies the app allowance; memory headroom follows the
 Consumption CPU ratio. No usage value here establishes a replica disk limit.
 
+In test run `22b896a5454e4e118bf95be409b8b4d7`, one ACA Job replica
+using the existing managed identity read that endpoint before, during and
+after a temporary built-in Reader assignment on **only the environment**.
+It received 403, then 200 (`currentValue: 0.25`, `limit: 500`, no unit),
+then 403 again. The observer timed out before saving the middle result.
+The original replica log placed it at 19:10:22 UTC on 2026-12-23, between
+the Activity Log's successful assignment write at 19:05:13 and deletion at
+19:10:33. The terminal log confirmed all three responses with no restart.
+The Job and grant were removed and the original inventory restored. This
+demonstrates one permission path, not a required role, permanent access,
+immediate revocation, a writer deployment or a storage qualification.
+
 `writer_preflight_checked` reports `peak.apps`, `peak.cores_milli` and
 `peak.memory_mib`, including revision overlap. It does not reserve quota,
 send credentials, create an app or write a delivery intent. An existing

@@ -2218,6 +2218,12 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   The test environment's `2026-07-01` usages endpoint reported core and
   GPU meters, not effective ephemeral storage. A separate read with the
   operator's identity does not prove the controller's permissions.
+  In `22b896a5454e4e118bf95be409b8b4d7` the same test Job replica
+  observed 403, 200 (0.25 of 500 cores, unit omitted) and 403 around a
+  temporary environment-only Reader assignment. The observer timed out;
+  the timestamped replica log and assignment activity confirmed the read
+  during the grant. The assignment and Job are gone. Do not infer standing
+  access, instantaneous revocation or storage admission from this test.
 - **Successor delivery (partial):** `deliver_writer` reconstructs the reviewed
   file set and binds its create-only intent to the deployment review digest
   and version. Only a separate test admission currently permits dispatch.
