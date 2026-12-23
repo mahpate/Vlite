@@ -3048,8 +3048,12 @@ and the digest returned by `deployment_reviewed`, not an approval object:
 This checks the regenerated `EmptyDir` writer, not the Azure Files installer.
 The locked admin directory's `tenant-provisioning/preflight.json` must
 cover the pinned image, environment, subscription and peak budget. The
-controller identity reads the environment's `/usages` once. An incomplete
-page or ambiguous Consumption core meter gives `quota_unproven`. The
+controller identity reads the environment's `/usages` once. For a 403,
+check `Microsoft.App/managedEnvironments/usages/read` for that identity
+on that environment. A successful read under the operator's sign-in cannot
+substitute for it. Denied reads, incomplete pages and ambiguous Consumption
+core meters give `quota_unproven`. Azure may omit `unit`; if present it
+must be exactly `"Count"`, not null or a different unit. The
 operator supplies the app allowance; memory headroom follows the
 Consumption CPU ratio. No usage value here establishes a replica disk limit.
 
@@ -3230,6 +3234,36 @@ head (`pending_writer_transition`). A concurrent control update or
 projection write also invalidates that pass, not the decision. On the next
 pass the worker checks all four files and the live stores again. It can
 only renew a matching witness, never repeat a spent initialization.
+
+**Managed ACA observation (2026-12-23).** In test run
+`d0a60660ec5644e4a852dfa54d2fb57e`, Job `ha-cap-d0a60660ec56` ran the
+ordinary optimized server from `e28437bb` once (execution
+`ha-cap-d0a60660ec56-mlc7s94`, zero restarts). The controller used its
+managed identity and two existing Blob containers. Archive data and
+metadata shared one; the projection used the other. Neither target specified
+a second coordination container. The admin store used separate prefixes.
+
+The same locked controller handled the paired HTTPS Create and duplicate,
+validator acknowledgement, approved publication, explicit acceptance of
+unknown loss for this test, transfer to epoch 2 and separate configuration
+approval. Only the fourth decision initialized Pending. The witness advanced
+from revision 1 to 3. With consent removed, revision 3 and its ETag stayed
+unchanged for 11.055 seconds, past expiry. Restoring consent renewed the
+existing witness to revision 4. After conditional deletion with its ETag,
+restoring consent again produced `projection_pending_changed`, not a new
+witness. There was one initialization and four audited renewal attempts,
+including the refusal. The initialization record and three-step Create
+journal stayed unchanged.
+
+The same identity's separate environment usage GET returned
+`403 AuthorizationFailed`. The writer identity was a declaration only.
+The Create stayed reserved: no writer claim, reader deployment, tenant
+ARM write or customer route. Both test prefixes were verified empty and
+only the temporary Job was deleted. The protected inventory matched its
+baseline. Receipt SHA-256:
+`1cba968e7c0b2fb8a22aad3729fe505288e4f6e5b06c35cad54b69a8ef8b06f0`;
+19-record manifest SHA-256:
+`2f25c0195d23e32bfd24c3ffd732243a9323c8a543a4dabe39704cd7098cf727`.
 
 **Static grants.** In manual mode, run `publish_pending` **before** starting the controller. The
 running controller holds `VLITE_ADMIN_DIR`; another command using that

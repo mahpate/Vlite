@@ -2209,6 +2209,9 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   Reproduce the six-file projection and calculate peak rollout demand for
   the generated app only, not the retained installer. Check the existing
   operator record and a complete, unambiguous Consumption core usage read.
+  Accept an omitted `unit` or exactly `"Count"` as in the S8 driver.
+  Keep `quota_unproven` on denied reads and identify the required
+  `Microsoft.App/managedEnvironments/usages/read` action on a 403.
   Revalidate custody, both approval versions, the unclaimed transfer,
   absence of dispatch and the current operator record after the read.
   Return only a diagnostic, never a deployable profile or capacity grant.
@@ -2335,6 +2338,16 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   awaiting its first head must fail that pass without disabling subsequent
   fully revalidated renewals. Successor observation and reader planning may use the same
   current grant and spent record; neither may publish or renew a witness.
+- **Managed Pending observation (partial):** ACA test
+  `d0a60660ec5644e4a852dfa54d2fb57e` on `e28437bb` exercised the locked
+  controller and real Blob stores without a restart. One initialization
+  reached revision 1, renewal reached 3, removal of consent left 3 unchanged
+  past expiry and renewed consent advanced it to 4. After ETag-conditional
+  deletion, renewal refused to recreate the witness. The managed identity
+  received `403 AuthorizationFailed` on the separate environment usage GET.
+  The [operator guide](../../../HA-ACA.md) records the sealed evidence and
+  cleanup. The Create remained reserved; this did not qualify deployment,
+  serving freshness or routing.
 - **Successor observation:** `probe_writer` requires the verified claim,
   first head, installed policy, reviewed capacity linkage and an existing
   Pending witness. Check the internal ARM origin and latest ready revision

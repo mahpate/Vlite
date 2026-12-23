@@ -180,6 +180,17 @@ impl Record {
 /// A read-only source of a managed environment's usage list.
 pub(in super::super) trait Usages {
     fn environment_usages(&self, environment: &str) -> Result<Value, String>;
+
+    fn quota_usage(&self, environment: &str) -> Result<Value, ApiError> {
+        self.environment_usages(environment).map_err(|reason| {
+            let message = if reason == "http_403" {
+                "Azure denied the environment usage read (403); check Microsoft.App/managedEnvironments/usages/read for the managed identity on this environment"
+            } else {
+                "could not read the managed environment's quota usage"
+            };
+            conflict("quota_unproven", message)
+        })
+    }
 }
 
 impl Usages for ArmClient {
@@ -347,8 +358,8 @@ impl Source {
         Ok(peak)
     }
 
-    fn usage(&self, environment: &str) -> Result<Option<Value>, ApiError> {
-        Ok((self.usages)()?.environment_usages(environment).ok())
+    fn usage(&self, environment: &str) -> Result<Value, ApiError> {
+        (self.usages)()?.quota_usage(environment)
     }
 
     /// The proofs that cover `profile` at `now_ms`. Quota is read only once
@@ -374,7 +385,7 @@ impl Source {
         profile: &Profile,
         now_ms: u64,
         record: &Record,
-        usage: impl FnOnce(&str) -> Result<Option<Value>, ApiError>,
+        usage: impl FnOnce(&str) -> Result<Value, ApiError>,
     ) -> Result<Resolved, ApiError> {
         let binding = profile.binding();
         let owned = owned_apps(profile);
@@ -457,7 +468,7 @@ impl SuccessorRecord<'_> {
     pub(in super::super) fn check(
         &self,
         writer: &seed::custody::delivery::Successor<'_>,
-        usage: impl FnOnce(&str) -> Result<Option<Value>, ApiError>,
+        usage: impl FnOnce(&str) -> Result<Value, ApiError>,
     ) -> Result<Demand, ApiError> {
         let profile = Profile::build(serde_json::json!({"resources":[{
             "id":writer.writer(), "ownership":"owned", "body":writer.body(),
@@ -559,8 +570,7 @@ fn qualifies(
 /// The headroom one usage list proves, or `None`: exactly one
 /// [`CORES`] entry with finite, non-negative values and a limit at least
 /// its current value.
-fn headroom(usages: Option<Value>, apps: u32) -> Option<Demand> {
-    let usages = usages?;
+fn headroom(usages: Value, apps: u32) -> Option<Demand> {
     // The environment reader makes one GET. A later page could repeat the meter.
     match at(&usages, &["nextLink"]).ok()? {
         None | Some(Value::Null) => {}
@@ -576,6 +586,12 @@ fn headroom(usages: Option<Value>, apps: u32) -> Option<Demand> {
         }
     }
     let usage = found?;
+    // Azure can omit its constant unit. A present unit must agree with it.
+    if let Some(unit) = at(usage, &["unit"]).ok()?
+        && unit != "Count"
+    {
+        return None;
+    }
     let number = |key| {
         at(usage, &[key])
             .ok()??
@@ -838,6 +854,46 @@ mod tests {
         let resolved = w.source.resolve(&profile(), NOW).unwrap();
         assert!(resolved.qualification.is_none() && resolved.quota.is_none());
         assert_eq!(w.reads.get(), 0);
+    }
+
+    #[test]
+    fn usage_denial_identifies_the_environment_read_without_granting_quota() {
+        let w = world(Some(&bytes(&record())), Err("http_403".into()));
+        let error = w.source.resolve(&profile(), NOW).err().unwrap();
+        assert_eq!(error.status, StatusCode::CONFLICT);
+        assert_eq!(error.code, "quota_unproven");
+        assert!(
+            error
+                .message
+                .contains("Microsoft.App/managedEnvironments/usages/read")
+        );
+        assert_eq!(w.reads.get(), 1);
+    }
+
+    #[test]
+    fn cores_allow_an_omitted_unit_but_reject_an_explicit_non_count() {
+        let mut live = cores(9.0, 10.0);
+        live["value"][1].as_object_mut().unwrap().remove("unit");
+        assert_eq!(outcome(Some(record()), Ok(live), profile()), "ok");
+        for unit in [
+            Value::Null,
+            json!("Bytes"),
+            json!("count"),
+            json!(["Count"]),
+        ] {
+            let mut wrong = cores(9.0, 10.0);
+            wrong["value"][1]["unit"] = unit;
+            assert_eq!(
+                outcome(Some(record()), Ok(wrong), profile()),
+                "quota_unproven"
+            );
+        }
+        let mut ambiguous = cores(9.0, 10.0);
+        ambiguous["value"][1]["Unit"] = json!("Count");
+        assert_eq!(
+            outcome(Some(record()), Ok(ambiguous), profile()),
+            "quota_unproven"
+        );
     }
 
     #[test]

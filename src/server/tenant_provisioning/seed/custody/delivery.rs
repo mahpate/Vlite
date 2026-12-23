@@ -494,7 +494,7 @@ impl Successor<'_> {
         arm.associate(&url, &identity)?;
         // Quota is not reserved. Check it before consuming the one-shot
         // intent and again after token acquisition, never on reconciliation.
-        let compute = || evidence.check(self, |env| Ok(usages.environment_usages(env).ok()));
+        let compute = || evidence.check(self, |env| usages.quota_usage(env));
         let current = |window: projection::Projection| {
             evidence.current()?;
             window.check_window(crate::server::serve_mode::unix_ms())
