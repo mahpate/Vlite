@@ -1005,6 +1005,36 @@ fn delivery_request(decision: &Value, review: &Value) -> Value {
     request
 }
 
+struct Meter<'a> {
+    environment: String,
+    current: Box<dyn Fn() -> f64 + 'a>,
+}
+
+impl aca::preflight_evidence::Usages for Meter<'_> {
+    fn environment_usages(&self, environment: &str) -> Result<Value, String> {
+        assert_eq!(environment, self.environment);
+        Ok(
+            json!({"value":[{"name":{"value":"ManagedEnvironmentConsumptionCores"},
+            "currentValue":(self.current)(),"limit":5}]}),
+        )
+    }
+}
+
+fn compute_record(plan: &Value) -> Value {
+    let environment = plan["body"]["properties"]["managedEnvironmentId"]
+        .as_str()
+        .unwrap();
+    let image = &plan["body"]["properties"]["template"]["containers"][0]["image"];
+    json!({
+        "schema":"vlite.tenant-preflight/1", "environment":environment,
+        "qualification":{"images":[image],"evidence_sha256":"a".repeat(64),
+            "qualified_by":"test","expires_unix_ms":now()+DAY},
+        "quota":{"apps_per_environment":1},
+        "budget":{"approved_by":"test","subscription":environment.split('/').nth(2).unwrap(),
+            "max_apps":1,"max_cores_milli":1000,"max_memory_mib":2048}
+    })
+}
+
 fn check_writer_preflight(
     d: &Deployments,
     intent: &Intent,
@@ -1013,46 +1043,21 @@ fn check_writer_preflight(
     connect: impl Fn(&Target) -> Result<Sets, ApiError>,
     memory: &Arc<Memory>,
 ) {
-    use aca::preflight_evidence::{RECORD, Source, Usages};
+    use aca::preflight_evidence::{RECORD, Source};
     use seed::custody::first_writer::Platform;
-
-    struct Meter {
-        environment: String,
-        current: f64,
-        on_read: Box<dyn Fn()>,
-    }
-    impl Usages for Meter {
-        fn environment_usages(&self, environment: &str) -> Result<Value, String> {
-            assert_eq!(environment, self.environment);
-            (self.on_read)();
-            Ok(
-                json!({"value":[{"name":{"value":"ManagedEnvironmentConsumptionCores"},
-                "currentValue":self.current,"limit":5}]}),
-            )
-        }
-    }
 
     let op = &intent.operation_id;
     let path = d.locked_admin.as_ref().unwrap().0.join(RECORD);
-    let environment = plan["body"]["properties"]["managedEnvironmentId"]
-        .as_str()
-        .unwrap();
-    let image = &plan["body"]["properties"]["template"]["containers"][0]["image"];
-    let record = json!({
-        "schema":"vlite.tenant-preflight/1", "environment":environment,
-        "qualification":{"images":[image],"evidence_sha256":"a".repeat(64),
-            "qualified_by":"test","expires_unix_ms":now()+DAY},
-        "quota":{"apps_per_environment":1},
-        "budget":{"approved_by":"test","subscription":environment.split('/').nth(2).unwrap(),
-            "max_apps":1,"max_cores_milli":1000,"max_memory_mib":2048}
-    });
+    let record = compute_record(plan);
     let run = |value: &Value, current, on_read: Box<dyn Fn()>| {
         let source = Source::for_test(
             path.clone(),
             Box::new(Meter {
-                environment: environment.into(),
-                current,
-                on_read,
+                environment: record["environment"].as_str().unwrap().into(),
+                current: Box::new(move || {
+                    on_read();
+                    current
+                }),
             }),
         );
         bootstrap_writer::execute_over(
@@ -2388,20 +2393,28 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
                 target.prefix.clone(),
             ))
         };
-        let admitted = |arm: &delivery::Arm, digest: &str, version: &str| {
+        let admin_dir = &d.locked_admin.as_ref().unwrap().0;
+        let preflight = admin_dir.join(aca::preflight_evidence::RECORD);
+        let grant = compute_record(&writer["plan"]);
+        let environment = grant["environment"].as_str().unwrap();
+        let admitted = |arm: &delivery::Arm, digest: &str, version: &str, meter: &Meter<'_>| {
             bootstrap_writer::execute_over(
                 &d,
                 None,
                 op,
                 deliver.to_string().as_bytes(),
                 local,
-                Some(Admission::rehearsal(arm, digest, version).into()),
+                Some(Admission::rehearsal(arm, meter, admin_dir, digest, version).into()),
                 || panic!("unexpected probe"),
             )
         };
         let digest = sha256_hex(&retained);
         let version = || d.ops.get(&name).unwrap().unwrap().1;
-        let send = |arm: &delivery::Arm| admitted(arm, &digest, &version());
+        let exact = Meter {
+            environment: environment.into(),
+            current: Box::new(|| 4.0),
+        };
+        let send = |arm: &delivery::Arm| admitted(arm, &digest, &version(), &exact);
         use delivery::{arm, found, methods, status as reply};
         let absent = arm([]);
         for (other, etag) in [
@@ -2409,7 +2422,7 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
             (digest.clone(), "prior-version".into()),
         ] {
             assert_eq!(
-                admitted(&absent, &other, &etag).unwrap_err().code,
+                admitted(&absent, &other, &etag, &exact).unwrap_err().code,
                 "successor_deployment_mismatch"
             );
         }
@@ -2423,6 +2436,91 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
         publish();
         let mut app = successor_app(&intent, &writer["plan"]);
         app["properties"]["provisioningState"] = json!("Succeeded");
+        let unqualified = arm([reply(404), reply(201)]);
+        let result = send(&unqualified);
+        assert_eq!(methods(&unqualified), ["GET"], "no current compute grant");
+        assert_eq!(result.unwrap_err().code, "qualification_missing");
+        assert!(rest.memory.raw(&dispatch).is_none());
+        let mut denied_budget = grant.clone();
+        denied_budget["budget"]["max_cores_milli"] = json!(999);
+        fs::write(&preflight, denied_budget.to_string()).unwrap();
+        let over_budget = arm([reply(404), reply(201)]);
+        assert_eq!(send(&over_budget).unwrap_err().code, "budget_unapproved");
+        assert_eq!(methods(&over_budget), ["GET"]);
+        assert!(rest.memory.raw(&dispatch).is_none());
+        // A late refusal consumes the intent, but cannot send credentials.
+        // Retry then needs only the app read, not spare rollout quota.
+        for (late, replace) in [(false, false), (false, true), (true, false), (true, true)] {
+            fs::write(&preflight, grant.to_string()).unwrap();
+            let reads = std::cell::Cell::new(0);
+            let meter = Meter {
+                environment: environment.into(),
+                current: Box::new(|| {
+                    reads.set(reads.get() + 1);
+                    if late && reads.get() == 1 {
+                        return 4.0;
+                    }
+                    if replace {
+                        fs::write(&preflight, format!("{grant}\n")).unwrap();
+                        return 4.0;
+                    }
+                    4.25
+                }),
+            };
+            let refused = arm([reply(404), reply(201)]);
+            let error = admitted(&refused, &digest, &version(), &meter).unwrap_err();
+            assert_eq!(methods(&refused), ["GET"]);
+            assert_eq!(rest.memory.raw(&dispatch).is_some(), late);
+            if late {
+                assert_eq!(error.code, "writer_key_delivery_unconfirmed");
+                fs::remove_file(&preflight).unwrap();
+                let retry = arm([reply(404)]);
+                assert_eq!(
+                    admitted(&retry, &digest, &version(), &meter)
+                        .unwrap_err()
+                        .code,
+                    "writer_key_delivery_unconfirmed"
+                );
+                assert_eq!(methods(&retry), ["GET"]);
+                rest.memory.remove(&dispatch);
+            } else if replace {
+                assert_eq!(error.code, "qualification_missing");
+            } else {
+                assert_eq!(error.code, "quota_exceeded");
+            }
+            assert_eq!(reads.get(), if late { 2 } else { 1 });
+        }
+        fs::write(&preflight, grant.to_string()).unwrap();
+        let [witness]: [String; 1] = control.names().try_into().unwrap();
+        // The usage GET itself may outlive an approval or the Pending witness.
+        for late in [false, true] {
+            let reads = std::cell::Cell::new(0);
+            let meter = Meter {
+                environment: environment.into(),
+                current: Box::new(|| {
+                    reads.set(reads.get() + 1);
+                    if !late {
+                        rest.memory.set_raw(&name, &retained);
+                    } else if reads.get() == 2 {
+                        control.remove(&witness);
+                    }
+                    4.0
+                }),
+            };
+            let refused = arm([reply(404), reply(201)]);
+            let error = admitted(&refused, &digest, &version(), &meter).unwrap_err();
+            assert_eq!(methods(&refused), ["GET"]);
+            assert_eq!(rest.memory.raw(&dispatch).is_some(), late);
+            if late {
+                assert_eq!(error.code, "writer_key_delivery_unconfirmed");
+                assert_eq!(reads.get(), 2);
+                rest.memory.remove(&dispatch);
+                publish();
+            } else {
+                assert_eq!(error.code, "successor_deployment_mismatch");
+                assert_eq!(reads.get(), 1);
+            }
+        }
         let existing = arm([found(&app)]);
         assert_eq!(
             send(&existing).unwrap_err().code,
@@ -2480,7 +2578,6 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
             assert_eq!(methods(&replaced), ["GET"]);
             assert_eq!(rest.memory.raw(&dispatch).unwrap(), consumed);
         }
-        let [witness]: [String; 1] = control.names().try_into().unwrap();
         for during_readback in [false, true] {
             rest.memory.remove(&dispatch);
             let (store, key) = (rest.memory.clone(), dispatch.clone());
@@ -2576,6 +2673,7 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
             "writer_key_delivery_target_unproven"
         );
         assert_eq!(methods(&drift), ["GET"]);
+        fs::remove_file(preflight).unwrap();
     }
     assert!(
         status(&d, op).unwrap()["next_step"]
@@ -3409,7 +3507,11 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             },
         )
     };
+    let preflight = admin_dir.join(aca::preflight_evidence::RECORD);
+    fs::create_dir_all(preflight.parent().unwrap()).unwrap();
+    fs::write(&preflight, compute_record(desired).to_string()).unwrap();
     let sent = attempt(None, "writer_dispatched").unwrap();
+    fs::remove_file(preflight).unwrap();
     let delivery_intent = d.ops.get(&dispatch_name).unwrap().unwrap();
     let found = successor_app(&intent, desired);
     assert!(attempt(Some(&found), "writer_names_present").is_none());

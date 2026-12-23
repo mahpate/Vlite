@@ -266,7 +266,11 @@ impl Simulated {
 pub(super) fn successor_delivery<T>(
     environment: &Environment<'_>,
     successor: &super::seed::custody::delivery::Successor<'_>,
-    deliver: impl FnOnce(&dyn super::seed::custody::delivery::Transport) -> Result<T, ApiError>,
+    deliver: impl FnOnce(
+        &dyn super::seed::custody::delivery::Transport,
+        &aca::preflight_evidence::SuccessorRecord<'_>,
+        &dyn aca::preflight_evidence::Usages,
+    ) -> Result<T, ApiError>,
 ) -> Result<T, ApiError> {
     let controller = Some(environment.controller.to_owned());
     #[cfg(test)]
@@ -291,24 +295,29 @@ fn bound_successor<T>(
     environment: &Environment<'_>,
     client: arm::ArmClient,
     successor: &super::seed::custody::delivery::Successor<'_>,
-    deliver: impl FnOnce(&dyn super::seed::custody::delivery::Transport) -> Result<T, ApiError>,
+    deliver: impl FnOnce(
+        &dyn super::seed::custody::delivery::Transport,
+        &aca::preflight_evidence::SuccessorRecord<'_>,
+        &dyn aca::preflight_evidence::Usages,
+    ) -> Result<T, ApiError>,
 ) -> Result<T, ApiError> {
     let source = aca::preflight_evidence::Source::production(
         environment.admin_dir,
         Some(environment.controller.to_owned()),
     );
+    let record = source.successor_record()?;
     let isolation = || {
         #[cfg(test)]
         if let Some(simulated) = environment.simulated {
             return Ok(simulated.isolation.clone());
         }
-        source.isolation()
+        record.isolation()
     };
     let bodies = BTreeMap::from([(successor.writer().to_owned(), successor.body().clone())]);
     let client = bind(client, successor.operation_id(), &bodies, isolation)?;
     let mut delivery = client.key_delivery(&successor.owner())?;
     delivery.bind_successor(successor.files())?;
-    deliver(&delivery)
+    deliver(&delivery, &record, &client)
 }
 
 /// Binds `client` to `operation_id`'s creates when `isolation` proves a

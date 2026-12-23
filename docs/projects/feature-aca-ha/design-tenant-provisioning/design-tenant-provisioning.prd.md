@@ -2147,12 +2147,16 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   file set and binds its create-only intent to the deployment review digest
   and version. Only a separate test admission currently permits dispatch.
   Require a current Pending witness, the unchanged transfer, original
-  reservation and reviews, app absence and identity association. Recheck
-  the reviews, source, Pending witness and exact delivery intent ETag
-  before assembling credentials and again after management token and
-  subject verification, immediately before sending. An existing intent
-  permits GET-only reconciliation, even after a late local refusal or an
-  ambiguous write. Require the linked claim to reproduce the reviewed
+  reservation and reviews, app absence and identity association. Pin the
+  operator record used for isolation. Check the generated writer's peak
+  against qualification, budget and live Consumption usage before the
+  intent and again after management token and subject verification.
+  Recheck reviews, source, Pending witness, record bytes and expiry after
+  each usage read. Require the exact delivery intent ETag before assembling
+  credentials and again immediately before sending. An early refusal must
+  not consume the intent. An existing intent permits GET-only reconciliation
+  without fresh rollout quota, even after a late refusal or ambiguous write.
+  Neither usage check reserves capacity. Require the linked claim to reproduce the reviewed
   projection for renewal, probing and
   reader planning. Scripted ARM delivery does not prove Azure create
   exclusivity, actuator fencing, encrypted capacity or serving freshness.

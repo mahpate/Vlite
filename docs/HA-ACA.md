@@ -2861,18 +2861,28 @@ the managed identity and the locked administrator directory's preflight
 record. Neither the record alone nor the operator's review grants admission.
 
 Delivery checks the original reservation, key, transfer, review versions
-and current Pending witness. It verifies the app is absent and checks
-the managed identity. Only an unambiguous create of
-`successor-delivery.json` permits a single PUT.
-Delivery rechecks the approvals, control state, Pending witness and exact
-intent ETag before assembling credentials and again after obtaining the
-management token, just before sending. Even a same-byte replacement of
-the intent fails the ETag check. The final read must finish within the
-Pending window. Azure can still process a request after that window closes.
+and current Pending witness. After confirming app absence and managed
+identity association, it checks the generated writer's rollout budget
+and reads current Consumption usage **before** creating the delivery
+intent. A missing or expired qualification, insufficient quota or budget,
+or changed preflight record stops the attempt without consuming the intent.
+An earlier `writer_preflight_checked` result cannot replace this check.
+
+Only an unambiguous create of `successor-delivery.json` permits a single
+PUT. Delivery rechecks the approvals, control state, Pending witness and
+exact intent ETag before assembling credentials. After obtaining the
+management token it reads usage again and repeats those checks before
+sending. The operator record must remain byte-identical to the one used
+for isolation and unexpired through both checks. Even a same-byte
+replacement of the intent fails the ETag check. The final check must
+finish within the Pending window. Neither usage read reserves quota,
+and Azure can still process a request after that window closes.
 
 The intent contains no secret values. Once it exists, even a late local
 refusal or lost response leaves retries limited to reading the original
-app. Treat `writer_key_delivery_unconfirmed` as unresolved. Never delete
+app. Readback does not require spare rollout quota or another usage read;
+the existing isolation and custody checks still apply.
+Treat `writer_key_delivery_unconfirmed` as unresolved. Never delete
 the intent to retry a create.
 `writer_dispatched` means ARM accepted the request; `writer_names_present`
 means the expected launch and secret names were observed, not their

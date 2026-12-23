@@ -432,6 +432,8 @@ impl Successor<'_> {
         ops: &Operations,
         arm: &dyn Transport,
         record: &[u8],
+        evidence: &aca::preflight_evidence::SuccessorRecord<'_>,
+        usages: &dyn aca::preflight_evidence::Usages,
         recheck: impl Fn() -> Result<projection::Projection, ApiError>,
     ) -> Result<Delivery, ApiError> {
         let intent = &self.loaded.intent;
@@ -456,7 +458,7 @@ impl Successor<'_> {
             if verify()? != version {
                 return Err(mismatch());
             }
-            window.check_window(crate::server::serve_mode::unix_ms())
+            Ok(window)
         };
         let reconcile = || {
             let version = verify()?;
@@ -470,7 +472,7 @@ impl Successor<'_> {
             {
                 return Err(target());
             }
-            confirm(&version)?;
+            confirm(&version)?.check_window(crate::server::serve_mode::unix_ms())?;
             Ok(Delivery::NamesPresent)
         };
         if ops.get(&key)?.is_some() {
@@ -490,7 +492,15 @@ impl Successor<'_> {
             return Err(target());
         }
         arm.associate(&url, &identity)?;
-        recheck()?;
+        // Quota is not reserved. Check it before consuming the one-shot
+        // intent and again after token acquisition, never on reconciliation.
+        let compute = || evidence.check(self, |env| Ok(usages.environment_usages(env).ok()));
+        let current = |window: projection::Projection| {
+            evidence.current()?;
+            window.check_window(crate::server::serve_mode::unix_ms())
+        };
+        compute()?;
+        current(recheck()?)?;
         // A lost Blob response that reads back as applied is not permission
         // to send. Only the caller with an unambiguous create may do so.
         let Some(version) = ops.create_version(&key, record)? else {
@@ -499,11 +509,14 @@ impl Successor<'_> {
         if verify()? != version {
             return Err(mismatch());
         }
-        confirm(&version)?;
+        current(confirm(&version)?)?;
         let launch = Launch::Successor {
             token: &token,
             files: self.files,
-            confirm: &|| confirm(&version),
+            confirm: &|| {
+                compute()?;
+                current(confirm(&version)?)
+            },
         };
         match self
             .original

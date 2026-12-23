@@ -7666,9 +7666,9 @@ mod tests {
     /// bind the production successor delivery of `intent`'s operation
     /// through it, to `plan`'s successor body. With no `found` app, exactly
     /// the controller's JWT, the app's absent read, the identity read of
-    /// `identity` and one 201 PUT are scripted; the parsed sent body is
-    /// returned. With `found`, only the JWT and its read as created by our
-    /// identity; `None` is returned.
+    /// `identity`, two compute checks and one 201 PUT are scripted; the parsed
+    /// sent body is returned. With `found`, only the JWT and its read as
+    /// created by our identity; `None` is returned.
     #[cfg(target_os = "linux")]
     pub(in crate::server::tenant_provisioning) fn record_successor_attempt(
         intent: &Intent,
@@ -7693,6 +7693,16 @@ mod tests {
             Some(app) => steps.push(on(line("GET", id), ok(created(app)))),
             None => {
                 let echo: Value = serde_json::from_slice(&tagged(body, &owner).unwrap()).unwrap();
+                let usage = || {
+                    let env = body["properties"]["managedEnvironmentId"].as_str().unwrap();
+                    on(
+                        line("GET", &format!("{env}/usages")),
+                        ok(json!({"value":[{
+                            "name":{"value":"ManagedEnvironmentConsumptionCores"},
+                            "currentValue":4,"limit":5
+                        }]})),
+                    )
+                };
                 steps.extend([
                     on(line("GET", id), status(404)),
                     on(
@@ -7704,6 +7714,8 @@ mod tests {
                                 "principalId": MI_PRINCIPAL, "tenantId": DIRECTORY},
                         })),
                     ),
+                    usage(),
+                    usage(),
                     on(
                         line("PUT", id),
                         reply(201, &[], &created(&echo).to_string()),
@@ -7771,9 +7783,7 @@ mod tests {
         controller: &str,
         body: &Value,
         files: &[super::super::seed::custody::runtime::FileProjection; 6],
-        deliver: impl FnOnce(
-            &dyn super::super::seed::custody::delivery::Transport,
-        ) -> Result<T, ApiError>,
+        deliver: impl FnOnce(&KeyDelivery<'_>) -> Result<T, ApiError>,
     ) -> Result<T, ApiError> {
         let client = ArmClient::successor_of(
             &simulated.base,
@@ -7793,6 +7803,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn the_successor_recording_scripts_one_put_or_only_the_creator_read() {
+        use super::super::seed::custody::delivery::Transport;
         let files = successor_files();
         let (body, key) = successor_body(&files);
         let id = bound_app();
@@ -7803,10 +7814,14 @@ mod tests {
             successor_transport(env, controller, &body, &files, |transport| {
                 transport.send(key_request(Method::GET, &id, None), None)?;
                 transport.associate(key_request(Method::GET, &id, None).url(), &mi())?;
-                let reply = transport.send(
-                    key_request(Method::PUT, &id, Some(&expected)),
-                    Some(&|| Ok(())),
-                )?;
+                let usage = || {
+                    let env = body["properties"]["managedEnvironmentId"].as_str().unwrap();
+                    transport.arm.environment_usages(env).unwrap();
+                    Ok(())
+                };
+                usage()?;
+                let reply =
+                    transport.send(key_request(Method::PUT, &id, Some(&expected)), Some(&usage))?;
                 assert_eq!(reply.status, 201);
                 Ok(())
             })
@@ -7836,9 +7851,7 @@ mod tests {
         let (body, _) = successor_body(&files);
         assert!(aca::reader_delivery(&body).is_err());
         let unserved =
-            |_: &dyn super::super::seed::custody::delivery::Transport| -> Result<(), ApiError> {
-                panic!("no transport may be served")
-            };
+            |_: &KeyDelivery<'_>| -> Result<(), ApiError> { panic!("no transport may be served") };
         let code =
             |body: &Value, files: &[super::super::seed::custody::runtime::FileProjection; 6]| {
                 let mut code = None;

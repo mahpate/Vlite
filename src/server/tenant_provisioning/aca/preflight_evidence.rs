@@ -216,6 +216,13 @@ pub(in super::super) struct Source {
     rbac: Reader<dyn super::isolation::Rbac>,
 }
 
+/// Isolation and compute must come from the same operator record, even
+/// across the identity lookup, intent write and management token refresh.
+pub(in super::super) struct SuccessorRecord<'a> {
+    source: &'a Source,
+    pinned: Option<(Record, String)>,
+}
+
 impl Source {
     /// The record under `admin_dir`, and usages and authorization listings
     /// read as the managed identity `client_id` selects.
@@ -265,7 +272,21 @@ impl Source {
     pub(in super::super) fn isolation(
         &self,
     ) -> Result<Option<super::isolation::Isolated>, ApiError> {
-        let Some(declared) = self.read()?.and_then(|record| record.isolation) else {
+        self.successor_record()?.isolation()
+    }
+
+    pub(in super::super) fn successor_record(&self) -> Result<SuccessorRecord<'_>, ApiError> {
+        Ok(SuccessorRecord {
+            source: self,
+            pinned: self.read_version()?,
+        })
+    }
+
+    fn prove_isolation(
+        &self,
+        declaration: Option<&IsolationRecord>,
+    ) -> Result<Option<super::isolation::Isolated>, ApiError> {
+        let Some(declared) = declaration else {
             return Ok(None);
         };
         let inherited = match &declared.inherited_attestation {
@@ -284,10 +305,10 @@ impl Source {
             Some(roles) => super::isolation::relaxed_roles(roles).ok_or_else(record_invalid)?,
         };
         let boundary = super::isolation::Boundary {
-            resource_group: declared.resource_group,
-            actuator_object_id: declared.actuator_object_id,
-            trusted_admins: declared.trusted_admins.into_iter().collect(),
-            hosts: declared.actuator_hosts,
+            resource_group: declared.resource_group.clone(),
+            actuator_object_id: declared.actuator_object_id.clone(),
+            trusted_admins: declared.trusted_admins.iter().cloned().collect(),
+            hosts: declared.actuator_hosts.clone(),
             inherited,
             relaxed,
         };
@@ -319,36 +340,15 @@ impl Source {
         writer: &seed::custody::delivery::Successor<'_>,
         confirm: impl FnOnce() -> Result<(), ApiError>,
     ) -> Result<Demand, ApiError> {
-        use crate::server::serve_mode::unix_ms;
-        let profile = Profile::build(serde_json::json!({"resources":[{
-            "id":writer.writer(), "ownership":"owned", "body":writer.body(),
-        }]}))?;
-        profile.require_bound_creates(writer.operation_id())?;
-        let peak = profile.peak;
-        let missing = || {
-            conflict(
-                "qualification_missing",
-                "the successor needs current preflight evidence",
-            )
-        };
-        let (record, version) = self.read_version()?.ok_or_else(missing)?;
-        let qualified = record.qualification.as_ref().ok_or_else(missing)?;
-        let proofs = self.resolve_record(&profile, unix_ms(), &record)?;
-        preflight(
-            profile,
-            proofs.qualification.as_ref(),
-            proofs.quota.as_ref(),
-            proofs.budget.as_ref(),
-        )?;
+        let record = self.successor_record()?;
+        let peak = record.check(writer, |environment| self.usage(environment))?;
         confirm()?;
-        if self
-            .read_version()?
-            .is_none_or(|(_, current)| current != version)
-            || qualified.expires_unix_ms <= unix_ms()
-        {
-            return Err(missing());
-        }
+        record.current()?;
         Ok(peak)
+    }
+
+    fn usage(&self, environment: &str) -> Result<Option<Value>, ApiError> {
+        Ok((self.usages)()?.environment_usages(environment).ok())
     }
 
     /// The proofs that cover `profile` at `now_ms`. Quota is read only once
@@ -365,14 +365,16 @@ impl Source {
         let Some(record) = self.read()? else {
             return Ok(Resolved::default());
         };
-        self.resolve_record(profile, now_ms, &record)
+        Self::resolve_record(profile, now_ms, &record, |environment| {
+            self.usage(environment)
+        })
     }
 
     fn resolve_record(
-        &self,
         profile: &Profile,
         now_ms: u64,
         record: &Record,
+        usage: impl FnOnce(&str) -> Result<Option<Value>, ApiError>,
     ) -> Result<Resolved, ApiError> {
         let binding = profile.binding();
         let owned = owned_apps(profile);
@@ -389,15 +391,13 @@ impl Source {
             ..Resolved::default()
         };
         if let Some(quota) = &record.quota {
-            let usages = (self.usages)()?;
-            resolved.quota = headroom(
-                usages.environment_usages(&record.environment).ok(),
-                quota.apps_per_environment,
-            )
-            .map(|headroom| QuotaProof {
-                headroom,
-                profile: Some(binding.clone()),
-            });
+            resolved.quota =
+                headroom(usage(&record.environment)?, quota.apps_per_environment).map(|headroom| {
+                    QuotaProof {
+                        headroom,
+                        profile: Some(binding.clone()),
+                    }
+                });
         }
         if let Some(budget) = &record.budget {
             let peak = profile.peak;
@@ -415,6 +415,69 @@ impl Source {
             }
         }
         Ok(resolved)
+    }
+}
+
+impl SuccessorRecord<'_> {
+    pub(in super::super) fn isolation(
+        &self,
+    ) -> Result<Option<super::isolation::Isolated>, ApiError> {
+        self.source.prove_isolation(
+            self.pinned
+                .as_ref()
+                .and_then(|(record, _)| record.isolation.as_ref()),
+        )
+    }
+
+    fn missing() -> ApiError {
+        conflict(
+            "qualification_missing",
+            "the successor needs current preflight evidence",
+        )
+    }
+
+    pub(in super::super) fn current(&self) -> Result<(), ApiError> {
+        self.current_record().map(|_| ())
+    }
+
+    fn current_record(&self) -> Result<&Record, ApiError> {
+        let (record, version) = self.pinned.as_ref().ok_or_else(Self::missing)?;
+        let qualified = record.qualification.as_ref().ok_or_else(Self::missing)?;
+        if self
+            .source
+            .read_version()?
+            .is_none_or(|(_, current)| current != *version)
+            || qualified.expires_unix_ms <= crate::server::serve_mode::unix_ms()
+        {
+            return Err(Self::missing());
+        }
+        Ok(record)
+    }
+
+    pub(in super::super) fn check(
+        &self,
+        writer: &seed::custody::delivery::Successor<'_>,
+        usage: impl FnOnce(&str) -> Result<Option<Value>, ApiError>,
+    ) -> Result<Demand, ApiError> {
+        let profile = Profile::build(serde_json::json!({"resources":[{
+            "id":writer.writer(), "ownership":"owned", "body":writer.body(),
+        }]}))?;
+        profile.require_bound_creates(writer.operation_id())?;
+        let peak = profile.peak;
+        let record = self.current_record()?;
+        let proofs = Source::resolve_record(
+            &profile,
+            crate::server::serve_mode::unix_ms(),
+            record,
+            usage,
+        )?;
+        preflight(
+            profile,
+            proofs.qualification.as_ref(),
+            proofs.quota.as_ref(),
+            proofs.budget.as_ref(),
+        )?;
+        Ok(peak)
     }
 }
 
