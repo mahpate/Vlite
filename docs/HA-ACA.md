@@ -2968,6 +2968,29 @@ approval, effective quota evidence, deployment or a route. `qualified` and
 `deployable` remain false. None of these preclaim steps is available after
 the writer claims the transfer.
 
+**Managed ACA observation (not qualification).** On 2026-12-23, West US 2
+Consumption Job `7d626563c29f40ca9dbf7554655e3e5b` ran the ordinary
+`bc386b02` server on 0.5 CPU, 1 GiB memory and ext4 `EmptyDir`. The
+controller used managed identity and Azure Blob storage. It accepted the
+paired HTTPS Create and its duplicate, acknowledged the validator, published
+the encrypted seed and recorded an explicit transfer with **unknown** loss.
+After a separate configuration approval, the controller stopped and the
+CLI reacquired the administrator directory lock and reproduced the reviewed plan.
+
+For this empty 96-byte seed with 1 MiB growth and an 8 MiB free reserve,
+`measure_capacity` refused a 95,940,895-byte budget and accepted the
+reported minimum of 95,940,896 bytes. The epoch-2 exercise restored the
+epoch-1 base at sequence 0 with 67,110,891 scratch bytes allowed. The six
+scratch samples ranged from 4,096 to 16,384 allocated bytes. The v1 memory
+cgroup peak was already 61,648,896 bytes at the start and did not increase;
+the limit-hit and OOM-kill counters stayed zero. These are observations,
+not recommended sizes or proof of an enforced disk quota.
+
+Both trials left the Blob inventory and ETags unchanged. Cleanup emptied
+both test prefixes and retired the Job. The writer identity was a declaration
+only. The operation remained reserved: no Pending admission, writer claim,
+tenant app deployment, reader fleet or customer route was exercised.
+
 **Record the operator's deployment review.** Before claim, compare
 `bootstrap.deployment_draft` with the original app, pinned image,
 configuration approval, record, measurement, executing binary, generated

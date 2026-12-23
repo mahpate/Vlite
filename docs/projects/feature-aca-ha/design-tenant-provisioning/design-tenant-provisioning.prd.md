@@ -2159,6 +2159,17 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   writer projection. A caller-provided digest is **not** qualification or
   deployment authority. Effective replica quota, workload peaks and
   independent encrypted approval remain outstanding.
+- **Managed ACA candidate observation (partial):** Consumption Job
+  `7d626563c29f40ca9dbf7554655e3e5b` (2026-12-23, `bc386b02`) used
+  the controller identity and Azure Blob storage for paired REST Create,
+  validator acknowledgement, encrypted publication, explicit transfer
+  with unknown loss and separate configuration approval. The CLI reproduced
+  the live review and measured the unclaimed epoch-2 `DisposableV1` base.
+  For the empty 96-byte seed the reported 95,940,896-byte minimum passed;
+  one byte less refused. All six phases reported PID-verified v1 memory
+  and scratch observations. Both test prefixes were emptied and the Job
+  retired. This [exercise](../../../HA-ACA.md) neither established a
+  representative capacity limit nor launched a writer or readers.
 - **Continued encrypted recovery (partial):** Before each synchronous
   mutation, require a full growth window and a restorable replacement
   snapshot under the mounted file. Size the next checkpoint with cumulative
