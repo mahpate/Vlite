@@ -37,7 +37,7 @@ const ids = ["tenant-list", "tenant-name", "tenant-max-vectors", "tenant-create"
   "cloud-backup-pin-id", "cloud-backup-force", "cloud-backup-unpin", "cloud-backup-sets-help", "cloud-backup-result",
   "auto-failover-status", "auto-failover-facts", "auto-failover-refresh", "auto-failover-toggle", "auto-failover-help", "auto-failover-result",
   "tenant-deployment-status", "tenant-deployment-list", "tenant-deployment-refresh", "tenant-deployment-next", "tenant-deployment-help", "tenant-deployment-result",
-  ...["operation", "operation-status", "operation-facts", "operation-help", "operation-message", "check", "seed-review", "writer-review", "seed-report", "cancel",
+  ...["operation", "operation-status", "operation-facts", "operation-help", "operation-message", "check", "seed-review", "writer-review", "capacity-review", "seed-report", "cancel",
     "name", "max-vectors", "resources", "secrets", "archive-target", "archive-request-id", "reader-trust", "reader-trust-bundle", "create", "create-message",
     "readers-tenant", "readers-mode", "readers-present", "readers-request-id", "readers-origin", "readers-plan-help", "readers-min", "readers-max", "readers-routing", "readers", "readers-message",
     "reader-identity", "reader-client", "reader-domain", "reader-capacity", "reader-plan",
@@ -2134,6 +2134,7 @@ async function tenantDeploymentWriteTests() {
     await el("check").click();
     assert.equal(el("seed-review").hidden, false);
     assert.ok(el("writer-review").hidden);
+    assert.ok(el("capacity-review").hidden);
     assert.equal(el("seed-report").textContent, "");
     await el("seed-review").click();
     assert.deepEqual(plain(ctx.calls.at(-1)), { method: "GET", path: `/v1/admin/tenant-deployment-operations/${A}?seed_review=true`,
@@ -2209,6 +2210,40 @@ async function tenantDeploymentWriteTests() {
     ctx.responses.push(preview);
     await el("writer-review").click();
     assert.ok(el("seed-report").textContent.includes(draft.binding_sha256));
+    const sizing = { epoch: 2, authority_revision: B, qualified: false, deployable: false, approval_sha256: nodeSha("approval"),
+      emptydir_allowance_bytes: 2147483648, restore_floor_bytes: 67110891, writer_floor_bytes: 90701824,
+      minimum_budget_bytes: 95940896, before_download: { additional_bytes: 91701248, additional_inodes: 37 },
+      before_claim: { additional_bytes: 91467680, additional_inodes: 24 } };
+    const capacity = { operation, capacity_review: sizing };
+    assert.equal(el("capacity-review").hidden, false);
+    ctx.responses.push(capacity);
+    await el("capacity-review").click();
+    assert.deepEqual(plain(ctx.calls.at(-1)), { method: "GET", path: `/v1/admin/tenant-deployment-operations/${A}?capacity_review=true`,
+      options: { data: false, inspectorSummary: { action: "capacity-review", operation: A } } });
+    for (const text of ["95940896 bytes", "37 inodes", "24 inodes", sizing.approval_sha256, "Estimate only"]) {
+      assert.ok(el("seed-report").textContent.includes(text));
+    }
+    for (const invalid of [
+      { ...capacity, operation: { ...operation, request_digest: A + A } },
+      { ...capacity, writer_review: writer },
+      ...[{ qualified: true }, { deployable: true }, { approval_sha256: "wrong" }, { phase_two_id: B },
+        { minimum_budget_bytes: 1 }, { restore_floor_bytes: "67110891" }, { before_download: { ...sizing.before_download, additional_inodes: -1 } },
+        { before_claim: { ...sizing.before_claim, secret: "unexpected" } },
+      ].map((override) => ({ operation, capacity_review: { ...sizing, ...override } })),
+    ]) {
+      ctx.responses.push(invalid);
+      await el("capacity-review").click();
+      assert.equal(el("seed-report").textContent, "");
+      assert.match(el("operation-message").textContent, /did not return matching writer storage/);
+    }
+    ctx.responses.push(() => { el("operation").value = B; el("operation").input(); return capacity; });
+    await el("capacity-review").click();
+    assert.ok(el("capacity-review").hidden);
+    assert.equal(el("seed-report").textContent, "");
+    el("operation").value = A; el("operation").input();
+    ctx.responses.push(capacity);
+    await el("capacity-review").click();
+    assert.ok(el("seed-report").textContent.includes(sizing.approval_sha256));
     assert.equal(ctx.confirms.length, 0);
     tools.disconnect();
     assert.equal(el("seed-report").textContent, "");

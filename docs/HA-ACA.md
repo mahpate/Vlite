@@ -2721,6 +2721,30 @@ for `tenant_writer_configuration_waiting`. Editing in place does not rearm
 the watch. A restart checks retained files again. After an uncertain write,
 reconcile only the same decision; removal cannot undo it.
 
+**Review storage without stopping the controller.** After the configuration
+approval is recorded, keep all three private decisions in place. As the
+administrator who created the tenant, select **Check status** and then
+**Review writer storage** in **Tenants**. This requests
+`GET /v1/admin/tenant-deployment-operations/{operation}?capacity_review=true`.
+Use only one review option per request. The writer must still be unclaimed
+at epoch 2. Either Pending mode works; a Pending decision is not required.
+
+`capacity_review` gives the authority revision, configuration approval
+SHA-256, documented replica allowance, restore and initial writer floors,
+and minimum storage budget including restart. `before_download` and
+`before_claim` give **additional** bytes and inodes needed at those points,
+not amounts to add together. The allowance is shared with the writable
+container layer. These are the same calculations as `capacity_requirements`
+below, not measured free space. Both `qualified` and `deployable` are false.
+No scratch directory is accepted, no witness is published and no app is
+created. The offline measurement is still separate.
+
+On `capacity_review_unbound`, check the original account and retained
+decisions. On `successor_approval_missing`, check for confirmed approval;
+this read cannot record it. If the operation changed during review,
+check status again. Do not substitute a different approval or reuse an
+estimate after a claim.
+
 For [live Pending admission](#successor-renewal-and-readiness), leave all
 three decisions in place. When switching to startup grants instead, preserve
 the decisions outside their watched names and remove conflicting startup

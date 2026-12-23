@@ -2303,12 +2303,15 @@ pub(super) struct StatusQuery {
     seed_review: bool,
     #[serde(default)]
     writer_review: bool,
+    #[serde(default)]
+    capacity_review: bool,
 }
 
 #[derive(Clone, Copy)]
 enum StatusReview {
     Seed,
     Writer,
+    Capacity,
 }
 
 pub(super) async fn operation_status(
@@ -2320,11 +2323,16 @@ pub(super) async fn operation_status(
 ) -> Result<Json<Value>, ApiError> {
     let actor = rest_actor(&service, role, principal)?;
     let Query(query) = query.map_err(|_| invalid_query("invalid operation review option"))?;
-    let selected = match (query.seed_review, query.writer_review) {
-        (false, false) => None,
-        (true, false) => Some(StatusReview::Seed),
-        (false, true) => Some(StatusReview::Writer),
-        (true, true) => return Err(invalid_query("select only one operation review")),
+    let selected = match (
+        query.seed_review,
+        query.writer_review,
+        query.capacity_review,
+    ) {
+        (false, false, false) => None,
+        (true, false, false) => Some(StatusReview::Seed),
+        (false, true, false) => Some(StatusReview::Writer),
+        (false, false, true) => Some(StatusReview::Capacity),
+        _ => return Err(invalid_query("select only one operation review")),
     };
     let deployments = configured(&service)?;
     blocking(move || {
@@ -2340,6 +2348,7 @@ pub(super) async fn operation_status(
         let (field, stale) = match selected {
             StatusReview::Seed => ("seed_review", "seed_review_stale"),
             StatusReview::Writer => ("writer_review", "writer_review_stale"),
+            StatusReview::Capacity => ("capacity_review", "capacity_review_stale"),
         };
         if version.is_none() || deployments.ops.read_journal(&operation)?.1 != version {
             return Err(conflict(
@@ -5485,6 +5494,14 @@ mod tests {
             f.call("GET", &get("writer_review=false"), None).await.1,
             body
         );
+        let (status, denied) = f.call("GET", &get("capacity_review=true"), None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{denied}");
+        assert_eq!(denied["error"]["code"], "capacity_review_unbound");
+        assert!(denied.get("capacity_review").is_none());
+        assert_eq!(
+            f.call("GET", &get("capacity_review=false"), None).await.1,
+            body
+        );
         for query in [
             "seed_review=publish",
             "seed_review=true&seed_review=true",
@@ -5494,6 +5511,11 @@ mod tests {
             "writer_review=true&step=approve_writer",
             "writer_review=true&acknowledgement=accept",
             "writer_review=deliver",
+            "capacity_review=true&seed_review=true",
+            "capacity_review=true&writer_review=true",
+            "capacity_review=true&capacity_review=true",
+            "capacity_review=true&work_dir=/tmp",
+            "capacity_review=measure",
         ] {
             let (status, denied) = f.call("GET", &get(query), None).await;
             assert_eq!(status, StatusCode::BAD_REQUEST);

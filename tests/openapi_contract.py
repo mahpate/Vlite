@@ -209,14 +209,29 @@ class OpenApiTests(unittest.TestCase):
         self.assertTrue({"200", "400", "401", "403", "404", "409", "503"} <= set(status["responses"]))
         self.assertEqual([(p["name"], p["in"], p["schema"]) for p in status["parameters"]],
                          [(name, "query", {"type": "boolean", "default": False})
-                          for name in ("seed_review", "writer_review")])
+                          for name in ("seed_review", "writer_review", "capacity_review")])
         self.assertFalse(any(p.get("required", False) for p in status["parameters"]))
         self.assertNotIn("requestBody", status)
         reply = status["responses"]["200"]["content"]["application/json"]["schema"]
         self.assertEqual(reply["required"], ["operation"])
         self.assertEqual(reply["properties"]["seed_review"], {"$ref": "#/components/schemas/TenantSeedReview"})
         self.assertEqual(reply["properties"]["writer_review"], {"$ref": "#/components/schemas/TenantWriterReview"})
-        self.assertEqual(reply["not"], {"required": ["seed_review", "writer_review"]})
+        self.assertEqual(reply["properties"]["capacity_review"], {"$ref": "#/components/schemas/TenantCapacityReview"})
+        self.assertFalse(reply["additionalProperties"])
+        self.assertEqual(reply["maxProperties"], 2)  # operation plus at most one review
+        capacity = schemas["TenantCapacityReview"]
+        sizes = capacity["properties"]
+        self.assertEqual(set(sizes), {"epoch", "qualified", "deployable", "authority_revision", "approval_sha256",
+                                     "emptydir_allowance_bytes", "restore_floor_bytes", "writer_floor_bytes",
+                                     "minimum_budget_bytes", "before_download", "before_claim"})
+        self.assertIs(sizes["qualified"]["const"], False)
+        self.assertIs(sizes["deployable"]["const"], False)
+        self.assertEqual(sizes["epoch"]["const"], 2)
+        for obj in (capacity, sizes["before_download"], sizes["before_claim"]):
+            self.assertFalse(obj["additionalProperties"])
+            self.assertEqual(set(obj["required"]), set(obj["properties"]))
+        for stage in ("before_download", "before_claim"):
+            self.assertEqual(set(sizes[stage]["properties"]), {"additional_bytes", "additional_inodes"})
         writer = schemas["TenantWriterReview"]
         fields = writer["properties"]
         self.assertEqual(set(fields), {"epoch", "deployable", "authority_revision", "approval_draft", "projection_sha256"})

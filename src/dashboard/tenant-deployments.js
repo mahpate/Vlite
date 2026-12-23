@@ -82,6 +82,12 @@
     seed_review_stale: "The operation changed during review. Check status again before reviewing the report.",
     writer_review_unbound: "Use the administrator account that created this tenant. The controller needs the original publication approval and local transfer decision.",
     writer_review_stale: "The operation changed during review. Check status again before reviewing the writer.",
+    capacity_review_unbound: "Use the administrator account that created this tenant. The controller needs the retained publication, transfer and configuration decisions.",
+    capacity_review_stale: "The operation changed while calculating storage. Check status before reviewing it again.",
+    successor_approval_missing: "The writer configuration has no recorded approval. Ask the server operator to review the original handoff.",
+    successor_approval_mismatch: "The writer no longer matches its approved configuration. Ask the server operator to check the approval and claim.",
+    seed_successor_capacity_unsupported: "The writer size has no supported storage allowance. Ask the server operator to review the writer configuration.",
+    seed_successor_capacity_insufficient: "The writer cannot fit the restore, first write or restart within the configured limits. Ask the operator to review the storage requirements.",
     reader_plan_unbound: "Use the original Create administrator and operation ID. The controller needs the matching writer renewal.",
     reader_identity_shared: "Choose a managed identity distinct from the writer and controller.",
     reader_capacity_exceeded: "The encrypted data exceeds the per-copy capacity. Review the reader size and prepare the profile again.",
@@ -181,10 +187,7 @@
     operation_request_invalid: "The server refused a field (the first line says which): only a create can be checked, with its writer app's resource ID and a 12-character validator credential ID. Nothing was published.",
     tenant_deployments_ready_not_configured: "Readiness checks are off on this server: its --tenant-deployments-file has no ready setting. Nothing was published.",
     ready_successor_unbound: "Check the operation ID and validator credential ID. If both are correct, ask the server operator to check the configured pending writer renewals.",
-    successor_approval_missing: "The writer configuration has no recorded approval. Ask the server operator to review the original handoff.",
-    successor_approval_mismatch: "The writer no longer matches its approved configuration. Ask the server operator to check the approval and claim.",
     seed_successor_capacity_unproven: "The writer claim does not prove enough storage for this database. Ask the server operator to check the original capacity record.",
-    seed_successor_capacity_unsupported: "The writer size has no supported storage allowance. Ask the server operator to review the writer configuration.",
     projection_stale: "The pending admission is stale. Check status and have the server operator verify renewal before checking readiness again.",
     projection_pending_changed: `The expected pending admission is missing, withdrawn or different. ${READY_STATUS_FIRST} ${READY_NO_RETRY}`,
     ready_trust_invalid: "The server's configured gateway trust file is not readable or valid. Nothing was published; report it to the server operator.",
@@ -593,6 +596,39 @@
       `Review binding SHA-256: ${draft.binding_sha256}`, "Projected files (SHA-256):",
       ...paths.map((path) => `${path}: ${files[path]}`),
       "Preview only. Compare these values with the operator's writer plan. This does not approve, deploy or route the writer.",
+    ].join("\n");
+  }
+  function capacityReviewText(value, selected) {
+    const op = value?.operation, review = value?.capacity_review;
+    const positive = (n) => Number.isSafeInteger(n) && n > 0;
+    const peak = (item) => exact(item, ["additional_bytes", "additional_inodes"])
+      && positive(item.additional_bytes) && positive(item.additional_inodes);
+    if (!exact(value, ["operation", "capacity_review"]) || !reviewCandidate(op, 3)
+      || op.operation_id !== selected.operation_id || op.tenant_id !== selected.tenant_id || op.request_digest !== selected.request_digest
+      || !exact(review, ["epoch", "qualified", "deployable", "authority_revision", "approval_sha256", "emptydir_allowance_bytes",
+        "restore_floor_bytes", "writer_floor_bytes", "minimum_budget_bytes", "before_download", "before_claim"])
+      || review.epoch !== 2 || review.qualified !== false || review.deployable !== false
+      || typeof review.authority_revision !== "string" || !OPERATION_ID.test(review.authority_revision)
+      || typeof review.approval_sha256 !== "string" || !HEX64.test(review.approval_sha256)
+      || ![review.restore_floor_bytes, review.writer_floor_bytes, review.minimum_budget_bytes, review.emptydir_allowance_bytes].every(positive)
+      || review.restore_floor_bytes > review.writer_floor_bytes || review.writer_floor_bytes > review.minimum_budget_bytes
+      || review.minimum_budget_bytes > review.emptydir_allowance_bytes
+      || !peak(review.before_download) || !peak(review.before_claim)
+      || review.before_download.additional_bytes > review.emptydir_allowance_bytes
+      || review.before_claim.additional_bytes > review.before_download.additional_bytes
+      || review.before_claim.additional_inodes > review.before_download.additional_inodes) {
+      throw new Error("The server did not return matching writer storage requirements. Check status before reviewing again.");
+    }
+    const space = (item) => `${item.additional_bytes} bytes and ${item.additional_inodes} inodes`;
+    return [
+      `Tenant ${op.tenant_id} · Epoch 2 · Unclaimed writer · Revision ${review.authority_revision}`,
+      `Minimum storage budget including restart: ${review.minimum_budget_bytes} bytes`,
+      `Documented replica allowance: ${review.emptydir_allowance_bytes} bytes, shared with the container`,
+      `Restore minimum: ${review.restore_floor_bytes} bytes · Initial writer minimum: ${review.writer_floor_bytes} bytes`,
+      `Additional space before download: ${space(review.before_download)}`,
+      `Additional space before claim: ${space(review.before_claim)}`,
+      `Configuration approval SHA-256: ${review.approval_sha256}`,
+      "Estimate only. This does not measure free space, qualify storage or deploy the writer.",
     ].join("\n");
   }
   // A matching terminal replay carries no bundle. A reserved Create must include both public keys.
@@ -1036,7 +1072,7 @@
   const TD_FIELDS = ["operation", "name", "max-vectors", "resources", "secrets", "archive-target", "archive-request-id", "reader-trust", "readers-tenant", "readers-mode", "readers-min", "readers-max",
     "readers-routing", "readers-request-id", "readers-origin", "retire-tenant", "retire-receipt", "retire-reason", "ready-app", "ready-validator",
     ...TD_PREVIEW, ...TD_PROFILES.flatMap((p) => [`${p}-file`, `${p}-text`])].map(TD);
-  const TD_BUTTONS = ["check", "seed-review", "writer-review", "cancel", "create", "reader-plan", "readers", "retire", "ready"].map(TD);
+  const TD_BUTTONS = ["check", "seed-review", "writer-review", "capacity-review", "cancel", "create", "reader-plan", "readers", "retire", "ready"].map(TD);
   // Delivery (DD-002): grant fields, consent boxes, action buttons and the one-time token box.
   const TD_GRANT_FIELDS = ["grant-name", "grant-days", "grant-graphs", ...DELIVERY_OPS.map((op) => `grant-op-${op}`)].map(TD);
   const TD_DELIVERY = ["issue", "ack-confirm", "acknowledge", "replace-confirm", "replace", "token-copy", "token-dismiss",
@@ -1241,6 +1277,7 @@
       $(TD("seed-review")).disabled = $(TD("seed-review")).hidden = !reviewable;
       const transferred = allowed && shown && reviewCandidate(tdOp, 3);
       $(TD("writer-review")).disabled = $(TD("writer-review")).hidden = !transferred;
+      $(TD("capacity-review")).disabled = $(TD("capacity-review")).hidden = !transferred;
       const releasing = shown && deploymentReleasePending(tdOp);
       const resend = releasing && tdCancelSavedFor(tdOp.operation_id) !== null;
       const refused = releasing && !resend && tdCancelRefused === tdOp.operation_id;
@@ -1250,7 +1287,7 @@
         : releasing ? (resend ? tdResendHelp(tdCancelSavedFor(tdOp.operation_id), " ") : refused ? RELEASE_REFUSED : RELEASE_LOST)
         : ended ? "This operation has ended, so it cannot be cancelled. Enter another operation ID to cancel a different one."
         : reviewable ? "Review seed loss report checks the encrypted archive with the original administrator's publication approval. It does not accept loss or transfer the writer."
-        : transferred ? "Review writer configuration checks the reserved app and file hashes before the writer claims the transfer. It requires the original administrator and retained local decisions."
+        : transferred ? "The original administrator can review the reserved app and file hashes before the writer claims the transfer. After local configuration approval, review the writer's storage requirements here."
         : "Check status reads the operation's current state. Cancel reads it again, shows what will be cancelled and asks you to confirm.";
       gateDelivery(allowed, shown);
     }
@@ -1550,6 +1587,7 @@
     }, deploymentExplain);
     reviewOperation("seed-review", "seed_review", 2, seedReviewText);
     reviewOperation("writer-review", "writer_review", 3, writerReviewText);
+    reviewOperation("capacity-review", "capacity_review", 3, capacityReviewText);
     // A successor check only observes the existing admission.
     on(TD("ready"), "tdReady", async (mark) => {
       need("tenantDeployments");

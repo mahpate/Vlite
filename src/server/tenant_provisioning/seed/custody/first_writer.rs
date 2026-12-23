@@ -199,6 +199,13 @@ pub(in crate::server::tenant_provisioning) struct ReviewedWriter {
     deployment_approval_sha256: String,
 }
 
+pub(in crate::server::tenant_provisioning) struct PairedConfiguration {
+    pub(in crate::server::tenant_provisioning) transfer: LocalTransfer,
+    pub(in crate::server::tenant_provisioning) file: DecisionFile,
+    pub(in crate::server::tenant_provisioning) review: Value,
+    pub(in crate::server::tenant_provisioning) controller_pending: bool,
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(in crate::server::tenant_provisioning) enum BootstrapStep {
@@ -213,12 +220,9 @@ pub(in crate::server::tenant_provisioning) enum BootstrapStep {
     #[serde(skip)]
     ReviewWriterPaired(LocalTransfer),
     #[serde(skip)]
-    ApproveWriterPaired {
-        transfer: LocalTransfer,
-        file: DecisionFile,
-        review: Value,
-        controller_pending: bool,
-    },
+    ApproveWriterPaired(PairedConfiguration),
+    #[serde(skip)]
+    ReviewCapacityPaired(PairedConfiguration),
     Transfer {
         acknowledgement: TransferAcknowledgement,
     },
@@ -670,10 +674,11 @@ impl Request<'_> {
             | BootstrapStep::PublishPaired
             | BootstrapStep::ReviewPaired => None,
             BootstrapStep::TransferPaired(approval)
-            | BootstrapStep::ReviewWriterPaired(approval)
-            | BootstrapStep::ApproveWriterPaired {
-                transfer: approval, ..
-            } => Some(&approval.acknowledgement),
+            | BootstrapStep::ReviewWriterPaired(approval) => Some(&approval.acknowledgement),
+            BootstrapStep::ApproveWriterPaired(decision)
+            | BootstrapStep::ReviewCapacityPaired(decision) => {
+                Some(&decision.transfer.acknowledgement)
+            }
             BootstrapStep::Transfer { acknowledgement }
             | BootstrapStep::WriterPlan { acknowledgement }
             | BootstrapStep::PublishPending { acknowledgement }
@@ -763,7 +768,8 @@ impl Request<'_> {
                     | BootstrapStep::ReviewPaired
                     | BootstrapStep::TransferPaired(_)
                     | BootstrapStep::ReviewWriterPaired(_)
-                    | BootstrapStep::ApproveWriterPaired { .. }
+                    | BootstrapStep::ApproveWriterPaired(_)
+                    | BootstrapStep::ReviewCapacityPaired(_)
             );
         let check = || {
             let (current, state) = candidate_seed(ops, d.objects(), intent)?;
@@ -788,24 +794,44 @@ impl Request<'_> {
         };
         let confirm_decisions = || {
             self.confirm_pending(d)?;
-            if let BootstrapStep::TransferPaired(approval)
-            | BootstrapStep::ReviewWriterPaired(approval)
-            | BootstrapStep::ApproveWriterPaired {
-                transfer: approval, ..
-            } = step
-            {
-                if let Some(file) = self.local_publication {
-                    file.confirm(&d.custody()?, op)?;
+            match step {
+                BootstrapStep::TransferPaired(approval)
+                | BootstrapStep::ReviewWriterPaired(approval) => {
+                    if let Some(file) = self.local_publication {
+                        file.confirm(&custody, op)?;
+                    }
+                    approval.confirm(&custody, intent)?;
                 }
-                approval.confirm(&custody, intent)?;
-            }
-            if let BootstrapStep::ApproveWriterPaired { file, .. } = step {
-                file.confirm(&custody, op)?;
+                BootstrapStep::ApproveWriterPaired(decision)
+                | BootstrapStep::ReviewCapacityPaired(decision) => {
+                    self.local_publication
+                        .ok_or_else(mismatch)?
+                        .confirm(&custody, op)?;
+                    decision.transfer.confirm(&custody, intent)?;
+                    decision.file.confirm(&custody, op)?;
+                }
+                _ => {}
             }
             Ok::<_, ApiError>(())
         };
         let original = check()?;
         confirm_decisions()?;
+        let name = ops.name(op, APPROVAL);
+        let read_approval = || {
+            let approval = ops.get(&name)?.ok_or_else(|| {
+                conflict(
+                    "successor_approval_missing",
+                    "the writer configuration approval recorded before claim is required",
+                )
+            })?;
+            if approval.1.trim().is_empty() {
+                return Err(approval_mismatch());
+            }
+            Ok(approval)
+        };
+        // Bracket even the first archive read with the approval version for a live review.
+        let live_sizing = matches!(step, BootstrapStep::ReviewCapacityPaired(_));
+        let sizing_approval = live_sizing.then(read_approval).transpose()?;
         let sets = connect(&bound.archive)?;
         let (store, prefix) = sets.coordination();
         if prefix != bound.archive.prefix {
@@ -1194,7 +1220,7 @@ impl Request<'_> {
                 confirm()?;
                 let (current, version) = ops.read_journal(op)?;
                 if current != journal
-                    || (self.local_pending.is_some()
+                    || ((self.local_pending.is_some() || live_sizing)
                         && (version != journal_version
                             || version.as_deref().is_none_or(|v| v.trim().is_empty())))
                     || custody.recorded_files(ops, &bound)? != files
@@ -1245,8 +1271,8 @@ impl Request<'_> {
                     ))?,
                 })
             };
-            let name = ops.name(op, APPROVAL);
             let held = match step {
+                BootstrapStep::ReviewCapacityPaired(_) => sizing_approval,
                 BootstrapStep::CapacityRequirements { .. }
                 | BootstrapStep::ApproveDeployment { .. }
                 | BootstrapStep::PreflightWriter(_)
@@ -1257,18 +1283,7 @@ impl Request<'_> {
                 | BootstrapStep::ProbeWriter { .. }
                 | BootstrapStep::MeasureCapacity { .. }
                 | BootstrapStep::MeasureImage { .. }
-                | BootstrapStep::ReaderPlan { .. } => {
-                    let approval = ops.get(&name)?.ok_or_else(|| {
-                        conflict(
-                            "successor_approval_missing",
-                            "the writer configuration approval recorded before claim is required",
-                        )
-                    })?;
-                    if approval.1.trim().is_empty() {
-                        return Err(approval_mismatch());
-                    }
-                    Some(approval)
-                }
+                | BootstrapStep::ReaderPlan { .. } => Some(read_approval()?),
                 _ => None,
             };
             let initialization_bytes = |sha: &str, version: &str| {
@@ -1407,7 +1422,8 @@ impl Request<'_> {
             let plan = match step {
                 BootstrapStep::WriterPlan { .. }
                 | BootstrapStep::ReviewWriterPaired(_)
-                | BootstrapStep::ApproveWriterPaired { .. }
+                | BootstrapStep::ApproveWriterPaired(_)
+                | BootstrapStep::ReviewCapacityPaired(_)
                 | BootstrapStep::ApproveWriter { .. }
                 | BootstrapStep::ApproveDeployment { .. }
                 | BootstrapStep::PreflightWriter(_)
@@ -1433,15 +1449,11 @@ impl Request<'_> {
                             }
                             Some(*controller_pending)
                         }
-                        BootstrapStep::ApproveWriterPaired {
-                            review,
-                            controller_pending,
-                            ..
-                        } => {
-                            if self.local_publication.is_none() || *review != preview() {
+                        BootstrapStep::ApproveWriterPaired(decision) => {
+                            if decision.review != preview() {
                                 return Err(approval_mismatch());
                             }
-                            Some(*controller_pending)
+                            Some(decision.controller_pending)
                         }
                         _ => None,
                     };
@@ -1455,6 +1467,12 @@ impl Request<'_> {
                     }
                     if let Some(held) = &held {
                         let controller = check_mode(&draft, &held.0)?;
+                        if let BootstrapStep::ReviewCapacityPaired(decision) = step
+                            && (decision.controller_pending != controller
+                                || decision.review != preview())
+                        {
+                            return Err(approval_mismatch());
+                        }
                         if let BootstrapStep::InitializePending {
                             approval_sha256, ..
                         } = step
@@ -1618,6 +1636,27 @@ impl Request<'_> {
                             growth,
                             scratch.map(|(_, bytes)| bytes),
                         )?;
+                        if live_sizing {
+                            let peak = |phase: &str| {
+                                json!({
+                                    "additional_bytes":sized[phase]["additional_bytes"],
+                                    "additional_inodes":sized[phase]["additional_inodes"],
+                                })
+                            };
+                            let result = json!({
+                                "epoch":live.epoch, "qualified":false, "deployable":false,
+                                "authority_revision":live.revision,
+                                "approval_sha256":sha256_hex(&held.0),
+                                "emptydir_allowance_bytes":sized["writer"]["emptydir_allowance_bytes"],
+                                "restore_floor_bytes":sized["restore"]["floor_bytes"],
+                                "writer_floor_bytes":sized["writer_floor_bytes"],
+                                "minimum_budget_bytes":sized["minimum_budget_bytes"],
+                                "before_download":peak("before_download"),
+                                "before_claim":peak("before_claim"),
+                            });
+                            confirm()?;
+                            return Ok(Outcome::Plan(result));
+                        }
                         let requirements = json!({
                             "stage":"capacity_requirements",
                             "schema":"vlite.seed-successor-capacity/1",

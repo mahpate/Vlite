@@ -441,6 +441,17 @@ fn watched_configuration_requires_current_private_review_and_preserves_the_first
     let review = preview(StatusReview::Writer);
     let decision =
         configuration_decision(&intent, &grant.to_string(), &transfer.to_string(), &review);
+    rest.app =
+        crate::server::configured_routes(rest.service.clone().with_tenant_deployments(d.clone()));
+    let admin = dir.path().to_owned();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .on_thread_start(move || model_overlay(&admin))
+        .enable_all()
+        .build()
+        .unwrap();
+    let route = format!("/v1/admin/tenant-deployment-operations/{op}?capacity_review=true");
+    let sizing = || rt.block_on(rest.call("GET", &route, None));
+    assert_eq!(sizing().1["error"]["code"], "capacity_review_unbound");
     let journal = d.ops.read_journal(op).unwrap();
     let control = d.objects.read().unwrap().1;
     watch.poll(&d, Some(&log)).unwrap();
@@ -498,12 +509,46 @@ fn watched_configuration_requires_current_private_review_and_preserves_the_first
         rearm(&mut watch);
     }
     write("configuration", &decision);
+    assert_eq!(sizing().1["error"]["code"], "successor_approval_missing");
     watch.poll(&d, Some(&log)).unwrap();
     let recorded = d.ops.get(&approval).unwrap().unwrap();
     let stored: Value = serde_json::from_slice(&recorded.0).unwrap();
     assert_eq!(stored["approval"], review["approval_draft"]);
     assert_eq!(stored["schema"], "vlite.seed-successor-approval/2");
     assert_eq!(stored["controller_pending"], true);
+    let (status, response) = sizing();
+    assert_eq!(status, StatusCode::OK, "{}", response["error"]);
+    let sized = &response["capacity_review"];
+    assert_eq!(
+        bootstrap_writer::publication_review(&d, &intent, "another-admin", StatusReview::Capacity)
+            .unwrap_err()
+            .code,
+        "capacity_review_unbound"
+    );
+    assert_eq!(sized["approval_sha256"], sha256_hex(&recorded.0));
+    assert_eq!(sized["authority_revision"], review["authority_revision"]);
+    assert_eq!(sized["qualified"], false);
+    assert_eq!(sized["deployable"], false);
+    assert_eq!(sizing().1, response);
+    assert_eq!(d.ops.get(&approval).unwrap().unwrap(), recorded);
+    for (field, value) in [
+        ("transfer_sha256", json!("f".repeat(64))),
+        ("writer_review", json!({})),
+        ("controller_pending", json!(false)),
+    ] {
+        let mut wrong = decision.clone();
+        wrong[field] = value;
+        write("configuration", &wrong);
+        assert_eq!(sizing().0, StatusCode::CONFLICT, "{field}");
+    }
+    write("configuration", &decision);
+    let file = path("configuration");
+    data.hook(Op::Get, "", move || {
+        let saved = file.with_extension("replaced");
+        fs::rename(&file, &saved).unwrap();
+        fs::copy(saved, file).unwrap();
+    });
+    assert_eq!(sizing().0, StatusCode::CONFLICT);
     let restart = || {
         let mut watch = PublicationWatch::default();
         watch.poll(&d, Some(&log)).unwrap();
@@ -520,6 +565,15 @@ fn watched_configuration_requires_current_private_review_and_preserves_the_first
     assert_eq!(d.objects.read().unwrap().1, control);
     assert!(seed::custody::first_writer::initialization_unused(&d.ops, op).unwrap());
     assert!(!seed::custody::delivery::recorded(&d.ops, op).unwrap());
+    write("configuration", &decision);
+    let memory = rest.memory.clone();
+    let name = approval.clone();
+    data.hook(Op::Get, "", move || {
+        memory.set_raw(&name, &memory.raw(&name).unwrap());
+    });
+    let (status, stale) = sizing();
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(stale.get("capacity_review").is_none());
 }
 
 #[test]
@@ -1213,6 +1267,7 @@ fn issue_running(rest: &mut Fixture, d: Arc<Deployments>, name: &str) -> (Intent
         ("step", json!({"kind":"publish_paired"})),
         ("step", json!({"kind":"review_paired"})),
         ("step", json!({"kind":"review_writer_paired"})),
+        ("step", json!({"kind":"review_capacity_paired"})),
         ("step", json!({"kind":"approve_writer_paired"})),
         ("step", json!({"kind":"transfer_paired"})),
         ("step", json!({"kind":"transfer"})),
@@ -1649,6 +1704,11 @@ fn check_successor_https(
                 .build()
                 .unwrap();
             let path = format!("/v1/admin/tenant-deployment-operations/{op}/ready");
+            let sizing =
+                format!("/v1/admin/tenant-deployment-operations/{op}?capacity_review=true");
+            let (status, refused) = rt.block_on(rest.call("GET", &sizing, None));
+            assert_eq!(status, StatusCode::CONFLICT, "no sizing after writer claim");
+            assert!(refused.get("capacity_review").is_none());
             let body =
                 json!({"writer_app":plan["app_resource_id"], "validator":input["validator"]});
             assert_eq!(
@@ -3822,6 +3882,7 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
     let tenant;
     let published;
     let writer_review;
+    let capacity_review;
     let live_approval;
     let live_revision;
     let spent;
@@ -3868,6 +3929,13 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             .unwrap();
         let path = format!("/v1/admin/tenant-deployment-operations/{op}?seed_review=true");
         let review_path = format!("/v1/admin/tenant-deployment-operations/{op}?writer_review=true");
+        let capacity_path =
+            format!("/v1/admin/tenant-deployment-operations/{op}?capacity_review=true");
+        assert_eq!(
+            rt.block_on(rest.call_as(None, "GET", &capacity_path, None))
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
         assert_eq!(
             rt.block_on(rest.call_as(None, "GET", &review_path, None)).0,
             StatusCode::UNAUTHORIZED
@@ -4045,6 +4113,18 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             std::thread::sleep(std::time::Duration::from_millis(100));
         };
         assert!(!live_approval.1.trim().is_empty());
+        let authority = connect(&target).unwrap().read_authority().unwrap();
+        let source_version = d.objects.read().unwrap().1;
+        let (code, response) = rt.block_on(rest.call("GET", &capacity_path, None));
+        assert_eq!(code, StatusCode::OK, "{}", response["error"]);
+        assert_eq!(response["operation"], status);
+        capacity_review = response["capacity_review"].clone();
+        assert_eq!(d.ops.get(&name).unwrap().unwrap(), live_approval);
+        assert_eq!(
+            connect(&target).unwrap().read_authority().unwrap(),
+            authority
+        );
+        assert_eq!(d.objects.read().unwrap().1, source_version);
         assert_eq!(d.ops.read_journal(op).unwrap(), settled);
         assert_eq!(rt.block_on(rest.status(op)), status);
         assert!(seed::custody::first_writer::initialization_unused(&d.ops, op).unwrap());
@@ -4344,6 +4424,21 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
     let mut sizing = launch.clone();
     sizing["step"]["kind"] = json!("capacity_requirements");
     let sized = plan(&sizing).unwrap();
+    let requirements = &sized["bootstrap"];
+    assert_eq!(
+        capacity_review,
+        json!({
+            "epoch":2, "qualified":false, "deployable":false,
+            "authority_revision":requirements["authority_revision"],
+            "approval_sha256":requirements["approval_sha256"],
+            "emptydir_allowance_bytes":requirements["writer"]["emptydir_allowance_bytes"],
+            "restore_floor_bytes":requirements["restore"]["floor_bytes"],
+            "writer_floor_bytes":requirements["writer_floor_bytes"],
+            "minimum_budget_bytes":requirements["minimum_budget_bytes"],
+            "before_download":requirements["before_download"],
+            "before_claim":requirements["before_claim"],
+        })
+    );
     let scratch = tempfile::tempdir().unwrap();
     let mut measure = sizing.clone();
     measure["step"]["kind"] = json!("measure_image");

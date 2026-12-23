@@ -2038,6 +2038,16 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   immutable approval write. Reuse CLI approval bytes and conflict handling.
   Refusal waits for withdrawal or restart. No HTTP approval, automatic
   Pending initialization, ARM access or change to the reservation or route.
+- **Live sizing:** the original administrator can request
+  `?capacity_review=true` from the operation GET after dynamic configuration
+  approval and before claim. Require the three retained private decisions,
+  exact regenerated writer review and approved Pending mode, unchanged
+  approval bytes and ETag, journal version and unclaimed E2. No Pending
+  grant is needed. Return only the epoch, revision, approval digest,
+  allowance, restore and writer floors, minimum restart budget, two
+  incremental space estimates and false qualification/deployment flags.
+  Use the CLI calculation under the running controller lock. No scratch
+  paths, measurements, mutations, ARM calls or implicit approvals.
 - **Capacity requirements (partial):** `capacity_requirements` takes only
   the original acknowledgement. It rederives the review against the
   unclaimed E2 and requires the exact recorded approval with a version,

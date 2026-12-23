@@ -6,7 +6,7 @@ use crate::server::{
 };
 use seed::custody::first_writer::{
     BootstrapStep as Step, DecisionFile, DecisionKind, LocalPending, LocalTransfer, Outcome,
-    Platform, Probe, Request,
+    PairedConfiguration, Platform, Probe, Request,
 };
 
 #[derive(Deserialize)]
@@ -519,6 +519,20 @@ struct Configuration {
     transfer: LocalTransfer,
 }
 
+impl Configuration {
+    fn into_pair(self) -> (Publication, PairedConfiguration) {
+        (
+            self.grant,
+            PairedConfiguration {
+                transfer: self.transfer,
+                file: self.file,
+                review: self.doc.writer_review,
+                controller_pending: self.doc.controller_pending,
+            },
+        )
+    }
+}
+
 fn read_configuration(
     d: &Deployments,
     grants: &WriterPublications,
@@ -569,36 +583,27 @@ fn local_configuration(
         return Ok(false);
     }
     let intent = load(d, op)?;
-    let Some(Configuration {
-        file,
-        doc,
-        grant,
-        transfer,
-    }) = read_configuration(d, grants, &intent, Some(publication_sha256))?
+    let Some(configuration) = read_configuration(d, grants, &intent, Some(publication_sha256))?
     else {
         return Ok(false);
     };
+    let (grant, decision) = configuration.into_pair();
     let request = grant.request(&intent)?;
     let mut event = action_event(
         "operator:local-writer-configuration",
         op,
         "bootstrap-writer-approve-configuration",
     );
-    event["approval_sha256"] = json!(file.digest);
+    event["approval_sha256"] = json!(decision.file.digest);
     event["publication_sha256"] = json!(publication_sha256);
-    event["transfer_sha256"] = json!(transfer.file.digest);
+    event["transfer_sha256"] = json!(decision.transfer.file.digest);
     let audit_failed = || internal("cannot audit the local writer configuration");
     log.ok_or_else(audit_failed)?
         .append(event, true)
         .map_err(|_| audit_failed())?;
     match request.execute(
         d,
-        &Step::ApproveWriterPaired {
-            transfer,
-            file,
-            review: doc.writer_review,
-            controller_pending: doc.controller_pending,
-        },
+        &Step::ApproveWriterPaired(decision),
         None,
         |t| controller_archive(d, t, &grants.controller),
         || Err(proof_refused()),
@@ -882,13 +887,28 @@ pub(super) fn publication_review(
             "writer_review_unbound",
             "review requires the original administrator, publication approval and local transfer decision",
         ),
+        StatusReview::Capacity => conflict(
+            "capacity_review_unbound",
+            "sizing requires the original administrator and retained local writer configuration decisions",
+        ),
     };
     let op = &intent.operation_id;
     let grants = d.writer_publications.as_ref().ok_or_else(unbound)?;
     if intent.principal != actor {
         return Err(unbound());
     }
-    let local = Publication::local(d, grants, op).map_err(|_| unbound())?;
+    let (local, configuration) = if matches!(review, StatusReview::Capacity) {
+        let (grant, decision) = read_configuration(d, grants, intent, None)
+            .map_err(|_| unbound())?
+            .ok_or_else(unbound)?
+            .into_pair();
+        (Some(grant), Some(decision))
+    } else {
+        (
+            Publication::local(d, grants, op).map_err(|_| unbound())?,
+            None,
+        )
+    };
     let grant = grants
         .approvals
         .get(op)
@@ -898,6 +918,7 @@ pub(super) fn publication_review(
     let request = grant.request(intent).map_err(|_| unbound())?;
     let step = match review {
         StatusReview::Seed => Step::ReviewPaired,
+        StatusReview::Capacity => Step::ReviewCapacityPaired(configuration.ok_or_else(unbound)?),
         StatusReview::Writer => {
             if !grants.local_transfers.contains(op)
                 && !grant.local.as_ref().is_some_and(|g| g.watch_transfer)
@@ -927,6 +948,9 @@ pub(super) fn publication_review(
                 match review {
                     StatusReview::Seed => "could not verify the settled first writer publication",
                     StatusReview::Writer => "could not verify the transferred writer configuration",
+                    StatusReview::Capacity => {
+                        "could not verify the approved writer storage requirements"
+                    }
                 },
             )
         })?;
@@ -1146,7 +1170,8 @@ pub(super) fn execute_over<'a>(
         Step::PublishPaired
         | Step::ReviewPaired
         | Step::ReviewWriterPaired(_)
-        | Step::ApproveWriterPaired { .. }
+        | Step::ApproveWriterPaired(_)
+        | Step::ReviewCapacityPaired(_)
         | Step::TransferPaired(_)
         | Step::InitializePending { .. } => {
             return Err(state_invalid());
