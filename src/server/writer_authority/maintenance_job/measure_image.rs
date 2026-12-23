@@ -6,10 +6,14 @@ use crate::server::{
     authority::{HeadRef, Phase, Record},
     cloud_backup::{self as cloud, Sets, archive::RestorePlan, work::Spool},
     freshness_clock, ops,
-    writer_authority::{check_fetched, image, mismatch, restore_error},
+    writer_authority::{
+        ClaimedAttempt, check_fetched, image,
+        image::capacity::{CapacityFile, Volume},
+        mismatch, restore_error,
+    },
 };
 
-const USAGE: &str = "vlite-server maintenance measure-image --target-file <json> [--shared-key-file <path>] --work-dir <empty-dir> --scratch-bytes <n> --expected-epoch <n> --expected-revision <32 lowercase hex> [--encryption-key-file <path>]";
+const USAGE: &str = "vlite-server maintenance measure-image --target-file <json> [--shared-key-file <path>] --work-dir <empty-dir> --scratch-bytes <n> --expected-epoch <n> --expected-revision <32 lowercase hex> [--encryption-key-file <path>] [--writer-image-capacity-file <json> --archive-policy-file <json>]";
 
 pub(super) fn command(
     args: &[OsString],
@@ -28,6 +32,8 @@ pub(super) fn command(
             "--expected-epoch",
             "--expected-revision",
             "--encryption-key-file",
+            "--writer-image-capacity-file",
+            "--archive-policy-file",
         ],
         USAGE,
     )?;
@@ -54,14 +60,35 @@ pub(super) fn command(
     let key = encryption_key(values.remove("--encryption-key-file"), env)?
         .ok_or_else(|| invalid("an encryption key is required"))?;
     let shared = values.remove("--shared-key-file").map(PathBuf::from);
+    let capacity = values.remove("--writer-image-capacity-file");
+    let policy = values.remove("--archive-policy-file");
+    if capacity.is_some() != policy.is_some() {
+        return Err(invalid(
+            "--writer-image-capacity-file and --archive-policy-file must be supplied together",
+        ));
+    }
     check_scratch(&work)?;
-    let WriterAuthority { store, sets, .. } = connect(&target, shared.as_deref())?;
-    let observed = store.read().map_err(describe)?;
+    let mut authority = connect(&target, shared.as_deref())?;
+    let trial = if let (Some(capacity), Some(policy)) = (capacity, policy) {
+        authority.validate_archive_policy(Path::new(&policy))?;
+        let limits = authority
+            .policy
+            .as_ref()
+            .and_then(|policy| policy.disposable_writer)
+            .filter(|limits| limits.max_unarchived_bytes > 0 && limits.max_unarchived_commits > 0)
+            .ok_or_else(|| invalid("a replacement needs positive disposable_writer limits"))?;
+        Some(Trial::Replacement {
+            file: Box::new(CapacityFile::load(Path::new(&capacity))?),
+            growth: limits.max_unarchived_bytes,
+        })
+    } else {
+        None
+    };
+    let observed = authority.store.read().map_err(describe)?;
     if observed.record.epoch != epoch || observed.record.revision != revision {
         return Err(conflict());
     }
-    measure_encrypted_image(&sets, &observed, &key, &work, budget, now, None)
-        .map(|(report, _)| report)
+    measure(&authority.sets, &observed, &key, &work, budget, now, trial).map(|(report, _)| report)
 }
 
 fn conflict() -> String {
@@ -132,7 +159,7 @@ impl CapacityTrial<'_> {
         usage: Option<image::capacity::Usage>,
     ) -> Result<(image::capacity::CapacityFile, Value), String> {
         use crate::server::image_quarantine::CapacitySample;
-        use image::capacity::{CapacityFile, admit, generator};
+        use image::capacity::{admit, generator};
 
         let invalid =
             || image::capacity_invalid("the candidate record or executable does not match");
@@ -191,8 +218,7 @@ impl CapacityTrial<'_> {
         }
         // The empty scratch measurement excludes the replacement writer's
         // own files. Check the whole mounted envelope, not just seed growth.
-        crate::server::writer_authority::ClaimedAttempt::baseline_fit(&file, ceiling, self.growth)
-            .map_err(|_| insufficient())?;
+        ClaimedAttempt::baseline_fit(&file, ceiling, self.growth).map_err(|_| insufficient())?;
         // Unlike the running writer, this scratch root does not yet hold
         // capacity-v1, its lock, volume identity and ledger. Their bytes
         // are in the restart budget checked above, but not their inodes.
@@ -204,12 +230,7 @@ impl CapacityTrial<'_> {
             ..fresh
         };
         admit(&opened, &restore).map_err(|_| insufficient())?;
-        crate::server::writer_authority::ClaimedAttempt::admit_planned(
-            &opened,
-            ceiling,
-            self.growth,
-        )
-        .map_err(|_| insufficient())?;
+        ClaimedAttempt::admit_planned(&opened, ceiling, self.growth).map_err(|_| insufficient())?;
         let report = json!({
             "record_sha256":self.record_sha256, "measurement_line":line,
             "measurement_sha256":file.measurement_sha256, "capacity_file_sha256":file.file_sha256,
@@ -218,6 +239,47 @@ impl CapacityTrial<'_> {
         });
         Ok((file, report))
     }
+}
+
+enum Trial<'a> {
+    Seed(CapacityTrial<'a>),
+    Replacement {
+        file: Box<CapacityFile>,
+        growth: u64,
+    },
+}
+
+fn check_replacement(
+    dir: &Path,
+    plan: RestorePlan,
+    file: &CapacityFile,
+    growth: u64,
+) -> Result<Value, String> {
+    let peak = file.restore_peak(&plan).map_err(|_| {
+        restore_error(image::space_error(
+            "the archive exceeds the replacement restore envelope",
+        ))
+    })?;
+    // Sample a genuine fresh ledger on this filesystem, then remove it
+    // before the exercise counts the restored database and both spools.
+    let ledger = cloud::private_dir(dir, "replacement-").map_err(io("create replacement root"))?;
+    let result = (|| {
+        let root = image::validate_root(ledger.path())?;
+        file.check_platform(&root).map_err(|_| {
+            image::capacity_invalid("the replacement platform or executable differs")
+        })?;
+        let volume = Volume::open(&root, file).map_err(|error| {
+            image::capacity_refusal("open the replacement capacity ledger", &error, false)
+        })?;
+        ClaimedAttempt::admit_keyed_restore(&volume, plan, &peak, growth)
+    })();
+    ledger.close().map_err(io("remove replacement root"))?;
+    let required = result?;
+    Ok(json!({
+        "writer_profile":"disposable-v1", "capacity_file_sha256":file.file_sha256,
+        "growth_bytes":growth, "budget_bytes":file.budget_bytes,
+        "restart_budget_bytes":required
+    }))
 }
 
 /// Keep the resolved key in custody and use only the caller's archive
@@ -230,7 +292,27 @@ pub(in crate::server) fn measure_encrypted_image(
     budget: u64,
     now: u64,
     trial: Option<CapacityTrial<'_>>,
-) -> Result<(Value, Option<image::capacity::CapacityFile>), String> {
+) -> Result<(Value, Option<CapacityFile>), String> {
+    measure(
+        sets,
+        observed,
+        key,
+        work,
+        budget,
+        now,
+        trial.map(Trial::Seed),
+    )
+}
+
+fn measure(
+    sets: &Sets,
+    observed: &Observed,
+    key: &crate::EncryptionKey,
+    work: &Path,
+    budget: u64,
+    now: u64,
+    trial: Option<Trial<'_>>,
+) -> Result<(Value, Option<CapacityFile>), String> {
     check_scratch(work)?;
     let scratch = cloud::private_dir(work, "encrypted-exercise-").map_err(io("create scratch"))?;
     let result = (|| {
@@ -283,14 +365,22 @@ pub(in crate::server) fn measure_encrypted_image(
             )));
         }
         image::check_space(dir, required)?;
-        let candidate = trial
-            .map(|input| input.check(&root, plan, &platform, volume))
-            .transpose()?;
+        let candidate = match trial {
+            Some(Trial::Seed(input)) => {
+                let (file, report) = input.check(&root, plan, &platform, volume)?;
+                Some((file, "capacity_trial", report))
+            }
+            Some(Trial::Replacement { file, growth }) => {
+                let report = check_replacement(dir, plan, &file, growth)?;
+                Some((*file, "replacement_check", report))
+            }
+            None => None,
+        };
         let scratch = Scratch {
             dir,
             budget,
             payload: required - cloud::RESTORE_SPACE_MARGIN,
-            candidate: candidate.as_ref().map(|(file, _)| file),
+            candidate: candidate.as_ref().map(|(file, _, _)| file),
         };
         if candidate.is_some() {
             scratch.check(scratch.payload, 3)?;
@@ -323,8 +413,8 @@ pub(in crate::server) fn measure_encrypted_image(
         report["available_inodes"] = json!(volume.available_inodes);
         report["total_bytes"] = json!(volume.total_bytes);
         report["total_inodes"] = json!(volume.total_inodes);
-        let file = candidate.map(|(file, evidence)| {
-            report["capacity_trial"] = evidence;
+        let file = candidate.map(|(file, field, evidence)| {
+            report[field] = evidence;
             file
         });
         Ok((report, file))

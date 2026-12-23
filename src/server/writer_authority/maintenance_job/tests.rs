@@ -1519,6 +1519,10 @@ fn encrypted_fixture(unarchived: bool) -> Encrypted {
         }
         db.close().unwrap();
     }
+    encrypted_files(ha)
+}
+
+fn encrypted_files(ha: crate::server::backup_policy::tests::Env) -> Encrypted {
     let dir = tempfile::tempdir().unwrap();
     let target = dir.path().join("target.json");
     std::fs::write(
@@ -1747,6 +1751,169 @@ fn measure_image_rehearses_the_encrypted_head_without_claiming_or_installing() {
             .unwrap_err()
             .starts_with("writer_authority_conflict:")
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn measure_image_checks_checkpoint_replacement_before_pinning_or_downloading() {
+    use crate::server::{
+        backup_policy::{
+            Handle,
+            tests::{archiving, encrypted_ha},
+        },
+        writer_authority::image::capacity,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let key = crate::EncryptionKey::from_bytes(KEY);
+    let (ha, store) = encrypted_ha(&key, archiving());
+    let handle = Handle::new(&ha.service);
+    ha.runtime.run_now(&handle).unwrap();
+    let baseline = store.read().unwrap().record.head.unwrap();
+    ha.service
+        .database
+        .write()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .put(5, &[1.0, 2.0, 3.0], b"checkpoint")
+        .unwrap();
+    ha.runtime.archive_now(&handle).unwrap();
+    let e = encrypted_files(ha);
+    let before = store.read().unwrap();
+    let head = before.record.head.as_ref().unwrap();
+    assert_eq!(head.set_id, baseline.set_id);
+    let plan = encrypted_authority(&e, None)
+        .sets
+        .restore_plan_with_key(head, Some(&key))
+        .unwrap();
+    assert!(plan.segments > 0);
+    let names = e.ha.meta.names();
+    let scratch = tempfile::tempdir().unwrap();
+    let file = e._dir.path().join("capacity.json");
+    let policy = e._dir.path().join("policy.json");
+    let growth = 1 << 20;
+    let mut document = json!({
+        "schema":"vlite.writer-image-capacity/1", "writer_profile":"disposable-v1",
+        "measurement_profile_id":"checkpoint", "measurement_sha256":"a".repeat(64),
+        "platform":capacity::observe_platform(scratch.path()).unwrap(),
+        "budget_bytes":128 << 20, "overhead_bytes":2 << 20, "free_reserve_bytes":1 << 20,
+        "restore_envelope":{
+            "max_database_bytes":plan.database + plan.segments,
+            "max_bundle_bytes":crate::server::recovery_bundle::MAX_BYTES,
+            "max_replay_segment_bytes":plan.segments, "max_restored_bytes":plan.database + plan.segments,
+            "additional_peak_bytes":80 << 20, "additional_peak_inodes":16
+        }
+    });
+    let mut proposed = json!({
+        "target":encrypted_authority(&e, None).target,"enabled":true,"drill_every":0,
+        "archive":{"enabled":true,"interval_secs":60},
+        "disposable_writer":{"max_unarchived_commits":8,"max_unarchived_bytes":growth}
+    });
+    let measure = |doc: &Value, policy_doc: &Value, extra: &[&str]| {
+        std::fs::write(&file, doc.to_string()).unwrap();
+        std::fs::write(&policy, policy_doc.to_string()).unwrap();
+        let mut args = [
+            "measure-image",
+            "--target-file",
+            db_arg(&e.target),
+            "--work-dir",
+            db_arg(scratch.path()),
+            "--expected-epoch",
+            "1",
+            "--expected-revision",
+            &before.record.revision,
+            "--scratch-bytes",
+            "134217728",
+        ]
+        .map(OsString::from)
+        .to_vec();
+        args.extend(extra.iter().map(OsString::from));
+        let result = maintenance_command_with(
+            &args,
+            hex_env(&KEY),
+            |_, _| Ok(encrypted_authority(&e, None)),
+            || NOON,
+        );
+        assert_eq!(store.read().unwrap(), before);
+        assert_eq!(e.ha.meta.names(), names);
+        assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0);
+        result
+    };
+    let flags = [
+        "--writer-image-capacity-file",
+        db_arg(&file),
+        "--archive-policy-file",
+        db_arg(&policy),
+    ];
+    for half in flags.chunks(2) {
+        assert_eq!(
+            code(&measure(&document, &proposed, half).unwrap_err()),
+            "invalid_arguments"
+        );
+    }
+    let result = measure(&document, &proposed, &flags).unwrap();
+    assert_eq!(result["qualified"], false);
+    assert!(result["writer_profile"].is_null());
+    assert_eq!(result["segment_bytes"], plan.segments);
+    assert_eq!(result["sequence"], head.sequence);
+    assert!(result["restored_bytes"].as_u64().unwrap() > plan.database);
+    assert!(result.get("capacity_trial").is_none());
+    let checked = &result["replacement_check"];
+    assert_eq!(
+        checked["capacity_file_sha256"],
+        sha_hex(document.to_string().as_bytes())
+    );
+    assert_eq!(checked["growth_bytes"], growth);
+    let required = checked["restart_budget_bytes"].as_u64().unwrap();
+    document["budget_bytes"] = json!(required);
+    measure(&document, &proposed, &flags).unwrap();
+
+    // The checkpoint index is also a content-addressed object. Only the
+    // baseline's chain digest names the database download.
+    let payload = format!("/objects/{}", baseline.chain_sha256);
+    let downloaded = std::sync::Arc::new(AtomicBool::new(false));
+    let seen = downloaded.clone();
+    e.ha.data.hook(Op::Get, &payload, move || {
+        seen.store(true, Ordering::SeqCst)
+    });
+    e.ha.meta
+        .fault(Op::Put, "reader-pins/", Fault::Refuse, 0, 1);
+    let refuse = |doc: &Value, policy: &Value, expected| {
+        let error = measure(doc, policy, &flags).unwrap_err();
+        assert_eq!(code(&error), expected, "{error}");
+    };
+    let mut bad = document.clone();
+    bad["budget_bytes"] = json!(required - 1);
+    refuse(&bad, &proposed, "writer_image_space_insufficient");
+    bad = document.clone();
+    bad["restore_envelope"]["max_replay_segment_bytes"] = json!(plan.segments - 1);
+    refuse(&bad, &proposed, "writer_image_space_insufficient");
+    bad = document.clone();
+    bad["platform"]["binary_sha256"] = json!("0".repeat(64));
+    refuse(&bad, &proposed, "writer_image_capacity_invalid");
+    bad = document.clone();
+    bad["free_reserve_bytes"] = json!(u64::MAX);
+    refuse(&bad, &proposed, "writer_image_space_insufficient");
+    bad = document.clone();
+    bad["restore_envelope"]["additional_peak_inodes"] = json!(u64::MAX);
+    refuse(&bad, &proposed, "writer_image_space_insufficient");
+    refuse(&json!({}), &proposed, "writer_image_capacity_invalid");
+    let mut wrong = proposed.clone();
+    wrong["target"]["prefix"] = json!("vlite/other/");
+    refuse(&document, &wrong, "writer_authority_target_mismatch");
+    wrong = proposed.clone();
+    wrong["disposable_writer"]["max_unarchived_bytes"] = json!(0);
+    refuse(&document, &wrong, "invalid_arguments");
+    refuse(&document, &proposed, "cloud_store_failed");
+    assert!(!downloaded.load(Ordering::SeqCst));
+    measure(&document, &proposed, &flags).unwrap();
+    assert!(downloaded.load(Ordering::SeqCst));
+    proposed
+        .as_object_mut()
+        .unwrap()
+        .remove("disposable_writer");
+    refuse(&document, &proposed, "invalid_arguments");
 }
 
 #[cfg(target_os = "linux")]

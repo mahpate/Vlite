@@ -2135,6 +2135,18 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   but per-phase cgroup readings were not. Both scoped Blob prefixes
   were empty after cleanup and the terminal Job was retired. This was
   one replica, not a `DisposableV1` launch or independent quota proof.
+- **Checkpointed replacement check (partial):** `maintenance measure-image`
+  accepts `--writer-image-capacity-file` and `--archive-policy-file` only
+  together. Require a matching archive target and positive disposable
+  limits. After reading archive metadata, charge the encoded checkpoint
+  tail and check the proposed envelope, executable and filesystem. Use a
+  temporary native ledger and the keyed writer's pre-download admission
+  before pinning or fetching the database. Remove the ledger and enforce
+  both scratch and candidate limits through replay and both spools.
+  `replacement_check` identifies the proposed profile and exact file hash,
+  growth window, budget and logical restart floor, separately from the
+  source profile. This does not qualify the measurement, change seed-only
+  controller admission or authorize serving.
 - **Memory attribution and storage visibility (partial):** resolve the
   process's v1 memory or v2 membership relative to a unique matching
   controller mount root, at path-component boundaries. Verify the PID

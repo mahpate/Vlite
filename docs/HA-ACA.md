@@ -491,6 +491,7 @@ vlite-server maintenance measure-image --target-file <archive-target.json>
   --work-dir <empty-dir> --scratch-bytes <limit>
   --expected-epoch <epoch> --expected-revision <revision>
   --encryption-key-file <path>
+  [--writer-image-capacity-file <capacity.json> --archive-policy-file <policy.json>]
 ```
 
 For the local emulator only, also provide `--shared-key-file`. The command
@@ -507,6 +508,32 @@ The job authenticates the restored ciphertext, rereads the opened image and
 verifies two simultaneous snapshot copies. It removes its private scratch
 directory and releases its pin. If interrupted, inspect retained files and
 pins before retrying; never assume that age proves they are unused.
+
+To check a proposed `disposable-v1` replacement, supply **both** optional
+files. The policy must match the archive target, enable archival and set
+positive `disposable_writer.max_unarchived_commits` and
+`disposable_writer.max_unarchived_bytes`. The latter is the growth window.
+Omit both files for a scratch-only exercise.
+
+Before creating a reader pin or downloading the database, the command
+reads the manifest and any checkpoint index. It charges the full encoded
+segment lengths, not just the bytes replay will append. It checks the
+restore envelope, executable and platform, then opens a fresh capacity
+ledger under scratch. The writer's startup checks use that volume's
+allocated blocks, free bytes and inodes to check restore, claim, baseline
+publication and first-write headroom. The ledger is removed before replay.
+The exercise continues to enforce the candidate budget and free reserve
+as well as the separate scratch limit.
+
+On success, `replacement_check` reports `writer_profile` (`disposable-v1`),
+`capacity_file_sha256`, `growth_bytes`, `budget_bytes` and
+`restart_budget_bytes`. The last field is a logical floor for restarting
+this archive with the proposed envelope and overhead, not a reservation
+or a guarantee that another write fits. Free reserve is additional.
+The top-level `writer_profile` still describes the source (`null` for
+Legacy). The check does not attest the input measurement, replace the
+controller's seed-only `capacity_trial` or enable encrypted writer startup.
+`qualified` remains `false`.
 
 `vlite.encrypted-image-exercise/1` reports the executable and filesystem,
 archive identity and sizes, and the caller's `scratch_limit_bytes`. Each

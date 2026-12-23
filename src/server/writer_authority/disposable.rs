@@ -380,21 +380,7 @@ impl WriterAuthority {
                 .and_then(|policy| policy.disposable_writer)
                 .ok_or(NEEDS_BUDGET)?
                 .max_unarchived_bytes;
-            let refuse = |error| {
-                image::capacity_refusal(
-                    "hold the encrypted restore's first publication and first write",
-                    &error,
-                    true,
-                )
-            };
-            let database = plan
-                .database
-                .checked_add(plan.segments)
-                .ok_or_else(|| refuse(Unknown::Capacity))?;
-            ClaimedAttempt::baseline_fit(capacity, database, growth).map_err(refuse)?;
-            let sample = volume.sample().map_err(refuse)?;
-            image::capacity::admit(&sample, &peak).map_err(refuse)?;
-            ClaimedAttempt::admit_planned(&sample, database, growth).map_err(refuse)?;
+            ClaimedAttempt::admit_keyed_restore(&volume, plan, &peak, growth)?;
         }
         // Review G6: the nonce and the attempt's paths, with no filesystem
         // effect. The restore's injection registration (its staging path
@@ -854,7 +840,7 @@ impl ClaimedAttempt {
         )
     }
 
-    pub(super) fn baseline_fit(file: &CapacityFile, database: u64, growth: u64) -> Evidence<()> {
+    pub(super) fn baseline_fit(file: &CapacityFile, database: u64, growth: u64) -> Evidence<u64> {
         let restore = file.restore_peak(&Self::baseline_restore(database))?;
         let required = Self::restart_budget(
             database,
@@ -865,7 +851,33 @@ impl ClaimedAttempt {
         if required > file.budget_bytes {
             return Err(Unknown::Capacity);
         }
-        Ok(())
+        Ok(required)
+    }
+
+    /// Both a real attempt and an offline exercise check the encoded tail
+    /// before download. The logical restart floor is not a space reservation.
+    pub(super) fn admit_keyed_restore(
+        volume: &Volume,
+        plan: RestorePlan,
+        peak: &Peak,
+        growth: u64,
+    ) -> Result<u64, String> {
+        let refuse = |error| {
+            image::capacity_refusal(
+                "hold the encrypted restore's first publication and first write",
+                &error,
+                true,
+            )
+        };
+        let database = plan
+            .database
+            .checked_add(plan.segments)
+            .ok_or_else(|| refuse(Unknown::Capacity))?;
+        let required = Self::baseline_fit(volume.file(), database, growth).map_err(refuse)?;
+        let sample = volume.sample().map_err(refuse)?;
+        image::capacity::admit(&sample, peak).map_err(refuse)?;
+        Self::admit_planned(&sample, database, growth).map_err(refuse)?;
+        Ok(required)
     }
 
     /// Only a new mutation needs another logical growth window. Restarting
@@ -876,7 +888,7 @@ impl ClaimedAttempt {
         growth: u64,
     ) -> Evidence<()> {
         let grown = database.checked_add(growth).ok_or(Unknown::Capacity)?;
-        Self::baseline_fit(file, grown, growth)
+        Self::baseline_fit(file, grown, growth).map(|_| ())
     }
 
     pub(in crate::server) fn can_recover(&self, plan: &RestorePlan) -> bool {
