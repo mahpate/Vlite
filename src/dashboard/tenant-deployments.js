@@ -80,6 +80,10 @@
     operation_state_invalid: "A stored operation record is damaged. Nothing changed; check the server log.",
     seed_review_unbound: "Use the administrator account that created this tenant. The controller needs the matching writer publication approval.",
     seed_review_stale: "The operation changed during review. Check status again before reviewing the report.",
+    reader_plan_unbound: "Use the original Create administrator and operation ID. The controller needs the matching writer renewal.",
+    reader_identity_shared: "Choose a managed identity distinct from the writer and controller.",
+    reader_capacity_exceeded: "The encrypted data exceeds the per-copy capacity. Review the reader size and prepare the profile again.",
+    reader_storage_insufficient: "The reader's storage cannot fit initialization. Review the replica size and available space.",
     seed_bootstrap_mismatch: "The reserved create, seed, validator or archive policy no longer matches the original handoff. Ask the server operator to reconcile the operation.",
     operation_input_unavailable: "A profile file stored with this operation is missing or damaged. Do not edit operation records by hand; check the server log.",
     seed_key_custody_unproven: "The server cannot verify the original writer key. Check the operation and contact the administrator. Do not generate a replacement key.",
@@ -655,14 +659,17 @@
     const appName = `reader-${sha256Hex(`vlite.app-name/1\0${origin || operation}\0reader`).slice(0, 16)}`;
     return { requestId, operation, appName, origin };
   }
+  function plannedReaderApp(profile, plan) {
+    const id = profile?.reader_app_id;
+    const match = typeof id === "string" && TD_READER_APP_ID.exec(id);
+    const owned = Array.isArray(profile?.resources) ? profile.resources.filter((resource) => resource?.ownership === "owned") : [];
+    return match && !match[1].endsWith(".") && match[2] === plan.appName && owned.length === 1 && owned[0].id === id ? owned[0] : null;
+  }
   function deploymentCheckReaderPlan(reader, plan) {
     let profile;
     try { profile = JSON.parse(reader); }
     catch { throw new Error("A planned reader request requires a reader profile in JSON; no request sent"); }
-    const id = profile?.reader_app_id;
-    const match = typeof id === "string" && TD_READER_APP_ID.exec(id);
-    const owned = Array.isArray(profile?.resources) ? profile.resources.filter((resource) => resource?.ownership === "owned") : [];
-    if (!match || match[1].endsWith(".") || match[2] !== plan.appName || owned.length !== 1 || owned[0].id !== id) {
+    if (!plannedReaderApp(profile, plan)) {
       const source = plan.origin ? "the original creation operation" : "this UUID and signed-in administrator";
       throw new Error(`Reader profile must name ${plan.appName} as its owned reader app for ${source}; no request sent`);
     }
@@ -704,6 +711,44 @@
         withdraw,
       ].join("\n"),
     };
+  }
+  function firstReaderDocuments(value, id, tenant, body, plan) {
+    const result = value?.reader_plan, submission = result?.submission, request = submission?.request;
+    const fleet = request?.fleet, approval = result?.approval_draft?.approval, witness = result?.expected_writer_projection;
+    const invalid = () => new Error("The server did not return a matching first reader plan. No documents were filled in.");
+    if (value?.operation_id !== id || value.tenant_id !== tenant || result?.stage !== "reader_plan"
+      || result.reader_operation_id !== plan.operation || submission?.idempotency_key !== plan.requestId
+      || request?.kind !== "set_readers" || request.tenant_id !== tenant || fleet?.state !== "present"
+      || fleet.read_routing !== "writer_only" || fleet.min_replicas !== body.min_replicas || fleet.max_replicas !== body.max_replicas
+      || approval?.tenant_id !== tenant || approval.identity?.client_id !== body.identity.client_id
+      || approval.identity?.resource_id !== body.identity.resource_id || approval.endpoint !== `https://${plan.appName}.internal.${body.environment_default_domain}`
+      || witness?.role !== "writer" || typeof witness.deployment_id !== "string" || !witness.deployment_id
+      || witness.deployment_id !== result.approval_draft.deployment_id
+      || typeof witness.projection_sha256 !== "string" || !HEX64.test(witness.projection_sha256)
+      || !Array.isArray(submission.contents) || submission.contents.length !== 2) throw invalid();
+    const [reader, scaling] = submission.contents;
+    if (typeof reader !== "string" || typeof scaling !== "string" || reader.includes("\r") || scaling.includes("\r")) throw invalid();
+    let profile, rule, readerDigest, scalingDigest;
+    try {
+      readerDigest = deploymentContent(reader, "Reader profile").digest;
+      scalingDigest = deploymentContent(scaling, "Scaling rule").digest;
+      profile = JSON.parse(reader);
+      rule = JSON.parse(scaling);
+    }
+    catch { throw invalid(); }
+    const identity = plannedReaderApp(profile, plan)?.body?.identity;
+    const storage = Array.isArray(profile?.files) ? profile.files.filter((file) => file?.kind === "storage_target") : [];
+    if (profile?.schema !== "vlite.reader-profile/1-aca-internal" || profile.tenant_id !== tenant
+      || profile.reader_app_id !== approval.reader_app_id || profile.endpoint !== approval.endpoint
+      || identity?.type !== "UserAssigned" || !object(identity.userAssignedIdentities)
+      || Object.keys(identity.userAssignedIdentities).length !== 1 || !Object.hasOwn(identity.userAssignedIdentities, body.identity.resource_id)
+      || storage.length !== 2 || storage.some((file) => file.content?.client_id !== body.identity.client_id)
+      || profile.files.find((file) => file?.kind === "reader_apply")?.content?.capacity_bytes !== body.capacity_bytes
+      || rule?.schema !== "vlite.reader-scaling/1" || rule.reader_app_id !== profile.reader_app_id
+      || rule.min_replicas !== body.min_replicas || rule.max_replicas !== body.max_replicas
+      || fleet.reader_profile !== approval.reader_profile || fleet.scaling_rule !== approval.scaling_rule
+      || readerDigest !== fleet.reader_profile || scalingDigest !== fleet.scaling_rule) throw invalid();
+    return { reader, scaling, projection: witness.projection_sha256 };
   }
   function deploymentRetireSubmission(form) {
     const tenant = tenantId(form?.tenant);
@@ -956,10 +1001,11 @@
   // Form fields of the tenant deployment forms (cleared on sign-out) and where each form reports.
   const TD = (name) => `tenant-deployment-${name}`;
   const TD_PROFILES = ["writer", "init", "reader", "scaling"];
+  const TD_PREVIEW = ["reader-identity", "reader-client", "reader-domain", "reader-capacity"];
   const TD_FIELDS = ["operation", "name", "max-vectors", "resources", "secrets", "archive-target", "archive-request-id", "reader-trust", "readers-tenant", "readers-mode", "readers-min", "readers-max",
     "readers-routing", "readers-request-id", "readers-origin", "retire-tenant", "retire-receipt", "retire-reason", "ready-app", "ready-validator",
-    ...TD_PROFILES.flatMap((p) => [`${p}-file`, `${p}-text`])].map(TD);
-  const TD_BUTTONS = ["check", "seed-review", "cancel", "create", "readers", "retire", "ready"].map(TD);
+    ...TD_PREVIEW, ...TD_PROFILES.flatMap((p) => [`${p}-file`, `${p}-text`])].map(TD);
+  const TD_BUTTONS = ["check", "seed-review", "cancel", "create", "reader-plan", "readers", "retire", "ready"].map(TD);
   // Delivery (DD-002): grant fields, consent boxes, action buttons and the one-time token box.
   const TD_GRANT_FIELDS = ["grant-name", "grant-days", "grant-graphs", ...DELIVERY_OPS.map((op) => `grant-op-${op}`)].map(TD);
   const TD_DELIVERY = ["issue", "ack-confirm", "acknowledge", "replace-confirm", "replace", "token-copy", "token-dismiss",
@@ -969,7 +1015,7 @@
   // Which form each field belongs to: edits invalidate automatic retries.
   const TD_FORM_FIELDS = {
     tdCreate: ["name", "max-vectors", "resources", "secrets", "archive-target", "archive-request-id", "writer-file", "writer-text", "init-file", "init-text"].map(TD),
-    tdReaders: ["readers-tenant", "readers-mode", "readers-min", "readers-max", "readers-routing", "readers-request-id", "readers-origin", "reader-file", "reader-text", "scaling-file", "scaling-text"].map(TD),
+    tdReaders: ["readers-tenant", "readers-mode", "readers-min", "readers-max", "readers-routing", "readers-request-id", "readers-origin", ...TD_PREVIEW, "reader-file", "reader-text", "scaling-file", "scaling-text"].map(TD),
     tdRetire: ["retire-tenant", "retire-receipt", "retire-reason"].map(TD),
   };
   // Profile text from the chosen file (exact bytes, UTF-8 only) or else from the paste box.
@@ -1008,6 +1054,17 @@
     // Keep only a fingerprint, not profile text, for the lifetime of the page.
     const tdSentPlans = new Map();
     let tdReadersRevision = 0;
+    let prepared = null;
+    function clearPrepared() {
+      if (!prepared) return;
+      for (const name of ["reader", "scaling"]) {
+        const text = $(TD(`${name}-text`));
+        if (text.value === prepared[name]) text.value = "";
+      }
+      prepared = null;
+      tdReadersRevision++;
+      show(TD_MESSAGES.tdReaders, "");
+    }
     // The cancel kept after an unknown outcome: { operation, principal, scope, path, body } (the body includes its key).
     let tdCancelPending = null;
     // The account the server verified for this sign-in (deploymentPrincipal), and the last one, so that a session found
@@ -1021,8 +1078,8 @@
           return;
         }
         readerPlanHelp.textContent = plan
-          ? `Planned reader app: ${plan.appName} (operation ${plan.operation}). Render the owned reader app with this name before submitting.`
-          : "Enter a preselected lowercase v4 UUID to show the owned reader app name before rendering its profile. Leave blank for an unplanned request.";
+          ? `Planned reader app: ${plan.appName} (operation ${plan.operation}). Check that the profile names this app before recording.`
+          : "Enter a lowercase v4 UUID to see the reader app name, or leave it blank to generate one with Prepare reader profile.";
       } catch (error) { readerPlanHelp.textContent = error.message; }
     }
     // The operation whose pending release this server refused to finish with a new cancel (operation_terminal):
@@ -1131,6 +1188,7 @@
     };
     function tdShowOperation(op) {
       clearSeedReport();
+      if (prepared && prepared.operation !== op.operation_id) clearPrepared();
       const view = deploymentView(op);
       tdOp = op;
       $(TD("operation")).value = view.operation ?? "";
@@ -1247,6 +1305,7 @@
         else $(id).value = "";
       }
       if (form === "tdReaders") {
+        clearPrepared();
         tdReadersRevision++;
         readersPresent.hidden = false;
         tdShowReadersPlan();
@@ -1357,6 +1416,46 @@
         archiveRequestId: $(TD("archive-request-id")).value, principal: tdPrincipal, readerTrust: readerTrust.checked === true,
       });
     }), deploymentExplain);
+    on(TD("reader-plan"), "tdReaders", async (mark) => {
+      need("tenantDeployments");
+      const id = tdOperationId(), tenant = tenantId($(TD("readers-tenant")).value);
+      if ($(TD("readers-mode")).value !== "present" || readerOrigin.value || $(TD("readers-routing")).value !== "writer_only") {
+        throw new Error("Prepare only the first reader fleet. Leave the original reader operation blank and keep searches on the writer.");
+      }
+      if (["reader", "scaling"].some((name) => $(TD(`${name}-file`)).files?.length || $(TD(`${name}-text`)).value)) {
+        throw new Error("Clear both reader documents first. Preparing a profile cannot replace existing text or files.");
+      }
+      const [resource_id, client_id, domain, capacity] = TD_PREVIEW.map((name) => $(TD(name)).value.trim());
+      const match = ARCHIVE_IDENTITY.exec(resource_id);
+      if (!match || match[1].endsWith(".") || !ARCHIVE_CLIENT_ID.test(client_id) || client_id === READER_TRUST_ZERO_CLIENT) {
+        throw new Error("Enter the reader's managed identity resource ID and nonzero lowercase client ID.");
+      }
+      if (!/^[a-z0-9][a-z0-9-]{0,62}\.[a-z][a-z0-9]*\.azurecontainerapps\.io$/.test(domain)) throw new Error("Enter the ACA environment default domain, not a URL.");
+      if (!/^[1-9]\d*$/.test(capacity) || !Number.isSafeInteger(Number(capacity))) throw new Error("Enter a capacity from 1 to 9007199254740991 bytes.");
+      const min = replicas($(TD("readers-min")).value, "Minimum readers", 1);
+      const max = replicas($(TD("readers-max")).value, "Maximum readers", min);
+      const principal = tdPrincipal, plan = deploymentReadersPlan(readerRequestId.value || idempotencyKey(), principal);
+      const body = { request_id: plan.requestId, identity: { resource_id, client_id }, environment_default_domain: domain,
+        min_replicas: min, max_replicas: max, capacity_bytes: Number(capacity) };
+      const revision = ++tdReadersRevision, selection = reviewRevision;
+      const selected = () => current(mark) && principal === tdPrincipal && tdReadersRevision === revision && selection === reviewRevision && tdOperationField() === id;
+      let value;
+      try {
+        value = await ctx.api("POST", `/v1/admin/tenant-deployment-operations/${id}/reader-plan`, body,
+          { data: false, inspectorSummary: { action: "reader-plan", operation: id } });
+      } catch (error) {
+        if (!selected()) return;
+        throw error;
+      }
+      if (!selected()) return;
+      const documents = firstReaderDocuments(value, id, tenant, body, plan);
+      prepared = { ...documents, operation: id };
+      readerRequestId.value = plan.requestId;
+      tdShowReadersPlan();
+      $(TD("reader-text")).value = documents.reader;
+      $(TD("scaling-text")).value = documents.scaling;
+      show(TD_MESSAGES.tdReaders, `Prepared ${plan.appName}. Expected writer projection SHA-256: ${documents.projection}. Review both documents before recording. Editing the settings clears the preview. Nothing was recorded or deployed.`);
+    }, deploymentExplain);
     on(TD("readers"), "tdReaders", (mark) => tdSubmit(mark, "tdReaders", async () => {
       const present = $(TD("readers-mode")).value === "present";
       return deploymentReadersSubmission({
@@ -1599,7 +1698,10 @@
       });
     }
     function tdFormEdited(form) {
-      if (form === "tdReaders") tdReadersRevision++;
+      if (form === "tdReaders") {
+        clearPrepared();
+        tdReadersRevision++;
+      }
       const pending = tdPending[form];
       // Keep the exact planned retry, but don't clear edited fields on a late answer.
       if (pending?.plan) tdPending[form] = { ...pending };
@@ -1616,11 +1718,13 @@
     $(TD("readers-mode")).addEventListener("change", () => { readersPresent.hidden = $(TD("readers-mode")).value !== "present"; });
     $(TD("operation")).addEventListener("input", () => {
       clearSeedReport();
+      clearPrepared();
       if (tdCancelPending?.operation !== tdOperationField()) tdCancelPending = null;
       gateTenantDeployments();
     });
     function reset() {
       clearSeedReport();
+      clearPrepared();
       tdAfter = null; tdPage = 0;
       tdStatus("Tenant deployment operations not loaded.", "idle");
       cList("tenant-deployment-list", [], () => null);

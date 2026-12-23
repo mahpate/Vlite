@@ -117,7 +117,7 @@ class OpenApiTests(unittest.TestCase):
         source = (ROOT / "src" / "server" / "tenant_provisioning.rs").read_text(encoding="utf-8")
         routes = re.search(r"fn routes\(\).*?\n}", source, re.S).group(0)
         served = set(re.findall(r'"(/v1/admin/tenant-deployment[^"]*)",?\s*(get|post)\(', routes))
-        self.assertEqual(len(served), 10, served)
+        self.assertEqual(len(served), 11, served)
         # Every served route is documented, with no extra method.
         for path, method in served:
             self.assertTrue(path in paths, f"{path} is not in src/openapi.json")
@@ -130,7 +130,7 @@ class OpenApiTests(unittest.TestCase):
             return paths[path]["post"]["requestBody"]["content"]["application/json"]["schema"]
 
         submits = [path for path, method in served
-                   if method == "post" and not path.endswith(("{action}", "/ready", "/seed-writer", "/deliver-writer-key"))]
+                   if method == "post" and not path.endswith(("{action}", "/ready", "/reader-plan", "/seed-writer", "/deliver-writer-key"))]
         self.assertEqual(len(submits), 4)
         for path in submits:
             self.assertEqual(body(path), submission, path)
@@ -158,6 +158,18 @@ class OpenApiTests(unittest.TestCase):
         self.assertEqual((keys["minItems"], keys["maxItems"]), (2, 2))
         self.assertFalse(keys["items"]["additionalProperties"])
         self.assertEqual(set(keys["items"]["properties"]), {"kid", "public_key"})
+        preview = "/v1/admin/tenant-deployment-operations/{operation}/reader-plan"
+        request = body(preview)
+        self.assertFalse(request["additionalProperties"])
+        self.assertEqual(set(request["properties"]), set(request["required"]))
+        self.assertEqual(set(request["required"]), {"request_id", "identity", "environment_default_domain",
+                                                   "min_replicas", "max_replicas", "capacity_bytes"})
+        self.assertFalse(request["properties"]["identity"]["additionalProperties"])
+        reply = paths[preview]["post"]["responses"]["200"]["content"]["application/json"]["schema"]
+        self.assertEqual(set(reply["required"]), {"operation_id", "tenant_id", "reader_plan"})
+        plan = reply["properties"]["reader_plan"]
+        self.assertEqual(plan["properties"]["submission"], submission)
+        self.assertEqual(plan["properties"]["stage"]["const"], "reader_plan")
         # ITEM-010: ready names only the writer app and validator; every file comes from the server's config.
         ready = paths["/v1/admin/tenant-deployment-operations/{operation}/ready"]["post"]
         request = body("/v1/admin/tenant-deployment-operations/{operation}/ready")

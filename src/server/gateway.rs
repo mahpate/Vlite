@@ -146,6 +146,10 @@ const ROUTES: &[(&str, &str)] = &[
     ),
     (
         "POST",
+        "/v1/admin/tenant-deployment-operations/{operation}/reader-plan",
+    ),
+    (
+        "POST",
         "/v1/admin/tenant-deployment-operations/{operation}/ready",
     ),
     (

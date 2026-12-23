@@ -2320,6 +2320,23 @@ pub(super) async fn operation_action(
     Ok(Json(result))
 }
 
+/// Prepare the first reader submission without recording it or approving the fleet.
+pub(super) async fn operation_reader_plan(
+    State(service): State<Service>,
+    Path(operation): Path<String>,
+    role: Option<Extension<Role>>,
+    principal: Option<Extension<users::Principal>>,
+    input: Result<Json<reader_inputs::FirstReader>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let actor = rest_actor(&service, role, principal)?;
+    let reader = body(input)?;
+    let deployments = configured(&service)?;
+    blocking(move || {
+        bootstrap_writer::reader_plan(&deployments, &operation, &actor, reader).map(Json)
+    })
+    .await
+}
+
 /// The writer and validator a `ready` names; every store and trust file
 /// comes from the server's own configuration.
 #[derive(Deserialize)]
@@ -4987,6 +5004,46 @@ mod tests {
 
     fn fixture() -> Fixture {
         fixture_with(true, Some(TOKEN))
+    }
+
+    #[tokio::test]
+    async fn first_reader_preview_requires_the_controller_and_rejects_bootstrap_inputs() {
+        let f = fixture();
+        let op = f.create("preview-writer").await;
+        let id = op["operation_id"].as_str().unwrap();
+        let path = format!("/v1/admin/tenant-deployment-operations/{id}/reader-plan");
+        let reader = json!({
+            "request_id":"abcdef01-2345-4678-8abc-0123456789ab",
+            "identity":{
+                "resource_id":"/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-1/providers/Microsoft.ManagedIdentity/userAssignedIdentities/reader-a",
+                "client_id":"11111111-2222-4333-8444-55555555abcd"
+            },
+            "environment_default_domain":"blue-1.westus2.azurecontainerapps.io",
+            "min_replicas":1,"max_replicas":3,"capacity_bytes":1073741824
+        });
+        let before = f.memory.names();
+        assert_eq!(
+            f.call_as(None, "POST", &path, Some(reader.clone())).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        let (status, result) = f.call("POST", &path, Some(reader.clone())).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{result}");
+        assert_eq!(result["error"]["code"], "reader_plan_unbound");
+        for key in [
+            "step",
+            "policy",
+            "approval",
+            "target",
+            "validator",
+            "acknowledgement",
+        ] {
+            let mut changed = reader.clone();
+            changed[key] = json!({});
+            let (status, result) = f.call("POST", &path, Some(changed)).await;
+            assert!(status.is_client_error());
+            assert_ne!(result["error"]["code"], "reader_plan_unbound");
+        }
+        assert_eq!(f.memory.names(), before);
     }
 
     /// ITEM-010: the REST `ready` takes only the writer and validator from

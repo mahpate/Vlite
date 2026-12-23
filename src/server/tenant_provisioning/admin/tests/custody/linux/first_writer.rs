@@ -3330,10 +3330,12 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             let mut stale = readers.clone();
             stale["step"]["acknowledgement"]["expected_epoch"] = json!("2");
             assert!(plan(&stale).is_err());
+            let admin = dir.path().to_owned();
             rest.app = crate::server::configured_routes(
                 rest.service.clone().with_tenant_deployments(d.clone()),
             );
             let rt = tokio::runtime::Builder::new_current_thread()
+                .on_thread_start(move || model_overlay(&admin))
                 .enable_all()
                 .build()
                 .unwrap();
@@ -3401,6 +3403,42 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             );
             // Withdrawn: the scheduler refuses, writing nothing.
             let withdrawn = etag();
+            // Planning uses the original operator's renewal, not the caller's
+            // bootstrap settings. Even a fresh plan must not re-open admission.
+            let path = format!("/v1/admin/tenant-deployment-operations/{op}/reader-plan");
+            let preview = |input: &Value| {
+                rt.block_on(rest.call("POST", &path, Some(input["step"]["reader"].clone())))
+            };
+            let before_plan = d.ops.read_journal(op).unwrap();
+            let fresh_op = exact_plan["bootstrap"]["reader_operation_id"]
+                .as_str()
+                .unwrap();
+            assert!(d.ops.read_intent(fresh_op).unwrap().is_none());
+            for (input, expected) in [(&small, &exact_plan), (&readers, &planned)] {
+                let (status, reply) = preview(input);
+                assert_eq!(status, StatusCode::OK, "{}", reply["error"]["code"]);
+                assert_eq!(reply["operation_id"], *op);
+                assert_eq!(reply["tenant_id"], *tenant);
+                assert_eq!(reply["reader_plan"], expected["bootstrap"]);
+            }
+            assert!(d.ops.read_intent(fresh_op).unwrap().is_none());
+            assert_eq!(
+                preview(&changed).1["error"]["code"],
+                "operation_request_conflict"
+            );
+            assert!(preview(&wrong).0.is_client_error());
+            let mut controller = readers.clone();
+            controller["step"]["reader"]["identity"]["client_id"] =
+                json!(d.writer_renewals.as_ref().unwrap().0);
+            assert_eq!(preview(&controller).0, StatusCode::UNPROCESSABLE_ENTITY);
+            let reader = serde_json::from_value(readers["step"]["reader"].clone()).unwrap();
+            assert_eq!(
+                bootstrap_writer::reader_plan(&d, op, "other", reader)
+                    .unwrap_err()
+                    .code,
+                "reader_plan_unbound"
+            );
+            assert_eq!(d.ops.read_journal(op).unwrap(), before_plan);
             assert_eq!(renew_now().unwrap_err().code, "projection_pending_changed");
             assert_eq!(etag(), withdrawn);
             assert_eq!(d.objects.read().unwrap().1, control_version);
@@ -3430,7 +3468,7 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             );
             d.ops.store.delete(&dispatch_name).unwrap();
             assert_eq!(
-                plan(&readers).unwrap_err().code,
+                preview(&readers).1["error"]["code"],
                 "successor_deployment_mismatch"
             );
             assert!(d.ops.create(&dispatch_name, &delivery_intent.0).unwrap());
@@ -3457,7 +3495,7 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             d.ops.store.delete(&review_name).unwrap();
             assert!(d.ops.create(&review_name, &saved).unwrap());
             assert_eq!(
-                plan(&readers).unwrap_err().code,
+                preview(&readers).1["error"]["code"],
                 "successor_deployment_mismatch"
             );
             assert_eq!(guards.current().unwrap().as_ref(), Some(&guard));

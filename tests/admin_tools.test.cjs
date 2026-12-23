@@ -40,6 +40,7 @@ const ids = ["tenant-list", "tenant-name", "tenant-max-vectors", "tenant-create"
   ...["operation", "operation-status", "operation-facts", "operation-help", "operation-message", "check", "seed-review", "seed-report", "cancel",
     "name", "max-vectors", "resources", "secrets", "archive-target", "archive-request-id", "reader-trust", "reader-trust-bundle", "create", "create-message",
     "readers-tenant", "readers-mode", "readers-present", "readers-request-id", "readers-origin", "readers-plan-help", "readers-min", "readers-max", "readers-routing", "readers", "readers-message",
+    "reader-identity", "reader-client", "reader-domain", "reader-capacity", "reader-plan",
     "retire-tenant", "retire-receipt", "retire-reason", "retire", "retire-message",
     "grant-name", "grant-days", "grant-graphs", "issue", "ack-confirm", "ack-text", "acknowledge", "replace-confirm", "replace-text", "replace",
     "token", "token-copy", "token-dismiss", "delivery-help", "delivery-message",
@@ -2102,7 +2103,7 @@ async function tenantDeploymentWriteTests() {
   const el = (id) => elements[`tenant-deployment-${id}`];
   const FIELDS = ["operation", "name", "max-vectors", "resources", "secrets", "archive-target", "archive-request-id", "readers-tenant", "readers-mode", "readers-min", "readers-max", "readers-routing", "readers-request-id",
     "readers-origin", "retire-tenant", "retire-receipt", "retire-reason", ...["writer", "init", "reader", "scaling"].flatMap((p) => [`${p}-file`, `${p}-text`])];
-  const BUTTONS = ["check", "cancel", "create", "readers", "retire"];
+  const BUTTONS = ["check", "cancel", "create", "reader-plan", "readers", "retire"];
   const disabled = () => [...FIELDS, ...BUTTONS].filter((id) => el(id).disabled);
   assert.deepEqual(disabled(), []);
   assert.equal(ctx.calls.length, 0);
@@ -2494,6 +2495,90 @@ async function tenantDeploymentWriteTests() {
     resources: [{ id: appId(resourceName), ownership, body: {} }],
   });
   const setReaderKey = (value) => { el("readers-request-id").value = value; el("readers-request-id").input(); };
+  {
+    const key = "abcd1234-3456-4789-abcd-ef1234567890";
+    const operation = readerOperation(`user:${ALICE}`, key), name = readerApp(operation);
+    const identity = {
+      resource_id: "/subscriptions/12345678-1234-1234-1234-123456789abc/resourceGroups/rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/reader-a",
+      client_id: "11111111-2222-4333-8444-55555555abcd",
+    };
+    const domain = "blue-1.westus2.azurecontainerapps.io", endpoint = `https://${name}.internal.${domain}`;
+    const bounds = { min_replicas: 1, max_replicas: 3 };
+    const body = { request_id: key, identity, environment_default_domain: domain, ...bounds, capacity_bytes: 1073741824 };
+    const assigned = { type: "UserAssigned", userAssignedIdentities: { [identity.resource_id]: {} } };
+    const storage = { kind: "storage_target", content: { client_id: identity.client_id } };
+    const reader = JSON.stringify({ schema: "vlite.reader-profile/1-aca-internal", reader_app_id: appId(name),
+      resources: [{ id: appId(name), ownership: "owned", body: { identity: assigned } }],
+      tenant_id: T, endpoint, files: [{ kind: "reader_apply", content: { capacity_bytes: body.capacity_bytes } }, storage, storage] });
+    const scaling = JSON.stringify({ schema: "vlite.reader-scaling/1", reader_app_id: appId(name), ...bounds });
+    const digests = { reader_profile: nodeSha(reader), scaling_rule: nodeSha(scaling) };
+    const submission = { idempotency_key: key, contents: [reader, scaling], request: {
+      kind: "set_readers", tenant_id: T, fleet: { state: "present", ...bounds, ...digests, read_routing: "writer_only" },
+    } };
+    const plan = { stage: "reader_plan", reader_operation_id: operation, submission,
+      approval_draft: { deployment_id: "blue", generation: 1, approval: { tenant_id: T, reader_app_id: appId(name), ...digests, identity, endpoint } },
+      expected_writer_projection: { role: "writer", deployment_id: "blue", projection_sha256: RC },
+    };
+    const response = { operation_id: A, tenant_id: T, reader_plan: plan };
+    el("operation").value = A; el("operation").input();
+    el("readers-tenant").value = T; el("readers-min").value = "1"; el("readers-max").value = "3";
+    setReaderKey(key);
+    el("reader-identity").value = identity.resource_id; el("reader-client").value = identity.client_id;
+    el("reader-domain").value = domain;
+    const calls = ctx.calls.length, confirms = ctx.confirms.length;
+    el("reader-capacity").value = "9007199254740993";
+    await el("reader-plan").click();
+    assert.equal(ctx.calls.length, calls);
+    el("reader-capacity").value = String(body.capacity_bytes);
+    el("reader-text").value = "manual";
+    await el("reader-plan").click();
+    assert.equal(ctx.calls.length, calls);
+    assert.equal(el("reader-text").value, "manual");
+    el("reader-text").value = "";
+    const changedProfile = (text) => {
+      const result = JSON.parse(JSON.stringify(response));
+      const preview = result.reader_plan;
+      preview.submission.contents[0] = text;
+      preview.submission.request.fleet.reader_profile = preview.approval_draft.approval.reader_profile = nodeSha(text);
+      return result;
+    };
+    for (const bad of [
+      { ...response, operation_id: B }, { ...response, tenant_id: A },
+      changedProfile(reader.replace(identity.resource_id, `${identity.resource_id}-other`)),
+      changedProfile(reader.replace(identity.client_id, "11111111-2222-4333-8444-55555555abce")),
+      changedProfile(reader.replace(`"ownership":"owned"`, `"ownership":"verified"`)),
+      { ...response, reader_plan: { ...plan, reader_operation_id: B } },
+      { ...response, reader_plan: { ...plan, submission: { ...submission, contents: [reader + " ", scaling] } } },
+      { ...response, reader_plan: { ...plan, submission: { ...submission, idempotency_key: readerKey } } },
+    ]) {
+      ctx.responses.push(bad);
+      await el("reader-plan").click();
+      assert.equal(el("reader-text").value, "");
+      assert.equal(el("scaling-text").value, "");
+      assert.match(el("readers-message").textContent, /matching first reader plan/);
+    }
+    ctx.responses.push(() => { el("reader-domain").input(); return response; });
+    await el("reader-plan").click();
+    assert.equal(el("reader-text").value, "");
+    const errors = ctx.errors.length;
+    ctx.responses.push(() => { el("operation").input(); throw fail(409, "reader_plan_unbound"); });
+    await el("reader-plan").click();
+    assert.equal(ctx.errors.length, errors);
+    ctx.responses.push(response);
+    await el("reader-plan").click();
+    assert.deepEqual(plain(ctx.calls.at(-1)), { method: "POST", path: `/v1/admin/tenant-deployment-operations/${A}/reader-plan`,
+      body, options: { data: false, inspectorSummary: { action: "reader-plan", operation: A } } });
+    assert.equal(ctx.confirms.length, confirms);
+    assert.deepEqual([el("reader-text").value, el("scaling-text").value], submission.contents);
+    el("readers-max").input();
+    assert.deepEqual([el("reader-text").value, el("scaling-text").value], ["", ""]);
+    ctx.responses.push(response, { duplicate: false, operation: op(operation, { kind: "set_readers", phase: "accepted" }) }, listed());
+    await el("reader-plan").click();
+    await el("readers").click();
+    assert.equal(ctx.confirms.length, confirms + 1);
+    assert.deepEqual(plain(ctx.calls.at(-2).body), submission);
+    assert.equal(el("reader-client").value, "");
+  }
   const refusedReaders = async (message, confirmations = 0) => {
     const calls = ctx.calls.length, confirms = ctx.confirms.length;
     await el("readers").click();

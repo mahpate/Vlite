@@ -2227,6 +2227,14 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   to the retry and clear the result on sign-out. The operator still checks
   the gateway key independently. Submitting the resulting reader profile
   is a separate intent, not approval, deployment or routing.
+- **Controller reader preview:** the original Create actor can use
+  `POST /v1/admin/tenant-deployment-operations/{operation}/reader-plan`
+  while the controller holds the administrator directory. Use only the
+  matching configured renewal for the acknowledgement, validator and
+  policy. The dashboard verifies the operation, tenant, reader identity,
+  endpoint, bounds and document digests before filling the writer-only
+  submission. Preview must not record an intent, renew Pending, provision
+  credentials, grant approval, call ARM or change a route.
 - **Reader inputs:** `reader_plan` requires the original acknowledgement,
   held Create, recorded signer and trust bundle, serving E2 and verified
   claim and first-head receipts. Reconstruct the exact writer review from

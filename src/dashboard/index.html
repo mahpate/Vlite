@@ -878,6 +878,16 @@
         <label>Fewest readers (0 or more)<input id="tenant-deployment-readers-min" data-admin inputmode="numeric" autocomplete="off"></label>
         <label>Most readers (1 or more, at least the fewest)<input id="tenant-deployment-readers-max" data-admin inputmode="numeric" autocomplete="off"></label>
         <label>Where searches go<select id="tenant-deployment-readers-routing" data-admin><option value="writer_only">Writer only (recommended; readers stand by)</option><option value="readers">Readers (production routing not yet available)</option></select></label>
+        <details>
+          <summary>Prepare the first reader profile from the writer</summary>
+          <p class="field-help">Select the original Create operation above. After the encrypted writer publishes its first backup, the original administrator can fill both empty documents below. Keep reads on the writer and choose at least one reader. Leave the planned UUID blank to generate one.</p>
+          <label>Reader managed identity resource ID<input id="tenant-deployment-reader-identity" data-admin autocomplete="off" spellcheck="false"></label>
+          <label>Reader client ID<input id="tenant-deployment-reader-client" data-admin autocomplete="off" spellcheck="false"></label>
+          <label>Environment default domain<input id="tenant-deployment-reader-domain" data-admin placeholder="example.westus2.azurecontainerapps.io" autocomplete="off" spellcheck="false"></label>
+          <label>Capacity per reader copy (bytes)<input id="tenant-deployment-reader-capacity" data-admin inputmode="numeric" autocomplete="off"></label>
+          <button id="tenant-deployment-reader-plan" data-admin type="button" class="secondary">Prepare reader profile</button>
+          <p class="field-help">Preview only. Review the profile and scaling rule, then use Record reader request. Approval and deployment are separate.</p>
+        </details>
         <label>Reader profile file (describes the reader apps)<input id="tenant-deployment-reader-file" data-admin type="file" accept=".json,application/json,text/plain"></label>
         <label>…or paste the reader profile<textarea id="tenant-deployment-reader-text" data-admin rows="3" spellcheck="false"></textarea></label>
         <p id="tenant-deployment-reader-note" class="field-help" aria-live="polite"></p>

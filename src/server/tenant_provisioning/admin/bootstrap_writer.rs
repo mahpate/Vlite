@@ -280,6 +280,57 @@ pub(super) fn seed_review(
     }
 }
 
+pub(super) fn reader_plan(
+    d: &Deployments,
+    operation: &str,
+    actor: &str,
+    reader: reader_inputs::FirstReader,
+) -> Result<Value, ApiError> {
+    let unbound = || {
+        conflict(
+            "reader_plan_unbound",
+            "planning requires the original administrator and a matching writer renewal",
+        )
+    };
+    let (controller, grants) = d.writer_renewals.as_ref().ok_or_else(unbound)?;
+    let renewal = grants.get(operation).ok_or_else(unbound)?;
+    let intent = load(d, operation)?;
+    if intent.principal != actor || renewal.review.request_digest != intent.request_digest {
+        return Err(unbound());
+    }
+    if reader.identity.client_id.eq_ignore_ascii_case(controller) {
+        return Err(invalid("the reader cannot use the controller identity"));
+    }
+    let step = Step::ReaderPlan {
+        acknowledgement: renewal.acknowledgement.clone(),
+        reader,
+    };
+    let result = renewal
+        .review
+        .request(&intent)?
+        .execute(
+            d,
+            &step,
+            None,
+            |target| controller_archive(d, target, controller),
+            || Err(proof_refused()),
+            None,
+        )
+        .map_err(|error| {
+            ApiError::new(
+                error.status,
+                error.code,
+                "could not verify the first reader plan",
+            )
+        })?;
+    match result {
+        Outcome::Plan(plan) => Ok(json!({
+            "operation_id": operation, "tenant_id": intent.tenant_id, "reader_plan": plan
+        })),
+        _ => Err(state_invalid()),
+    }
+}
+
 pub(super) fn ready(
     d: &Deployments,
     operation: &str,

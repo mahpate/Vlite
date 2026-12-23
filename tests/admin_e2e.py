@@ -1000,7 +1000,7 @@ def exercise_tenant_deployments(browser):
         context, page, errors = mocked_page(browser, fake)
         control(page, "#admin-tenant-deployments")
         for selector in ("#tenant-deployment-refresh", "#tenant-deployment-next", "#tenant-deployment-check", "#tenant-deployment-seed-review",
-                         "#tenant-deployment-cancel", "#tenant-deployment-create", "#tenant-deployment-readers",
+                         "#tenant-deployment-cancel", "#tenant-deployment-create", "#tenant-deployment-readers", "#tenant-deployment-reader-plan",
                          "#tenant-deployment-retire", "#tenant-deployment-name", "#tenant-deployment-writer-file",
                          "#tenant-deployment-issue", "#tenant-deployment-acknowledge", "#tenant-deployment-replace",
                          "#tenant-deployment-grant-name", "#tenant-deployment-token-copy"):
@@ -1017,7 +1017,7 @@ def exercise_tenant_deployments(browser):
     context, page, errors = mocked_page(browser, fake)
     control(page, "#admin-tenant-deployments")
     for selector in ("#tenant-deployment-refresh", "#tenant-deployment-next", "#tenant-deployment-check", "#tenant-deployment-seed-review",
-                     "#tenant-deployment-cancel", "#tenant-deployment-create", "#tenant-deployment-readers",
+                     "#tenant-deployment-cancel", "#tenant-deployment-create", "#tenant-deployment-readers", "#tenant-deployment-reader-plan",
                      "#tenant-deployment-retire", "#tenant-deployment-name", "#tenant-deployment-writer-file",
                      "#tenant-deployment-issue", "#tenant-deployment-acknowledge", "#tenant-deployment-replace",
                      "#tenant-deployment-grant-name", "#tenant-deployment-token-copy"):
@@ -1110,6 +1110,32 @@ class TenantDeploymentWriteApi(TenantDeploymentApi):
                 self.bump_on_read = False
                 operation["operation_generation"] += 1
             return 200, {"operation": snapshot}, {}
+        if method == "POST" and rest[1:] == ["reader-plan"]:
+            assert set(body) == {"request_id", "identity", "environment_default_domain",
+                                 "min_replicas", "max_replicas", "capacity_bytes"}
+            key, tenant = body["request_id"], operation["tenant_id"]
+            reader = sha("vlite.tenant-operation/1\0admin_token\0" + key)[:32]
+            name = "reader-" + sha("vlite.app-name/1\0" + reader + "\0reader")[:16]
+            app = f"/subscriptions/12345678-1234-1234-1234-123456789abc/resourceGroups/rg/providers/Microsoft.App/containerApps/{name}"
+            endpoint = f"https://{name}.internal.{body['environment_default_domain']}"
+            bounds = {k: body[k] for k in ("min_replicas", "max_replicas")}
+            assigned = {"type": "UserAssigned", "userAssignedIdentities": {body["identity"]["resource_id"]: {}}}
+            storage = {"kind": "storage_target", "content": {"client_id": body["identity"]["client_id"]}}
+            profile = json.dumps({"schema": "vlite.reader-profile/1-aca-internal", "tenant_id": tenant,
+                                  "reader_app_id": app, "endpoint": endpoint,
+                                  "resources": [{"id": app, "ownership": "owned", "body": {"identity": assigned}}],
+                                  "files": [{"kind": "reader_apply", "content": {"capacity_bytes": body["capacity_bytes"]}},
+                                            storage, storage]})
+            rule = json.dumps({"schema": "vlite.reader-scaling/1", "reader_app_id": app, **bounds})
+            hashes = {"reader_profile": sha(profile), "scaling_rule": sha(rule)}
+            request = {"kind": "set_readers", "tenant_id": tenant, "fleet": {
+                "state": "present", "read_routing": "writer_only", **bounds, **hashes}}
+            return 200, {"operation_id": rest[0], "tenant_id": tenant, "reader_plan": {
+                "stage": "reader_plan", "reader_operation_id": reader,
+                "submission": {"idempotency_key": key, "request": request, "contents": [profile, rule]},
+                "approval_draft": {"deployment_id": "blue", "generation": 1, "approval": {
+                    "tenant_id": tenant, "reader_app_id": app, "identity": body["identity"], "endpoint": endpoint, **hashes}},
+                "expected_writer_projection": {"role": "writer", "deployment_id": "blue", "projection_sha256": "e" * 64}}}, {}
         if method != "POST" or rest[1:] != ["cancel"]:
             return self.error(404, "tenant_deployment_action_unknown")
         assert set(body) <= {"idempotency_key", "expected_operation_generation", "expected_lifecycle_generation",
@@ -1458,6 +1484,26 @@ def exercise_tenant_deployment_requests(browser):
     expect(report).to_contain_text("Archived sequence: 9007199254740993")
     expect(page.locator("#inspector")).not_to_contain_text("9007199254740993")
     assert [item["query"] for item in calls(fake, f"{DEPLOY_OPS}/{review['operation_id']}", "GET")] == ["", "seed_review=true"]
+    # Preview a first reader from the original Create, but decline the separate submission.
+    review["observed"]["journal_steps"] = 3
+    control(page, "#tenant-deployment-readers-tenant").fill(review["tenant_id"])
+    control(page, "#tenant-deployment-readers-min").fill("1")
+    control(page, "#tenant-deployment-readers-max").fill("3")
+    control(page, "#tenant-deployment-reader-identity").fill(
+        "/subscriptions/12345678-1234-1234-1234-123456789abc/resourceGroups/rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/reader-a")
+    control(page, "#tenant-deployment-reader-client").fill("11111111-2222-4333-8444-55555555abcd")
+    control(page, "#tenant-deployment-reader-domain").fill("blue-1.westus2.azurecontainerapps.io")
+    control(page, "#tenant-deployment-reader-capacity").fill("1073741824")
+    before = len(fake.operations)
+    control(page, "#tenant-deployment-reader-plan").click()
+    expect(page.locator("#tenant-deployment-readers-message")).to_contain_text("Nothing was recorded or deployed")
+    preview, = posts(f"{DEPLOY_OPS}/{review['operation_id']}/reader-plan")
+    assert page.locator("#tenant-deployment-readers-request-id").input_value() == preview["body"]["request_id"]
+    expect(page.locator("#inspector")).not_to_contain_text("55555555abcd")
+    expect(page.locator("#inspector")).not_to_contain_text("vlite.reader-profile")
+    control(page, "#tenant-deployment-readers").click()
+    confirm(page, "Planned reader app:", accept=False)
+    assert len(fake.operations) == before
     deployment_overflow(page)
     # Losing authentication during a real form submission leaves no inspector contents in the hidden dashboard.
     control(page, "#tenant-deployment-name").fill("Session boundary")
@@ -1472,6 +1518,8 @@ def exercise_tenant_deployment_requests(browser):
     expect(report).to_have_text("")
     expect(page.locator("#tenant-deployment-writer-text")).to_have_value("")
     expect(page.locator("#tenant-deployment-secrets")).to_have_value("")
+    expect(page.locator("#tenant-deployment-reader-text")).to_have_value("")
+    expect(page.locator("#tenant-deployment-reader-identity")).to_have_value("")
     assert not [item for item in fake.log if "/migrations" in item["path"]]
     assert not errors, errors
     context.close()

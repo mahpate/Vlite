@@ -203,7 +203,7 @@ ADMIN_SPECIAL = {
     "tenant-save-settings", "tenant-suspend", "tenant-resume", "replication-export",
     "obs-refresh", "webhook-list", "tenant-list", "compaction-refresh", "compaction-cancel", "cloud-backup-unpin",
     "tenant-deployment-refresh", "tenant-deployment-create", "tenant-deployment-readers", "tenant-deployment-retire",
-    "tenant-deployment-check", "tenant-deployment-cancel", "tenant-deployment-ready",
+    "tenant-deployment-check", "tenant-deployment-cancel", "tenant-deployment-ready", "tenant-deployment-reader-plan",
 }
 ADMIN_DYNAMIC = {
     "/v1/admin/tenants/{id}": '`/v1/admin/tenants/${value}`',
@@ -331,6 +331,10 @@ chain("POST", "/v1/admin/tenant-deployment-operations/{operation}/{action}", "te
     ('on(TD("cancel"),', 'ctx.api("POST", pending.path, pending.body'),
     ("function deploymentCancelRequest(op, key)", "path: `/v1/admin/tenant-deployment-operations/${op.operation_id}/cancel`"),
     ("function deploymentCancelRequest(op, key)", "expected_operation_generation: op.operation_generation"),
+), "tenant-deployments.js")
+chain("POST", "/v1/admin/tenant-deployment-operations/{operation}/reader-plan", "tenant-deployment-reader-plan", (
+    ('on(TD("reader-plan"),', 'ctx.api("POST", `/v1/admin/tenant-deployment-operations/${id}/reader-plan`, body,'),
+    ('on(TD("reader-plan"),', "firstReaderDocuments(value, id, tenant, body, plan)"),
 ), "tenant-deployments.js")
 # Check writer readiness posts the writer app and validator only; the server takes every file from its configuration.
 chain("POST", "/v1/admin/tenant-deployment-operations/{operation}/ready", "tenant-deployment-ready", (
@@ -597,6 +601,8 @@ def checker_regressions(sources, scripts, html):
          "${op.operation_id}/cancel`", "${op.operation_id}/resume`"),
         ("rest:POST /v1/admin/tenant-deployment-operations/{operation}/ready",
          "${id}/ready`", "${id}/cancel`"),
+        ("rest:POST /v1/admin/tenant-deployment-operations/{operation}/reader-plan",
+         "${id}/reader-plan`", "${id}/ready`"),
     ):
         script = INVENTORY[key].script
         assert sources[script].count(before) == 1, f"Update mutation fixture: {before}"

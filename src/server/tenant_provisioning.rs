@@ -4003,6 +4003,10 @@ pub(super) fn routes() -> Router<Service> {
             get(admin::operation_status),
         )
         .route(
+            "/v1/admin/tenant-deployment-operations/{operation}/reader-plan",
+            post(admin::operation_reader_plan),
+        )
+        .route(
             "/v1/admin/tenant-deployment-operations/{operation}/ready",
             post(admin::operation_ready),
         )

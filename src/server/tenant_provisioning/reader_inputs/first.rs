@@ -7,7 +7,7 @@ use seed::custody::runtime;
 #[serde(deny_unknown_fields)]
 pub(in crate::server::tenant_provisioning) struct FirstReader {
     request_id: String,
-    identity: Identity,
+    pub(in crate::server::tenant_provisioning) identity: Identity,
     environment_default_domain: String,
     min_replicas: u32,
     max_replicas: u32,

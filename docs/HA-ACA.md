@@ -2979,6 +2979,23 @@ archive policy. A missing or changed approval stops planning; this step
 cannot create or repair it. Ordinary checkpoints by the same writer do
 not require another writer review.
 
+With the controller running, sign in as the original Create administrator.
+Select **Use this operation** on the Create in **Tenants**, then open
+**Configure reader replicas → Prepare the first reader profile from the writer**.
+Keep searches on the writer. Enter the replica bounds (minimum one),
+reader managed identity and client ID, environment domain and per-copy
+capacity in bytes. Use a different identity from the controller and writer.
+Leave the request UUID blank to generate one. **Prepare reader profile**
+fills only empty documents. Check both before **Record reader request**.
+
+This uses `POST /v1/admin/tenant-deployment-operations/{operation}/reader-plan`
+with only the inner `reader` object above. The server takes the original
+acknowledgement, validator and policy from its matching `pending_writer_renewals`
+entry, not the browser. The reply uses `reader_plan` in place of the CLI's
+`bootstrap` below. Reusing a recorded reader request ID with different
+inputs returns `operation_request_conflict`. Previewing neither records an
+intent nor renews validation, issues a credential, approves or deploys.
+
 Compare `bootstrap.expected_writer_projection` with `secret_projection`
 from the intended writer's authenticated `/ready` response. The expected
 report combines the five reviewed files with `writer-image-capacity.json`
