@@ -20,7 +20,9 @@ mod local_transfer;
 mod probe;
 pub(in crate::server::tenant_provisioning) use activation::{Candidate, Installed};
 pub(in crate::server::tenant_provisioning) use deployment::Admission;
-pub(in crate::server::tenant_provisioning) use local_transfer::LocalTransfer;
+pub(in crate::server::tenant_provisioning) use local_transfer::{
+    DecisionFile, DecisionKind, LocalTransfer,
+};
 pub(in crate::server::tenant_provisioning) use probe::Probe;
 
 const BOOTSTRAP: &str = "seed-bootstrap";
@@ -154,6 +156,7 @@ pub(in crate::server::tenant_provisioning) struct Request<'a> {
     pub generation: u64,
     pub validator: &'a str,
     pub policy: &'a Admitted,
+    pub local_publication: Option<&'a DecisionFile>,
 }
 
 pub(in crate::server::tenant_provisioning) enum Platform<'a> {
@@ -732,7 +735,11 @@ impl Request<'_> {
             if paired {
                 custody.recorded_files(ops, &bound)?;
             }
-            custody.original(ops, &loaded, &profile, None)
+            let original = custody.original(ops, &loaded, &profile, None)?;
+            if let Some(file) = self.local_publication {
+                file.confirm(&d.custody()?, op)?;
+            }
+            Ok(original)
         };
         let original = check()?;
         let sets = connect(&bound.archive)?;
@@ -905,6 +912,9 @@ impl Request<'_> {
                 {
                     return Err(mismatch());
                 }
+                if let Some(file) = self.local_publication {
+                    file.confirm(&d.custody()?, op)?;
+                }
                 (
                     binding,
                     bootstrap::publish_encrypted(&input, seed, &original)?,
@@ -1011,6 +1021,9 @@ impl Request<'_> {
                 return Err(mismatch());
             }
             if let BootstrapStep::TransferPaired(approval) = step {
+                if let Some(file) = self.local_publication {
+                    file.confirm(&d.custody()?, op)?;
+                }
                 approval.confirm(&custody, intent)?;
             }
             Ok(())

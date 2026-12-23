@@ -1956,17 +1956,33 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   renewal thread. Retire a grant from the queue after verified publication;
   a marked slot with an unsettled action still needs reconciliation.
   Approval does not acknowledge loss, transfer, dispatch, activate or route.
+- **Post-startup publication (isolated Linux rehearsal):** optional
+  `watch_writer_publications` defaults off. Require the managed controller
+  and verified private admin lock at startup. Rotate over reserved Create
+  candidates, excluding all static publication, installer and renewal IDs.
+  Load only the fixed `tenant-publication-<operation_id>.json` decision
+  (`vlite.local-writer-publication/1`, private, single link, 4096 bytes
+  maximum). Bind tenant, principal, operation, exact publish request and
+  distinct writer identity. Sync the attempt audit with the file digest.
+  Check inode, bytes and custody across journal admission and before
+  publication. A failed approval must be withdrawn before retry in this
+  process. Preserve independent progress for other tenants. Reuse the
+  same read-only review and, only with `watch_transfer:true`, the separate
+  local transfer decision below. Recheck the publication file during that
+  transfer. No general config reload, HTTP approval, loss acceptance,
+  credential delivery or ARM authority follows from the watch.
 - **Read-only review:** the original authenticated Create principal can
   request `?seed_review=true` on operation status from Tenants while the
-  publication approval remains configured. Verify both settled actions,
+  publication approval remains configured or installed locally. Verify both settled actions,
   retained custody and trust, encrypted archive contents, owner version
   and current untransferred E1 authority under the controller's seed lock.
   Return the original report ID, exact decimal positions and Unknown loss.
   No repair, publication, loss acceptance or HTTP transfer. Ordinary status
   does not read the archive. Acknowledgement is a separate operator action.
 - **Local transfer (isolated Linux rehearsal):** `local_writer_transfers`
-  is a unique subset of publication operation IDs, empty by default. Watch
-  only after verified publication or on resumption of the recorded transfer.
+  is a unique subset of static publication IDs, empty by default. Watched
+  publications instead require `watch_transfer:true`. Watch only after
+  verified publication or on resumption of the recorded transfer.
   Accept only a private `tenant-transfer-<operation_id>.json` under the held
   admin lock, binding the original tenant, Create principal, request digest,
   exact E1 acknowledgement and explicit acceptance of Unknown loss. Require

@@ -11,38 +11,60 @@ fn invalid() -> ApiError {
     )
 }
 
-pub(in crate::server::tenant_provisioning) struct LocalTransfer {
-    // Pin the inode until the last check so unlink/recreate cannot reuse it.
-    file: File,
-    pub(in crate::server::tenant_provisioning) digest: String,
-    document: Value,
-    pub(super) acknowledgement: TransferAcknowledgement,
+#[derive(Clone, Copy)]
+pub(in crate::server::tenant_provisioning) enum DecisionKind {
+    Publication,
+    Transfer,
 }
 
-impl LocalTransfer {
-    fn path(directory: &Directory, op: &str) -> Result<PathBuf, ApiError> {
-        if !is_hex(op, 32) {
-            return Err(invalid());
+pub(in crate::server::tenant_provisioning) struct DecisionFile {
+    // Pin the inode until the last check so unlink/recreate cannot reuse it.
+    file: File,
+    kind: DecisionKind,
+    pub(in crate::server::tenant_provisioning) digest: String,
+}
+
+impl DecisionKind {
+    pub(in crate::server::tenant_provisioning) fn invalid(self) -> ApiError {
+        match self {
+            Self::Transfer => invalid(),
+            Self::Publication => conflict(
+                "local_writer_publication_invalid",
+                "the private publication approval must match the original paired create",
+            ),
         }
-        Ok(directory.path.join(format!("tenant-transfer-{op}.json")))
+    }
+
+    fn path(self, directory: &Directory, op: &str) -> Result<PathBuf, ApiError> {
+        if !is_hex(op, 32) {
+            return Err(self.invalid());
+        }
+        let kind = match self {
+            Self::Publication => "publication",
+            Self::Transfer => "transfer",
+        };
+        Ok(directory.path.join(format!("tenant-{kind}-{op}.json")))
     }
 
     pub(in crate::server::tenant_provisioning) fn absent(
+        self,
         directory: &Directory,
         op: &str,
     ) -> Result<bool, ApiError> {
-        match std::fs::symlink_metadata(Self::path(directory, op)?) {
+        match std::fs::symlink_metadata(self.path(directory, op)?) {
             Ok(_) => Ok(false),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
-            Err(_) => Err(invalid()),
+            Err(_) => Err(self.invalid()),
         }
     }
 
     pub(in crate::server::tenant_provisioning) fn read(
+        self,
         directory: &Directory,
         op: &str,
-    ) -> Result<Option<Self>, ApiError> {
-        let path = Self::path(directory, op)?;
+    ) -> Result<Option<(DecisionFile, Value)>, ApiError> {
+        let invalid = || self.invalid();
+        let path = self.path(directory, op)?;
         let file = match open_unfollowed(&path, false) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -62,6 +84,47 @@ impl LocalTransfer {
             return Err(invalid());
         }
         let UniqueJson(document) = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        Ok(Some((
+            DecisionFile {
+                file,
+                kind: self,
+                digest: sha256_hex(&bytes),
+            },
+            document,
+        )))
+    }
+}
+
+impl DecisionFile {
+    pub(super) fn confirm(&self, directory: &Directory, op: &str) -> Result<(), ApiError> {
+        let invalid = || self.kind.invalid();
+        let (current, _) = self.kind.read(directory, op)?.ok_or_else(invalid)?;
+        let original = facts(&self.file).map_err(|_| invalid())?;
+        if original.links != 1
+            || original.private != Some(true)
+            || original.id != facts(&current.file).map_err(|_| invalid())?.id
+            || current.digest != self.digest
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
+pub(in crate::server::tenant_provisioning) struct LocalTransfer {
+    pub(in crate::server::tenant_provisioning) file: DecisionFile,
+    document: Value,
+    pub(super) acknowledgement: TransferAcknowledgement,
+}
+
+impl LocalTransfer {
+    pub(in crate::server::tenant_provisioning) fn read(
+        directory: &Directory,
+        op: &str,
+    ) -> Result<Option<Self>, ApiError> {
+        let Some((file, document)) = DecisionKind::Transfer.read(directory, op)? else {
+            return Ok(None);
+        };
         let acknowledgement: TransferAcknowledgement =
             serde_json::from_value(document["acknowledgement"].clone()).map_err(|_| invalid())?;
         if !is_hex(&acknowledgement.report_id, 64)
@@ -72,7 +135,6 @@ impl LocalTransfer {
         }
         Ok(Some(Self {
             file,
-            digest: sha256_hex(&bytes),
             document,
             acknowledgement,
         }))
@@ -100,15 +162,6 @@ impl LocalTransfer {
 
     pub(super) fn confirm(&self, directory: &Directory, intent: &Intent) -> Result<(), ApiError> {
         self.check(intent)?;
-        let current = Self::read(directory, &intent.operation_id)?.ok_or_else(invalid)?;
-        let original = facts(&self.file).map_err(|_| invalid())?;
-        if original.links != 1
-            || original.private != Some(true)
-            || original.id != facts(&current.file).map_err(|_| invalid())?.id
-            || current.digest != self.digest
-        {
-            return Err(invalid());
-        }
-        Ok(())
+        self.file.confirm(directory, &intent.operation_id)
     }
 }

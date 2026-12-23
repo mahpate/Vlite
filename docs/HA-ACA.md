@@ -2463,16 +2463,78 @@ client ID. Example test limits below are not qualified capacity:
 }
 ```
 
-**Controller publication.** For a paired dashboard Create,
+**Controller publication at startup.** For a paired dashboard Create,
 add `writer_publication_approvals` to `--tenant-deployments-file` and restart
 the controller. Each list entry contains only `operation_id` (the original
 Create ID) and `request` (the complete object above, not a filename). Never
 put a token or an acknowledgement of loss in the request. Omit the array
-or set it to `[]` to disable the worker. IDs must be unique and disjoint
+or set it to `[]` to disable startup approvals. IDs must be unique and disjoint
 from `installer_delivery_approvals` and `pending_writer_renewals`. To allow
 a later local transfer decision without another restart, also set
 `"local_writer_transfers":["<create-id>"]` at startup. Only unique IDs in
 the publication list are accepted. This list does not authorize transfer.
+
+**Approval after startup (isolated Linux tests only).** To create tenants
+in **Tenants** without restarting for every publication, set
+`"watch_writer_publications":true` at controller startup. It defaults to
+`false`. Use a private supported `VLITE_ADMIN_DIR` (mode `0700`) and a
+dedicated managed controller. Startup refuses an unverifiable directory.
+For a new paired Create, enable `auto_seed_installer`, request reader trust
+and acknowledge the initial read-only credential as usual. The watch
+does not authorize a publication by itself.
+
+Once you have reviewed the Create, prepare this document as the controller's
+OS user. Embed the complete reviewed `publish` request, not a string or
+path. Use the `actor` in the original
+`tenant_deployment_accepted` audit event for `principal`. Do not include
+credentials or a loss acknowledgement.
+
+```json
+{
+  "schema":"vlite.local-writer-publication/1",
+  "operation_id":"<create-id>",
+  "tenant_id":"<tenant-id>",
+  "principal":"<original-create-actor>",
+  "request":{
+    "request_digest":"<create-digest>",
+    "expected_lifecycle_generation":1,
+    "validator":"<credential-id>",
+    "policy":{
+      "target":{"account":"<account>","container":"sets","coordination_container":"coordination","prefix":"tenants/<deployment>/","client_id":"<writer-client-id>"},
+      "enabled":true,"drill_every":0,"archive":{"enabled":true},
+      "disposable_writer":{"max_unarchived_commits":8,"max_unarchived_bytes":1048576}
+    },
+    "ack_irreversible":true,
+    "step":{"kind":"publish"}
+  },
+  "watch_transfer":true
+}
+```
+
+`watch_transfer` is optional and defaults to `false` (publication only).
+Set it to `true` to watch for a **separate** transfer decision after
+publication. In the locked admin directory, use a new private regular
+file (mode `0600`, one link, at most 4096 bytes) and install it without
+overwriting any prior approval. Here `op` is the original Create ID and
+`approval` is the temporary filename in the same directory:
+
+```sh
+mv -nT -- "$approval" "tenant-publication-$op.json" && test ! -e "$approval"
+```
+
+If the temporary file remains, stop and inspect the existing approval.
+The controller checks reserved Creates in rotation, alternating with
+startup approvals. It ignores local publication files for IDs in any
+startup publication, installer delivery or writer renewal list. It does
+not rescan configuration or enumerate the directory. Keep the file
+unchanged for review and any transfer. The publication attempt audit
+records the file digest as `approval_sha256`, not its contents.
+Removal cannot undo an admitted
+action. On `tenant_writer_publication_failed`, inspect the journal, move
+the rejected file out of the watched name and wait for
+`tenant_writer_publication_waiting` before reinstalling. Editing in place
+does not rearm the watch. Restarting checks retained decisions again.
+After journal admission reconcile with the original request only.
 
 The controller waits for credential acknowledgement, verifies the original
 reservation, signer, pinned reader trust, seed and policy under its existing
@@ -2514,7 +2576,8 @@ independently. Loss is **unknown**, not zero, without a source observation.
 one of the following ways to acknowledge that specific report.
 
 **Local decision with the controller running (Linux).** Only for a Create
-already listed in `local_writer_transfers`. As the controller's OS user,
+listed in `local_writer_transfers` or published with `watch_transfer:true`
+in its private approval. As the controller's OS user,
 prepare a new private file in the same locked `VLITE_ADMIN_DIR`, outside
 the watched name. Use the Create status for the IDs and `request_digest`,
 the original `tenant_deployment_accepted` audit event's `actor` for
@@ -2548,8 +2611,9 @@ Installation authorizes the transfer; removal cannot cancel an in-flight
 transfer. Keep the decision and original grant intact for reconciliation.
 The controller checks the file identity and bytes again under the seed lock,
 including after recording the transfer action. Its audit event names
-`operator:local-writer-transfer` and the file's `approval_sha256`, not a
-verified human identity or a success receipt. On `tenant_writer_transfer_failed`,
+`operator:local-writer-transfer` and the decision's `approval_sha256`, not a
+verified human identity or a success receipt. For a watched publication it
+also records `publication_sha256`. On `tenant_writer_transfer_failed`,
 check the Create's status and preserve the rejected decision outside the
 watched name. Wait for `tenant_writer_transfer_waiting` before installing
 a reviewed decision again. Editing in place does not restart a failed attempt.
@@ -2558,11 +2622,13 @@ write, reconcile only with the original acknowledgement.
 
 A settled third journal step and the `first writer
 transfer recorded` message mean the transfer completed, **not** that the
-tenant is serving. Remove both startup entries when moving on to other
+tenant is serving. Retain the decisions outside the watched names and
+remove any startup entries for this operation when moving on to other
 grants. Subsequent offline commands still require stopping the controller.
 
-**Offline CLI decision.** Remove the operation from both startup lists and
-stop the controller to release its administrator lock. To retrieve the report
+**Offline CLI decision.** Stop the controller to release its administrator
+lock. Remove any startup entries for the operation and preserve its local
+decisions outside the watched names before restarting. To retrieve the report
 offline, run the CLI above with the **unchanged** `publish` request. For a
 settled publication this rechecks the archived seed without creating another
 one. Only after approval replace `step` with the following, using the matching

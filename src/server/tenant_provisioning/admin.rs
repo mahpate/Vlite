@@ -39,6 +39,7 @@ pub(super) struct ApprovedInstaller {
 
 struct WriterPublications {
     controller: String,
+    watch: bool,
     approvals: BTreeMap<String, bootstrap_writer::Publication>,
     local_transfers: BTreeSet<String>,
     // Uploading an encrypted seed must not stall time-sensitive Pending renewals.
@@ -220,14 +221,7 @@ impl Deployments {
                 })
             },
         )?;
-        let result = self.start_publications_over(
-            publication_log.clone(),
-            move |d, op, approval, controller| {
-                approval.publish(d, publication_log.as_deref(), op, |target| {
-                    bootstrap_writer::archive(target, controller)
-                })
-            },
-        );
+        let result = self.start_publications_over(publication_log, || {});
         if result.is_err()
             && let Some(worker) = &self.pending_refresh
         {
@@ -239,9 +233,7 @@ impl Deployments {
     fn start_publications_over(
         self: &Arc<Self>,
         log: Option<Arc<audit::Log>>,
-        publish: impl Fn(&Self, &str, &bootstrap_writer::Publication, &str) -> Result<(), ApiError>
-        + Send
-        + 'static,
+        prepare_thread: impl FnOnce() + Send + 'static,
     ) -> std::io::Result<()> {
         let Some(publications) = &self.writer_publications else {
             return Ok(());
@@ -252,21 +244,38 @@ impl Deployments {
             .map(|op| (op.clone(), None::<bootstrap_writer::TransferWatch>))
             .collect();
         let deployments = Arc::downgrade(self);
+        let mut prepare = Some(prepare_thread);
+        let mut live = bootstrap_writer::PublicationWatch::default();
+        let mut live_turn = false;
         publications
             .worker
             .start("tenant-writer-publication", PENDING_INTERVAL, move || {
-                let Some((op, mut watch)) = waiting.pop_front() else {
-                    return;
-                };
                 let Some(d) = deployments.upgrade() else {
                     return;
                 };
                 let Some(grants) = &d.writer_publications else {
                     return;
                 };
+                if let Some(prepare) = prepare.take() {
+                    prepare();
+                }
+                // Alternate with startup approvals so neither queue can starve.
+                if grants.watch && (waiting.is_empty() || live_turn) {
+                    live_turn = false;
+                    live.tick(&d, log.as_deref());
+                    return;
+                }
+                let Some((op, mut watch)) = waiting.pop_front() else {
+                    return;
+                };
+                live_turn = true;
                 let (result, event) = match &mut watch {
                     None => (
-                        d.publish_candidate(&op, &publish),
+                        d.publish_candidate(&op, |d, op, approval, controller| {
+                            approval.publish(d, log.as_deref(), op, |target| {
+                                bootstrap_writer::controller_archive(d, target, controller)
+                            })
+                        }),
                         "tenant_writer_publication_failed",
                     ),
                     Some(watch) => (
@@ -588,6 +597,7 @@ pub struct TenantDeploymentsConfig {
     refresh_pending_installers: bool,
     installer_delivery_approvals: BTreeMap<String, String>,
     writer_publication_approvals: BTreeMap<String, bootstrap_writer::Publication>,
+    watch_writer_publications: bool,
     local_writer_transfers: BTreeSet<String>,
     pending_writer_renewals: BTreeMap<String, bootstrap_writer::Renewal>,
     pending_writer_initializations: BTreeMap<String, String>,
@@ -632,6 +642,8 @@ struct ConfigFile {
     installer_delivery_approvals: Vec<InstallerApproval>,
     #[serde(default)]
     writer_publication_approvals: Vec<WriterGrant>,
+    #[serde(default)]
+    watch_writer_publications: bool,
     #[serde(default)]
     local_writer_transfers: Vec<String>,
     #[serde(default)]
@@ -730,6 +742,7 @@ impl TenantDeploymentsConfig {
             refresh_pending_installers: file.refresh_pending_installers,
             installer_delivery_approvals: approvals,
             writer_publication_approvals: publications,
+            watch_writer_publications: file.watch_writer_publications,
             local_writer_transfers: local_transfers,
             pending_writer_renewals: renewals,
             pending_writer_initializations: initializations,
@@ -761,10 +774,10 @@ impl TenantDeploymentsConfig {
         })?;
         // Both grants reuse bootstrap-writer's single read of the control
         // target: a dedicated managed controller on the default endpoint.
+        let publish =
+            self.watch_writer_publications || !self.writer_publication_approvals.is_empty();
         let (deployments, writer_publications, writer_renewals) =
-            if self.pending_writer_renewals.is_empty()
-                && self.writer_publication_approvals.is_empty()
-            {
+            if self.pending_writer_renewals.is_empty() && !publish {
                 let deployments = Deployments::connect(&self.source)
                     .map_err(|error| format!("{}: {}", error.code, error.message))?;
                 (deployments, None, None)
@@ -791,8 +804,9 @@ impl TenantDeploymentsConfig {
                 }
                 (
                     deployments,
-                    (!self.writer_publication_approvals.is_empty()).then(|| WriterPublications {
+                    publish.then(|| WriterPublications {
                         controller: controller.clone(),
+                        watch: self.watch_writer_publications,
                         approvals: self.writer_publication_approvals,
                         local_transfers: self.local_writer_transfers,
                         worker: control_state::PollThread::default(),
@@ -805,7 +819,7 @@ impl TenantDeploymentsConfig {
             Some(config) => deployments.with_ready(self.source.clone(), config),
             None => deployments,
         };
-        Ok(TenantDeployments(Arc::new(Deployments {
+        let deployments = Deployments {
             locked_admin: Some((directory, lock)),
             auto_seed_installer: self.auto_seed_installer,
             installer_delivery_approvals: self.installer_delivery_approvals,
@@ -817,7 +831,11 @@ impl TenantDeploymentsConfig {
             writer_initializations: self.pending_writer_initializations,
             control: Some(self.source),
             ..deployments
-        })))
+        };
+        if self.watch_writer_publications {
+            deployments.custody().map_err(|e| runtime_invalid(e.code))?;
+        }
+        Ok(TenantDeployments(Arc::new(deployments)))
     }
 }
 
@@ -8406,6 +8424,18 @@ mod tests {
         assert!(opened.0.writer_renewals.is_none());
         assert!(!opened.0.legacy_refresh && opened.0.installer_delivery_approvals.is_empty());
         drop(opened);
+        let live = json!({"watch_writer_publications":true});
+        assert!(open("", json!([]), live.clone()).is_err());
+        assert!(
+            open(
+                controller,
+                json!([]),
+                json!({"watch_writer_publications":"true"})
+            )
+            .is_err()
+        );
+        #[cfg(not(target_os = "linux"))]
+        assert!(open(controller, json!([]), live).is_err());
         let watch = json!({"local_writer_transfers":[op]});
         drop(open(controller, entries.clone(), watch.clone()).unwrap());
         assert!(open(controller, json!([]), watch).is_err());

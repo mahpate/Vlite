@@ -1777,6 +1777,15 @@ Optional startup settings in `--tenant-deployments-file` (not request fields):
   Only the encrypted epoch-1 archive is authorized, not loss acceptance,
   transfer, app creation or routing. No duplicate IDs or overlap with either
   installer delivery approvals or pending writer renewals.
+- `watch_writer_publications` (boolean, default `false`, **isolated Linux tests
+  only**): lets a running managed controller read a separate private
+  [publication approval](HA-ACA.md#rehearse-the-first-encrypted-writer)
+  from `tenant-publication-<operation_id>.json` under its locked admin
+  directory. It can start before the paired Create exists. Startup grants
+  take precedence; a local file cannot override them. Only `publish` is
+  accepted. Optional `watch_transfer:true` inside the file enables watching
+  for a separate local loss decision, never automatic loss acceptance.
+  No HTTP approval, deployment or routing is enabled.
 - `local_writer_transfers` (array of operation ID strings, default `[]`,
   **isolated Linux tests only**): each ID must be unique and listed in
   `writer_publication_approvals`. After publication the controller waits for

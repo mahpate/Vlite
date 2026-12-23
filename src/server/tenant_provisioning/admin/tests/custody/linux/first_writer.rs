@@ -125,6 +125,7 @@ fn publication(input: &Value) -> bootstrap_writer::Publication {
 pub(super) fn with_publication(mut d: Deployments, op: &str, input: &Value) -> Deployments {
     d.writer_publications = Some(WriterPublications {
         controller: "66666666-7777-4888-8999-aaaaaaaaaaaa".into(),
+        watch: false,
         approvals: BTreeMap::from([(op.to_owned(), publication(input))]),
         local_transfers: BTreeSet::new(),
         worker: control_state::PollThread::default(),
@@ -142,6 +143,298 @@ fn transfer_decision(intent: &Intent, acknowledgement: &Value) -> Value {
         "accept_unknown_loss":true,
         "acknowledgement":acknowledgement,
     })
+}
+
+fn with_publication_watch(mut d: Deployments) -> Deployments {
+    d.auto_seed_installer = true;
+    d.writer_publications = Some(WriterPublications {
+        controller: "66666666-7777-4888-8999-aaaaaaaaaaaa".into(),
+        watch: true,
+        approvals: BTreeMap::new(),
+        local_transfers: BTreeSet::new(),
+        worker: control_state::PollThread::default(),
+    });
+    d
+}
+
+fn publication_decision(intent: &Intent, request: &Value) -> Value {
+    json!({
+        "schema":"vlite.local-writer-publication/1",
+        "operation_id":intent.operation_id, "tenant_id":intent.tenant_id,
+        "principal":intent.principal, "request":request, "watch_transfer":true
+    })
+}
+
+#[test]
+fn live_publication_watch_needs_private_custody_but_no_preexisting_tenant() {
+    let dir = seed_tests::private_dir();
+    let (config, mut doc) = runtime_files(dir.path());
+    doc["watch_writer_publications"] = json!(true);
+    fs::write(&config, doc.to_string()).unwrap();
+    let open = || TenantDeploymentsConfig::read(&config)?.open(dir.path());
+    assert!(open().is_err(), "no emulator or ambient controller");
+    doc["shared_key_file"] = Value::Null;
+    fs::write(
+        dir.path().join("target.json"),
+        json!({
+            "account":"acct","container":"control","prefix":"ops/",
+            "client_id":"66666666-7777-4888-8999-aaaaaaaaaaaa"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(&config, doc.to_string()).unwrap();
+    model_overlay(dir.path());
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o750)).unwrap();
+    assert!(open().err().unwrap().contains("seed_key_custody_unproven"));
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let watched = open().unwrap();
+    let grants = watched.0.writer_publications.as_ref().unwrap();
+    assert!(grants.watch && grants.approvals.is_empty());
+    assert!(watched.0.writer_renewals.is_none() && watched.0.pending_refresh.is_none());
+}
+
+#[test]
+fn watched_creates_rotate_past_refusal_and_default_to_publication_only() {
+    let dir = seed_tests::private_dir();
+    let mut rest = fixture_with(false, Some(TOKEN));
+    let d = Arc::new(with_publication_watch(open(&rest.memory, dir.path())));
+    let meta = Arc::new(Memory::default());
+    let data = Arc::new(Memory::default());
+    assert!(
+        d.loopback
+            .set(bootstrap_writer::Loopback {
+                connect: Box::new(move |t| Ok(Sets::new(
+                    meta.clone(),
+                    data.clone(),
+                    false,
+                    t.prefix.clone()
+                ))),
+                probe: Box::new(|| panic!("no ARM")),
+            })
+            .is_ok()
+    );
+    let log = audit::Log::open(dir.path()).unwrap();
+    let mut watch = bootstrap_writer::PublicationWatch::default();
+    let mut pair =
+        ["tenant-one", "tenant-two"].map(|name| issue_running(&mut rest, d.clone(), name));
+    pair.sort_by(|a, b| a.0.operation_id.cmp(&b.0.operation_id));
+    let [(first, _), (second, request)] = pair;
+    let install = |kind: &str, intent: &Intent, doc: &Value| {
+        let path = dir
+            .path()
+            .join(format!("tenant-{kind}-{}.json", intent.operation_id));
+        fs::write(&path, doc.to_string()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    let mut grant = publication_decision(&second, &request);
+    grant.as_object_mut().unwrap().remove("watch_transfer");
+    install("publication", &first, &grant);
+    install("publication", &second, &grant);
+    assert_eq!(
+        watch.poll(&d, Some(&log)).unwrap_err().code,
+        "local_writer_publication_invalid"
+    );
+    watch.poll(&d, Some(&log)).unwrap();
+    let review = bootstrap_writer::seed_review(&d, &second, &second.principal).unwrap();
+    install(
+        "transfer",
+        &second,
+        &transfer_decision(&second, &review["acknowledgement"]),
+    );
+    for _ in 0..4 {
+        watch.poll(&d, Some(&log)).unwrap();
+    }
+    assert_eq!(d.ops.journal(&first.operation_id).unwrap().steps.len(), 1);
+    assert_eq!(d.ops.journal(&second.operation_id).unwrap().steps.len(), 2);
+    assert_eq!(log.tail(20).unwrap().len(), 1);
+}
+
+#[test]
+fn watched_publication_needs_private_current_consent_and_separate_transfer() {
+    use bootstrap_writer::PublicationWatch;
+    let dir = seed_tests::private_dir();
+    let mut rest = fixture_with(false, Some(TOKEN));
+    let admin = open(&rest.memory, dir.path());
+    let (intent, input) = issue(&mut rest, admin, "watched");
+    let op = &intent.operation_id;
+    let mut d = with_publication_watch(open(&rest.memory, dir.path()));
+    let log = audit::Log::open(dir.path()).unwrap();
+    let meta = Arc::new(Memory::default());
+    let data = Arc::new(Memory::default());
+    let connect = {
+        let meta = meta.clone();
+        let data = data.clone();
+        move |t: &Target| {
+            Ok(Sets::new(
+                meta.clone(),
+                data.clone(),
+                false,
+                t.prefix.clone(),
+            ))
+        }
+    };
+    assert!(
+        d.loopback
+            .set(bootstrap_writer::Loopback {
+                connect: Box::new(connect),
+                probe: Box::new(|| panic!("no ARM")),
+            })
+            .is_ok()
+    );
+    let path = dir.path().join(format!("tenant-publication-{op}.json"));
+    let saved = path.with_extension("saved");
+    let decision = publication_decision(&intent, &input);
+    let write = |doc: &Value| {
+        fs::write(&path, doc.to_string()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    let before = d.ops.read_journal(op).unwrap();
+    let mut watch = PublicationWatch::default();
+    watch.poll(&d, Some(&log)).unwrap();
+    write(&decision);
+    d.writer_publications.as_mut().unwrap().watch = false;
+    watch.poll(&d, Some(&log)).unwrap();
+    d.writer_publications.as_mut().unwrap().watch = true;
+    d.installer_delivery_approvals
+        .insert(op.clone(), intent.request_digest.clone());
+    watch.poll(&d, Some(&log)).unwrap();
+    d.installer_delivery_approvals.clear();
+    let mut renewal = input.clone();
+    renewal["step"] = json!({"kind":"renew_pending","acknowledgement":{
+        "report_id":"b".repeat(64),"expected_epoch":"1","expected_revision":"a".repeat(32)
+    }});
+    d.writer_renewals = Some((
+        "controller".into(),
+        BTreeMap::from([(
+            op.clone(),
+            bootstrap_writer::Renewal::new(serde_json::from_value(renewal).unwrap()).unwrap(),
+        )]),
+    ));
+    watch.poll(&d, Some(&log)).unwrap();
+    d.writer_renewals = None;
+    d.writer_publications
+        .as_mut()
+        .unwrap()
+        .approvals
+        .insert(op.clone(), publication(&input));
+    watch.poll(&d, Some(&log)).unwrap();
+    d.writer_publications.as_mut().unwrap().approvals.clear();
+    assert!(PublicationWatch::default().poll(&d, None).is_err());
+    let invalid = || {
+        assert_eq!(
+            PublicationWatch::default()
+                .poll(&d, Some(&log))
+                .unwrap_err()
+                .code,
+            "local_writer_publication_invalid"
+        )
+    };
+    fs::rename(&path, &saved).unwrap();
+    std::os::unix::fs::symlink(&saved, &path).unwrap();
+    invalid();
+    fs::remove_file(&path).unwrap();
+    fs::hard_link(&saved, &path).unwrap();
+    invalid();
+    fs::remove_file(&saved).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+    invalid();
+    write(&decision);
+    fs::write(
+        &path,
+        format!("{{\"request\":null,{}", &decision.to_string()[1..]),
+    )
+    .unwrap();
+    invalid();
+    fs::write(&path, " ".repeat(4097)).unwrap();
+    invalid();
+    for (field, wrong) in [
+        ("schema", json!("other")),
+        ("operation_id", json!("b".repeat(32))),
+        ("tenant_id", json!("wrong")),
+        ("principal", json!("wrong")),
+        ("accept_unknown_loss", json!(true)),
+        ("watch_transfer", json!("true")),
+    ] {
+        let mut bad = decision.clone();
+        bad[field] = wrong;
+        write(&bad);
+        invalid();
+    }
+    let mut bad = decision.clone();
+    bad["request"]["policy"]["target"]["client_id"] =
+        json!(d.writer_publications.as_ref().unwrap().controller);
+    write(&bad);
+    invalid();
+    bad = decision.clone();
+    bad["request"]["step"] = json!({"kind":"publish_pending"});
+    write(&bad);
+    invalid();
+    assert!(watch.poll(&d, Some(&log)).is_err());
+    write(&decision);
+    watch.poll(&d, Some(&log)).unwrap();
+    assert_eq!(d.ops.read_journal(op).unwrap(), before);
+    assert!(log.tail(20).unwrap().is_empty());
+    fs::remove_file(&path).unwrap();
+    watch.poll(&d, Some(&log)).unwrap();
+    write(&decision);
+    let replaced = path.clone();
+    let other = saved.clone();
+    meta.hook(Op::Get, "", move || {
+        fs::rename(&replaced, &other).unwrap();
+        fs::copy(other, replaced).unwrap();
+    });
+    assert_eq!(
+        watch.poll(&d, Some(&log)).unwrap_err().code,
+        "local_writer_publication_invalid"
+    );
+    assert_eq!(d.ops.read_journal(op).unwrap(), before);
+    let withdrawn = path.clone();
+    rest.memory
+        .hook(Op::Put, &d.ops.name(op, "journal.json"), move || {
+            fs::remove_file(withdrawn).unwrap();
+        });
+    assert_eq!(
+        PublicationWatch::default()
+            .poll(&d, Some(&log))
+            .unwrap_err()
+            .code,
+        "local_writer_publication_invalid"
+    );
+    assert_eq!(
+        d.ops.journal(op).unwrap().steps[1].outcome,
+        StepOutcome::Uncertain {}
+    );
+    assert!(meta.names().is_empty() && data.names().is_empty());
+    assert!(d.ops.binding(op).unwrap().is_none());
+    fs::rename(&saved, &path).unwrap();
+    let mut watch = PublicationWatch::default();
+    watch.poll(&d, Some(&log)).unwrap();
+    let reviewed = bootstrap_writer::seed_review(&d, &intent, &intent.principal).unwrap();
+    let published = d.ops.read_journal(op).unwrap();
+    assert_eq!(published.0.steps.len(), 2);
+    let transfer = dir.path().join(format!("tenant-transfer-{op}.json"));
+    fs::write(
+        &transfer,
+        transfer_decision(&intent, &reviewed["acknowledgement"]).to_string(),
+    )
+    .unwrap();
+    fs::set_permissions(&transfer, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&path, serde_json::to_string_pretty(&decision).unwrap()).unwrap();
+    assert_eq!(
+        watch.poll(&d, Some(&log)).unwrap_err().code,
+        "local_writer_publication_invalid"
+    );
+    write(&decision);
+    watch.poll(&d, Some(&log)).unwrap();
+    assert_eq!(d.ops.read_journal(op).unwrap(), published);
+    fs::remove_file(&path).unwrap();
+    assert_eq!(
+        bootstrap_writer::seed_review(&d, &intent, &intent.principal)
+            .unwrap_err()
+            .code,
+        "seed_review_unbound"
+    );
 }
 
 #[test]
@@ -337,7 +630,10 @@ fn local_transfer_requires_private_exact_consent_even_on_interrupted_replay() {
 
 fn issue(rest: &mut Fixture, mut d: Deployments, name: &str) -> (Intent, Value) {
     d.auto_seed_installer = true;
-    let d = Arc::new(d);
+    issue_running(rest, Arc::new(d), name)
+}
+
+fn issue_running(rest: &mut Fixture, d: Arc<Deployments>, name: &str) -> (Intent, Value) {
     rest.app =
         crate::server::configured_routes(rest.service.clone().with_tenant_deployments(d.clone()));
     let admin = d.locked_admin.as_ref().unwrap().0.clone();
@@ -347,7 +643,11 @@ fn issue(rest: &mut Fixture, mut d: Deployments, name: &str) -> (Intent, Value) 
         .build()
         .unwrap();
     let op = &Operations::operation_id("admin_token", name);
-    let input = request_for("admin_token", name, |p| bound_installer(p, op));
+    let mut input = request_for("admin_token", name, |p| {
+        bound_installer(p, op);
+        installer_share(p, name, "account", name, false);
+    });
+    input["request"]["name"] = json!(name);
     let (status, created) = rt.block_on(rest.call(
         "POST",
         "/v1/admin/tenant-deployments?reader_trust=true",
@@ -803,7 +1103,7 @@ fn check_successor_https(
             assert!(
                 d.loopback
                     .set(bootstrap_writer::Loopback {
-                        connect: local_sets,
+                        connect: Box::new(local_sets),
                         probe: Box::new(move || {
                             let intended = intended.clone();
                             let live = live.clone();
@@ -1163,6 +1463,7 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
         generation,
         validator,
         policy: &policy,
+        local_publication: None,
     };
     let meta = Arc::new(Memory::default());
     let data = Arc::new(Memory::default());
@@ -2937,26 +3238,28 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
     let mut rest = fixture_with(false, Some(TOKEN));
     let admin = reopen();
     admin.objects.create(rest.snapshot(), NOW).unwrap();
-    let (intent, mut input) = issue(&mut rest, admin, "bootstrap");
-    let op = &intent.operation_id;
-    let tenant = &intent.tenant_id;
+    let intent;
+    let mut input;
+    let op;
+    let tenant;
     let published;
     {
-        let mut d = with_publication(reopen(), op, &input);
-        d.writer_publications
-            .as_mut()
-            .unwrap()
-            .local_transfers
-            .insert(op.clone());
-        let d = Arc::new(d);
+        let d = Arc::new(with_publication_watch(admin));
         assert!(
             d.loopback
                 .set(bootstrap_writer::Loopback {
-                    connect: local_sets,
+                    connect: Box::new(local_sets),
                     probe: Box::new(|| panic!("no probe during review")),
                 })
                 .is_ok()
         );
+        let log = Arc::new(audit::Log::open(dir.path()).unwrap());
+        let admin = dir.path().to_owned();
+        d.start_publications_over(Some(log.clone()), move || model_overlay(&admin))
+            .unwrap();
+        (intent, input) = issue_running(&mut rest, d.clone(), "bootstrap");
+        op = &intent.operation_id;
+        tenant = &intent.tenant_id;
         rest.app = crate::server::configured_routes(
             rest.service.clone().with_tenant_deployments(d.clone()),
         );
@@ -2975,15 +3278,14 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             rt.block_on(rest.call("GET", &path, None)).0,
             StatusCode::CONFLICT
         );
-        let log = Arc::new(audit::Log::open(dir.path()).unwrap());
-        let worker_log = log.clone();
-        let admin = dir.path().to_owned();
-        d.start_publications_over(Some(log.clone()), move |d, op, approval, controller| {
-            model_overlay(&admin);
-            assert_eq!(controller, "66666666-7777-4888-8999-aaaaaaaaaaaa");
-            approval.publish(d, Some(&worker_log), op, local_sets)
-        })
-        .unwrap();
+        assert_eq!(d.ops.journal(op).unwrap().steps.len(), 1);
+        assert!(matches!(hold_admin_dir(dir.path(), ""), Err(e) if e.code == "admin_dir_busy"));
+        let grant = publication_decision(&intent, &input).to_string();
+        let approval = dir.path().join(format!("tenant-publication-{op}.json"));
+        let temp = dir.path().join("publication.tmp");
+        fs::write(&temp, &grant).unwrap();
+        fs::set_permissions(&temp, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::rename(temp, &approval).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while !matches!(
             d.ops.journal(op).unwrap().steps.get(1).map(|s| &s.outcome),
@@ -3031,7 +3333,8 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             event,
             json!({
                 "event":"tenant_deployment_action", "operation_id":op,
-                "actor":"worker:writer-publication", "action":"bootstrap-writer-publish"
+                "actor":"worker:writer-publication", "action":"bootstrap-writer-publish",
+                "approval_sha256":sha256_hex(grant.as_bytes())
             })
         );
         assert_eq!(d.ops.journal(op).unwrap().steps.len(), 2);
@@ -3113,6 +3416,10 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0]["operation_id"], *op);
         assert_eq!(events[0]["action"], "bootstrap-writer-transfer");
+        assert_eq!(
+            events[0]["publication_sha256"],
+            sha256_hex(grant.as_bytes())
+        );
         assert_eq!(
             events[0]["approval_sha256"],
             sha256_hex(decision.as_bytes())
