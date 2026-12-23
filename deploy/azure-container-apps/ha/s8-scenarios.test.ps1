@@ -234,14 +234,20 @@ try {
     # platform matches and the ledger initializes:
     # w0's first refusal is still the read's once that wiring lands, and no live row runs before it.
     $prepare = Get-RustFunction 'src/server/writer_authority/disposable.rs' '    pub fn prepare_image('
-    Assert (Test-SourceOrder $prepare @('let observed = self.store.read()', 'error => describe(error),', 'check_profile(record, Some(WriterProfile::DisposableV1))?;',
-        'if record.writer_id.is_some() {', '"writer_authority_claimed:', 'return Err(image::base_missing());')) 'prepare_image no longer reads the authority, then checks the profile, the claim and the base: re-derive S8-03''s refusals'
+    $restore = Get-RustFunction 'src/server/writer_authority/disposable.rs' '    fn restore_attempt('
+    $handoff = 'let (image, report) = self.restore_attempt(root, volume, observed)?;'
+    Assert (Test-SourceOrder $prepare @('let observed = self.store.read()', 'error => describe(error),', $handoff,
+        'self.image = Some(image);')) 'prepare_image no longer passes the authority read to restore_attempt: re-derive S8-03''s refusals'
+    Assert (Test-SourceOrder $restore @('let record = &observed.record;', 'check_profile(record, Some(WriterProfile::DisposableV1))?;',
+        'if record.writer_id.is_some() {', '"writer_authority_claimed:', 'let Some(base) = record.base.clone() else {',
+        'return Err(image::base_missing());')) 'restore_attempt no longer checks the observed profile, claim and base in order: re-derive S8-03''s refusals'
     # E4c: and it has no other gate up to the base check, so w0's first refusal is the read's.
-    $prepareExits = Get-SourceExits $prepare 1 ((Get-SourceLines $prepare @('return Err(image::base_missing());'))[0] + 1)
+    $prepareExits = Get-SourceExits $prepare 1 ((Get-SourceLines $prepare @($handoff))[0] + 1)
+    $prepareExits += Get-SourceExits $restore 1 ((Get-SourceLines $restore @('return Err(image::base_missing());'))[0] + 1)
     Assert (($prepareExits -join "`n") -ceq (@('return Err(base_refusal(', 'None => return Err(NEEDS_POLICY.into()),',
         'Some(policy) if policy.disposable_writer.is_none() => return Err(NEEDS_BUDGET.into()),', 'return Err(memory_bindings_unsupported());',
         'return Err(base_refusal(', 'return Err(base_refusal(', 'None => return Err(NEEDS_CAPACITY.into()),', 'Some(path) => CapacityFile::load(path)?,',
-        'let root = image::validate_root(root)?;', '})?;', '})?;', '})?;', 'check_profile(record, Some(WriterProfile::DisposableV1))?;', 'return Err(',
+        'let root = image::validate_root(root)?;', '})?;', '})?;', '})?;', $handoff, 'check_profile(record, Some(WriterProfile::DisposableV1))?;', 'return Err(',
         'return Err(image::base_missing());') -join "`n")) "prepare_image's gates up to the base check changed: re-derive S8-03's refusals:`n$($prepareExits -join "`n")"
     # The disposable profile rejects an authority binding and a database key before loading
     # capacity. The exact w0 command checked below supplies neither.
