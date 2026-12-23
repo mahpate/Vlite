@@ -171,17 +171,29 @@ impl Fixture {
         checkpoint: Option<(&[f32], &[u8])>,
         seed: impl FnOnce(&mut crate::Database),
     ) -> Self {
+        let mut env = crate::server::cloud_recovery::tests::setup();
+        let (store, set_id) =
+            Self::publish_encrypted(&env.sets, env.dir.path(), key, dimensions, checkpoint, seed);
+        env.set_id = set_id;
+        Self::over(env, store)
+    }
+
+    fn publish_encrypted(
+        sets: &crate::server::cloud_backup::Sets,
+        dir: &Path,
+        key: &crate::EncryptionKey,
+        dimensions: usize,
+        checkpoint: Option<(&[f32], &[u8])>,
+        seed: impl FnOnce(&mut crate::Database),
+    ) -> (AuthorityStore, String) {
         use crate::server::{
             cloud_backup::{
                 HA_ENCRYPTED_MANIFEST_SCHEMA, HaIdentity, HaManifest, Manifest, ROLE_BUNDLE,
                 ROLE_DATABASE, Upload, encrypted_header_sha256, fake, new_set_id,
             },
-            cloud_recovery::tests::setup,
             recovery_bundle,
         };
         const INSTALL: &str = "0123456789abcdef";
-        let mut env = setup();
-        let dir = env.dir.path();
         let source = dir.join("encrypted.vlite");
         let options = crate::CreateOptions {
             encryption: Some(key.clone()),
@@ -227,7 +239,7 @@ impl Fixture {
         manifest.encrypted = true;
         manifest.database.header_sha256 = Some(encrypted_header_sha256(&snapshot, key).unwrap());
         let lineage = manifest.source_lineage.clone().unwrap();
-        let (objects, prefix) = env.sets.coordination();
+        let (objects, prefix) = sets.coordination();
         let store = AuthorityStore::new(objects, prefix);
         let created = store
             .create_profiled(INSTALL, "scope", &lineage, DISPOSABLE)
@@ -243,20 +255,18 @@ impl Fixture {
             },
             manifest,
         };
-        env.sets
-            .publish_ha_with_key(
-                &store,
-                &claim,
-                &manifest,
-                &uploads,
-                now(),
-                &fake::open,
-                Some(key),
-            )
-            .unwrap();
-        env.set_id = manifest.manifest.set_id;
+        sets.publish_ha_with_key(
+            &store,
+            &claim,
+            &manifest,
+            &uploads,
+            now(),
+            &fake::open,
+            Some(key),
+        )
+        .unwrap();
         if let Some((vector, tail)) = checkpoint {
-            let archive = env.sets.open_archive_ha(&store, &claim).unwrap();
+            let archive = sets.open_archive_ha(&store, &claim).unwrap();
             let mut db = crate::Database::open_encrypted(&source, key).unwrap();
             db.put(2, vector, tail).unwrap();
             let segment = db
@@ -266,28 +276,27 @@ impl Fixture {
                 )
                 .unwrap();
             db.close().unwrap();
-            env.sets
-                .append_checkpoint_ha_with_key(
-                    &archive,
-                    &segment,
-                    &|chain| {
-                        let mut checkpoint = bundle.clone();
-                        checkpoint.database_sha256 = chain.into();
-                        Ok(serde_json::to_vec(&checkpoint).unwrap())
-                    },
-                    now(),
-                    &fake::open,
-                    &store,
-                    &claim,
-                    Some(key),
-                )
-                .unwrap();
+            sets.append_checkpoint_ha_with_key(
+                &archive,
+                &segment,
+                &|chain| {
+                    let mut checkpoint = bundle.clone();
+                    checkpoint.database_sha256 = chain.into();
+                    Ok(serde_json::to_vec(&checkpoint).unwrap())
+                },
+                now(),
+                &fake::open,
+                &store,
+                &claim,
+                Some(key),
+            )
+            .unwrap();
         }
         let observed = store.read().unwrap();
         store
             .prepare_transfer(&observed, 1, &observed.record.revision)
             .unwrap();
-        Self::over(env, store)
+        (store, manifest.manifest.set_id)
     }
 
     fn over(env: Env, store: AuthorityStore) -> Self {
@@ -1291,6 +1300,8 @@ pub(in crate::server) use flow::exercise_transferred_writer;
 mod flow {
     #[cfg(target_os = "linux")]
     mod pressure;
+    #[cfg(target_os = "linux")]
+    mod restart;
 
     use std::time::Duration;
 
@@ -2723,7 +2734,7 @@ mod flow {
                 capacity.check_platform(&root).unwrap();
                 let volume = Volume::open(&root, &capacity).unwrap();
                 authority
-                    .restore_attempt(root, volume, observed.clone(), base.clone())
+                    .restore_attempt(root, volume, observed.clone())
                     .map(|(image, _)| image)
             };
             let downloaded = Arc::new(AtomicBool::new(false));
@@ -2846,8 +2857,7 @@ mod flow {
                 let root = image::validate_root(&fixture.root).unwrap();
                 capacity.check_platform(&root).unwrap();
                 let volume = Volume::open(&root, &capacity).unwrap();
-                let result =
-                    authority.restore_attempt(root, volume, observed.clone(), base.clone());
+                let result = authority.restore_attempt(root, volume, observed.clone());
                 assert!(authority.image_paths().is_none());
                 assert_eq!(fixture.env.pins(), 0);
                 assert_eq!(fixture.store.read().unwrap(), observed);
@@ -4295,9 +4305,7 @@ mod flow {
                 (base.epoch, observed.record.epoch, base.sequence),
                 (1, 2, 2)
             );
-            let (image, _) = authority
-                .restore_attempt(root, volume, observed, base)
-                .unwrap();
+            let (image, _) = authority.restore_attempt(root, volume, observed).unwrap();
             authority.image = Some(image);
             authority
         })
@@ -4889,11 +4897,8 @@ mod flow {
             let volume = Volume::open(&root, &original).unwrap();
             let mut next = fixture.authority(BUDGET);
             next.set_encryption_key(Some(key.clone()));
-            next.image = Some(
-                next.restore_attempt(root, volume, transferred, replacement)
-                    .unwrap()
-                    .0,
-            );
+            assert_eq!(transferred.record.base.as_ref(), Some(&replacement));
+            next.image = Some(next.restore_attempt(root, volume, transferred).unwrap().0);
             let (next, router) = start_synchronous(&fixture, next, &key, grouped).await;
             assert_eq!(sequence(&next), 4);
             let head = fixture.record().head.unwrap();
@@ -5218,9 +5223,7 @@ mod flow {
             capacity_file: Some(capacity_file),
             encryption_key: Some(key.clone()),
         };
-        let (image, _) = authority
-            .restore_attempt(valid, volume, observed, base.clone())
-            .unwrap();
+        let (image, _) = authority.restore_attempt(valid, volume, observed).unwrap();
         let nonce = image.nonce.hex();
         authority.image = Some(image);
         let (database, backup_state) = authority.image_paths().unwrap();

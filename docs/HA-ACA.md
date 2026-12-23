@@ -2259,6 +2259,18 @@ with a test clock. The running processes serve signed Pending requests;
 Azure management responses, identity permissions and fleet inventory are
 modeled. A pass does **not** qualify storage or enable customer routing.
 
+The same runner also checks a standalone encrypted `DisposableV1` writer
+in a separate Linux test process. The parent receives HTTP 204 over a
+private Unix socket and immediately kills the writer with `SIGKILL`.
+Restarting at the claimed epoch must leave membership and authority
+unchanged. After an explicit, guard-checked transfer, a fresh volume
+restores the acknowledged checkpoint byte for byte with the original
+capacity file and key. The replacement publishes a new baseline and
+acknowledges another write, which the test recovers independently from
+Azurite. This is not a transfer of a dashboard reservation, an ACA
+storage qualification or permission to start encrypted disposable writers
+through the public CLI.
+
 **Exercise encrypted restore under disk pressure (local only).** On Linux
 x64 with Python 3.11+, Cargo and local Docker with cgroup v2, run
 `python3 tests/ha_encrypted_capacity.py` from the repository root. Use the

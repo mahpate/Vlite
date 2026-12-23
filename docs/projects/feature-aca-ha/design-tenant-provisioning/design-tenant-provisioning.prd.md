@@ -2218,6 +2218,16 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   before mutation; post-commit uncertainty remains `502 write_outcome_unknown`.
   The grouped and ordinary restart cases use both checkpoint and snapshot
   heads. This is not proof of effective ACA quota.
+- **Encrypted process death (local, partial):** The Linux installer runner
+  kills a standalone `DisposableV1` child immediately after the parent sees
+  a grouped HTTP PUT succeed. The same epoch refuses before registration.
+  An explicit transfer selects the epoch-2 checkpoint at sequence 2. The
+  epoch-3 writer has a different process, nonce and volume, the same
+  capacity bytes and lineage, and a byte-identical recovered database.
+  It publishes a new baseline and advances to sequence 3 before close.
+  Independent Azurite recovery checks both writes and refuses plaintext
+  and the wrong key. This does not exercise managed failover, establish
+  a loss bound or enable production admission.
 - **Local disk pressure (partial):** `tests/ha_encrypted_capacity.py`
   exercises a checkpointed encrypted restore on a bounded private tmpfs.
   The former setup-free threshold and one block below the corrected

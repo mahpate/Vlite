@@ -113,13 +113,7 @@ fn restore_native(f: &Fixture, key: &crate::EncryptionKey, file: &CapacityFile) 
     let usage = image::capacity::measure(&f.root).unwrap();
     assert!(usage.used_inodes.is_some() && usage.used > 0);
     let observed = f.store.read().unwrap();
-    let base = observed.record.base.clone().unwrap();
-    authority.image = Some(
-        authority
-            .restore_attempt(root, volume, observed, base)
-            .unwrap()
-            .0,
-    );
+    authority.image = Some(authority.restore_attempt(root, volume, observed).unwrap().0);
     authority
 }
 
@@ -243,7 +237,7 @@ fn bounded_restore(serve: bool) {
         let root = image::validate_root(&f.root).unwrap();
         let reopened = Volume::open(&root, &file).unwrap();
         assert_eq!(reopened.id(), volume.id());
-        authority.restore_attempt(root, reopened, observed.clone(), base.clone())
+        authority.restore_attempt(root, reopened, observed.clone())
     };
     let mut samples = vec![sample(start, "empty_ledger", &f.root)];
     let ledger = f.ledger();

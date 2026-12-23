@@ -18,6 +18,7 @@ CASES = [
     DELIVERY + "generated_dashboard_profiles_reach_installer_delivery",
     DELIVERY + "installer_process::dashboard_installer_starts_a_pending_encrypted_writer",
     CUSTODY + "first_writer::encrypted_create_reopens_its_original_slot_and_archive_on_azurite",
+    "server::writer_authority::disposable::tests::flow::restart::encrypted_checkpoint_survives_sigkill_on_azurite",
 ]
 
 
@@ -55,7 +56,7 @@ def main():
                                      "--lib", "--", "--ignored", "--exact", "--test-threads=1", *CASES],
                                     cwd=ROOT, env=env, text=True, capture_output=True)
             # Do not publish captured assertions or payloads from the credential fixture.
-            panic = re.compile(r"thread '(server::tenant_provisioning::[\w:]+)' .*panicked at ([\w/]+\.rs:\d+:\d+)")
+            panic = re.compile(r"thread '(server::(?:tenant_provisioning|writer_authority)::[\w:]+)' .*panicked at ([\w/]+\.rs:\d+:\d+)")
             for line in result.stdout.splitlines():
                 if re.fullmatch(r"test result: (?:ok|FAILED)\. [0-9a-z.; ]+", line):
                     print(line)
