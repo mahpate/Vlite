@@ -2099,10 +2099,13 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   hardlinked file counts once. It refuses a sample whose spool shares
   another file's inode. Report the local platform,
   executable and sampled allocations alongside the requirements. Record
-  elapsed time, process RSS and high-water RSS, and available memory cgroup
-  readings from pin verification through fetch, replay, open and both
-  spools. Missing counters remain null; lifetime peaks are not attributed
-  to individual phases or treated as effective replica limits. No
+  elapsed time, scratch blocks and inodes, free space and inodes, process
+  RSS and high-water RSS, and memory cgroup readings from pin verification
+  through fetch, replay, open and both spools. Report the group's finite
+  configured limit, v1 limit hits and available OOM and kill counters
+  inside the same PID membership checks. Missing readings remain null;
+  lifetime peaks and cumulative events are not attributed to individual
+  phases or treated as effective replica limits. No
   deployment, qualification, capacity issuance or writer claim follows.
 - **ACA recovery observation (partial):** West US 2 Consumption Job
   `0cc4323cb53345ca827590fe34c02d3b` (2026-12-22, `ba2677ff`) exercised

@@ -110,10 +110,6 @@ fn memory_from(read: impl Fn(&str) -> Option<String>) -> Value {
         kib.checked_mul(1024)
     };
     let cgroup = cgroup_dir(&read).and_then(|(version, dir)| {
-        let (current, peak) = match version {
-            1 => ("memory.usage_in_bytes", "memory.max_usage_in_bytes"),
-            _ => ("memory.current", "memory.peak"),
-        };
         let pid = std::process::id().to_string();
         let member = || {
             read(&format!("{dir}/cgroup.procs"))?
@@ -122,12 +118,53 @@ fn memory_from(read: impl Fn(&str) -> Option<String>) -> Value {
                 .then_some(())
         };
         member()?;
-        let counter = |name: &str| read(&format!("{dir}/{name}"))?.trim().parse::<u64>().ok();
-        let sample = json!({"version":version, "current_bytes":counter(current), "peak_bytes":counter(peak)});
+        let file = |name: &str| read(&format!("{dir}/{name}"));
+        let counter = |name: &str| decimal(file(name)?.trim());
+        let (current, peak, limit, failcnt, events) = if version == 1 {
+            // Unlimited v1 limits are page-aligned values near i64::MAX.
+            (
+                counter("memory.usage_in_bytes"),
+                counter("memory.max_usage_in_bytes"),
+                counter("memory.limit_in_bytes").filter(|n| *n < 1 << 62),
+                counter("memory.failcnt"),
+                file("memory.oom_control"),
+            )
+        } else {
+            (
+                counter("memory.current"),
+                counter("memory.peak"),
+                counter("memory.max"),
+                None,
+                file("memory.events"),
+            )
+        };
+        let event = |key: &str| {
+            let mut lines = events
+                .as_ref()?
+                .lines()
+                .map(str::split_ascii_whitespace)
+                .filter_map(|mut fields| (fields.next()? == key).then_some(fields));
+            let mut fields = lines.next()?;
+            let value = decimal(fields.next()?)?;
+            (fields.next().is_none() && lines.next().is_none()).then_some(value)
+        };
+        let sample = json!({
+            "version":version, "current_bytes":current, "peak_bytes":peak,
+            "limit_bytes":limit, "failcnt":failcnt, "oom_kill":event("oom_kill"),
+            "oom":if version == 2 { event("oom") } else { None },
+            "oom_group_kill":if version == 2 { event("oom_group_kill") } else { None },
+        });
         member()?;
         Some(sample)
     });
     json!({"rss_bytes":bytes("VmRSS:"), "hwm_bytes":bytes("VmHWM:"), "cgroup":cgroup})
+}
+
+fn decimal(text: &str) -> Option<u64> {
+    if !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
 }
 
 /// A container may mount just a subtree of the memory hierarchy. Map the

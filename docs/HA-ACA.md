@@ -524,18 +524,28 @@ skipped, only when a test or fault-barrier build injects the measurement.
 (verified open), `first_spool` and `retained_pair` in order. `elapsed_us`
 is cumulative Linux boot-clock time from pin verification, including
 intervening checks and sampling, not total startup or request latency.
+Each phase includes `scratch_used_bytes`, `scratch_used_inodes`,
+`available_bytes` and `available_inodes`. The last three phases reuse the
+same disk readings as `samples`. The replay reading precedes the verified
+open and does not certify the size of the two remaining copies.
 `rss_bytes` and `hwm_bytes` are process RSS and process high-water RSS.
-`cgroup` reports `version`, `current_bytes` and `peak_bytes` from the
-standard Linux memory controller (v1 memory takes precedence over v2).
+`cgroup` reports `version`, `current_bytes`, `peak_bytes` and the group's
+finite `limit_bytes` from the Linux memory controller (v1 takes precedence
+over v2). A v2 `max` or v1 unlimited sentinel yields a null limit. A parent
+can constrain the group further. On v1, `failcnt` counts limit hits, not
+kills, and `oom_kill` is read from `memory.oom_control` when available.
+On v2, `oom`, `oom_kill` and `oom_group_kill` are cumulative counters from
+`memory.events` and can include descendants.
 The probe resolves `/proc/self/cgroup` relative to the controller root
 in `/proc/self/mountinfo`. If the mount already starts at the process's
 group, it reads there; otherwise it descends only by the remaining path
 components. Missing or ambiguous mounts, a mismatched root or controller,
 or failure to find the process in `cgroup.procs` both before and after
 sampling yields null, not the parent's counters.
-Unavailable readings are null, not zero. Peaks can predate the exercise;
-group counters can include other processes and file cache. No counters are
-reset. These readings are separate from the capacity measurement digest.
+Unavailable or malformed readings are null, not zero. Peaks and events can
+predate the exercise; group counters can include other processes and file
+cache. No counters are reset. These readings are separate from the capacity
+measurement digest.
 
 These are **samples, not upper bounds**. The
 command does not impose a filesystem quota. It never claims
@@ -2219,7 +2229,10 @@ ledger. The third case uses the separate 256 MiB temporary filesystem for a
 writer that acknowledges writes after archival, replaces snapshots and
 recovers through sequence 19. The JSON report
 `vlite.encrypted-writer-local-exercise/1` includes phase samples and
-cgroup memory events. It always reports `qualified:false`: the executable
+cgroup memory events. Each phase must see the configured 1 GiB memory
+limit, no OOM events or kills, and a peak no greater than the final
+container reading. The optional group-kill counter must agree even when
+absent. It always reports `qualified:false`: the executable
 is a test binary, the archive is in memory, tmpfs consumes memory and
 samples can miss transient disk peaks. This is not an ACA quota measurement
 or a deployment approval.

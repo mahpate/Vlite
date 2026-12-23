@@ -1664,6 +1664,20 @@ fn measure_image_rehearses_the_encrypted_head_without_claiming_or_installing() {
     }
     assert!(elapsed > 0);
     assert_eq!(
+        timeline[0]["scratch_used_inodes"], 1,
+        "empty pinned directory"
+    );
+    assert_eq!(timeline[1]["scratch_used_inodes"], 2, "downloaded database");
+    assert_eq!(timeline[2]["scratch_used_inodes"], 2, "replayed database");
+    assert!(timeline[1]["scratch_used_bytes"].as_u64().unwrap() > 0);
+    for point in &timeline[..3] {
+        assert!(
+            point["available_bytes"].as_u64().unwrap()
+                >= crate::server::cloud_backup::RESTORE_SPACE_MARGIN
+        );
+        assert!(point["available_inodes"].as_u64().unwrap() >= 2);
+    }
+    assert_eq!(
         measured["platform"]["binary_sha256"]
             .as_str()
             .unwrap()
@@ -1678,6 +1692,14 @@ fn measure_image_rehearses_the_encrypted_head_without_claiming_or_installing() {
     };
     assert!(allocated(0) > 0 && allocated(1) > allocated(0) && allocated(2) > allocated(1));
     for (index, sample) in measured["samples"].as_array().unwrap().iter().enumerate() {
+        for field in [
+            "scratch_used_bytes",
+            "scratch_used_inodes",
+            "available_bytes",
+            "available_inodes",
+        ] {
+            assert_eq!(timeline[index + 3][field], sample[field], "{field}");
+        }
         let used = sample["scratch_used_bytes"].as_u64().unwrap();
         let remaining = 2 - index as u64;
         assert_eq!(sample["scratch_used_inodes"], index + 2);

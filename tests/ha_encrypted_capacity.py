@@ -27,6 +27,7 @@ test "$(stat -fc '%T %S %b %a' /tmp)" = 'tmpfs 4096 65536 65536'
 test "$(sha256sum /vlite-test | cut -d' ' -f1)" = "$2"
 timeout -k 5s 180s /vlite-test --ignored --exact "$1" --test-threads=1 --nocapture
 printf 'peak %s\n' "$(cat /sys/fs/cgroup/memory.peak)"
+printf 'limit %s\n' "$(cat /sys/fs/cgroup/memory.max)"
 cat /sys/fs/cgroup/memory.events
 """
 
@@ -49,10 +50,27 @@ def exercise(binary, digest, case):
         raise RuntimeError(f"{case} failed ({result.returncode}): {where}")
     line, = re.findall(r"VLITE_CAPACITY (\{[^\n]+\})", result.stdout)
     readings = json.loads(line)
-    counters = {k: int(v) for k, v in re.findall(
-        r"^(peak|oom|oom_kill|oom_group_kill) (\d+)$", result.stdout, re.MULTILINE)}
-    if not counters.get("peak") or counters.get("oom") != 0 or counters.get("oom_kill") != 0 or counters.get("oom_group_kill", 0):
+    counters = {}
+    pattern = r"^(peak|limit|oom|oom_kill|oom_group_kill)\b *(.*)$"
+    for key, value in re.findall(pattern, result.stdout, re.MULTILINE):
+        if key in counters or not re.fullmatch(r"[0-9]+", value):
+            raise RuntimeError(f"{case}: invalid cgroup counter {key}")
+        counters[key] = int(value)
+    if (counters.get("limit") != 1 << 30 or not counters.get("peak")
+            or counters.get("oom") != 0 or counters.get("oom_kill") != 0
+            or counters.get("oom_group_kill") not in (None, 0)):
         raise RuntimeError(f"{case}: missing peak/OOM evidence or cgroup OOM")
+    if not readings["samples"]:
+        raise RuntimeError(f"{case}: missing phase samples")
+    for row in readings["samples"]:
+        peak = row["cgroup_peak_bytes"]
+        if (row["cgroup_limit_bytes"] != counters["limit"]
+                or type(peak) is not int or not 0 < peak <= counters["peak"]):
+            raise RuntimeError(f"{case}: phase memory limit or peak disagrees with the container")
+        for name in ("oom", "oom_kill", "oom_group_kill"):
+            value = row[name]
+            if (value is not None and type(value) is not int) or value != counters.get(name):
+                raise RuntimeError(f"{case}: inconsistent phase counter {name}")
     return {"case": case, "cgroup": counters, **readings}
 
 

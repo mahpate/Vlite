@@ -406,17 +406,22 @@ fn exercise(
         point["elapsed_us"] = json!(elapsed);
         point
     };
-    let mut resources = vec![observe("pinned")];
-    scratch.check(scratch.payload, 3)?;
+    let early = |phase, remaining, inodes| {
+        let mut point = observe(phase);
+        record_usage(&mut point, scratch.check(remaining, inodes)?);
+        Ok::<_, String>(point)
+    };
+    let mut resources = vec![early("pinned", scratch.payload, 3)?];
     let fetched = sets
         .fetch_with_key(&head.set_id, pin, dir, plan.database, Some(key))
         .map_err(restore_error)?;
     check_fetched(&fetched, record, head)?;
-    resources.push(observe("fetched"));
-    scratch.check(scratch.payload - plan.database, 2)?;
+    resources.push(early("fetched", scratch.payload - plan.database, 2)?);
     sets.restore_ha_head_with_key(&fetched, dir, head, Some(key))
         .map_err(restore_error)?;
-    resources.push(observe("replayed"));
+    // Keep the post-replay observation separate from the verified open.
+    // The exact remaining spool sizes are not known until verification.
+    resources.push(early("replayed", 0, 2)?);
     let path = &fetched.database;
     let restored = facts(path, &record.lineage, Some(key))?;
     if restored.sequence != head.sequence || restored.bytes > plan.database + plan.segments {
@@ -434,8 +439,23 @@ fn exercise(
             "the opened encrypted image changed after verification",
         ));
     }
-    let mut samples = vec![sample(&scratch, "restored", 1, bytes)?];
-    resources.push(observe("restored"));
+    let mut samples = Vec::new();
+    let mut capture = |phase: &str| {
+        let disk = sample(&scratch, phase, samples.len() + 1, bytes)?;
+        let mut point = observe(phase);
+        for field in [
+            "scratch_used_bytes",
+            "scratch_used_inodes",
+            "available_bytes",
+            "available_inodes",
+        ] {
+            point[field] = disk[field].clone();
+        }
+        samples.push(disk);
+        resources.push(point);
+        Ok::<_, String>(())
+    };
+    capture("restored")?;
     for phase in ["first_spool", "retained_pair"] {
         ops::prepare_snapshot(&mut db).map_err(restore_error)?;
         let spool = Spool::new(dir, bytes).map_err(restore_error)?;
@@ -445,8 +465,7 @@ fn exercise(
                 "the snapshot spool differs from the encrypted image",
             ));
         }
-        samples.push(sample(&scratch, phase, samples.len() + 1, bytes)?);
-        resources.push(observe(phase));
+        capture(phase)?;
     }
     db.close()
         .map_err(|e| fail("maintenance_database_invalid", e))?;
@@ -469,6 +488,13 @@ fn exercise(
         "restored_bytes":bytes, "spool_bytes":bytes, "samples":samples,
         "resource_samples":resources
     }))
+}
+
+fn record_usage(point: &mut Value, usage: image::capacity::Usage) {
+    point["scratch_used_bytes"] = json!(usage.used);
+    point["scratch_used_inodes"] = json!(usage.used_inodes);
+    point["available_bytes"] = json!(usage.available_bytes);
+    point["available_inodes"] = json!(usage.available_inodes);
 }
 
 pub(super) fn sample(
@@ -509,9 +535,9 @@ pub(super) fn sample(
             "exercise file allocation exceeds measured scratch usage",
         ));
     }
-    Ok(json!({
+    let mut point = json!({
         "phase":phase, "allocated_bytes":allocated, "files":files,
-        "scratch_used_bytes":usage.used, "scratch_used_inodes":usage.used_inodes,
-        "available_bytes":usage.available_bytes, "available_inodes":usage.available_inodes,
-    }))
+    });
+    record_usage(&mut point, usage);
+    Ok(point)
 }

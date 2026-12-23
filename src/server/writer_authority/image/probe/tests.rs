@@ -53,9 +53,22 @@ fn memory_samples_distinguish_cgroup_versions_and_preserve_missing_counters() {
                     "/sys/fs/cgroup/other/memory.current" => "999999",
                     "/sys/fs/cgroup/tenant/memory.current" => "0\n",
                     "/sys/fs/cgroup/tenant/memory.peak" => "malformed",
+                    "/sys/fs/cgroup/tenant/memory.max" => "max\n",
+                    "/sys/fs/cgroup/tenant/memory.events" => {
+                        "oom 0\noom 2\noom_kill 1 bad\noom_group_kill -1\n"
+                    }
                     "/sys/fs/cgroup/memory.current" => "204800\n",
+                    "/sys/fs/cgroup/memory.max" => "1073741824\n",
+                    "/sys/fs/cgroup/memory.events" => {
+                        "low 0\nmax 9\noom_group_kill 1\noom_kill 3\noom 4\n"
+                    }
                     "/sys/fs/cgroup/memory/memory.usage_in_bytes" => "102400",
                     "/sys/fs/cgroup/memory/memory.max_usage_in_bytes" => "409600",
+                    "/sys/fs/cgroup/memory/memory.limit_in_bytes" => "2147483648\n",
+                    "/sys/fs/cgroup/memory/memory.failcnt" => "0\n",
+                    "/sys/fs/cgroup/memory/memory.oom_control" => {
+                        "oom_kill_disable 0\nunder_oom 0\noom_kill 2\n"
+                    }
                     _ => return None,
                 }
                 .to_owned(),
@@ -68,13 +81,26 @@ fn memory_samples_distinguish_cgroup_versions_and_preserve_missing_counters() {
     assert_eq!(v2["cgroup"]["version"], 2);
     assert_eq!(v2["cgroup"]["current_bytes"], 204800);
     assert_eq!(v2["cgroup"].get("peak_bytes"), Some(&Value::Null));
+    assert_eq!(v2["cgroup"]["limit_bytes"], 1u64 << 30);
+    assert_eq!(v2["cgroup"]["oom"], 4);
+    assert_eq!(v2["cgroup"]["oom_kill"], 3);
+    assert_eq!(v2["cgroup"]["oom_group_kill"], 1);
+    assert_eq!(v2["cgroup"].get("failcnt"), Some(&Value::Null));
     let v1 = read("5:cpu,memory:/\n0::/\n");
     assert_eq!(v1["cgroup"]["version"], 1);
     assert_eq!(v1["cgroup"]["current_bytes"], 102400);
     assert_eq!(v1["cgroup"]["peak_bytes"], 409600);
+    assert_eq!(v1["cgroup"]["limit_bytes"], 2u64 << 30);
+    assert_eq!(v1["cgroup"]["failcnt"], 0);
+    assert_eq!(v1["cgroup"]["oom_kill"], 2);
+    assert_eq!(v1["cgroup"].get("oom"), Some(&Value::Null));
+    assert_eq!(v1["cgroup"].get("oom_group_kill"), Some(&Value::Null));
     let nested = read("0::/tenant\n");
     assert_eq!(nested["cgroup"]["current_bytes"], 0);
     assert_eq!(nested["cgroup"].get("peak_bytes"), Some(&Value::Null));
+    for field in ["limit_bytes", "oom", "oom_kill", "oom_group_kill"] {
+        assert_eq!(nested["cgroup"].get(field), Some(&Value::Null), "{field}");
+    }
     for membership in [
         "0::/other",
         "5:memory:/other\n0::/",
@@ -104,6 +130,7 @@ fn subtree(membership: &str, mountinfo: &str, member: impl Fn(&str) -> bool) -> 
             (dir, "cgroup.procs") if member(dir) => Some(format!("{pid}\n")),
             (_, "memory.usage_in_bytes" | "memory.current") => Some("42\n".into()),
             (_, "memory.max_usage_in_bytes" | "memory.peak") => Some("77\n".into()),
+            (_, "memory.limit_in_bytes") => Some("9223372036854771712\n".into()),
             _ => None,
         },
     })["cgroup"]
@@ -157,7 +184,8 @@ fn memory_cgroups_resolve_through_a_component_prefix_mount_root() {
         let mountinfo = format!("1 0 8:1 / / rw - ext4 /dev/sda1 rw\n{mountinfo}");
         assert_eq!(
             subtree(membership, &mountinfo, |d| d == dir),
-            json!({"version":version, "current_bytes":42, "peak_bytes":77}),
+            json!({"version":version, "current_bytes":42, "peak_bytes":77,
+                "limit_bytes":null, "failcnt":null, "oom":null, "oom_kill":null, "oom_group_kill":null}),
             "{membership:?} {mountinfo:?}"
         );
         // Only our own cgroup counts, never a listed parent or sibling.

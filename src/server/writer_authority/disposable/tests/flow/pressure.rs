@@ -131,6 +131,9 @@ fn sample(start: Instant, stage: &str, path: &Path) -> Value {
     let memory = image::probe::memory();
     let cgroup = &memory["cgroup"];
     assert_eq!(cgroup["version"], 2);
+    assert_eq!(cgroup["limit_bytes"], 1u64 << 30);
+    assert_eq!(cgroup["oom"], 0);
+    assert_eq!(cgroup["oom_kill"], 0);
     json!({
         "stage":stage, "elapsed_us":start.elapsed().as_micros(),
         "volume_bytes":volume.total_bytes, "free_bytes":volume.available_bytes,
@@ -139,7 +142,9 @@ fn sample(start: Instant, stage: &str, path: &Path) -> Value {
         "rss_bytes":memory["rss_bytes"].as_u64().unwrap(),
         "hwm_bytes":memory["hwm_bytes"].as_u64().unwrap(),
         "cgroup_bytes":cgroup["current_bytes"].as_u64().unwrap(),
-        "cgroup_peak_bytes":cgroup["peak_bytes"].as_u64().unwrap()
+        "cgroup_peak_bytes":cgroup["peak_bytes"].as_u64().unwrap(),
+        "cgroup_limit_bytes":cgroup["limit_bytes"], "oom":cgroup["oom"],
+        "oom_kill":cgroup["oom_kill"], "oom_group_kill":cgroup["oom_group_kill"]
     })
 }
 
