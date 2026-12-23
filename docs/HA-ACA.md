@@ -3453,6 +3453,10 @@ new work after one second and waits one second between batches. It checks
 the original reservation, seed, validator and approval on each renewal.
 After claim it also needs the verified first head, installed policy and
 claim-time capacity record. Watch for `tenant_pending_refresh_failed`.
+If a readiness check or another operation holds the same writer's lock,
+`pending_writer_busy` defers that writer without spending its initialization
+attempt or waiting on the lock. The worker can continue with other tenants
+and rechecks the deferred writer's current approvals on its next turn.
 Slow store reads or a long readiness check can outlast the ten-second
 witness. The worker does not extend that deadline or restore a withdrawal.
 

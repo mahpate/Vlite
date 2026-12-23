@@ -194,12 +194,8 @@ fn with_pending_watch(d: Deployments) -> Deployments {
     d
 }
 
-#[test]
-fn watched_pending_requires_current_decisions_and_never_recreates_admission() {
-    let dir = seed_tests::private_dir();
-    let mut rest = fixture_with(false, Some(TOKEN));
-    let d = Arc::new(with_pending_watch(open(&rest.memory, dir.path())));
-    let log = audit::Log::open(dir.path()).unwrap();
+fn pending_controller(rest: &Fixture, dir: &Path) -> (Arc<Deployments>, Arc<Memory>, Arc<Memory>) {
+    let d = Arc::new(with_pending_watch(open(&rest.memory, dir)));
     let meta = Arc::new(Memory::default());
     let data = Arc::new(Memory::default());
     let projection = Arc::new(Memory::default());
@@ -229,24 +225,35 @@ fn watched_pending_requires_current_decisions_and_never_recreates_admission() {
             })
             .is_ok()
     );
-    let (intent, request) = issue_running(&mut rest, d.clone(), "validator-watch");
+    (d, data, projection)
+}
+
+fn install_decision(dir: &Path, op: &str, kind: &str, value: &Value) {
+    let path = dir.join(format!("tenant-{kind}-{op}.json"));
+    fs::write(&path, value.to_string()).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+fn prepare_pending(
+    rest: &mut Fixture,
+    d: &Arc<Deployments>,
+    log: &audit::Log,
+    watch: &mut bootstrap_writer::PublicationWatch,
+    name: &str,
+) -> (Intent, Value) {
+    let (intent, request) = issue_running(rest, d.clone(), name);
     let op = &intent.operation_id;
-    let path = |kind| dir.path().join(format!("tenant-{kind}-{op}.json"));
-    let write = |kind, value: &Value| {
-        fs::write(path(kind), value.to_string()).unwrap();
-        fs::set_permissions(path(kind), fs::Permissions::from_mode(0o600)).unwrap();
-    };
-    let review = |which| {
-        bootstrap_writer::publication_review(&d, &intent, &intent.principal, which).unwrap()
-    };
-    let mut watch = bootstrap_writer::PublicationWatch::default();
+    let dir = &d.locked_admin.as_ref().unwrap().0;
+    let write = |kind, value| install_decision(dir, op, kind, value);
+    let review =
+        |which| bootstrap_writer::publication_review(d, &intent, &intent.principal, which).unwrap();
     let mut grant = publication_decision(&intent, &request);
     grant["watch_configuration"] = json!(true);
     write("publication", &grant);
-    watch.poll(&d, Some(&log)).unwrap();
+    watch.poll(d, Some(log)).unwrap();
     let transfer = transfer_decision(&intent, &review(StatusReview::Seed)["acknowledgement"]);
     write("transfer", &transfer);
-    watch.poll(&d, Some(&log)).unwrap();
+    watch.poll(d, Some(log)).unwrap();
     let config = configuration_decision(
         &intent,
         &grant.to_string(),
@@ -254,26 +261,108 @@ fn watched_pending_requires_current_decisions_and_never_recreates_admission() {
         &review(StatusReview::Writer),
     );
     write("configuration", &config);
-    watch.poll(&d, Some(&log)).unwrap();
+    watch.poll(d, Some(log)).unwrap();
     let approval = d
         .ops
         .get(&d.ops.name(op, "successor-approval.json"))
         .unwrap()
         .unwrap();
     let pending = pending_decision(&intent, &config.to_string(), &approval);
+    (intent, pending)
+}
+
+fn refresh_watched(d: &Deployments, audit: Option<&audit::Log>) -> Result<(), ApiError> {
+    d.refresh_next_with(
+        &mut String::new(),
+        |_, _| panic!("no installer"),
+        |d, op, r| {
+            bootstrap_writer::refresh(d, audit, op, r, |t| {
+                bootstrap_writer::controller_archive(d, t, r.controller(d)?)
+            })
+        },
+    )
+}
+
+#[test]
+fn busy_writer_does_not_stall_another_tenants_pending_admission() {
+    let dir = seed_tests::private_dir();
+    let mut rest = fixture_with(false, Some(TOKEN));
+    let (d, _, projection) = pending_controller(&rest, dir.path());
+    let log = audit::Log::open(dir.path()).unwrap();
+    let mut watch = bootstrap_writer::PublicationWatch::default();
+    let mut ops = ["tenant-one", "tenant-two"].map(|name| {
+        let (intent, decision) = prepare_pending(&mut rest, &d, &log, &mut watch, name);
+        install_decision(dir.path(), &intent.operation_id, "pending", &decision);
+        intent.operation_id
+    });
+    ops.sort();
+    let [busy, other] = ops;
+    let marker = |op| {
+        d.ops
+            .get(&d.ops.name(op, "successor-pending-initialization.json"))
+            .unwrap()
+    };
+    let revisions = || {
+        let mut values: Vec<_> = projection
+            .names()
+            .iter()
+            .filter(|n| n.ends_with("projection.json"))
+            .map(|n| {
+                serde_json::from_slice::<projection::Projection>(&projection.raw(n).unwrap())
+                    .unwrap()
+                    .witness_revision()
+            })
+            .collect();
+        values.sort();
+        values
+    };
+    let tick = || refresh_watched(&d, Some(&log));
+    let busy_tick = || {
+        let lock = d.seed_lock(&busy).unwrap();
+        let (send, recv) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let guard = lock.lock().unwrap();
+            scope.spawn(|| {
+                model_overlay(dir.path());
+                send.send(tick().map_err(|e| (e.status, e.code))).unwrap();
+            });
+            let result = recv.recv_timeout(std::time::Duration::from_secs(5));
+            drop(guard);
+            assert_eq!(
+                result.unwrap(),
+                Err((StatusCode::SERVICE_UNAVAILABLE, "pending_writer_busy"))
+            );
+        });
+    };
+    busy_tick();
+    assert!(marker(&busy).is_none());
+    let other_marker = marker(&other).unwrap();
+    assert_eq!(revisions(), [1]);
+    tick().unwrap();
+    let busy_marker = marker(&busy).unwrap();
+    assert_eq!(revisions(), [1, 2]);
+    busy_tick();
+    assert_eq!(revisions(), [1, 3]);
+    tick().unwrap();
+    assert_eq!(revisions(), [2, 4]);
+    assert_eq!(marker(&busy).unwrap(), busy_marker);
+    assert_eq!(marker(&other).unwrap(), other_marker);
+}
+
+#[test]
+fn watched_pending_requires_current_decisions_and_never_recreates_admission() {
+    let dir = seed_tests::private_dir();
+    let mut rest = fixture_with(false, Some(TOKEN));
+    let (d, data, projection) = pending_controller(&rest, dir.path());
+    let log = audit::Log::open(dir.path()).unwrap();
+    let mut watch = bootstrap_writer::PublicationWatch::default();
+    let (intent, pending) = prepare_pending(&mut rest, &d, &log, &mut watch, "validator-watch");
+    let op = &intent.operation_id;
+    let path = |kind| dir.path().join(format!("tenant-{kind}-{op}.json"));
+    let write = |kind, value: &Value| install_decision(dir.path(), op, kind, value);
     let spent = d.ops.name(op, "successor-pending-initialization.json");
     let journal = d.ops.read_journal(op).unwrap();
-    let refresh = |audit| {
-        d.refresh_next_with(
-            &mut String::new(),
-            |_, _| panic!("no installer"),
-            |d, op, r| {
-                bootstrap_writer::refresh(d, audit, op, r, |t| {
-                    bootstrap_writer::controller_archive(d, t, r.controller(d)?)
-                })
-            },
-        )
-    };
+    let refresh = |audit| refresh_watched(&d, audit);
     let tick = || refresh(Some(&log));
     tick().unwrap();
     assert!(

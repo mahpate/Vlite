@@ -2392,7 +2392,9 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   configuration and the acknowledged validator on each use. Audit attempts
   synchronously, spend the same one-shot record and check the exact predecessor
   on renewal. A refused decision requires observed removal or restart, not an
-  in-place edit. A concurrent control update, projection conflict or claim
+  in-place edit. A busy writer lock must defer initialization or renewal
+  without consuming the one-shot grant or blocking other tenants in the
+  batch. A concurrent control update, projection conflict or claim
   awaiting its first head must fail that pass without disabling subsequent
   fully revalidated renewals. Successor observation and reader planning may use the same
   current grant and spent record; neither may publish or renew a witness.

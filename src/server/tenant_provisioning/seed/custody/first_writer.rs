@@ -719,7 +719,21 @@ impl Request<'_> {
         };
         let deployment = archive.deployment_id.as_deref().ok_or_else(mismatch)?;
         let lock = d.seed_lock(op)?;
-        let _guard = lock.lock().map_err(internal)?;
+        // A readiness probe holds this lock across ARM and HTTPS reads.
+        // The serial Pending worker must still reach the other tenants.
+        let _guard = match step {
+            BootstrapStep::InitializePending { .. } | BootstrapStep::RenewPending { .. } => {
+                lock.try_lock().map_err(|error| match error {
+                    std::sync::TryLockError::WouldBlock => ApiError::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "pending_writer_busy",
+                        "the writer operation is busy; retry with the current approval",
+                    ),
+                    std::sync::TryLockError::Poisoned(error) => internal(error),
+                })?
+            }
+            _ => lock.lock().map_err(internal)?,
+        };
         let ops = d.ops();
         let (loaded, profile, _) = archive_target::linked_writer(ops, deployment)?;
         if loaded.intent != *intent {
