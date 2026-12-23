@@ -1777,6 +1777,13 @@ Optional startup settings in `--tenant-deployments-file` (not request fields):
   Only the encrypted epoch-1 archive is authorized, not loss acceptance,
   transfer, app creation or routing. No duplicate IDs or overlap with either
   installer delivery approvals or pending writer renewals.
+- `local_writer_transfers` (array of operation ID strings, default `[]`,
+  **isolated Linux tests only**): each ID must be unique and listed in
+  `writer_publication_approvals`. After publication the controller waits for
+  an [explicit local loss acknowledgement](HA-ACA.md#rehearse-the-first-encrypted-writer)
+  in its locked admin directory. Neither this list nor an HTTP review accepts
+  loss. The only permitted transfer is the original Create's epoch 1 to 2;
+  it does not start a writer, release the reservation or change routing.
 - `pending_writer_renewals` (array, default `[]`): each entry contains only
   `operation_id` (32 lowercase hex digits) and `request` (the full reviewed
   `bootstrap-writer` request with `step.kind: "renew_pending"`). No duplicate

@@ -40,6 +40,7 @@ pub(super) struct ApprovedInstaller {
 struct WriterPublications {
     controller: String,
     approvals: BTreeMap<String, bootstrap_writer::Publication>,
+    local_transfers: BTreeSet<String>,
     // Uploading an encrypted seed must not stall time-sensitive Pending renewals.
     worker: control_state::PollThread,
 }
@@ -219,11 +220,14 @@ impl Deployments {
                 })
             },
         )?;
-        let result = self.start_publications_over(move |d, op, approval, controller| {
-            approval.publish(d, publication_log.as_deref(), op, |target| {
-                bootstrap_writer::archive(target, controller)
-            })
-        });
+        let result = self.start_publications_over(
+            publication_log.clone(),
+            move |d, op, approval, controller| {
+                approval.publish(d, publication_log.as_deref(), op, |target| {
+                    bootstrap_writer::archive(target, controller)
+                })
+            },
+        );
         if result.is_err()
             && let Some(worker) = &self.pending_refresh
         {
@@ -234,6 +238,7 @@ impl Deployments {
 
     fn start_publications_over(
         self: &Arc<Self>,
+        log: Option<Arc<audit::Log>>,
         publish: impl Fn(&Self, &str, &bootstrap_writer::Publication, &str) -> Result<(), ApiError>
         + Send
         + 'static,
@@ -241,33 +246,54 @@ impl Deployments {
         let Some(publications) = &self.writer_publications else {
             return Ok(());
         };
-        let mut waiting: std::collections::VecDeque<_> =
-            publications.approvals.keys().cloned().collect();
+        let mut waiting: std::collections::VecDeque<_> = publications
+            .approvals
+            .keys()
+            .map(|op| (op.clone(), None::<bootstrap_writer::TransferWatch>))
+            .collect();
         let deployments = Arc::downgrade(self);
         publications
             .worker
             .start("tenant-writer-publication", PENDING_INTERVAL, move || {
-                let Some(op) = waiting.pop_front() else {
+                let Some((op, mut watch)) = waiting.pop_front() else {
                     return;
                 };
                 let Some(d) = deployments.upgrade() else {
                     return;
                 };
-                match d.publish_candidate(&op, &publish) {
+                let Some(grants) = &d.writer_publications else {
+                    return;
+                };
+                let (result, event) = match &mut watch {
+                    None => (
+                        d.publish_candidate(&op, &publish),
+                        "tenant_writer_publication_failed",
+                    ),
+                    Some(watch) => (
+                        watch.poll(&d, log.as_deref(), &op, |target| {
+                            bootstrap_writer::controller_archive(&d, target, &grants.controller)
+                        }),
+                        "tenant_writer_transfer_failed",
+                    ),
+                };
+                match result {
+                    Ok(true) if watch.is_none() && grants.local_transfers.contains(&op) => {
+                        watch = Some(bootstrap_writer::TransferWatch::default());
+                    }
                     Ok(true) => return,
                     Ok(false) => {}
                     Err(error) => log_stderr(
                         "warn",
                         "tenant_provisioning",
-                        json!({"event":"tenant_writer_publication_failed","operation_id":op,"code":error.code}).to_string(),
+                        json!({"event":event,"operation_id":op,"code":error.code}).to_string(),
                     ),
                 }
-                waiting.push_back(op);
+                waiting.push_back((op, watch));
             })
     }
 
-    /// A successful verification retires the grant for this process. On
-    /// restart the durable bootstrap journal, not the queue, governs replay.
+    /// On restart an interrupted transfer cannot re-enter publication.
+    /// Only the transfer driver can verify and reconcile its journal.
     fn publish_candidate(
         &self,
         op: &str,
@@ -287,6 +313,11 @@ impl Deployments {
             || !self.ops.delivery(op)?.is_some_and(|d| d.acknowledged)
         {
             return Ok(false);
+        }
+        if publications.local_transfers.contains(op)
+            && seed::custody::first_writer::transfer_started(&self.ops.journal(op)?)
+        {
+            return Ok(true);
         }
         // Do not require an unmarked slot: a crash can follow the permanent
         // profile selection but precede settlement of the publication.
@@ -557,6 +588,7 @@ pub struct TenantDeploymentsConfig {
     refresh_pending_installers: bool,
     installer_delivery_approvals: BTreeMap<String, String>,
     writer_publication_approvals: BTreeMap<String, bootstrap_writer::Publication>,
+    local_writer_transfers: BTreeSet<String>,
     pending_writer_renewals: BTreeMap<String, bootstrap_writer::Renewal>,
     pending_writer_initializations: BTreeMap<String, String>,
     ready: Option<super::ready::Config>,
@@ -600,6 +632,8 @@ struct ConfigFile {
     installer_delivery_approvals: Vec<InstallerApproval>,
     #[serde(default)]
     writer_publication_approvals: Vec<WriterGrant>,
+    #[serde(default)]
+    local_writer_transfers: Vec<String>,
     #[serde(default)]
     pending_writer_renewals: Vec<WriterGrant>,
     #[serde(default)]
@@ -651,6 +685,14 @@ impl TenantDeploymentsConfig {
                 ));
             }
         }
+        let mut local_transfers = BTreeSet::new();
+        for op in file.local_writer_transfers {
+            if !publications.contains_key(&op) || !local_transfers.insert(op) {
+                return Err(runtime_invalid(
+                    "local writer transfers require unique operation IDs with matching publication approvals",
+                ));
+            }
+        }
         let mut renewals = BTreeMap::new();
         for entry in file.pending_writer_renewals {
             let renewal = bootstrap_writer::Renewal::new(entry.request).map_err(runtime_invalid)?;
@@ -688,6 +730,7 @@ impl TenantDeploymentsConfig {
             refresh_pending_installers: file.refresh_pending_installers,
             installer_delivery_approvals: approvals,
             writer_publication_approvals: publications,
+            local_writer_transfers: local_transfers,
             pending_writer_renewals: renewals,
             pending_writer_initializations: initializations,
             ready: file.ready,
@@ -751,6 +794,7 @@ impl TenantDeploymentsConfig {
                     (!self.writer_publication_approvals.is_empty()).then(|| WriterPublications {
                         controller: controller.clone(),
                         approvals: self.writer_publication_approvals,
+                        local_transfers: self.local_writer_transfers,
                         worker: control_state::PollThread::default(),
                     }),
                     (!self.pending_writer_renewals.is_empty())
@@ -8362,6 +8406,23 @@ mod tests {
         assert!(opened.0.writer_renewals.is_none());
         assert!(!opened.0.legacy_refresh && opened.0.installer_delivery_approvals.is_empty());
         drop(opened);
+        let watch = json!({"local_writer_transfers":[op]});
+        drop(open(controller, entries.clone(), watch.clone()).unwrap());
+        assert!(open(controller, json!([]), watch).is_err());
+        for ids in [
+            json!([op, op]),
+            json!(["c".repeat(32)]),
+            json!([{"operation_id":op}]),
+        ] {
+            assert!(
+                open(
+                    controller,
+                    entries.clone(),
+                    json!({"local_writer_transfers":ids})
+                )
+                .is_err()
+            );
+        }
         let mut different = renewal.clone();
         different["operation_id"] = json!("c".repeat(32));
         drop(

@@ -1963,7 +1963,19 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   and current untransferred E1 authority under the controller's seed lock.
   Return the original report ID, exact decimal positions and Unknown loss.
   No repair, publication, loss acceptance or HTTP transfer. Ordinary status
-  does not read the archive. Acknowledgement remains an explicit CLI step.
+  does not read the archive. Acknowledgement is a separate operator action.
+- **Local transfer (isolated Linux rehearsal):** `local_writer_transfers`
+  is a unique subset of publication operation IDs, empty by default. Watch
+  only after verified publication or on resumption of the recorded transfer.
+  Accept only a private `tenant-transfer-<operation_id>.json` under the held
+  admin lock, binding the original tenant, Create principal, request digest,
+  exact E1 acknowledgement and explicit acceptance of Unknown loss. Require
+  durable attempt audit and recheck file identity, contents, custody and
+  paired trust across the fenced journal write. Use the existing E1 to E2
+  driver and seal, never republish after transfer starts. Pause on refusal
+  until the decision is withdrawn or the controller restarts. Neither dashboard
+  inspection nor startup configuration accepts loss. No HTTP transfer, ARM
+  call, installation, Pending initialization, activation or release.
 - **Replay:** reject prior history before selection. Verify settled evidence
   rather than recreating it, including the owner ETag and archived payload.
   Reconcile a lost journal settlement, guard hold or phase-two seal without

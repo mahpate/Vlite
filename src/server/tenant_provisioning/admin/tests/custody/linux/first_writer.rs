@@ -126,9 +126,213 @@ pub(super) fn with_publication(mut d: Deployments, op: &str, input: &Value) -> D
     d.writer_publications = Some(WriterPublications {
         controller: "66666666-7777-4888-8999-aaaaaaaaaaaa".into(),
         approvals: BTreeMap::from([(op.to_owned(), publication(input))]),
+        local_transfers: BTreeSet::new(),
         worker: control_state::PollThread::default(),
     });
     d
+}
+
+fn transfer_decision(intent: &Intent, acknowledgement: &Value) -> Value {
+    json!({
+        "schema":"vlite.local-writer-transfer/1",
+        "operation_id":intent.operation_id,
+        "tenant_id":intent.tenant_id,
+        "principal":intent.principal,
+        "request_digest":intent.request_digest,
+        "accept_unknown_loss":true,
+        "acknowledgement":acknowledgement,
+    })
+}
+
+#[test]
+fn local_transfer_requires_private_exact_consent_even_on_interrupted_replay() {
+    use bootstrap_writer::TransferWatch;
+    let dir = seed_tests::private_dir();
+    let mut rest = fixture_with(false, Some(TOKEN));
+    let admin = open(&rest.memory, dir.path());
+    let (intent, input) = issue(&mut rest, admin, "local");
+    let op = &intent.operation_id;
+    let mut d = with_publication(open(&rest.memory, dir.path()), op, &input);
+    let log = audit::Log::open(dir.path()).unwrap();
+    let meta = Arc::new(Memory::default());
+    let data = Arc::new(Memory::default());
+    let connect =
+        |target: &Target| Sets::new(meta.clone(), data.clone(), false, target.prefix.clone());
+    let result = bootstrap_writer::execute(&d, None, op, input.to_string().as_bytes(), |t| {
+        Ok(connect(t))
+    })
+    .unwrap();
+    let decision = transfer_decision(&intent, &result["bootstrap"]["acknowledgement"]);
+    let path = dir.path().join(format!("tenant-transfer-{op}.json"));
+    let saved = path.with_extension("saved");
+    let write = |doc: &Value| {
+        fs::write(&path, doc.to_string()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    write(&decision);
+    let before = d.ops.read_journal(op).unwrap();
+    let no_archive = |_: &Target| -> Result<Sets, ApiError> { panic!("no archive access") };
+    assert!(
+        TransferWatch::default()
+            .poll(&d, Some(&log), op, no_archive)
+            .is_err()
+    );
+    d.writer_publications
+        .as_mut()
+        .unwrap()
+        .local_transfers
+        .insert(op.clone());
+    assert!(
+        TransferWatch::default()
+            .poll(&d, None, op, no_archive)
+            .is_err()
+    );
+    let invalid = || {
+        assert_eq!(
+            TransferWatch::default()
+                .poll(&d, Some(&log), op, no_archive)
+                .unwrap_err()
+                .code,
+            "local_writer_transfer_invalid"
+        )
+    };
+    fs::rename(&path, &saved).unwrap();
+    assert!(
+        !TransferWatch::default()
+            .poll(&d, Some(&log), op, no_archive)
+            .unwrap()
+    );
+    std::os::unix::fs::symlink(&saved, &path).unwrap();
+    invalid();
+    fs::remove_file(&path).unwrap();
+    fs::hard_link(&saved, &path).unwrap();
+    invalid();
+    fs::remove_file(&saved).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+    invalid();
+    fs::write(&path, "{").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    invalid();
+    for epoch in [json!(1), json!("01"), json!("2")] {
+        let mut wrong = decision.clone();
+        wrong["acknowledgement"]["expected_epoch"] = epoch;
+        write(&wrong);
+        invalid();
+    }
+    write(&decision);
+    fs::write(&path, format!("{decision}{}", " ".repeat(4096))).unwrap();
+    invalid();
+    fs::write(
+        &path,
+        decision
+            .to_string()
+            .replacen('{', r#"{"accept_unknown_loss":true,"#, 1),
+    )
+    .unwrap();
+    invalid();
+    for (field, wrong) in [
+        ("principal", json!("another-admin")),
+        ("tenant_id", json!("another-tenant")),
+        ("operation_id", json!("a".repeat(32))),
+        ("request_digest", json!("a".repeat(64))),
+        ("accept_unknown_loss", json!(false)),
+        ("policy", input["policy"].clone()),
+        ("acknowledgement", json!({})),
+    ] {
+        let mut changed = decision.clone();
+        changed[field] = wrong;
+        write(&changed);
+        invalid();
+    }
+    let run = || TransferWatch::default().poll(&d, Some(&log), op, |t| Ok(connect(t)));
+    let mut watch = TransferWatch::default();
+    for (field, value) in [
+        ("report_id", "a".repeat(64)),
+        ("expected_revision", "b".repeat(32)),
+    ] {
+        let mut stale = decision.clone();
+        stale["acknowledgement"][field] = json!(value);
+        write(&stale);
+        assert!(watch.poll(&d, Some(&log), op, |t| Ok(connect(t))).is_err());
+        let events = log.tail(20).unwrap();
+        assert!(!watch.poll(&d, Some(&log), op, no_archive).unwrap());
+        write(&decision);
+        assert!(!watch.poll(&d, Some(&log), op, no_archive).unwrap());
+        assert_eq!(log.tail(20).unwrap(), events);
+        fs::remove_file(&path).unwrap();
+        assert!(!watch.poll(&d, Some(&log), op, no_archive).unwrap());
+    }
+    write(&decision);
+    let trust = d.ops.name(op, "reader-trust.json");
+    let pin = rest.memory.raw(&trust).unwrap();
+    rest.memory.remove(&trust);
+    assert!(watch.poll(&d, Some(&log), op, no_archive).is_err());
+    assert!(rest.memory.raw(&trust).is_none());
+    rest.memory.set_raw(&trust, &pin);
+    let replaced = path.clone();
+    let original = saved.clone();
+    data.hook(Op::Get, "", move || {
+        fs::rename(&replaced, &original).unwrap();
+        fs::copy(original, replaced).unwrap();
+    });
+    assert_eq!(run().unwrap_err().code, "local_writer_transfer_invalid");
+    assert_eq!(d.ops.read_journal(op).unwrap(), before);
+    let changed = path.clone();
+    let reformatted = serde_json::to_string_pretty(&decision).unwrap();
+    data.hook(Op::Get, "", move || {
+        fs::write(changed, reformatted).unwrap()
+    });
+    assert_eq!(run().unwrap_err().code, "local_writer_transfer_invalid");
+    assert_eq!(d.ops.read_journal(op).unwrap(), before);
+    write(&decision);
+    let withdrawn = path.clone();
+    rest.memory
+        .hook(Op::Put, &d.ops.name(op, "journal.json"), move || {
+            fs::remove_file(withdrawn).unwrap();
+        });
+    assert_eq!(run().unwrap_err().code, "local_writer_transfer_invalid");
+    assert!(!run().unwrap());
+    assert!(
+        d.publish_candidate(op, |_, _, _, _| panic!("cannot republish"))
+            .unwrap()
+    );
+    assert_eq!(
+        d.ops.journal(op).unwrap().steps[2].outcome,
+        StepOutcome::Uncertain {}
+    );
+    assert!(!meta.names().iter().any(|n| n.ends_with(guard::OBJECT)));
+    fs::rename(&saved, &path).unwrap();
+    let control = rest.memory.clone();
+    transfer_verbs::on_phase_two_write(&rest.memory, "reconciling", move |_| {
+        control.fault(Op::Put, "failover-operations/", Fault::Refuse, 0, 1);
+    });
+    assert!(run().is_err());
+    let target: Target = serde_json::from_value(input["policy"]["target"].clone()).unwrap();
+    let authority = || connect(&target).read_authority().unwrap().unwrap();
+    let dispatched = authority();
+    assert_eq!(dispatched.record.epoch, 2);
+    drop(d);
+    let mut d = with_publication(open(&rest.memory, dir.path()), op, &input);
+    d.writer_publications
+        .as_mut()
+        .unwrap()
+        .local_transfers
+        .insert(op.clone());
+    assert!(
+        d.publish_candidate(op, |_, _, _, _| panic!("cannot republish after E2"))
+            .unwrap()
+    );
+    let run = || TransferWatch::default().poll(&d, Some(&log), op, |t| Ok(connect(t)));
+    assert!(run().unwrap());
+    let sealed = authority();
+    let journal = d.ops.read_journal(op).unwrap();
+    assert_eq!(sealed.record, dispatched.record);
+    assert!(run().unwrap());
+    assert_eq!(authority(), sealed);
+    assert_eq!(d.ops.read_journal(op).unwrap(), journal);
+    assert!(reserved_create(&rest.snapshot(), &intent));
+    assert!(rest.snapshot().record_for(&intent.tenant_id).is_none());
+    assert!(!seed::custody::delivery::recorded(&d.ops, op).unwrap());
 }
 
 fn issue(rest: &mut Fixture, mut d: Deployments, name: &str) -> (Intent, Value) {
@@ -205,6 +409,7 @@ fn issue(rest: &mut Fixture, mut d: Deployments, name: &str) -> (Intent, Value) 
         ("step", json!({"kind":"publish","acknowledgement":{}})),
         ("step", json!({"kind":"publish_paired"})),
         ("step", json!({"kind":"review_paired"})),
+        ("step", json!({"kind":"transfer_paired"})),
         ("step", json!({"kind":"transfer"})),
         (
             "step",
@@ -2637,9 +2842,15 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
     let (intent, mut input) = issue(&mut rest, admin, "bootstrap");
     let op = &intent.operation_id;
     let tenant = &intent.tenant_id;
-    let inspected;
+    let published;
     {
-        let d = Arc::new(with_publication(reopen(), op, &input));
+        let mut d = with_publication(reopen(), op, &input);
+        d.writer_publications
+            .as_mut()
+            .unwrap()
+            .local_transfers
+            .insert(op.clone());
+        let d = Arc::new(d);
         assert!(
             d.loopback
                 .set(bootstrap_writer::Loopback {
@@ -2669,7 +2880,7 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
         let log = Arc::new(audit::Log::open(dir.path()).unwrap());
         let worker_log = log.clone();
         let admin = dir.path().to_owned();
-        d.start_publications_over(move |d, op, approval, controller| {
+        d.start_publications_over(Some(log.clone()), move |d, op, approval, controller| {
             model_overlay(&admin);
             assert_eq!(controller, "66666666-7777-4888-8999-aaaaaaaaaaaa");
             approval.publish(d, Some(&worker_log), op, local_sets)
@@ -2691,7 +2902,7 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
         let (status, reply) = rt.block_on(rest.call("GET", &path, None));
         assert_eq!(status, StatusCode::OK, "{}", reply["error"]);
         assert_eq!(reply["operation"], rt.block_on(rest.status(op)));
-        inspected = reply["seed_review"].clone();
+        let inspected = reply["seed_review"].clone();
         assert_eq!(inspected["report"]["scope_id"], *tenant);
         assert_eq!(
             reply["operation"]["observed"]["credential_delivery"]["acknowledged"],
@@ -2703,8 +2914,6 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
         assert_eq!(inspected["report"]["loss"], json!({"kind":"unknown"}));
         assert_eq!(rt.block_on(rest.call("GET", &path, None)).1, reply);
         assert_eq!(d.ops.read_journal(op).unwrap(), before);
-        rest.app = Router::new();
-        d.stop_pending();
         let entries = log.tail(20).unwrap();
         let events: Vec<_> = entries
             .iter()
@@ -2742,6 +2951,75 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
                 .epoch,
             1
         );
+        let publish = || {
+            bootstrap_writer::execute(&d, Some(&log), op, input.to_string().as_bytes(), connect)
+                .unwrap()
+        };
+        published = publish();
+        assert_eq!(published, publish());
+        let mut expected = published["bootstrap"]["report"].clone();
+        expected["epoch"] = json!("1");
+        expected["archived"]["epoch"] = json!("1");
+        expected["archived"]["sequence"] = json!("0");
+        assert_eq!(
+            inspected,
+            json!({"report":expected, "acknowledgement":published["bootstrap"]["acknowledgement"]})
+        );
+        let check_locked = || {
+            assert!(matches!(hold_admin_dir(dir.path(), ""), Err(e) if e.code == "admin_dir_busy"));
+        };
+        check_locked();
+        let decision = transfer_decision(&intent, &inspected["acknowledgement"]).to_string();
+        let temp = dir.path().join("decision.tmp");
+        fs::write(&temp, &decision).unwrap();
+        fs::set_permissions(&temp, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::rename(temp, dir.path().join(format!("tenant-transfer-{op}.json"))).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !matches!(
+            d.ops.journal(op).unwrap().steps.get(2).map(|s| &s.outcome),
+            Some(StepOutcome::Settled { .. })
+        ) {
+            assert!(std::time::Instant::now() < deadline, "no local transfer");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert_eq!(
+            rt.block_on(rest.call("GET", &path, None)).0,
+            StatusCode::CONFLICT
+        );
+        let status = rt.block_on(rest.status(op));
+        check_locked();
+        assert_eq!(status["observed"]["journal_steps"], 3);
+        assert_eq!(status["observed"]["uncertain_steps"], 0);
+        assert_eq!(status["observed"]["terminal"], false);
+        assert_eq!(status["observed"]["routed"], false);
+        assert_eq!(status["observed"]["reserved"], true);
+        assert!(!seed::custody::delivery::recorded(&d.ops, op).unwrap());
+        assert_eq!(
+            connect(&target)
+                .unwrap()
+                .read_authority()
+                .unwrap()
+                .unwrap()
+                .record
+                .epoch,
+            2
+        );
+        std::thread::sleep(PENDING_INTERVAL + std::time::Duration::from_millis(500));
+        d.stop_pending();
+        let events: Vec<_> = log
+            .tail(20)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e["actor"] == "operator:local-writer-transfer")
+            .collect();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["operation_id"], *op);
+        assert_eq!(events[0]["action"], "bootstrap-writer-transfer");
+        assert_eq!(
+            events[0]["approval_sha256"],
+            sha256_hex(decision.as_bytes())
+        );
+        rest.app = Router::new();
     }
     let execute = |value: &Value| {
         let d = reopen();
@@ -2749,16 +3027,6 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
         bootstrap_writer::execute(&d, Some(&log), op, value.to_string().as_bytes(), connect)
             .unwrap()
     };
-    let published = execute(&input);
-    let mut expected = published["bootstrap"]["report"].clone();
-    expected["epoch"] = json!("1");
-    expected["archived"]["epoch"] = json!("1");
-    expected["archived"]["sequence"] = json!("0");
-    assert_eq!(
-        inspected,
-        json!({"report":expected, "acknowledgement":published["bootstrap"]["acknowledgement"]})
-    );
-    assert_eq!(published, execute(&input));
     assert_eq!(published["bootstrap"]["report"]["loss"]["kind"], "unknown");
     assert_eq!(published["bootstrap"]["report"]["scope_id"], *tenant);
     input["step"] =

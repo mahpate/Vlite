@@ -2463,13 +2463,16 @@ client ID. Example test limits below are not qualified capacity:
 }
 ```
 
-**Controller alternative for `publish` only.** For a paired dashboard Create,
+**Controller publication.** For a paired dashboard Create,
 add `writer_publication_approvals` to `--tenant-deployments-file` and restart
 the controller. Each list entry contains only `operation_id` (the original
 Create ID) and `request` (the complete object above, not a filename). Never
 put a token or an acknowledgement of loss in the request. Omit the array
 or set it to `[]` to disable the worker. IDs must be unique and disjoint
-from `installer_delivery_approvals` and `pending_writer_renewals`.
+from `installer_delivery_approvals` and `pending_writer_renewals`. To allow
+a later local transfer decision without another restart, also set
+`"local_writer_transfers":["<create-id>"]` at startup. Only unique IDs in
+the publication list are accepted. This list does not authorize transfer.
 
 The controller waits for credential acknowledgement, verifies the original
 reservation, signer, pinned reader trust, seed and policy under its existing
@@ -2478,7 +2481,8 @@ of Pending renewal. Audit actor `worker:writer-publication` records attempts,
 not success. Watch for `tenant_writer_publication_failed` and check the
 Create's `next_step` for loss review. A failed journal
 write after profile selection can be reconciled with the same approval.
-The worker stops processing that entry after verified publication.
+After verified publication the worker retires the entry unless configured
+to watch for a local decision. It does not keep publishing while it waits.
 
 **Review while the controller runs.** Leave the publication approval in
 place. In **Tenants**, enter the original Create ID, select **Check status**,
@@ -2503,16 +2507,65 @@ damaged or transferred publication cannot be reviewed or repaired by GET.
 Omit `seed_review` or use `false` for status only; malformed, repeated
 or unknown parameters give 400 `invalid_query`.
 
-Before transfer, remove the approval from the startup file and stop the
-controller to release its administrator lock. To retrieve the report offline,
-run the CLI above with the **unchanged** `publish` request. For a settled
-publication this rechecks the archived seed without creating another one.
-
 `published` means the encrypted epoch-1 seed is archived, not that an app is
 serving. Review `seed_review.report` or the CLI's `bootstrap.report`
 independently. Loss is **unknown**, not zero, without a source observation.
-`ack_irreversible` selects the path; it does not accept loss. Only after
-approval replace `step` with the following, using the matching
+`ack_irreversible` selects the path; it does not accept loss. Choose only
+one of the following ways to acknowledge that specific report.
+
+**Local decision with the controller running (Linux).** Only for a Create
+already listed in `local_writer_transfers`. As the controller's OS user,
+prepare a new private file in the same locked `VLITE_ADMIN_DIR`, outside
+the watched name. Use the Create status for the IDs and `request_digest`,
+the original `tenant_deployment_accepted` audit event's `actor` for
+`principal` (not a token), and the exact `seed_review.acknowledgement`.
+Set `accept_unknown_loss` to `true` only after explicitly accepting that risk.
+No other fields, paths, credentials or policy are accepted.
+
+```json
+{
+  "schema":"vlite.local-writer-transfer/1",
+  "operation_id":"<create-id>",
+  "tenant_id":"<tenant-id>",
+  "principal":"<original-create-actor>",
+  "request_digest":"<create-digest>",
+  "accept_unknown_loss":true,
+  "acknowledgement":{"report_id":"<reviewed-id>","expected_epoch":"1","expected_revision":"<reviewed-revision>"}
+}
+```
+
+Use a regular, single-link file of at most 4096 bytes, mode `0600`. Install
+it atomically without replacing an earlier decision. For example, with
+`op` set to the original 32 lowercase hex digits and `decision` the private
+temporary filename in that directory, run there:
+
+```sh
+mv -nT -- "$decision" "tenant-transfer-$op.json" && test ! -e "$decision"
+```
+
+If the temporary file remains, stop and inspect the existing decision.
+Installation authorizes the transfer; removal cannot cancel an in-flight
+transfer. Keep the decision and original grant intact for reconciliation.
+The controller checks the file identity and bytes again under the seed lock,
+including after recording the transfer action. Its audit event names
+`operator:local-writer-transfer` and the file's `approval_sha256`, not a
+verified human identity or a success receipt. On `tenant_writer_transfer_failed`,
+check the Create's status and preserve the rejected decision outside the
+watched name. Wait for `tenant_writer_transfer_waiting` before installing
+a reviewed decision again. Editing in place does not restart a failed attempt.
+Restarting the controller checks a retained decision again. After a journal
+write, reconcile only with the original acknowledgement.
+
+A settled third journal step and the `first writer
+transfer recorded` message mean the transfer completed, **not** that the
+tenant is serving. Remove both startup entries when moving on to other
+grants. Subsequent offline commands still require stopping the controller.
+
+**Offline CLI decision.** Remove the operation from both startup lists and
+stop the controller to release its administrator lock. To retrieve the report
+offline, run the CLI above with the **unchanged** `publish` request. For a
+settled publication this rechecks the archived seed without creating another
+one. Only after approval replace `step` with the following, using the matching
 `seed_review.acknowledgement` or `bootstrap.acknowledgement` values, and
 run the command again. The epoch is a decimal **string**.
 

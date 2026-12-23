@@ -121,7 +121,86 @@ impl Publication {
     }
 }
 
-/// Only the reviewed renewal carries a transfer acknowledgement.
+/// A rejected decision must be withdrawn before another attempt. Never
+/// re-audit or download the encrypted seed on every tick for a stale file.
+#[derive(Default)]
+pub(super) struct TransferWatch {
+    refused: bool,
+}
+
+impl TransferWatch {
+    pub(super) fn poll(
+        &mut self,
+        d: &Deployments,
+        log: Option<&audit::Log>,
+        operation: &str,
+        connect: impl Fn(&Target) -> Result<Sets, ApiError>,
+    ) -> Result<bool, ApiError> {
+        let directory = d.custody()?;
+        if self.refused {
+            if seed::custody::first_writer::LocalTransfer::absent(&directory, operation)? {
+                self.refused = false;
+                log_stderr(
+                    "info",
+                    "tenant_provisioning",
+                    json!({
+                        "event":"tenant_writer_transfer_waiting","operation_id":operation
+                    })
+                    .to_string(),
+                );
+            }
+            return Ok(false);
+        }
+        let result = local_transfer(d, &directory, log, operation, connect);
+        self.refused = result.is_err();
+        result
+    }
+}
+
+fn local_transfer(
+    d: &Deployments,
+    directory: &seed::custody::Directory,
+    log: Option<&audit::Log>,
+    operation: &str,
+    connect: impl Fn(&Target) -> Result<Sets, ApiError>,
+) -> Result<bool, ApiError> {
+    let grants = d.writer_publications.as_ref().ok_or_else(state_invalid)?;
+    let grant = grants
+        .approvals
+        .get(operation)
+        .filter(|_| grants.local_transfers.contains(operation))
+        .ok_or_else(state_invalid)?;
+    let Some(approval) = seed::custody::first_writer::LocalTransfer::read(directory, operation)?
+    else {
+        return Ok(false);
+    };
+    let intent = load(d, operation)?;
+    approval.check(&intent)?;
+    let request = grant.review.request(&intent)?;
+    let mut event = action_event(
+        "operator:local-writer-transfer",
+        operation,
+        "bootstrap-writer-transfer",
+    );
+    event["approval_sha256"] = json!(approval.digest);
+    let audit_failed = || internal("cannot audit the local first writer transfer");
+    log.ok_or_else(audit_failed)?
+        .append(event, true)
+        .map_err(|_| audit_failed())?;
+    match request.execute(
+        d,
+        &Step::TransferPaired(approval),
+        None,
+        connect,
+        || Err(proof_refused()),
+        None,
+    )? {
+        Outcome::Transferred(_) => Ok(true),
+        _ => Err(state_invalid()),
+    }
+}
+
+/// A renewal can use the reviewed acknowledgement, but cannot transfer.
 pub(super) struct Renewal {
     pub(super) review: Review,
     acknowledgement: TransferAcknowledgement,
@@ -227,7 +306,7 @@ pub(super) struct Loopback {
     pub(super) probe: Box<dyn Fn() -> Probe<'static> + Send + Sync>,
 }
 
-fn controller_archive(
+pub(super) fn controller_archive(
     _d: &Deployments,
     target: &Target,
     controller: &str,
@@ -476,7 +555,10 @@ pub(super) fn execute_over<'a>(
     };
     let action = match &input.step {
         Step::Publish {} => "bootstrap-writer-publish",
-        Step::PublishPaired | Step::ReviewPaired | Step::InitializePending { .. } => {
+        Step::PublishPaired
+        | Step::ReviewPaired
+        | Step::TransferPaired(_)
+        | Step::InitializePending { .. } => {
             return Err(state_invalid());
         }
         Step::Transfer { .. } => "bootstrap-writer-transfer",

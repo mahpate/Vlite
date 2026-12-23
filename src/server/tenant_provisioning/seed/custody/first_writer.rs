@@ -16,9 +16,11 @@ use bootstrap::{Publish, PublishReceipt};
 
 mod activation;
 mod deployment;
+mod local_transfer;
 mod probe;
 pub(in crate::server::tenant_provisioning) use activation::{Candidate, Installed};
 pub(in crate::server::tenant_provisioning) use deployment::Admission;
+pub(in crate::server::tenant_provisioning) use local_transfer::LocalTransfer;
 pub(in crate::server::tenant_provisioning) use probe::Probe;
 
 const BOOTSTRAP: &str = "seed-bootstrap";
@@ -48,6 +50,13 @@ pub(in crate::server::tenant_provisioning) fn started(journal: &Journal) -> bool
         .steps
         .iter()
         .any(|step| step.action.operation == BOOTSTRAP)
+}
+
+pub(in crate::server::tenant_provisioning) fn transfer_started(journal: &Journal) -> bool {
+    journal
+        .steps
+        .get(2)
+        .is_some_and(|s| s.action.operation == TRANSFER)
 }
 
 fn measurement_failed(error: String) -> ApiError {
@@ -176,6 +185,8 @@ pub(in crate::server::tenant_provisioning) enum BootstrapStep {
     PublishPaired,
     #[serde(skip)]
     ReviewPaired,
+    #[serde(skip)]
+    TransferPaired(LocalTransfer),
     Transfer {
         acknowledgement: TransferAcknowledgement,
     },
@@ -612,6 +623,7 @@ impl Request<'_> {
             BootstrapStep::Publish {}
             | BootstrapStep::PublishPaired
             | BootstrapStep::ReviewPaired => None,
+            BootstrapStep::TransferPaired(approval) => Some(&approval.acknowledgement),
             BootstrapStep::Transfer { acknowledgement }
             | BootstrapStep::WriterPlan { acknowledgement }
             | BootstrapStep::PublishPending { acknowledgement }
@@ -701,7 +713,9 @@ impl Request<'_> {
         let custody = d.custody()?;
         let paired = matches!(
             step,
-            BootstrapStep::PublishPaired | BootstrapStep::ReviewPaired
+            BootstrapStep::PublishPaired
+                | BootstrapStep::ReviewPaired
+                | BootstrapStep::TransferPaired(_)
         );
         let check = || {
             let (current, state) = candidate_seed(ops, d.objects(), intent)?;
@@ -996,6 +1010,9 @@ impl Request<'_> {
             {
                 return Err(mismatch());
             }
+            if let BootstrapStep::TransferPaired(approval) = step {
+                approval.confirm(&custody, intent)?;
+            }
             Ok(())
         };
         confirm()?;
@@ -1024,6 +1041,10 @@ impl Request<'_> {
                 fence: fence.clone(),
             }
         } else {
+            if matches!(step, BootstrapStep::TransferPaired(_)) {
+                // The journal CAS can block after the operator file was checked.
+                confirm()?;
+            }
             lifecycle::transfer(TransferRun {
                 slots: d.slots(),
                 operations: ops.clone(),
