@@ -2147,6 +2147,19 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   growth window, budget and logical restart floor, separately from the
   source profile. This does not qualify the measurement, change seed-only
   controller admission or authorize serving.
+- **Populated ACA checkpoint check (partial):** Job
+  `fd618b23ddee406fba386d7b418a2191` (2026-12-23, `5a300666`) tested
+  a 32,000-vector encrypted Legacy baseline and five acknowledged writes
+  after `SIGKILL` and manual transfer. The ordinary server accepted
+  125,075,228 logical restart bytes, 99,390,959 scratch bytes and 2,900
+  encoded replay bytes; each separate one-byte shortfall refused.
+  All six phases verified cgroup membership. A fresh Legacy process
+  recovered the same ciphertext through sequence 69 and rebuilt the
+  search index on demand. The formal loss report stayed `unknown`.
+  Both prefixes were verified empty and the Job retired. This
+  [single-replica diagnostic](../../../HA-ACA.md) does not establish
+  effective storage quota, interrupted replica recovery or permission
+  to serve an encrypted `DisposableV1` writer.
 - **Memory attribution and storage visibility (partial):** resolve the
   process's v1 memory or v2 membership relative to a unique matching
   controller mount root, at path-component boundaries. Verify the PID

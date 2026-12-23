@@ -603,6 +603,40 @@ approximate searches succeeded. Both test prefixes were verified empty
 and the Job was removed. This tests a fresh path within one replica,
 not loss of the replica, an effective storage quota or a managed deployment.
 
+**Checkpointed replacement on ACA (diagnostic only).** On 2026-12-23,
+West US 2 Consumption Job `fd618b23ddee406fba386d7b418a2191` used the
+ordinary server from `5a300666`, managed Blob storage and one 1 CPU,
+2 GiB replica with ext4 `EmptyDir`. The harness killed an encrypted
+Legacy writer immediately after the fifth synchronous acknowledgement
+on a 32,000-vector baseline. After removing the source database and
+manually transferring authority, it checked the proposed `disposable-v1`
+profile against the unclaimed epoch-2 base at sequence 69.
+
+The 10,757,216-byte baseline grew by 2,000 bytes, but admission charged
+all 2,900 encoded checkpoint bytes. With a 1 MiB growth window, 2 MiB
+overhead and separate 8 MiB free reserve, the command accepted a
+125,075,228-byte logical restart budget and 99,390,959-byte scratch limit
+together. Reducing the restart budget, replay ceiling or scratch limit
+individually by one byte returned `writer_image_space_insufficient`.
+The replay-ceiling test used the larger 184 MiB candidate budget.
+
+All six phases verified cgroup v1 membership and a 2 GiB memory limit.
+The group peak was 102,830,080 bytes, with no limit hits or OOM kills.
+Both retained spools and the restored database occupied 32,284,672
+scratch bytes and four inodes. Across the run, 301 samples of `/data`
+at a nominal 50 ms interval observed up to 32,342,016 allocated bytes
+and 20 inodes; the longest gap was 64.6 ms. Transient peaks are unknown.
+
+A fresh **Legacy** process became ready 1.47 seconds after launch,
+published a distinct baseline and recovered byte-identical ciphertext.
+All five acknowledged records were present. The formal loss report was
+still `unknown` without an independent stopped-source position. Exact
+search worked immediately. `approximate_ready` returned `409 index_not_ready`
+until an approximate search rebuilt the index. The Job exited without
+restarts, verified both test prefixes empty and was removed. This was
+not a replica failover, an effective quota measurement or a serving
+`disposable-v1` deployment.
+
 **Container memory layout.** A separate diagnostic Job in the same region
 (`1b121107a5f44e1c9251c4629e454aa8`) found a v1 memory mount rooted at
 the process's own two-component cgroup path. Appending the full path
