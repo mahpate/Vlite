@@ -5088,6 +5088,7 @@ mod flow {
         policy: crate::server::backup_policy::Policy,
         key: crate::EncryptionKey,
         mount: impl FnOnce(&Path) -> Option<crate::server::secret_projection::SecretProjection>,
+        after_claim: impl FnOnce(),
         live: impl FnOnce(
             &Value,
             &Service,
@@ -5268,6 +5269,7 @@ mod flow {
         assert_eq!(claimed.base.as_ref(), Some(&base));
         assert!(claimed.head.is_none());
         assert_eq!(scope(&claimed), scope(&transferred));
+        after_claim();
         let receipt = image::coordination_name(&prefix, 2, image::CLAIM_FILE);
         assert_eq!(
             objects.get(&receipt, 1 << 20).unwrap().bytes,
@@ -5540,6 +5542,7 @@ mod flow {
             policy,
             key,
             |_| None,
+            || {},
             |ready, _, _, put, snapshot| {
                 assert!(ready.get("secret_projection").is_none());
                 let claimed = fixture.record();

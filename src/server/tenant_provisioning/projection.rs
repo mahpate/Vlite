@@ -452,7 +452,9 @@ impl Publisher {
         wall: impl Fn() -> u64,
         check: impl FnOnce(&Snapshot) -> Result<(), ApiError>,
     ) -> Result<Projection, ApiError> {
-        self.update(tenant, pending, Publication::Explicit, wall, check)
+        self.update(tenant, pending, Publication::Explicit, wall, check, || {
+            Ok(())
+        })
     }
 
     /// Automated bootstrap may start a new witness, not undo a withdrawal.
@@ -463,10 +465,18 @@ impl Publisher {
         wall: impl Fn() -> u64,
         check: impl FnOnce(&Snapshot) -> Result<(), ApiError>,
     ) -> Result<Projection, ApiError> {
-        self.update(tenant, Some(pending), Publication::Bootstrap, wall, check)
+        self.update(
+            tenant,
+            Some(pending),
+            Publication::Bootstrap,
+            wall,
+            check,
+            || Ok(()),
+        )
     }
 
     /// A one-shot grant can create only the very first witness.
+    #[cfg(test)]
     pub(super) fn initialize_pending(
         &self,
         tenant: &str,
@@ -474,7 +484,7 @@ impl Publisher {
         wall: impl Fn() -> u64,
         check: impl FnOnce(&Snapshot) -> Result<(), ApiError>,
     ) -> Result<Projection, ApiError> {
-        self.update(tenant, Some(pending), Publication::Initial, wall, check)
+        self.controller_pending(tenant, pending, true, wall, check, || Ok(()))
     }
 
     /// A periodic refresh has no authority to start or restore admission.
@@ -485,7 +495,24 @@ impl Publisher {
         wall: impl Fn() -> u64,
         check: impl FnOnce(&Snapshot) -> Result<(), ApiError>,
     ) -> Result<Projection, ApiError> {
-        self.update(tenant, Some(pending), Publication::Renewal, wall, check)
+        self.controller_pending(tenant, pending, false, wall, check, || Ok(()))
+    }
+
+    pub(super) fn controller_pending(
+        &self,
+        tenant: &str,
+        pending: &Pending,
+        initial: bool,
+        wall: impl Fn() -> u64,
+        check: impl FnOnce(&Snapshot) -> Result<(), ApiError>,
+        before_write: impl FnOnce() -> Result<(), ApiError>,
+    ) -> Result<Projection, ApiError> {
+        let mode = if initial {
+            Publication::Initial
+        } else {
+            Publication::Renewal
+        };
+        self.update(tenant, Some(pending), mode, wall, check, before_write)
     }
 
     fn update(
@@ -495,6 +522,7 @@ impl Publisher {
         publication: Publication,
         wall: impl Fn() -> u64,
         check: impl FnOnce(&Snapshot) -> Result<(), ApiError>,
+        before_write: impl FnOnce() -> Result<(), ApiError>,
     ) -> Result<Projection, ApiError> {
         if !is_hex(tenant, 32) {
             return Err(ApiError::new(
@@ -566,6 +594,8 @@ impl Publisher {
                     "control state changed during pending validation",
                 ));
             }
+            // The final source read can block after local consent was checked.
+            before_write()?;
             if !(read_start..projection.deadline_unix_ms).contains(&wall()) {
                 return Err(stale());
             }

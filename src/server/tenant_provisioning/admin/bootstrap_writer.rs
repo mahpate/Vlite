@@ -5,8 +5,8 @@ use crate::server::{
     cloud_backup::{AuthMode, Sets, Target, azure},
 };
 use seed::custody::first_writer::{
-    BootstrapStep as Step, DecisionFile, DecisionKind, LocalTransfer, Outcome, Platform, Probe,
-    Request,
+    BootstrapStep as Step, DecisionFile, DecisionKind, LocalPending, LocalTransfer, Outcome,
+    Platform, Probe, Request,
 };
 
 #[derive(Deserialize)]
@@ -76,6 +76,7 @@ impl Review {
             validator: &self.validator,
             policy: &self.policy,
             local_publication: None,
+            local_pending: None,
         })
     }
 }
@@ -511,6 +512,52 @@ fn local_transfer(
     }
 }
 
+struct Configuration {
+    file: DecisionFile,
+    doc: ConfigurationDocument,
+    grant: Publication,
+    transfer: LocalTransfer,
+}
+
+fn read_configuration(
+    d: &Deployments,
+    grants: &WriterPublications,
+    intent: &Intent,
+    expected_publication: Option<&str>,
+) -> Result<Option<Configuration>, ApiError> {
+    let op = &intent.operation_id;
+    let directory = d.custody()?;
+    let kind = DecisionKind::Configuration;
+    let Some((file, value)) = kind.read(&directory, op)? else {
+        return Ok(None);
+    };
+    let doc: ConfigurationDocument = serde_json::from_value(value).map_err(|_| kind.invalid())?;
+    if expected_publication.is_some_and(|expected| expected != doc.publication_sha256) {
+        return Err(kind.invalid());
+    }
+    let grant = Publication::pinned(d, grants, op, &doc.publication_sha256)?;
+    let transfer =
+        LocalTransfer::read(&directory, op)?.ok_or_else(|| DecisionKind::Transfer.invalid())?;
+    transfer.check(intent)?;
+    if !grant.local.as_ref().is_some_and(|g| g.watch_configuration)
+        || doc.schema != "vlite.local-writer-configuration/1"
+        || doc.operation_id != *op
+        || doc.tenant_id != intent.tenant_id
+        || doc.principal != intent.principal
+        || doc.request_digest != intent.request_digest
+        || doc.transfer_sha256 != transfer.file.digest
+    {
+        return Err(kind.invalid());
+    }
+    grant.request(intent)?;
+    Ok(Some(Configuration {
+        file,
+        doc,
+        grant,
+        transfer,
+    }))
+}
+
 fn local_configuration(
     d: &Deployments,
     grants: &WriterPublications,
@@ -518,28 +565,19 @@ fn local_configuration(
     op: &str,
     publication_sha256: &str,
 ) -> Result<bool, ApiError> {
-    let directory = d.custody()?;
-    let kind = DecisionKind::Configuration;
-    let Some((file, value)) = kind.read(&directory, op)? else {
+    if DecisionKind::Configuration.absent(&d.custody()?, op)? {
+        return Ok(false);
+    }
+    let intent = load(d, op)?;
+    let Some(Configuration {
+        file,
+        doc,
+        grant,
+        transfer,
+    }) = read_configuration(d, grants, &intent, Some(publication_sha256))?
+    else {
         return Ok(false);
     };
-    let doc: ConfigurationDocument = serde_json::from_value(value).map_err(|_| kind.invalid())?;
-    let intent = load(d, op)?;
-    let grant = Publication::pinned(d, grants, op, publication_sha256)?;
-    let transfer =
-        LocalTransfer::read(&directory, op)?.ok_or_else(|| DecisionKind::Transfer.invalid())?;
-    transfer.check(&intent)?;
-    if !grant.local.as_ref().is_some_and(|g| g.watch_configuration)
-        || doc.schema != "vlite.local-writer-configuration/1"
-        || doc.operation_id != *op
-        || doc.tenant_id != intent.tenant_id
-        || doc.principal != intent.principal
-        || doc.request_digest != intent.request_digest
-        || doc.publication_sha256 != publication_sha256
-        || doc.transfer_sha256 != transfer.file.digest
-    {
-        return Err(kind.invalid());
-    }
     let request = grant.request(&intent)?;
     let mut event = action_event(
         "operator:local-writer-configuration",
@@ -575,6 +613,7 @@ fn local_configuration(
 pub(super) struct Renewal {
     pub(super) review: Review,
     acknowledgement: TransferAcknowledgement,
+    local: Option<Box<LocalPending>>,
 }
 
 impl Renewal {
@@ -591,13 +630,133 @@ impl Renewal {
         Ok(Self {
             review,
             acknowledgement,
+            local: None,
         })
+    }
+
+    pub(super) fn watched(d: &Deployments, op: &str) -> bool {
+        d.pending_refusals.is_some()
+            && d.writer_publications
+                .as_ref()
+                .is_some_and(|grants| Publication::eligible(d, grants, op))
+    }
+
+    pub(super) fn controller<'a>(&self, d: &'a Deployments) -> Result<&'a str, ApiError> {
+        if self.local.is_some() {
+            d.writer_publications
+                .as_ref()
+                .map(|p| p.controller.as_str())
+        } else {
+            d.writer_renewals.as_ref().map(|(id, _)| id.as_str())
+        }
+        .ok_or_else(state_invalid)
+    }
+
+    fn request<'a>(&'a self, intent: &'a Intent) -> Result<Request<'a>, ApiError> {
+        let mut request = self.review.request(intent)?;
+        request.local_pending = self.local.as_deref();
+        Ok(request)
+    }
+
+    // A stale observation fails this pass, not the operator's decision.
+    // The next pass must still reopen every file and pin a matching predecessor.
+    pub(super) fn decision_refused(error: &ApiError) -> bool {
+        error.status.is_client_error()
+            && !matches!(
+                error.code,
+                "projection_source_changed"
+                    | "projection_conflict"
+                    | "reader_enrollment_stale"
+                    | "readiness_unproven"
+            )
+    }
+
+    pub(super) fn refuse(d: &Deployments, op: &str) -> Result<(), ApiError> {
+        d.pending_refusals
+            .as_ref()
+            .ok_or_else(state_invalid)?
+            .lock()
+            .map_err(crate::server::internal)?
+            .insert(op.to_owned());
+        Ok(())
+    }
+
+    pub(super) fn poll(d: &Deployments, op: &str) -> Result<Option<Self>, ApiError> {
+        let refused = d.pending_refusals.as_ref().ok_or_else(state_invalid)?;
+        if DecisionKind::Pending.absent(&d.custody()?, op)? {
+            refused.lock().map_err(crate::server::internal)?.remove(op);
+            return Ok(None);
+        }
+        let result = Self::local(d, op);
+        if result
+            .as_ref()
+            .is_err_and(|error| error.status.is_client_error())
+        {
+            Self::refuse(d, op)?;
+        }
+        result
+    }
+
+    // Reopen the complete chain for each use, including read-only probes.
+    // The new decision pins the configuration, which pins both predecessors.
+    fn local(d: &Deployments, op: &str) -> Result<Option<Self>, ApiError> {
+        if !Self::watched(d, op) {
+            return Ok(None);
+        }
+        let refused = d.pending_refusals.as_ref().ok_or_else(state_invalid)?;
+        if refused
+            .lock()
+            .map_err(crate::server::internal)?
+            .contains(op)
+        {
+            return Ok(None);
+        }
+        let kind = DecisionKind::Pending;
+        let Some((file, value)) = kind.read(&d.custody()?, op)? else {
+            return Ok(None);
+        };
+        let grants = d.writer_publications.as_ref().ok_or_else(state_invalid)?;
+        let intent = load(d, op)?;
+        let config = read_configuration(d, grants, &intent, None)?.ok_or_else(|| kind.invalid())?;
+        let sha = value["approval_sha256"]
+            .as_str()
+            .ok_or_else(|| kind.invalid())?;
+        let version = value["approval_version"]
+            .as_str()
+            .ok_or_else(|| kind.invalid())?;
+        if !config.doc.controller_pending
+            || !is_hex(sha, 64)
+            || version.trim().is_empty()
+            || value
+                != json!({
+                    "schema":"vlite.local-writer-pending/1",
+                    "operation_id":op, "tenant_id":intent.tenant_id, "principal":intent.principal,
+                    "request_digest":intent.request_digest, "configuration_sha256":config.file.digest,
+                    "approval_sha256":sha, "approval_version":version,
+                    "initialize_once":true, "renew_pending":true
+                })
+        {
+            return Err(kind.invalid());
+        }
+        Ok(Some(Self {
+            review: config.grant.review,
+            acknowledgement: config.transfer.acknowledgement,
+            local: Some(Box::new(LocalPending {
+                publication: config.grant.local.ok_or_else(state_invalid)?.file,
+                transfer: config.transfer.file,
+                configuration: config.file,
+                decision: file,
+                review: config.doc.writer_review,
+                approval_sha256: sha.to_owned(),
+                approval_version: version.to_owned(),
+            })),
+        }))
     }
 }
 
 const RENEWAL_ACTOR: &str = "worker:writer-renewal";
 
-/// A separate startup grant may spend one initialization attempt. Even a
+/// A separate startup or local grant may spend one initialization attempt. Even a
 /// lost response leaves only ordinary, predecessor-bound renewal on restart.
 pub(super) fn refresh(
     d: &Deployments,
@@ -606,13 +765,19 @@ pub(super) fn refresh(
     renewal: &Renewal,
     connect: impl Fn(&Target) -> Result<Sets, ApiError>,
 ) -> Result<(), ApiError> {
-    if let Some(digest) = d.writer_initializations.get(operation)
+    let digest = renewal
+        .local
+        .as_ref()
+        .map(|local| &local.approval_sha256)
+        .or_else(|| d.writer_initializations.get(operation));
+    if let Some(digest) = digest
         && seed::custody::first_writer::initialization_unused(&d.ops, operation)?
     {
         let intent = load(d, operation)?;
-        let request = renewal.review.request(&intent)?;
-        if !audit_event(
+        let request = renewal.request(&intent)?;
+        if !audit_renewal(
             log,
+            renewal,
             action_event(
                 "worker:writer-initialization",
                 operation,
@@ -640,6 +805,15 @@ pub(super) fn refresh(
     renew(d, log, operation, renewal, connect)
 }
 
+fn audit_renewal(log: Option<&audit::Log>, renewal: &Renewal, mut event: Value) -> bool {
+    if let Some(local) = &renewal.local {
+        event["decision_sha256"] = json!(local.decision.digest);
+        event["approval_sha256"] = json!(local.approval_sha256);
+        return log.is_some_and(|log| log.append(event, true).is_ok());
+    }
+    audit_event(log, event)
+}
+
 /// The pending worker's renewal: the operator's exact request through the
 /// same checked step, never a probe, publication, transfer or installer.
 pub(super) fn renew(
@@ -650,9 +824,10 @@ pub(super) fn renew(
     connect: impl Fn(&Target) -> Result<Sets, ApiError>,
 ) -> Result<(), ApiError> {
     let intent = load(d, operation)?;
-    let request = renewal.review.request(&intent)?;
-    if !audit_event(
+    let request = renewal.request(&intent)?;
+    if !audit_renewal(
         log,
+        renewal,
         action_event(RENEWAL_ACTOR, operation, "bootstrap-writer-renew-pending"),
     ) {
         return Err(internal("cannot audit the pending writer renewal"));
@@ -773,8 +948,14 @@ pub(super) fn reader_plan(
             "planning requires the original administrator and a matching writer renewal",
         )
     };
-    let (controller, grants) = d.writer_renewals.as_ref().ok_or_else(unbound)?;
-    let renewal = grants.get(operation).ok_or_else(unbound)?;
+    let local = Renewal::local(d, operation).map_err(|_| unbound())?;
+    let renewal = d
+        .writer_renewals
+        .as_ref()
+        .and_then(|(_, grants)| grants.get(operation))
+        .or(local.as_ref())
+        .ok_or_else(unbound)?;
+    let controller = renewal.controller(d)?;
     let intent = load(d, operation)?;
     if intent.principal != actor || renewal.review.request_digest != intent.request_digest {
         return Err(unbound());
@@ -787,7 +968,6 @@ pub(super) fn reader_plan(
         reader,
     };
     let result = renewal
-        .review
         .request(&intent)?
         .execute(
             d,
@@ -823,13 +1003,17 @@ pub(super) fn ready(
             "the server has no matching pending writer renewal for this operation and validator",
         )
     };
-    let (controller, grants) = d.writer_renewals.as_ref().ok_or_else(unbound)?;
-    let renewal = grants
-        .get(operation)
+    let local = Renewal::local(d, operation).map_err(|_| unbound())?;
+    let renewal = d
+        .writer_renewals
+        .as_ref()
+        .and_then(|(_, grants)| grants.get(operation))
+        .or(local.as_ref())
         .filter(|r| r.review.validator == input.validator)
         .ok_or_else(unbound)?;
+    let controller = renewal.controller(d)?;
     let intent = load(d, operation)?;
-    let request = renewal.review.request(&intent)?;
+    let request = renewal.request(&intent)?;
     let step = Step::ProbeWriter {
         acknowledgement: renewal.acknowledgement.clone(),
     };
@@ -955,6 +1139,7 @@ pub(super) fn execute_over<'a>(
         validator: &input.validator,
         policy: &policy,
         local_publication: None,
+        local_pending: None,
     };
     let action = match &input.step {
         Step::Publish {} => "bootstrap-writer-publish",

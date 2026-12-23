@@ -149,6 +149,25 @@ pub(in crate::server::tenant_provisioning) fn check_action(
     }
 }
 
+pub(in crate::server::tenant_provisioning) struct LocalPending {
+    pub publication: DecisionFile,
+    pub transfer: DecisionFile,
+    pub configuration: DecisionFile,
+    pub decision: DecisionFile,
+    pub review: Value,
+    pub approval_sha256: String,
+    pub approval_version: String,
+}
+
+impl LocalPending {
+    fn confirm(&self, directory: &Directory, op: &str) -> Result<(), ApiError> {
+        self.publication.confirm(directory, op)?;
+        self.transfer.confirm(directory, op)?;
+        self.configuration.confirm(directory, op)?;
+        self.decision.confirm(directory, op)
+    }
+}
+
 /// Explicit opt-in to the offline handoff, not approval to run the
 /// retained installer's Azure Files launch as a disposable writer.
 pub(in crate::server::tenant_provisioning) struct Request<'a> {
@@ -157,6 +176,7 @@ pub(in crate::server::tenant_provisioning) struct Request<'a> {
     pub validator: &'a str,
     pub policy: &'a Admitted,
     pub local_publication: Option<&'a DecisionFile>,
+    pub local_pending: Option<&'a LocalPending>,
 }
 
 pub(in crate::server::tenant_provisioning) enum Platform<'a> {
@@ -585,6 +605,13 @@ impl Request<'_> {
         }
     }
 
+    fn confirm_pending(&self, d: &Deployments) -> Result<(), ApiError> {
+        if let Some(local) = self.local_pending {
+            local.confirm(&d.custody()?, &self.intent.operation_id)?;
+        }
+        Ok(())
+    }
+
     fn check_slot(
         &self,
         ops: &Operations,
@@ -718,14 +745,26 @@ impl Request<'_> {
         }
         let seed = &handoff.receipt;
         let custody = d.custody()?;
-        let paired = matches!(
-            step,
-            BootstrapStep::PublishPaired
-                | BootstrapStep::ReviewPaired
-                | BootstrapStep::TransferPaired(_)
-                | BootstrapStep::ReviewWriterPaired(_)
-                | BootstrapStep::ApproveWriterPaired { .. }
-        );
+        if self.local_pending.is_some()
+            && !matches!(
+                step,
+                BootstrapStep::InitializePending { .. }
+                    | BootstrapStep::RenewPending { .. }
+                    | BootstrapStep::ReaderPlan { .. }
+                    | BootstrapStep::ProbeWriter { .. }
+            )
+        {
+            return Err(mismatch());
+        }
+        let paired = self.local_pending.is_some()
+            || matches!(
+                step,
+                BootstrapStep::PublishPaired
+                    | BootstrapStep::ReviewPaired
+                    | BootstrapStep::TransferPaired(_)
+                    | BootstrapStep::ReviewWriterPaired(_)
+                    | BootstrapStep::ApproveWriterPaired { .. }
+            );
         let check = || {
             let (current, state) = candidate_seed(ops, d.objects(), intent)?;
             self.check_slot(ops, &state, seed)?;
@@ -748,6 +787,7 @@ impl Request<'_> {
             Ok(original)
         };
         let confirm_decisions = || {
+            self.confirm_pending(d)?;
             if let BootstrapStep::TransferPaired(approval)
             | BootstrapStep::ReviewWriterPaired(approval)
             | BootstrapStep::ApproveWriterPaired {
@@ -816,7 +856,7 @@ impl Request<'_> {
             ))?,
             destructive: false,
         };
-        let journal = ops.journal(op)?;
+        let (journal, journal_version) = ops.read_journal(op)?;
         let bootstrap = journal.steps.get(1);
         if bootstrap.is_some_and(|s| {
             s.action != action
@@ -1141,15 +1181,34 @@ impl Request<'_> {
                 return Err(mismatch());
             }
             let files = custody.recorded_files(ops, &bound)?;
+            let live_renewal =
+                self.local_pending.is_some() && matches!(step, BootstrapStep::RenewPending { .. });
+            let writer_transition = || {
+                ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "pending_writer_transition",
+                    "the writer claim or head is changing; recheck before renewing",
+                )
+            };
             let recheck = || {
                 confirm()?;
-                if ops.journal(op)? != journal
+                let (current, version) = ops.read_journal(op)?;
+                if current != journal
+                    || (self.local_pending.is_some()
+                        && (version != journal_version
+                            || version.as_deref().is_none_or(|v| v.trim().is_empty())))
                     || custody.recorded_files(ops, &bound)? != files
                     || !matches!(landed()?, Stage::Landed { receipt, record: current, .. } if receipt == sealed && current == record)
                     || guards.version()?.as_ref() != Some(&guard)
-                    || authority.read()? != before
                 {
                     return Err(mismatch());
+                }
+                if authority.read()? != before {
+                    return Err(if live_renewal {
+                        writer_transition()
+                    } else {
+                        mismatch()
+                    });
                 }
                 Ok(())
             };
@@ -1212,11 +1271,61 @@ impl Request<'_> {
                 }
                 _ => None,
             };
+            let initialization_bytes = |sha: &str, version: &str| {
+                serde_json::to_vec(&json!({
+                    "schema":"vlite.seed-successor-pending-initialization/1",
+                    "operation_id":op, "tenant_id":tenant,
+                    "approval_sha256":sha, "approval_version":version,
+                    "validator":self.validator, "acknowledgement":ack,
+                }))
+                .map_err(internal)
+            };
+            let mut prior_initialization = None;
+            if let Some(local) = self.local_pending {
+                let (bytes, version) = held.as_ref().ok_or_else(approval_mismatch)?;
+                if local.approval_sha256 != sha256_hex(bytes) || local.approval_version != *version
+                {
+                    return Err(approval_mismatch());
+                }
+                if !matches!(step, BootstrapStep::InitializePending { .. }) {
+                    let spent = ops
+                        .get(&ops.name(op, INITIALIZATION))?
+                        .ok_or_else(initialization_spent)?;
+                    if spent.1.trim().is_empty()
+                        || spent.0 != initialization_bytes(&local.approval_sha256, version)?
+                    {
+                        return Err(initialization_spent());
+                    }
+                    prior_initialization = Some(spent);
+                }
+            }
             let check_approval = || {
                 if held.is_some() && ops.get(&name)? != held {
                     return Err(approval_mismatch());
                 }
-                Ok(())
+                if prior_initialization.is_some()
+                    && ops.get(&ops.name(op, INITIALIZATION))? != prior_initialization
+                {
+                    return Err(initialization_spent());
+                }
+                confirm_decisions()
+            };
+            let preview = |draft: &WriterApproval| {
+                json!({
+                    "epoch":done.epoch, "deployable":false,
+                    "authority_revision":record.revision, "approval_draft":draft,
+                    "projection_sha256":plan["projection_sha256"],
+                })
+            };
+            let check_mode = |draft: &WriterApproval, bytes: &[u8]| {
+                let controller = draft.controller_pending(intent, bytes)?;
+                if self
+                    .local_pending
+                    .is_some_and(|local| !controller || local.review != preview(draft))
+                {
+                    return Err(approval_mismatch());
+                }
+                Ok(controller)
             };
             let seed_restore = || {
                 let key = resolve_key(input.config, &original)?.ok_or_else(mismatch)?;
@@ -1255,11 +1364,25 @@ impl Request<'_> {
                     ),
                     BootstrapStep::InitializePending { .. } => (
                         "pending_initialized",
-                        publisher.initialize_pending(tenant, &pending, unix_ms, check)?,
+                        publisher.controller_pending(
+                            tenant,
+                            &pending,
+                            true,
+                            unix_ms,
+                            check,
+                            confirm_decisions,
+                        )?,
                     ),
                     BootstrapStep::RenewPending { .. } => (
                         "pending_renewed",
-                        publisher.renew_pending(tenant, &pending, unix_ms, check)?,
+                        publisher.controller_pending(
+                            tenant,
+                            &pending,
+                            false,
+                            unix_ms,
+                            check,
+                            confirm_decisions,
+                        )?,
                     ),
                     _ => return Err(mismatch()),
                 };
@@ -1270,6 +1393,7 @@ impl Request<'_> {
                 }
                 let (observed, _) =
                     publisher.observe_pending(tenant, &pending, &current, unix_ms)?;
+                confirm_decisions()?;
                 if serde_json::to_vec(&observed).map_err(internal)?
                     != serde_json::to_vec(&written).map_err(internal)?
                 {
@@ -1297,13 +1421,7 @@ impl Request<'_> {
                     if live == record.as_ref() && live.phase == authority::Phase::Recovering =>
                 {
                     let draft = review(&before.etag)?;
-                    let preview = || {
-                        json!({
-                            "epoch":done.epoch, "deployable":false,
-                            "authority_revision":live.revision, "approval_draft":draft,
-                            "projection_sha256":plan["projection_sha256"],
-                        })
-                    };
+                    let preview = || preview(&draft);
                     let approval_mode = match step {
                         BootstrapStep::ApproveWriter {
                             approval,
@@ -1336,7 +1454,7 @@ impl Request<'_> {
                         return Ok(Outcome::ConfigurationApproved);
                     }
                     if let Some(held) = &held {
-                        let controller = draft.controller_pending(intent, &held.0)?;
+                        let controller = check_mode(&draft, &held.0)?;
                         if let BootstrapStep::InitializePending {
                             approval_sha256, ..
                         } = step
@@ -1353,17 +1471,11 @@ impl Request<'_> {
                                 {
                                     return Err(initialization_spent());
                                 }
-                                Ok(())
+                                confirm_decisions()
                             };
                             validate()?;
                             let key = ops.name(op, INITIALIZATION);
-                            let bytes = serde_json::to_vec(&json!({
-                                "schema":"vlite.seed-successor-pending-initialization/1",
-                                "operation_id":op, "tenant_id":tenant,
-                                "approval_sha256":approval_sha256, "approval_version":held.1,
-                                "validator":self.validator, "acknowledgement":ack,
-                            }))
-                            .map_err(internal)?;
+                            let bytes = initialization_bytes(approval_sha256, &held.1)?;
                             // Spend before touching the projection. Readback of an
                             // ambiguous create never authorizes another attempt.
                             let version = ops
@@ -1617,10 +1729,18 @@ impl Request<'_> {
                         || live.base != record.base
                         || live.binding.is_some()
                         || live.writer_profile != record.writer_profile
-                        || live.phase != authority::Phase::Serving
                         || live.writer_id.is_none()
-                        || live.head.is_none()
                     {
+                        return Err(mismatch());
+                    }
+                    // Claim precedes the first baseline. Never renew in that gap.
+                    if live_renewal
+                        && live.phase == authority::Phase::Recovering
+                        && live.head.is_none()
+                    {
+                        return Err(writer_transition());
+                    }
+                    if live.phase != authority::Phase::Serving || live.head.is_none() {
                         return Err(mismatch());
                     }
                     let file = |name: &str| {
@@ -1651,15 +1771,17 @@ impl Request<'_> {
                         };
                     let draft = review(&verified.target().source_etag)?;
                     let claim = verified.writer_claim();
-                    if claim.attempt.target != bound.archive
-                        || verified.binding().authority_etag != before.etag
-                    {
+                    if claim.attempt.target != bound.archive {
                         return Err(approval_mismatch());
                     }
-                    draft.controller_pending(
-                        intent,
-                        &held.as_ref().ok_or_else(approval_mismatch)?.0,
-                    )?;
+                    if verified.binding().authority_etag != before.etag {
+                        return Err(if live_renewal {
+                            writer_transition()
+                        } else {
+                            approval_mismatch()
+                        });
+                    }
+                    check_mode(&draft, &held.as_ref().ok_or_else(approval_mismatch)?.0)?;
                     let installed = sets.installed_archive(live)?;
                     let captured = &installed.manifest.manifest.policy;
                     // The writer timestamps the policy when it configures
@@ -1759,7 +1881,7 @@ impl Request<'_> {
                         };
                         let report = open_probe()?.observe(
                             self,
-                            ops,
+                            d,
                             &publisher()?,
                             &signer.signer,
                             &evidence,
@@ -1772,7 +1894,6 @@ impl Request<'_> {
             };
             recheck()?;
             check_approval()?;
-            confirm_decisions()?;
             return Ok(Outcome::Plan(plan));
         }
         if authority.read()?.record != *record {

@@ -16,6 +16,7 @@ pub(in crate::server::tenant_provisioning) enum DecisionKind {
     Publication,
     Transfer,
     Configuration,
+    Pending,
 }
 
 pub(in crate::server::tenant_provisioning) struct DecisionFile {
@@ -37,6 +38,10 @@ impl DecisionKind {
                 "local_writer_configuration_invalid",
                 "the private writer configuration must match the original create and local decisions",
             ),
+            Self::Pending => conflict(
+                "local_writer_pending_invalid",
+                "the private pending decision must match the approved controller configuration",
+            ),
         }
     }
 
@@ -48,6 +53,7 @@ impl DecisionKind {
             Self::Publication => "publication",
             Self::Transfer => "transfer",
             Self::Configuration => "configuration",
+            Self::Pending => "pending",
         };
         Ok(directory.path.join(format!("tenant-{kind}-{op}.json")))
     }
@@ -120,7 +126,7 @@ impl DecisionFile {
 pub(in crate::server::tenant_provisioning) struct LocalTransfer {
     pub(in crate::server::tenant_provisioning) file: DecisionFile,
     document: Value,
-    pub(super) acknowledgement: TransferAcknowledgement,
+    pub(in crate::server::tenant_provisioning) acknowledgement: TransferAcknowledgement,
 }
 
 impl LocalTransfer {

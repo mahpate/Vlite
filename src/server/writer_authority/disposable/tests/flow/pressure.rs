@@ -486,6 +486,7 @@ fn encrypted_writer_with_repeated_rollover() {
         policy,
         key,
         |_| None,
+        || {},
         |_, service, _, put, snapshot| {
             let attempt = service.writer_attempt.as_ref().unwrap();
             let db = &attempt.database;

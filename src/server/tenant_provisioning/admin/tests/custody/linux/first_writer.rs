@@ -176,6 +176,217 @@ fn configuration_decision(intent: &Intent, grant: &str, transfer: &str, review: 
     })
 }
 
+fn pending_decision(intent: &Intent, configuration: &str, approval: &(Vec<u8>, String)) -> Value {
+    json!({
+        "schema":"vlite.local-writer-pending/1",
+        "operation_id":intent.operation_id, "tenant_id":intent.tenant_id,
+        "principal":intent.principal, "request_digest":intent.request_digest,
+        "configuration_sha256":sha256_hex(configuration.as_bytes()),
+        "approval_sha256":sha256_hex(&approval.0), "approval_version":approval.1,
+        "initialize_once":true, "renew_pending":true
+    })
+}
+
+fn with_pending_watch(d: Deployments) -> Deployments {
+    let mut d = with_publication_watch(d);
+    d.pending_refusals = Some(Mutex::default());
+    d.pending_refresh = Some(control_state::PollThread::default());
+    d
+}
+
+#[test]
+fn watched_pending_requires_current_decisions_and_never_recreates_admission() {
+    let dir = seed_tests::private_dir();
+    let mut rest = fixture_with(false, Some(TOKEN));
+    let d = Arc::new(with_pending_watch(open(&rest.memory, dir.path())));
+    let log = audit::Log::open(dir.path()).unwrap();
+    let meta = Arc::new(Memory::default());
+    let data = Arc::new(Memory::default());
+    let projection = Arc::new(Memory::default());
+    let archive = data.clone();
+    let control = projection.clone();
+    assert!(
+        d.loopback
+            .set(bootstrap_writer::Loopback {
+                connect: Box::new(move |t| {
+                    if t.container == "sets" {
+                        Ok(Sets::new(
+                            meta.clone(),
+                            archive.clone(),
+                            false,
+                            t.prefix.clone(),
+                        ))
+                    } else {
+                        Ok(Sets::new(
+                            control.clone(),
+                            control.clone(),
+                            false,
+                            t.prefix.clone(),
+                        ))
+                    }
+                }),
+                probe: Box::new(|| panic!("pending cannot contact ARM")),
+            })
+            .is_ok()
+    );
+    let (intent, request) = issue_running(&mut rest, d.clone(), "validator-watch");
+    let op = &intent.operation_id;
+    let path = |kind| dir.path().join(format!("tenant-{kind}-{op}.json"));
+    let write = |kind, value: &Value| {
+        fs::write(path(kind), value.to_string()).unwrap();
+        fs::set_permissions(path(kind), fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    let review = |which| {
+        bootstrap_writer::publication_review(&d, &intent, &intent.principal, which).unwrap()
+    };
+    let mut watch = bootstrap_writer::PublicationWatch::default();
+    let mut grant = publication_decision(&intent, &request);
+    grant["watch_configuration"] = json!(true);
+    write("publication", &grant);
+    watch.poll(&d, Some(&log)).unwrap();
+    let transfer = transfer_decision(&intent, &review(StatusReview::Seed)["acknowledgement"]);
+    write("transfer", &transfer);
+    watch.poll(&d, Some(&log)).unwrap();
+    let config = configuration_decision(
+        &intent,
+        &grant.to_string(),
+        &transfer.to_string(),
+        &review(StatusReview::Writer),
+    );
+    write("configuration", &config);
+    watch.poll(&d, Some(&log)).unwrap();
+    let approval = d
+        .ops
+        .get(&d.ops.name(op, "successor-approval.json"))
+        .unwrap()
+        .unwrap();
+    let pending = pending_decision(&intent, &config.to_string(), &approval);
+    let spent = d.ops.name(op, "successor-pending-initialization.json");
+    let journal = d.ops.read_journal(op).unwrap();
+    let refresh = |audit| {
+        d.refresh_next_with(
+            &mut String::new(),
+            |_, _| panic!("no installer"),
+            |d, op, r| {
+                bootstrap_writer::refresh(d, audit, op, r, |t| {
+                    bootstrap_writer::controller_archive(d, t, r.controller(d)?)
+                })
+            },
+        )
+    };
+    let tick = || refresh(Some(&log));
+    tick().unwrap();
+    assert!(
+        rest.memory.raw(&spent).is_none(),
+        "configuration is not permission"
+    );
+    let rearm = || {
+        fs::remove_file(path("pending")).unwrap();
+        tick().unwrap();
+        write("pending", &pending);
+    };
+    for (key, bad) in [
+        ("principal", json!("other")),
+        ("configuration_sha256", json!("f".repeat(64))),
+        ("approval_sha256", json!("0".repeat(64))),
+        ("approval_version", json!("changed")),
+        ("initialize_once", json!(false)),
+        ("renew_pending", json!("true")),
+        ("deploy", json!(true)),
+    ] {
+        let mut wrong = pending.clone();
+        wrong[key] = bad;
+        write("pending", &wrong);
+        assert!(tick().is_err(), "{key}");
+        write("pending", &pending);
+        tick().unwrap();
+        assert!(rest.memory.raw(&spent).is_none(), "no rearm on edit: {key}");
+        rearm();
+    }
+    assert!(refresh(None).is_err());
+    for (kind, code) in [
+        ("pending", "local_writer_pending_invalid"),
+        ("configuration", "local_writer_configuration_invalid"),
+        ("transfer", "local_writer_transfer_invalid"),
+        ("publication", "local_writer_publication_invalid"),
+    ] {
+        let file = path(kind);
+        data.hook(Op::Get, "", move || {
+            let saved = file.with_extension("previous");
+            fs::rename(&file, &saved).unwrap();
+            fs::copy(saved, file).unwrap();
+        });
+        assert_eq!(tick().unwrap_err().code, code);
+        rearm();
+    }
+    assert!(rest.memory.raw(&spent).is_none());
+    assert!(projection.names().is_empty());
+    tick().unwrap();
+    let marker = d.ops.get(&spent).unwrap().unwrap();
+    let object = projection
+        .names()
+        .into_iter()
+        .find(|n| n.ends_with("projection.json"))
+        .unwrap();
+    let revision = || {
+        serde_json::from_slice::<projection::Projection>(&projection.raw(&object).unwrap())
+            .unwrap()
+            .witness_revision()
+    };
+    assert_eq!(revision(), 1);
+    tick().unwrap();
+    assert_eq!(revision(), 2);
+    fs::remove_file(path("pending")).unwrap();
+    tick().unwrap();
+    assert_eq!(revision(), 2);
+    write("pending", &pending);
+    tick().unwrap();
+    assert_eq!(revision(), 3);
+    // A control-store change during validation invalidates this write, not
+    // the operator's grant. The next tick must read both stores again.
+    let store = rest.memory.clone();
+    projection.hook(Op::Get, &object, move || {
+        let current = store.clone();
+        store.hook(Op::Get, "successor-approval.json", move || {
+            current.set_raw(CONTROL, &current.raw(CONTROL).unwrap());
+        });
+    });
+    assert_eq!(tick().unwrap_err().code, "projection_source_changed");
+    assert_eq!(revision(), 3);
+    tick().unwrap();
+    assert_eq!(revision(), 4);
+    let same = projection.raw(&object).unwrap();
+    let competing = projection.clone();
+    let key = object.clone();
+    projection.hook(Op::Put, &object, move || competing.set_raw(&key, &same));
+    assert_eq!(tick().unwrap_err().code, "projection_conflict");
+    assert_eq!(revision(), 4);
+    tick().unwrap();
+    assert_eq!(revision(), 5);
+
+    // The last source read itself can block while consent disappears.
+    let file = path("pending");
+    let store = rest.memory.clone();
+    projection.hook(Op::Get, &object, move || {
+        let source = store.clone();
+        store.hook(Op::Get, "successor-approval.json", move || {
+            source.hook(Op::Get, CONTROL, move || fs::remove_file(file).unwrap());
+        });
+    });
+    assert_eq!(tick().unwrap_err().code, "local_writer_pending_invalid");
+    assert_eq!(revision(), 5);
+    tick().unwrap();
+    write("pending", &pending);
+    projection.remove(&object);
+    assert_eq!(tick().unwrap_err().code, "projection_pending_changed");
+    rearm();
+    assert_eq!(tick().unwrap_err().code, "projection_pending_changed");
+    assert!(projection.raw(&object).is_none());
+    assert_eq!(d.ops.get(&spent).unwrap().unwrap(), marker);
+    assert_eq!(d.ops.read_journal(op).unwrap(), journal);
+    assert!(reserved_create(&d.objects.read().unwrap().0, &intent));
+}
+
 #[test]
 fn watched_configuration_requires_current_private_review_and_preserves_the_first_decision() {
     use bootstrap_writer::PublicationWatch;
@@ -338,6 +549,20 @@ fn live_publication_watch_needs_private_custody_but_no_preexisting_tenant() {
     let grants = watched.0.writer_publications.as_ref().unwrap();
     assert!(grants.watch && grants.approvals.is_empty());
     assert!(watched.0.writer_renewals.is_none() && watched.0.pending_refresh.is_none());
+    drop(watched);
+    doc["watch_writer_pending"] = json!(true);
+    doc["watch_writer_publications"] = json!(false);
+    fs::write(&config, doc.to_string()).unwrap();
+    assert!(
+        open().is_err(),
+        "pending cannot replace the publication watch"
+    );
+    doc["watch_writer_publications"] = json!(true);
+    doc["ready"] = json!("successor");
+    fs::write(&config, doc.to_string()).unwrap();
+    let watched = open().unwrap();
+    assert!(watched.0.pending_refresh.is_some() && !watched.0.legacy_refresh);
+    assert!(watched.0.writer_renewals.is_none());
 }
 
 #[test]
@@ -1744,6 +1969,7 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
         validator,
         policy: &policy,
         local_publication: None,
+        local_pending: None,
     };
     let meta = Arc::new(Memory::default());
     let data = Arc::new(Memory::default());
@@ -3597,8 +3823,10 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
     let published;
     let writer_review;
     let live_approval;
+    let live_revision;
+    let spent;
     {
-        let d = Arc::new(with_publication_watch(admin));
+        let d = Arc::new(with_pending_watch(admin));
         assert!(
             d.loopback
                 .set(bootstrap_writer::Loopback {
@@ -3611,6 +3839,21 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
         let admin = dir.path().to_owned();
         d.start_publications_over(Some(log.clone()), move || model_overlay(&admin))
             .unwrap();
+        let admin = dir.path().to_owned();
+        let refresh_log = log.clone();
+        let (send, completed) = std::sync::mpsc::channel();
+        d.start_pending_over(
+            |_, _| panic!("no legacy installer"),
+            move |d, op, renewal| {
+                let result = bootstrap_writer::refresh(d, Some(&refresh_log), op, renewal, |t| {
+                    bootstrap_writer::controller_archive(d, t, renewal.controller(d)?)
+                });
+                send.send(result.as_ref().err().map(|e| e.code)).unwrap();
+                result
+            },
+            move || model_overlay(&admin),
+        )
+        .unwrap();
         (intent, input) = issue_running(&mut rest, d.clone(), "bootstrap");
         op = &intent.operation_id;
         tenant = &intent.tenant_id;
@@ -3817,8 +4060,79 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
                 .epoch,
             2
         );
-        std::thread::sleep(PENDING_INTERVAL + std::time::Duration::from_millis(500));
+        assert!(completed.recv_timeout(PENDING_INTERVAL * 2).is_err());
+        assert!(seed::custody::first_writer::initialization_unused(&d.ops, op).unwrap());
+        let pending = pending_decision(&intent, &configuration, &live_approval).to_string();
+        let temp = dir.path().join("pending.tmp");
+        fs::write(&temp, &pending).unwrap();
+        fs::set_permissions(&temp, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::rename(temp, dir.path().join(format!("tenant-pending-{op}.json"))).unwrap();
+        let completion = || {
+            assert_eq!(
+                completed
+                    .recv_timeout(std::time::Duration::from_secs(60))
+                    .unwrap(),
+                None
+            );
+            check_locked();
+        };
+        completion();
+        let marker = d.ops.name(op, "successor-pending-initialization.json");
+        spent = d.ops.get(&marker).unwrap().unwrap();
+        completion();
         d.stop_pending();
+        assert_eq!(d.ops.get(&marker).unwrap().unwrap(), spent);
+        let Payload::Create {
+            archive_target: Some(archive),
+            ..
+        } = &intent.payload
+        else {
+            panic!("expected paired create")
+        };
+        let destination = archive.control_projection.as_ref().unwrap();
+        let (store, prefix) = connect(&Target {
+            account: destination.account.clone(),
+            container: destination.container.clone(),
+            coordination_container: destination.coordination_container.clone(),
+            prefix: destination.prefix.clone(),
+            ..target.clone()
+        })
+        .unwrap()
+        .coordination();
+        let witness = store
+            .get(&format!("{prefix}{}", runtime::CONTROL_OBJECT), 65_536)
+            .unwrap();
+        let projection: projection::Projection = serde_json::from_slice(&witness.bytes).unwrap();
+        live_revision = projection.witness_revision();
+        assert!(live_revision >= 2);
+        assert_eq!(projection.pending_operation(), Some(op.as_str()));
+        assert_eq!(d.ops.read_journal(op).unwrap(), settled);
+        assert_eq!(rt.block_on(rest.status(op)), status);
+        let events = log.tail(20).unwrap();
+        for (actor, action) in [
+            (
+                "worker:writer-initialization",
+                "bootstrap-writer-initialize-pending",
+            ),
+            ("worker:writer-renewal", "bootstrap-writer-renew-pending"),
+        ] {
+            let attempts: Vec<_> = events.iter().filter(|e| e["actor"] == actor).collect();
+            assert_eq!(
+                attempts.len(),
+                if actor == "worker:writer-initialization" {
+                    1
+                } else {
+                    live_revision as usize - 1
+                }
+            );
+            for event in attempts {
+                assert_eq!(event["action"], action);
+                assert_eq!(event["operation_id"], *op);
+                assert_eq!(event["decision_sha256"], sha256_hex(pending.as_bytes()));
+                assert_eq!(event["approval_sha256"], sha256_hex(&live_approval.0));
+                assert_eq!(event.as_object().unwrap().len(), 7);
+            }
+        }
         let approvals: Vec<_> = log
             .tail(20)
             .unwrap()
@@ -4110,7 +4424,6 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
     let reopened = connect(&target).unwrap();
     let archive = archive_target::writer(&d.ops, &loaded, &profile).unwrap();
     let bound = runtime::bind(&d.ops, op, &archive.writer_identities[0]).unwrap();
-    assert_eq!(plan(&renew).unwrap_err().code, "projection_pending_changed");
     assert_eq!(
         plan(&publish).unwrap_err().code,
         "successor_approval_mismatch"
@@ -4127,7 +4440,8 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
         );
         Arc::new(d)
     };
-    let spent = {
+    // A static initialization grant cannot initialize again on restart.
+    {
         let d = approved_controller();
         let log = audit::Log::open(dir.path()).unwrap();
         d.refresh_next_with(
@@ -4137,23 +4451,31 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
         )
         .unwrap();
         let event = log.tail(1).unwrap().pop().unwrap();
-        assert_eq!(event["actor"], "worker:writer-initialization");
-        assert_eq!(event["action"], "bootstrap-writer-initialize-pending");
+        assert_eq!(event["actor"], "worker:writer-renewal");
+        assert_eq!(event["action"], "bootstrap-writer-renew-pending");
         assert_eq!(event["operation_id"], *op);
         assert_eq!(event.as_object().unwrap().len(), 5);
-        d.ops
-            .get(&d.ops.name(op, "successor-pending-initialization.json"))
-            .unwrap()
-            .unwrap()
-    };
-    // Reopening the same locked directory with the grant still configured
-    // must yield renewal only, never a second initialization.
-    let d = approved_controller();
+        assert_eq!(
+            d.ops
+                .get(&d.ops.name(op, "successor-pending-initialization.json"))
+                .unwrap()
+                .unwrap(),
+            spent
+        );
+    }
+    // Resume using only the original private decisions, including after claim.
+    let mut watched = configured();
+    watched.writer_renewals = None;
+    let d = Arc::new(with_pending_watch(watched));
+    let log = Arc::new(audit::Log::open(dir.path()).unwrap());
     let plan = |request: &Value| {
         bootstrap_writer::execute(&d, None, op, request.to_string().as_bytes(), connect)
     };
     let refreshed = plan(&renew).unwrap();
-    assert_eq!(refreshed["bootstrap"]["witness_revision"], 2);
+    assert_eq!(
+        refreshed["bootstrap"]["witness_revision"],
+        live_revision + 2
+    );
     assert_eq!(refreshed["bootstrap"]["generation"], state.generation());
     assert_eq!(refreshed["bootstrap"]["activated"], false);
     assert_eq!(refreshed["bootstrap"]["deployable"], false);
@@ -4188,7 +4510,7 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
         d.refresh_next_with(
             &mut String::new(),
             |_, _| panic!("no legacy refresh"),
-            |d, op, renewal| bootstrap_writer::refresh(d, None, op, renewal, connect),
+            |d, op, renewal| bootstrap_writer::refresh(d, Some(&log), op, renewal, connect),
         )
     };
     let renewed = etag();
@@ -4222,7 +4544,10 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
         assert!(bootstrap_writer::renew(&d, None, op, &renewal(request), connect).is_err());
         assert_eq!(etag(), unchanged);
     }
-    assert_eq!(plan(&renew).unwrap()["bootstrap"]["witness_revision"], 4);
+    assert_eq!(
+        plan(&renew).unwrap()["bootstrap"]["witness_revision"],
+        live_revision + 4
+    );
     assert_eq!(d.ops.journal(op).unwrap(), journal);
     assert_eq!(d.objects.read().unwrap().1, control_version);
     let desired = &writer["bootstrap"]["plan"];
@@ -4340,6 +4665,13 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             );
             Some(projection)
         },
+        || {
+            // Claim and first baseline are separate operations. The Pending
+            // worker can run between them without losing the live grant.
+            let before = etag();
+            assert_eq!(renew_now().unwrap_err().code, "pending_writer_transition");
+            assert_eq!(etag(), before);
+        },
         |ready, service, mount, put, snapshot| {
             let serving = reopened.read_authority().unwrap().unwrap();
             assert_eq!(serving.record.epoch, 2);
@@ -4358,6 +4690,7 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
                     policy: serde_json::from_value(input["policy"].clone()).unwrap(),
                 },
                 local_publication: None,
+                local_pending: None,
             };
             assert!(
                 request
@@ -4402,14 +4735,18 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             assert_eq!(planned["bootstrap"]["expected_writer_projection"], *witness);
             // The actual pending worker renews the Serving writer's
             // admission, then stops before the manual successor checks.
+            let after_claim = etag();
+            renew_now().unwrap();
+            assert_ne!(etag(), after_claim, "claim must not disable renewal");
             let serving_etag = etag();
             let admin = dir.path().to_owned();
+            let refresh_log = log.clone();
             d.start_pending_over(
                 |_, _| panic!("no legacy refresh"),
                 move |d, op, renewal| {
-                    model_overlay(&admin);
-                    bootstrap_writer::refresh(d, None, op, renewal, local_sets)
+                    bootstrap_writer::refresh(d, Some(&refresh_log), op, renewal, local_sets)
                 },
+                move || model_overlay(&admin),
             )
             .unwrap();
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -4748,7 +5085,7 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             assert!(preview(&wrong).0.is_client_error());
             let mut controller = readers.clone();
             controller["step"]["reader"]["identity"]["client_id"] =
-                json!(d.writer_renewals.as_ref().unwrap().0);
+                json!(d.writer_publications.as_ref().unwrap().controller);
             assert_eq!(preview(&controller).0, StatusCode::UNPROCESSABLE_ENTITY);
             let reader = serde_json::from_value(readers["step"]["reader"].clone()).unwrap();
             assert_eq!(
@@ -4759,6 +5096,13 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             );
             assert_eq!(d.ops.read_journal(op).unwrap(), before_plan);
             assert_eq!(renew_now().unwrap_err().code, "projection_pending_changed");
+            assert_eq!(etag(), withdrawn);
+            let pending = dir.path().join(format!("tenant-pending-{op}.json"));
+            let paused = pending.with_extension("paused");
+            fs::rename(&pending, &paused).unwrap();
+            renew_now().unwrap();
+            assert_eq!(preview(&readers).1["error"]["code"], "reader_plan_unbound");
+            fs::rename(paused, pending).unwrap();
             assert_eq!(etag(), withdrawn);
             assert_eq!(d.objects.read().unwrap().1, control_version);
             assert_eq!(d.ops.journal(op).unwrap(), journal);
@@ -4815,6 +5159,10 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             assert!(d.ops.create(&review_name, &saved).unwrap());
             assert_eq!(
                 preview(&readers).1["error"]["code"],
+                "successor_approval_mismatch"
+            );
+            assert_eq!(
+                plan(&readers).unwrap_err().code,
                 "successor_deployment_mismatch"
             );
             assert_eq!(guards.current().unwrap().as_ref(), Some(&guard));

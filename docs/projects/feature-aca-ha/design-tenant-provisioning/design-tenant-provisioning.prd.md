@@ -2312,13 +2312,29 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   authorize initial publication, transfer or delivery.
 - **Controller initialization:** only an original `approve_writer` with
   `controller_pending: true` selects controller instead of manual bootstrap.
-  Keep prior approvals manual. Require a separate `pending_writer_initializations`
-  entry binding the exact configuration SHA-256 and a matching configured
-  renewal. On the sealed, unclaimed E2, consume the attempt by create-only
+  Keep prior approvals manual. For static grants require a separate
+  `pending_writer_initializations` entry binding the exact configuration
+  SHA-256 and a matching configured renewal. On the sealed, unclaimed E2,
+  consume the attempt by create-only
   record before creating an absent witness. Revalidate the record and
   approval versions, custody and source. Conflicts, uncertain applied writes,
   restart and withdrawal must not authorize another initial write. Subsequent
   passes can only renew a matching admission. No ARM or activation authority.
+- **Live Pending decision (isolated Linux tests):** `watch_writer_pending`
+  defaults off and requires `watch_writer_publications`. Allow the controller
+  to start before the Create exists. On the separate Pending worker, select
+  reserved candidates without overriding startup grants. Require an independent
+  `tenant-pending-<operation_id>.json` binding the original actor, tenant,
+  request, complete local configuration digest and immutable controller
+  approval SHA-256 and ETag. Require both `initialize_once` and `renew_pending`
+  explicitly true. Recheck all four private files, the reviewed sealed
+  configuration and the acknowledged validator on each use. Audit attempts
+  synchronously, spend the same one-shot record and check the exact predecessor
+  on renewal. A refused decision requires observed removal or restart, not an
+  in-place edit. A concurrent control update, projection conflict or claim
+  awaiting its first head must fail that pass without disabling subsequent
+  fully revalidated renewals. Successor observation and reader planning may use the same
+  current grant and spent record; neither may publish or renew a witness.
 - **Successor observation:** `probe_writer` requires the verified claim,
   first head, installed policy, reviewed capacity linkage and an existing
   Pending witness. Check the internal ARM origin and latest ready revision
@@ -2345,7 +2361,7 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
 - **Controller reader preview:** the original Create actor can use
   `POST /v1/admin/tenant-deployment-operations/{operation}/reader-plan`
   while the controller holds the administrator directory. Use only the
-  matching configured renewal for the acknowledgement, validator and
+  matching configured renewal or live Pending decision for the acknowledgement, validator and
   policy. The dashboard verifies the operation, tenant, reader identity,
   endpoint, bounds and document digests before filling the writer-only
   submission. Preview must not record an intent, renew Pending, provision

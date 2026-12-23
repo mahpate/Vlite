@@ -52,12 +52,13 @@ impl Probe<'_> {
     pub(super) fn observe(
         &self,
         request: &Request<'_>,
-        ops: &Operations,
+        d: &Deployments,
         publisher: &projection::Publisher,
         signer: &ValidatorSigner,
         expected: &Expected<'_>,
         recheck: impl Fn() -> Result<(), ApiError>,
     ) -> Result<Value, ApiError> {
+        let ops = d.ops();
         let intent = request.intent;
         let tenant = &intent.tenant_id;
         let pending = request.pending(expected.seed);
@@ -127,7 +128,7 @@ impl Probe<'_> {
             {
                 return Err(proof_refused());
             }
-            Ok(())
+            request.confirm_pending(d)
         };
         confirm()?;
         served.authenticate(

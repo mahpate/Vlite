@@ -2721,9 +2721,10 @@ for `tenant_writer_configuration_waiting`. Editing in place does not rearm
 the watch. A restart checks retained files again. After an uncertain write,
 reconcile only the same decision; removal cannot undo it.
 
-When moving on to other grants, preserve the decisions outside their
-watched names and remove the operation's startup entries. Offline commands
-still require stopping the controller.
+For [live Pending admission](#successor-renewal-and-readiness), leave all
+three decisions in place. When switching to startup grants instead, preserve
+the decisions outside their watched names and remove conflicting startup
+entries. Offline commands still require stopping the controller.
 
 **Offline CLI decision.** Stop the controller to release its administrator
 lock. Remove any startup entries for the operation and preserve its local
@@ -3178,7 +3179,59 @@ response requires checking the current projection before retrying.
 
 #### Successor renewal and readiness
 
-In manual mode, run `publish_pending` **before** starting the controller. The
+**Live approval for a new Create (isolated Linux tests only).** Set both
+`"watch_writer_publications":true` and `"watch_writer_pending":true` in the
+startup file. Both default off. The Pending watch requires the publication
+watch, not a list of future operation IDs. It does not enable legacy
+installer refresh or override a startup grant. Set `"ready":"successor"`
+at startup if the same controller will later check the claimed writer.
+
+Use the watched publication with `watch_transfer:true` and
+`watch_configuration:true`, explicitly acknowledge the transfer, and
+approve the configuration with `controller_pending:true`. None of this
+admits the validator. Keep the three private files unchanged. Independently
+read `successor-approval.json` under the original Create's operation prefix
+in the control store. Check the `/2` controller approval against the reviewed
+draft, operation, tenant and request. Use the SHA-256 of the **raw bytes**
+and the exact ETag from that same read (including any quotes, JSON-escaped).
+Do not use the deployment approval, the draft digest or reserialized JSON.
+
+Prepare this fourth decision in the locked admin directory, using the same
+private, single-link, 4,096-byte limit as the earlier decisions:
+
+```json
+{
+  "schema":"vlite.local-writer-pending/1",
+  "operation_id":"<create-id>", "tenant_id":"<tenant-id>",
+  "principal":"<original-create-actor>", "request_digest":"<create-digest>",
+  "configuration_sha256":"<SHA-256 of tenant-configuration file bytes>",
+  "approval_sha256":"<SHA-256 of successor-approval.json bytes>",
+  "approval_version":"<exact ETag>",
+  "initialize_once":true, "renew_pending":true
+}
+```
+
+```sh
+mv -nT -- "$pending" "tenant-pending-$op.json" && test ! -e "$pending"
+```
+
+The separate Pending worker checks the full decision chain and synchronously
+audits the decision and approval digests before each attempt. It uses the
+same one-shot record and conditional projection writes described below.
+Removing the Pending file stops future authorizations; it does **not**
+withdraw an existing witness or cancel an already admitted write. On a
+decision refusal, inspect the operation and remove the file until the worker
+observes absence before reinstalling it. Editing a refused file in place
+does not rearm the watch. Restart also rereads decisions but never resets
+the one-shot record. No HTTP request can install these decisions.
+
+The worker pauses renewal between a writer claim and its first archived
+head (`pending_writer_transition`). A concurrent control update or
+projection write also invalidates that pass, not the decision. On the next
+pass the worker checks all four files and the live stores again. It can
+only renew a matching witness, never repeat a spent initialization.
+
+**Static grants.** In manual mode, run `publish_pending` **before** starting the controller. The
 running controller holds `VLITE_ADMIN_DIR`; another command using that
 directory will fail with `admin_dir_busy`. To keep an existing admission
 fresh, add `pending_writer_renewals` to `--tenant-deployments-file` and
@@ -3194,7 +3247,7 @@ Use distinct controller and writer managed identities at the default Azure
 endpoints. The controller identity comes from the same read as the control
 store. Duplicate operations, overlap with `installer_delivery_approvals` or
 `writer_publication_approvals`, and other steps fail startup. Omitting the array or setting it to `[]`
-disables successor renewal. It does not enable `refresh_pending_installers`.
+disables static successor renewal. It does not enable `refresh_pending_installers`.
 
 For **controller initialization**, skip `publish_pending`. After manual
 transfer and configuration approval with `controller_pending: true`, keep
@@ -3212,7 +3265,7 @@ the renewal entry above and add this field to the same startup file:
 ```
 
 Use the configuration approval digest, **not** the deployment approval
-digest. Omission or `[]` gives no initialization authority. Each entry
+digest. Omission or `[]` gives no static initialization authority. Each entry
 must match a unique renewal and cannot supply a separate request. The
 worker uses that renewal's original acknowledgement, validator and policy.
 It checks the sealed, unclaimed epoch-2 transfer, custody and configuration
@@ -3235,7 +3288,7 @@ claim-time capacity record. Watch for `tenant_pending_refresh_failed`.
 Slow store reads or a long readiness check can outlast the ten-second
 witness. The worker does not extend that deadline or restore a withdrawal.
 
-With at least one renewal configured, set `"ready":"successor"` to check
+With a static renewal or the live Pending watch, set `"ready":"successor"` to check
 the writer from the same controller after its first head. Use the dashboard
 or authenticated `POST /v1/admin/tenant-deployment-operations/{operation}/ready`
 with only `{"writer_app":"<original ARM resource ID>","validator":"<acknowledged credential ID>"}`.
@@ -3299,7 +3352,8 @@ fills only empty documents. Check both before **Record reader request**.
 This uses `POST /v1/admin/tenant-deployment-operations/{operation}/reader-plan`
 with only the inner `reader` object above. The server takes the original
 acknowledgement, validator and policy from its matching `pending_writer_renewals`
-entry, not the browser. The reply uses `reader_plan` in place of the CLI's
+entry or the current private decision chain and spent initialization record,
+not the browser. The reply uses `reader_plan` in place of the CLI's
 `bootstrap` below. Reusing a recorded reader request ID with different
 inputs returns `operation_request_conflict`. Previewing neither records an
 intent nor renews validation, issues a credential, approves or deploys.

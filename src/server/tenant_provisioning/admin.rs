@@ -66,6 +66,8 @@ pub(in crate::server) struct Deployments {
     /// read with the control store; never installer delivery authority.
     writer_renewals: Option<(String, BTreeMap<String, bootstrap_writer::Renewal>)>,
     writer_initializations: BTreeMap<String, String>,
+    // Keep only refusals. Never cache authorization from a private file.
+    pending_refusals: Option<Mutex<BTreeSet<String>>>,
     #[cfg(all(test, target_os = "linux"))]
     loopback: std::sync::OnceLock<bootstrap_writer::Loopback>,
     /// The control target a serving process was opened over, whose
@@ -100,6 +102,7 @@ impl Deployments {
             writer_publications: None,
             writer_renewals: None,
             writer_initializations: BTreeMap::new(),
+            pending_refusals: None,
             #[cfg(all(test, target_os = "linux"))]
             loopback: std::sync::OnceLock::new(),
             control: None,
@@ -215,11 +218,12 @@ impl Deployments {
                 )
             },
             move |d, op, renewal| {
-                let (controller, _) = d.writer_renewals.as_ref().ok_or_else(state_invalid)?;
+                let controller = renewal.controller(d)?;
                 bootstrap_writer::refresh(d, renewal_log.as_deref(), op, renewal, |target| {
-                    bootstrap_writer::archive(target, controller)
+                    bootstrap_writer::controller_archive(d, target, controller)
                 })
             },
+            || {},
         )?;
         let result = self.start_publications_over(publication_log, || {});
         if result.is_err()
@@ -411,20 +415,25 @@ impl Deployments {
         self: &Arc<Self>,
         refresh: impl Fn(&Self, &Intent) -> Result<(), ApiError> + Send + 'static,
     ) -> std::io::Result<()> {
-        self.start_pending_over(refresh, |_, _, _| Err(state_invalid()))
+        self.start_pending_over(refresh, |_, _, _| Err(state_invalid()), || {})
     }
 
     fn start_pending_over(
         self: &Arc<Self>,
         refresh: impl Fn(&Self, &Intent) -> Result<(), ApiError> + Send + 'static,
         renew: impl Fn(&Self, &str, &bootstrap_writer::Renewal) -> Result<(), ApiError> + Send + 'static,
+        prepare_thread: impl FnOnce() + Send + 'static,
     ) -> std::io::Result<()> {
         let Some(worker) = &self.pending_refresh else {
             return Ok(());
         };
         let deployments = Arc::downgrade(self);
         let mut after = String::new();
+        let mut prepare = Some(prepare_thread);
         worker.start("tenant-pending-refresh", PENDING_INTERVAL, move || {
+            if let Some(prepare) = prepare.take() {
+                prepare();
+            }
             if let Some(d) = deployments.upgrade()
                 && let Err(error) = d.refresh_next_with(&mut after, &refresh, &renew)
             {
@@ -471,10 +480,17 @@ impl Deployments {
                         .writer_renewals
                         .as_ref()
                         .is_some_and(|(_, grants)| grants.contains_key(*op))
+                    || bootstrap_writer::Renewal::watched(self, op)
             })
             .collect();
         candidates.sort_unstable();
         candidates.dedup();
+        if let Some(refused) = &self.pending_refusals {
+            refused
+                .lock()
+                .map_err(crate::server::internal)?
+                .retain(|op| candidates.binary_search(&op.as_str()).is_ok());
+        }
         let (wrapped, next) =
             candidates.split_at(candidates.partition_point(|op| *op <= after.as_str()));
         let started = std::time::Instant::now();
@@ -500,6 +516,19 @@ impl Deployments {
         refresh: impl FnOnce(&Self, &Intent) -> Result<(), ApiError>,
         renew: impl FnOnce(&Self, &str, &bootstrap_writer::Renewal) -> Result<(), ApiError>,
     ) -> Result<(), ApiError> {
+        let local = if bootstrap_writer::Renewal::watched(self, op) {
+            bootstrap_writer::Renewal::poll(self, op)?
+        } else {
+            None
+        };
+        let renewal = self
+            .writer_renewals
+            .as_ref()
+            .and_then(|(_, r)| r.get(op))
+            .or(local.as_ref());
+        if renewal.is_none() && !self.legacy_refresh {
+            return Ok(());
+        }
         if !self
             .ops
             .delivery(op)?
@@ -509,7 +538,7 @@ impl Deployments {
         }
         // Both initialization and renewal need the original reserved
         // slot after the disposable writer transfer.
-        if let Some(renewal) = self.writer_renewals.as_ref().and_then(|(_, r)| r.get(op)) {
+        if let Some(renewal) = renewal {
             let loaded = self.ops.load(op)?;
             let intent = &loaded.intent;
             if !reserved_create(snapshot, intent)
@@ -520,7 +549,15 @@ impl Deployments {
             {
                 return Err(state_invalid());
             }
-            return renew(self, op, renewal);
+            let result = renew(self, op, renewal);
+            if local.is_some()
+                && result
+                    .as_ref()
+                    .is_err_and(bootstrap_writer::Renewal::decision_refused)
+            {
+                bootstrap_writer::Renewal::refuse(self, op)?;
+            }
+            return result;
         }
         if !self.legacy_refresh
             || (!self.installer_delivery_approvals.contains_key(op)
@@ -598,6 +635,7 @@ pub struct TenantDeploymentsConfig {
     installer_delivery_approvals: BTreeMap<String, String>,
     writer_publication_approvals: BTreeMap<String, bootstrap_writer::Publication>,
     watch_writer_publications: bool,
+    watch_writer_pending: bool,
     local_writer_transfers: BTreeSet<String>,
     pending_writer_renewals: BTreeMap<String, bootstrap_writer::Renewal>,
     pending_writer_initializations: BTreeMap<String, String>,
@@ -644,6 +682,8 @@ struct ConfigFile {
     writer_publication_approvals: Vec<WriterGrant>,
     #[serde(default)]
     watch_writer_publications: bool,
+    #[serde(default)]
+    watch_writer_pending: bool,
     #[serde(default)]
     local_writer_transfers: Vec<String>,
     #[serde(default)]
@@ -731,9 +771,17 @@ impl TenantDeploymentsConfig {
                 ));
             }
         }
-        if matches!(file.ready, Some(super::ready::Config::Successor)) && renewals.is_empty() {
+        if file.watch_writer_pending && !file.watch_writer_publications {
             return Err(runtime_invalid(
-                "successor readiness requires pending_writer_renewals",
+                "watch_writer_pending requires watch_writer_publications",
+            ));
+        }
+        if matches!(file.ready, Some(super::ready::Config::Successor))
+            && renewals.is_empty()
+            && !file.watch_writer_pending
+        {
+            return Err(runtime_invalid(
+                "successor readiness requires pending_writer_renewals or watch_writer_pending",
             ));
         }
         Ok(Self {
@@ -743,6 +791,7 @@ impl TenantDeploymentsConfig {
             installer_delivery_approvals: approvals,
             writer_publication_approvals: publications,
             watch_writer_publications: file.watch_writer_publications,
+            watch_writer_pending: file.watch_writer_pending,
             local_writer_transfers: local_transfers,
             pending_writer_renewals: renewals,
             pending_writer_initializations: initializations,
@@ -823,8 +872,11 @@ impl TenantDeploymentsConfig {
             locked_admin: Some((directory, lock)),
             auto_seed_installer: self.auto_seed_installer,
             installer_delivery_approvals: self.installer_delivery_approvals,
-            pending_refresh: (self.refresh_pending_installers || writer_renewals.is_some())
+            pending_refresh: (self.refresh_pending_installers
+                || writer_renewals.is_some()
+                || self.watch_writer_pending)
                 .then(control_state::PollThread::default),
+            pending_refusals: self.watch_writer_pending.then(Mutex::default),
             legacy_refresh: self.refresh_pending_installers,
             writer_publications,
             writer_renewals,
