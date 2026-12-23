@@ -2222,6 +2222,22 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
         write["floor_bytes"],
         restore.database + write["additional_bytes"].as_u64().unwrap()
     );
+    let claim = &capacity["before_claim"];
+    let download = &capacity["before_download"];
+    assert!(
+        claim["additional_bytes"].as_u64().unwrap() > write["additional_bytes"].as_u64().unwrap()
+    );
+    assert!(
+        claim["additional_inodes"].as_u64().unwrap() > first["additional_inodes"].as_u64().unwrap()
+    );
+    assert!(
+        download["additional_bytes"].as_u64().unwrap()
+            > claim["additional_bytes"].as_u64().unwrap() + restore.database
+    );
+    assert!(
+        download["additional_inodes"].as_u64().unwrap()
+            > claim["additional_inodes"].as_u64().unwrap() + 1
+    );
     assert_eq!(
         capacity["writer_floor_bytes"].as_u64().unwrap(),
         [
@@ -2307,6 +2323,32 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
             "available_inodes",
         ] {
             assert_eq!(manifest["volume"][field], trial_exercise[field]);
+        }
+        // Measurement precedes creation of the ledger directory and three
+        // files. Either the restore reservation or startup can dominate.
+        for restore_inodes in [1, 64] {
+            let mut record = proposed.clone();
+            record["restore_envelope"]["additional_peak_inodes"] = json!(restore_inodes);
+            let record = record.to_string();
+            let trial = crate::server::writer_authority::CapacityTrial {
+                record: &record,
+                record_sha256: &sha256_hex(record.as_bytes()),
+                binary_sha256: manifest["platform"]["binary_sha256"].as_str().unwrap(),
+                growth: write["growth_bytes"].as_u64().unwrap(),
+                allowance: capacity["writer"]["emptydir_allowance_bytes"]
+                    .as_u64()
+                    .unwrap(),
+            };
+            let needed = 4 + restore_inodes.max(download["additional_inodes"].as_u64().unwrap());
+            let mut limited = manifest.clone();
+            limited["volume"]["available_inodes"] = json!(needed - 1);
+            let error = trial
+                .reproduce(restore, &limited.to_string())
+                .err()
+                .unwrap();
+            assert!(error.contains("writer_image_space_insufficient"));
+            limited["volume"]["available_inodes"] = json!(needed);
+            trial.reproduce(restore, &limited.to_string()).unwrap();
         }
         let bytes = regenerate_capacity(&candidate, report);
         let decision = deployment_request(&candidate, report);
@@ -3175,9 +3217,13 @@ fn writer_capacity_is_bounded_to_supported_consumption_sizes() {
     // Each metered byte needs space in the database and its replacement spool.
     rollover.database = 256 << 20;
     let sized = capacity(&smallest, &rollover, 0, None).unwrap();
-    let growth = ((1u64 << 30) - sized["first_write"]["floor_bytes"].as_u64().unwrap()) / 2;
+    let growth = ((1u64 << 30)
+        - sized["before_download"]["additional_bytes"]
+            .as_u64()
+            .unwrap())
+        / 2;
     let sized = capacity(&smallest, &rollover, growth, None).unwrap();
-    assert_eq!(sized["writer_floor_bytes"], 1u64 << 30);
+    assert_eq!(sized["before_download"]["additional_bytes"], 1u64 << 30);
     for growth in [growth + 1, u64::MAX] {
         assert_eq!(
             capacity(&smallest, &rollover, growth, None)
@@ -4012,10 +4058,12 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             // for the required first baseline on this post-restore volume.
             let peak = &sized["bootstrap"]["first_publication"];
             let write = &sized["bootstrap"]["first_write"];
+            let claim_peak = &sized["bootstrap"]["before_claim"];
             let baseline = peak["additional_bytes"].as_u64().unwrap() + record.sample.free_reserve;
-            let bytes = write["additional_bytes"].as_u64().unwrap() + record.sample.free_reserve;
+            let bytes =
+                claim_peak["additional_bytes"].as_u64().unwrap() + record.sample.free_reserve;
             assert!(bytes > baseline);
-            let inodes = peak["additional_inodes"].as_u64().unwrap();
+            let inodes = claim_peak["additional_inodes"].as_u64().unwrap();
             for (available, free_inodes, fits) in [
                 (baseline, inodes, false),
                 (bytes - 1, inodes, false),
@@ -4041,7 +4089,7 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             let minimum = write["floor_bytes"].as_u64().unwrap() + file.overhead_bytes;
             let claim_budget = used
                 + record.sample.reserved
-                + write["additional_bytes"].as_u64().unwrap()
+                + claim_peak["additional_bytes"].as_u64().unwrap()
                 + file.overhead_bytes;
             assert!(claim_budget >= minimum && minimum > floor + file.overhead_bytes);
             // A fresh restart also needs the grown database, its retained

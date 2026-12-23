@@ -2042,6 +2042,14 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   caps. Add one reference 4 KiB block per directory (12 including the root)
   and per database and spool tail. Do not infer a platform allocation
   guarantee or charge the same files again in a live sample.
+  Report `before_download` and `before_claim` separately as incremental
+  byte and inode requirements. Before registration, charge the database
+  and attempt layout in addition to the claim requirement. Check the
+  restore envelope independently. For an empty scratch probe, first
+  allow four inodes for opening the capacity ledger. At claim, count
+  the installed attempt in measured use and project the remaining claim,
+  runtime and first journal allocations alongside the retained spool and
+  first write. Use the same claim check on the controller's linked sample.
   After publishing the encrypted baseline, recheck the first write against
   the current volume sample before the first-head receipt opens admission.
   Count the retained spool only in measured use. A shortage must withhold
@@ -2132,8 +2140,11 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   heads. This is not proof of effective ACA quota.
 - **Local disk pressure (partial):** `tests/ha_encrypted_capacity.py`
   exercises a checkpointed encrypted restore on a bounded private tmpfs.
-  One block short refuses before registration or payload reads; the exact
-  threshold succeeds. Real ENOSPC during download leaves the failed
+  The former setup-free threshold and one block below the corrected
+  threshold refuse before registration or payload reads. A separate
+  exact-fit run retains the filler through the real claim, first baseline,
+  ready router and synchronous acknowledgement at epoch 2 sequence 3.
+  Real ENOSPC during download leaves the failed
   reservation charged even if quarantine cannot be persisted. Reopening
   the ledger refuses at the former threshold, then restores under a new
   nonce with more space, preserving both prior images and the charge.

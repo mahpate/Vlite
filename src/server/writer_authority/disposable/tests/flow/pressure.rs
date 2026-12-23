@@ -164,6 +164,16 @@ fn occupy(path: &Path, leave: u64) {
 #[test]
 #[ignore = "requires the private bounded Docker mounts in tests/ha_encrypted_capacity.py"]
 fn encrypted_restore_on_bounded_tmpfs() {
+    bounded_restore(false);
+}
+
+#[test]
+#[ignore = "requires the private bounded Docker mounts in tests/ha_encrypted_capacity.py"]
+fn encrypted_writer_serves_at_the_download_threshold() {
+    bounded_restore(true);
+}
+
+fn bounded_restore(serve: bool) {
     let start = Instant::now();
     let mount = Path::new(MOUNT);
     assert_eq!(
@@ -194,12 +204,9 @@ fn encrypted_restore_on_bounded_tmpfs() {
     let plan = f.env.sets.restore_plan_with_key(&base, Some(&key)).unwrap();
     assert!(plan.database > MIB && plan.segments > MIB / 4);
     let database = plan.database + plan.segments;
-    let peaks = ClaimedAttempt::startup_peaks(database, BUDGET.unwrap().1).unwrap();
-    let required = peaks
-        .iter()
-        .map(|p| p.additional_bytes + database)
-        .max()
-        .unwrap();
+    let required = ClaimedAttempt::planned_peak(database, BUDGET.unwrap().1)
+        .unwrap()
+        .additional_bytes;
     let envelope = ClaimedAttempt::trial_envelope(database, plan.segments, BUDGET.unwrap().1);
     let charge = envelope.additional_peak_bytes;
     assert!(required > charge);
@@ -230,7 +237,33 @@ fn encrypted_restore_on_bounded_tmpfs() {
     let ledger = f.ledger();
     let before = f.env.meta.names();
     let filler = mount.join("pressure.bin");
-    occupy(&filler, exact - BLOCK);
+    if serve {
+        // The fixture writes its policy beside the root, on this same mount.
+        // Charge its block before setting the exact free-space threshold.
+        fs::write(
+            mount.join("archive-policy.json"),
+            serde_json::to_vec(&f.policy(BUDGET)).unwrap(),
+        )
+        .unwrap();
+    }
+    let release_to = |target: u64| {
+        let release = target.checked_sub(free()).unwrap();
+        let pressure = fs::OpenOptions::new().write(true).open(&filler).unwrap();
+        let len = pressure.metadata().unwrap().len();
+        pressure.set_len(len.checked_sub(release).unwrap()).unwrap();
+        assert_eq!(free(), target);
+    };
+    let [_, write] = ClaimedAttempt::startup_peaks(database, BUDGET.unwrap().1).unwrap();
+    let old_threshold = database + write.additional_bytes + reserve;
+    assert!(old_threshold < exact - BLOCK);
+    occupy(&filler, old_threshold);
+    image::queue_nonce([0x61; 16]);
+    let error = restore()
+        .err()
+        .expect("setup costs must precede registration");
+    refused(&error, "writer_image_space_insufficient");
+    samples.push(sample(start, "old_threshold_refused", &f.root));
+    release_to(exact - BLOCK);
     samples.push(sample(start, "one_block_short", &f.root));
     // The checkpoint index is metadata stored under /objects/ too. Watch
     // the four actual payloads individually, not the namespace.
@@ -247,7 +280,6 @@ fn encrypted_restore_on_bounded_tmpfs() {
     let snapshot = hash_file(&f.env.dir.path().join("encrypted-snapshot.vlite")).unwrap();
     let object = format!("{prefix}{}", snapshot.0);
     assert!(payloads.contains(&object));
-    image::queue_nonce([0x61; 16]);
     for payload in payloads {
         f.env.data.hook(Op::Get, &payload, || {
             panic!("payload read before admission")
@@ -262,22 +294,8 @@ fn encrypted_restore_on_bounded_tmpfs() {
     assert_eq!((f.env.pins(), f.puts()), (0, 0));
     assert_eq!(f.store.read().unwrap(), observed);
 
-    let release_to_threshold = || {
-        let release = exact.checked_sub(free()).unwrap();
-        let pressure = fs::OpenOptions::new().write(true).open(&filler).unwrap();
-        pressure
-            .set_len(
-                pressure
-                    .metadata()
-                    .unwrap()
-                    .len()
-                    .checked_sub(release)
-                    .unwrap(),
-            )
-            .unwrap();
-        assert_eq!(free(), exact);
-    };
-    release_to_threshold();
+    release_to(exact);
+    let occupied = fs::metadata(&filler).unwrap().blocks();
     samples.push(sample(start, "exact_free_space", &f.root));
     let reads = Arc::new(AtomicUsize::new(0));
     let seen = reads.clone();
@@ -301,6 +319,39 @@ fn encrypted_restore_on_bounded_tmpfs() {
     drop(db);
     assert_eq!(f.ledger()["reservations"], json!([]));
     samples.push(sample(start, "restored", &f.root));
+    let at_claim = volume.sample().unwrap();
+    ClaimedAttempt::admit_startup(&at_claim, original.1, BUDGET.unwrap().1)
+        .expect("the exact pre-download threshold must still cover claim without other writers");
+    if serve {
+        authority.image = Some(restored);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (service, router) = start_synchronous(&f, authority, &key, true).await;
+            assert_eq!(call(&router, "GET", "/ready", "").await.0, StatusCode::OK);
+            samples.push(sample(start, "ready", &f.root));
+            assert_eq!(
+                call(&router, "PUT", "/v1/vectors/3", VECTOR).await.0,
+                StatusCode::NO_CONTENT
+            );
+            let head = f.record().head.unwrap();
+            assert_eq!((head.epoch, head.sequence), (2, 3));
+            assert_eq!(f.ledger()["reservations"], json!([]));
+            assert_eq!(fs::metadata(&filler).unwrap().blocks(), occupied);
+            assert!(free() >= reserve);
+            samples.push(sample(start, "first_ack", &f.root));
+            service.close().await.unwrap();
+        });
+        println!(
+            "VLITE_CAPACITY {}",
+            json!({"required_bytes":required, "reserve_bytes":reserve, "samples":samples,
+                "acknowledged_sequence":3})
+        );
+        return;
+    }
     drop(restored);
     fs::remove_file(&filler).unwrap();
 
@@ -335,7 +386,7 @@ fn encrypted_restore_on_bounded_tmpfs() {
 
     // The previously sufficient threshold must now include the failed
     // attempt's charge, even when a new startup reopens the ledger.
-    release_to_threshold();
+    release_to(exact);
     let before = f.env.meta.names();
     image::queue_nonce([0x63; 16]);
     let error = restore().err().expect("prior charge must block admission");

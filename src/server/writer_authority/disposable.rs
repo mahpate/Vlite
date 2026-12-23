@@ -672,6 +672,25 @@ const PUBLICATION_CALLS: u64 = 5;
 const CLAIM_AND_RUNTIME_BYTES: u64 = history::MAX_RECORD_BYTES
     + 2 * image::MAX_WITNESS_BYTES
     + 4 * super::super::backup_policy::MAX_FILE;
+const REFERENCE_BLOCK: u64 = 4096;
+// Lineage, epoch, history, history-staging, intents, attempt, download
+// and work directories; registration, intent, image and empty journal.
+// The restored database is charged separately except for its block tail.
+const BEFORE_CLAIM: Peak = Peak {
+    additional_bytes: history::MAX_RECORD_BYTES
+        + 2 * image::MAX_WITNESS_BYTES
+        + 9 * REFERENCE_BLOCK,
+    inodes: 8 + 4,
+};
+// Claim request, receipt, replacement image, backup and staging directories,
+// installation ID and state. Allow a partial spool block and the first
+// baseline's journal lines (no rotation on a successful fresh publication).
+const BEFORE_WRITE: Peak = Peak {
+    additional_bytes: CLAIM_AND_RUNTIME_BYTES
+        + PUBLICATION_CALLS * image::journal::MAX_LINE_BYTES
+        + 3 * REFERENCE_BLOCK,
+    inodes: 7,
+};
 
 /// A checkpoint can fall back to a full snapshot before upload registration.
 /// Budget a rotation at each journal call, including a previously failed append.
@@ -708,7 +727,7 @@ impl ClaimedAttempt {
                 .additional_bytes
                 .checked_add(CLAIM_AND_RUNTIME_BYTES)
                 .ok_or(Unknown::Capacity)?,
-            inodes: snapshot.inodes + 7,
+            inodes: snapshot.inodes + BEFORE_WRITE.inodes,
         })
     }
 
@@ -725,6 +744,25 @@ impl ClaimedAttempt {
         Ok([baseline, write])
     }
 
+    /// The claim sample cannot include files created by the claim and
+    /// baseline. The baseline floor already includes claim records, but
+    /// the first-write floor includes only the retained spool, not setup.
+    pub(in crate::server) fn claim_peak(database: u64, growth: u64) -> Evidence<Peak> {
+        let [baseline, write] = Self::startup_peaks(database, growth)?;
+        let baseline_bytes = baseline
+            .additional_bytes
+            .checked_add(2 * REFERENCE_BLOCK)
+            .ok_or(Unknown::Capacity)?;
+        let write_bytes = write
+            .additional_bytes
+            .checked_add(BEFORE_WRITE.additional_bytes)
+            .ok_or(Unknown::Capacity)?;
+        Ok(Peak {
+            additional_bytes: baseline_bytes.max(write_bytes),
+            inodes: baseline.inodes.max(write.inodes + BEFORE_WRITE.inodes),
+        })
+    }
+
     pub(in crate::server) fn admit_startup(
         sample: &CapacitySample,
         database: u64,
@@ -734,24 +772,21 @@ impl ClaimedAttempt {
         // physical allocation must not undercut the logical sizing floor.
         let mut required = sample.clone();
         required.used = required.used.max(database);
-        for peak in Self::startup_peaks(database, growth)? {
-            image::capacity::admit(&required, &peak)?;
-        }
-        Ok(())
+        image::capacity::admit(&required, &Self::claim_peak(database, growth)?)
     }
 
-    /// Before restore the materialized database and its inode are not
-    /// already in measured use. Charge both beside each startup peak.
-    fn planned_peaks(database: u64, growth: u64) -> Evidence<[Peak; 2]> {
-        let mut peaks = Self::startup_peaks(database, growth)?;
-        for peak in &mut peaks {
-            peak.additional_bytes = peak
+    /// The ledger is already open, but neither the attempt layout nor
+    /// the restored database is in the pre-download volume sample.
+    pub(in crate::server) fn planned_peak(database: u64, growth: u64) -> Evidence<Peak> {
+        let claim = Self::claim_peak(database, growth)?;
+        Ok(Peak {
+            additional_bytes: claim
                 .additional_bytes
                 .checked_add(database)
-                .ok_or(Unknown::Capacity)?;
-            peak.inodes = peak.inodes.checked_add(1).ok_or(Unknown::Capacity)?;
-        }
-        Ok(peaks)
+                .and_then(|n| n.checked_add(BEFORE_CLAIM.additional_bytes))
+                .ok_or(Unknown::Capacity)?,
+            inodes: claim.inodes + BEFORE_CLAIM.inodes + 1,
+        })
     }
 
     pub(super) fn admit_planned(
@@ -759,29 +794,18 @@ impl ClaimedAttempt {
         database: u64,
         growth: u64,
     ) -> Evidence<()> {
-        for peak in Self::planned_peaks(database, growth)? {
-            image::capacity::admit(sample, &peak)?;
-        }
-        Ok(())
+        image::capacity::admit(sample, &Self::planned_peak(database, growth)?)
     }
 
-    // Live samples already count these files. A hypothetical replacement
-    // has no sample: budget their caps through the first confirmed baseline,
-    // separately from the ledger rewrite headroom. The fresh journal cannot
-    // rotate in one successful publication.
-    pub(in crate::server) const RESTART_METADATA_BYTES: u64 = {
-        // Reference 4 KiB layout: root, capacity, lineage, epoch, history,
-        // history-staging, intents, attempt, download, work, backup, staging.
-        // Record caps are block-aligned; allow tails for database and spool.
-        const DIRECTORIES: u64 = 12;
-        image::capacity::MAX_VOLUME_BYTES
-            + image::capacity::MAX_LEDGER_BYTES
-            + history::MAX_RECORD_BYTES
-            + image::MAX_WITNESS_BYTES
-            + CLAIM_AND_RUNTIME_BYTES
-            + PUBLICATION_CALLS * image::journal::MAX_LINE_BYTES
-            + (DIRECTORIES + 2) * 4096
-    };
+    // A hypothetical fresh replacement has no sample: include the root,
+    // capacity directory and installed ledger. Only one image.json remains
+    // after replacement; its temporary copy uses publication headroom.
+    pub(in crate::server) const RESTART_METADATA_BYTES: u64 = image::capacity::MAX_VOLUME_BYTES
+        + image::capacity::MAX_LEDGER_BYTES
+        + 2 * REFERENCE_BLOCK
+        + BEFORE_CLAIM.additional_bytes
+        + BEFORE_WRITE.additional_bytes
+        - image::MAX_WITNESS_BYTES;
 
     // A new epoch must be able to publish the restored database as its own
     // baseline. Its configuration bundle can be larger than the seed's.
@@ -791,15 +815,16 @@ impl ClaimedAttempt {
             bundle: super::super::recovery_bundle::MAX_BYTES,
             segments: 0,
         })?;
-        let [baseline, write] = Self::planned_peaks(database, growth)?;
+        let [baseline, write] = Self::startup_peaks(database, growth)?;
         let budget = file
             .budget_bytes
             .checked_sub(file.overhead_bytes)
             .and_then(|bytes| bytes.checked_sub(Self::RESTART_METADATA_BYTES))
             .ok_or(Unknown::Capacity)?;
-        if [restore, baseline, write]
-            .iter()
-            .any(|p| p.additional_bytes > budget)
+        if restore.additional_bytes > budget
+            || database
+                .checked_add(baseline.additional_bytes.max(write.additional_bytes))
+                .is_none_or(|bytes| bytes > budget)
         {
             return Err(Unknown::Capacity);
         }

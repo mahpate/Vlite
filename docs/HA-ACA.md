@@ -2180,9 +2180,11 @@ of memory and no swap. It checks the limits, private tmpfs sizes, 4 KiB
 blocks and test executable digest before starting. Do not substitute a
 host directory or shared volume.
 
-On the 192 MiB pressure mount the restore refuses one block below its
-startup requirement plus reserve, before fetching payloads, and succeeds
-at the threshold. Filling the mount during a later download leaves a
+On the 192 MiB pressure mount the writer refuses the former threshold
+that omitted setup files. It also refuses one block below the corrected
+requirement plus reserve, before registration or payload reads. At the
+threshold, the encrypted restore passes the claim check.
+Filling the mount during a later download leaves a
 partial file and can prevent quarantine from being recorded. Reopening
 the ledger still charges that attempt: the old threshold no longer
 suffices. After releasing only the test filler, a **new** attempt restores
@@ -2193,7 +2195,10 @@ baseline, the test consumes real blocks until the first write no longer
 fits with the original charge and reserve. The archive head advances,
 but the listener must stay closed and the charge must remain intact.
 
-The second case uses the separate 256 MiB temporary filesystem for a
+The second case keeps the filler in place from the exact threshold
+through claim, initial snapshot, `/ready` and the first synchronous
+write. It checks the acknowledged archive head and the empty reservation
+ledger. The third case uses the separate 256 MiB temporary filesystem for a
 writer that acknowledges writes after archival, replaces snapshots and
 recovers through sequence 19. The JSON report
 `vlite.encrypted-writer-local-exercise/1` includes phase samples and
@@ -2724,10 +2729,10 @@ The result also binds the writer to its approval:
 An exact retry returns the same result. Apart from the local audit log,
 sizing writes nothing.
 
-`bootstrap.writer_floor_bytes` is the largest of three **independent**
+`bootstrap.writer_floor_bytes` is the largest of three **logical**
 floors: restore, `first_publication.floor_bytes` and `first_write.floor_bytes`.
-Both later phases report `additional_bytes` and `additional_inodes`
-relative to the same post-restore sample. Each `floor_bytes` includes
+The latter two describe the work of each phase, not all the files
+created since the last volume sample. Each `floor_bytes` includes
 the restored database once, not the released restore reservation.
 
 - `first_publication` allows for the first snapshot, claim records,
@@ -2736,6 +2741,21 @@ the restored database once, not the released restore reservation.
   and a possible replacement snapshot. The reviewed policy's full
   `max_unarchived_bytes` (`growth_bytes`) must fit in both the database
   and the replacement. Do not add the retained spool a second time.
+
+Use the separate `additional_bytes` and `additional_inodes` under these
+two fields for the **live** startup checks. Do not sum them:
+
+- `before_download` starts with the ledger already open. It covers the
+  restored database, registration, intent, image, directories and empty
+  work journal, plus the remaining claim and first-write requirement.
+  The configured restore peak must also fit independently.
+- `before_claim` starts after the restore reservation is released. The
+  database and attempt files are now in measured use. Allow for the claim,
+  backup state, journal entries and retained snapshot before the first write.
+
+At each check, account for outstanding reservations, free reserve and
+budget overhead. An empty scratch probe also needs four free inodes for
+the capacity directory, lock, volume identity and ledger.
 
 For a fresh replacement, budget `bootstrap.restart_metadata_bytes`
 **in addition to** the largest phase floor and `overhead_bytes`. The
@@ -2824,7 +2844,7 @@ Insufficient space at that check returns `507 writer_image_space_insufficient`
 without committing the write. A replacement can still reopen the last
 acknowledged data even if another growth window no longer fits.
 The private keyed writer also checks its own volume before
-registering an attempt: the future database and its inode are additional
+registering an attempt: the future database and startup files are additional
 to existing use and reservations. It checks the actual volume again at
 restore reservation and claim.
 

@@ -193,9 +193,19 @@ impl CapacityTrial<'_> {
         // own files. Check the whole mounted envelope, not just seed growth.
         crate::server::writer_authority::ClaimedAttempt::baseline_fit(&file, ceiling, self.growth)
             .map_err(|_| insufficient())?;
-        admit(&fresh, &restore).map_err(|_| insufficient())?;
+        // Unlike the running writer, this scratch root does not yet hold
+        // capacity-v1, its lock, volume identity and ledger. Their bytes
+        // are in the restart budget checked above, but not their inodes.
+        let opened = CapacitySample {
+            available_inodes: fresh
+                .available_inodes
+                .checked_sub(4)
+                .ok_or_else(insufficient)?,
+            ..fresh
+        };
+        admit(&opened, &restore).map_err(|_| insufficient())?;
         crate::server::writer_authority::ClaimedAttempt::admit_planned(
-            &fresh,
+            &opened,
             ceiling,
             self.growth,
         )

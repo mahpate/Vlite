@@ -2635,8 +2635,8 @@ mod flow {
     /// first write cannot fit beside its materialized database is refused
     /// from authenticated metadata and one volume sample, before its nonce,
     /// member, reservation, history, pin or payload. Existing use is charged
-    /// plus the database (not their maximum), with its inode, and equality
-    /// is admitted on each limit.
+    /// plus the database and future startup files, with their inodes,
+    /// and equality is admitted on each limit.
     #[test]
     fn encrypted_restore_refuses_an_impossible_first_publication_or_write_before_payload() {
         use std::sync::atomic::AtomicBool;
@@ -2662,14 +2662,18 @@ mod flow {
         let database = plan.database + plan.segments;
         let growth = BUDGET.unwrap().1;
         let [first, write] = ClaimedAttempt::startup_peaks(database, growth).unwrap();
-        let (write_bytes, first_inodes) = (write.additional_bytes + database, first.inodes + 1);
+        let write_bytes = write.additional_bytes
+            + database
+            + BEFORE_CLAIM.additional_bytes
+            + BEFORE_WRITE.additional_bytes;
+        let first_inodes = write.inodes + 1 + BEFORE_CLAIM.inodes + BEFORE_WRITE.inodes;
         assert!(write_bytes > first.additional_bytes + database && write_bytes > rebase.needed());
-        assert!(first_inodes > write.inodes + 1);
+        assert!(first_inodes > first.inodes + 1 + BEFORE_CLAIM.inodes);
         let baseline = hash_file(&fixture.env.dir.path().join("encrypted-snapshot.vlite")).unwrap();
         let payload = format!("{PREFIX}sets/{}/objects/{}", base.set_id, baseline.0);
         let ample = (u64::MAX, 1 << 20);
         let cases = [
-            // The budget: U + database + first write + H <= C.
+            // U + database + setup + first write + H <= C.
             (
                 "budget",
                 (
@@ -2679,13 +2683,13 @@ mod flow {
                 ),
                 (1, 0, 0),
             ),
-            // The free bytes: database + first write + reserve <= available.
+            // Database + setup + first write + reserve <= available.
             (
                 "free",
                 (0, write_bytes + CAPACITY_RESERVE, ample.1),
                 (0, 1, 0),
             ),
-            // The inodes: the database's and the first publication's.
+            // Database, attempt layout, baseline and first write.
             ("inodes", (0, ample.0, first_inodes), (0, 0, 1)),
         ];
         let mut members = 0;
@@ -4652,7 +4656,7 @@ mod flow {
             .disposable_writer
             .unwrap();
         let write = publication_peak(bytes, policy.max_unarchived_bytes).unwrap();
-        let available = bytes + write.additional_bytes - 1;
+        let available = bytes + write.additional_bytes + BEFORE_WRITE.additional_bytes - 1;
         assert!(
             available
                 >= ClaimedAttempt::first_publication_peak(bytes)

@@ -10,7 +10,11 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[1]
 UBUNTU = runpy.run_path(str(ROOT / "tests/ha_tenant_installer.py"))["UBUNTU"]
 PREFIX = "server::writer_authority::disposable::tests::flow::pressure::"
-CASES = ("encrypted_restore_on_bounded_tmpfs", "encrypted_writer_with_repeated_rollover")
+CASES = (
+    "encrypted_restore_on_bounded_tmpfs",
+    "encrypted_writer_serves_at_the_download_threshold",
+    "encrypted_writer_with_repeated_rollover",
+)
 
 # The write-pressure mount is separate from the store fixture and all host files.
 RUN = r"""

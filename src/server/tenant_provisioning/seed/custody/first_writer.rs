@@ -513,6 +513,8 @@ pub(in crate::server::tenant_provisioning) fn capacity(
     };
     let [baseline, write] =
         ClaimedAttempt::startup_peaks(restored, growth).map_err(|_| insufficient())?;
+    let download = ClaimedAttempt::planned_peak(restored, growth).map_err(|_| insufficient())?;
+    let claim = ClaimedAttempt::claim_peak(restored, growth).map_err(|_| insufficient())?;
     let baseline_floor = restored
         .checked_add(baseline.additional_bytes)
         .ok_or_else(insufficient)?;
@@ -520,7 +522,7 @@ pub(in crate::server::tenant_provisioning) fn capacity(
         .checked_add(write.additional_bytes)
         .ok_or_else(insufficient)?;
     let writer_floor = floor.max(baseline_floor).max(write_floor);
-    if writer_floor > allowance {
+    if writer_floor > allowance || download.additional_bytes > allowance {
         return Err(insufficient());
     }
     if let Some(budget) = scratch_bytes
@@ -554,6 +556,8 @@ pub(in crate::server::tenant_provisioning) fn capacity(
             "additional_bytes":write.additional_bytes, "additional_inodes":write.inodes,
             "floor_bytes":write_floor
         },
+        "before_download":{"additional_bytes":download.additional_bytes, "additional_inodes":download.inodes},
+        "before_claim":{"additional_bytes":claim.additional_bytes, "additional_inodes":claim.inodes},
         "writer_floor_bytes":writer_floor,
         "headroom_bytes":allowance - floor
     }))
@@ -1470,6 +1474,8 @@ impl Request<'_> {
                             "writer":sized["writer"], "restore":sized["restore"],
                             "first_publication":sized["first_publication"],
                             "first_write":sized["first_write"],
+                            "before_download":sized["before_download"],
+                            "before_claim":sized["before_claim"],
                             "writer_floor_bytes":sized["writer_floor_bytes"],
                             "restart_metadata_bytes":ClaimedAttempt::RESTART_METADATA_BYTES,
                             "headroom_bytes":sized["headroom_bytes"],
