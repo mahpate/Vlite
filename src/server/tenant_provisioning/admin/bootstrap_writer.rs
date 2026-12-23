@@ -561,16 +561,21 @@ pub(super) fn controller_archive(
     archive(target, controller)
 }
 
-pub(super) fn seed_review(
+pub(super) fn publication_review(
     d: &Deployments,
     intent: &Intent,
     actor: &str,
+    review: StatusReview,
 ) -> Result<Value, ApiError> {
-    let unbound = || {
-        conflict(
+    let unbound = || match review {
+        StatusReview::Seed => conflict(
             "seed_review_unbound",
             "review requires the original administrator and a matching writer publication approval",
-        )
+        ),
+        StatusReview::Writer => conflict(
+            "writer_review_unbound",
+            "review requires the original administrator, publication approval and local transfer decision",
+        ),
     };
     let op = &intent.operation_id;
     let grants = d.writer_publications.as_ref().ok_or_else(unbound)?;
@@ -585,10 +590,25 @@ pub(super) fn seed_review(
         .filter(|g| intent.request_digest == g.review.request_digest)
         .ok_or_else(unbound)?;
     let request = grant.request(intent).map_err(|_| unbound())?;
+    let step = match review {
+        StatusReview::Seed => Step::ReviewPaired,
+        StatusReview::Writer => {
+            if !grants.local_transfers.contains(op)
+                && !grant.local.as_ref().is_some_and(|g| g.watch_transfer)
+            {
+                return Err(unbound());
+            }
+            let decision = seed::custody::first_writer::LocalTransfer::read(&d.custody()?, op)
+                .map_err(|_| unbound())?
+                .ok_or_else(unbound)?;
+            decision.check(intent).map_err(|_| unbound())?;
+            Step::ReviewWriterPaired(decision)
+        }
+    };
     let result = request
         .execute(
             d,
-            &Step::ReviewPaired,
+            &step,
             None,
             |target| controller_archive(d, target, &grants.controller),
             || Err(proof_refused()),
@@ -598,7 +618,10 @@ pub(super) fn seed_review(
             ApiError::new(
                 error.status,
                 error.code,
-                "could not verify the settled first writer publication",
+                match review {
+                    StatusReview::Seed => "could not verify the settled first writer publication",
+                    StatusReview::Writer => "could not verify the transferred writer configuration",
+                },
             )
         })?;
     match result {
@@ -806,6 +829,7 @@ pub(super) fn execute_over<'a>(
         Step::Publish {} => "bootstrap-writer-publish",
         Step::PublishPaired
         | Step::ReviewPaired
+        | Step::ReviewWriterPaired(_)
         | Step::TransferPaired(_)
         | Step::InitializePending { .. } => {
             return Err(state_invalid());

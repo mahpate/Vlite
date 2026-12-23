@@ -190,6 +190,8 @@ pub(in crate::server::tenant_provisioning) enum BootstrapStep {
     ReviewPaired,
     #[serde(skip)]
     TransferPaired(LocalTransfer),
+    #[serde(skip)]
+    ReviewWriterPaired(LocalTransfer),
     Transfer {
         acknowledgement: TransferAcknowledgement,
     },
@@ -630,7 +632,8 @@ impl Request<'_> {
             BootstrapStep::Publish {}
             | BootstrapStep::PublishPaired
             | BootstrapStep::ReviewPaired => None,
-            BootstrapStep::TransferPaired(approval) => Some(&approval.acknowledgement),
+            BootstrapStep::TransferPaired(approval)
+            | BootstrapStep::ReviewWriterPaired(approval) => Some(&approval.acknowledgement),
             BootstrapStep::Transfer { acknowledgement }
             | BootstrapStep::WriterPlan { acknowledgement }
             | BootstrapStep::PublishPending { acknowledgement }
@@ -659,22 +662,6 @@ impl Request<'_> {
                 Some(&input.acknowledgement)
             }
         };
-        let planning = matches!(
-            step,
-            BootstrapStep::WriterPlan { .. }
-                | BootstrapStep::PublishPending { .. }
-                | BootstrapStep::InitializePending { .. }
-                | BootstrapStep::RenewPending { .. }
-                | BootstrapStep::ProbeWriter { .. }
-                | BootstrapStep::ApproveWriter { .. }
-                | BootstrapStep::ApproveDeployment { .. }
-                | BootstrapStep::PreflightWriter(_)
-                | BootstrapStep::DeliverWriter(_)
-                | BootstrapStep::CapacityRequirements { .. }
-                | BootstrapStep::MeasureCapacity { .. }
-                | BootstrapStep::MeasureImage { .. }
-                | BootstrapStep::ReaderPlan { .. }
-        );
         let intent = self.intent;
         let op = &intent.operation_id;
         let tenant = &intent.tenant_id;
@@ -723,6 +710,7 @@ impl Request<'_> {
             BootstrapStep::PublishPaired
                 | BootstrapStep::ReviewPaired
                 | BootstrapStep::TransferPaired(_)
+                | BootstrapStep::ReviewWriterPaired(_)
         );
         let check = || {
             let (current, state) = candidate_seed(ops, d.objects(), intent)?;
@@ -745,7 +733,19 @@ impl Request<'_> {
             }
             Ok(original)
         };
+        let confirm_decisions = || {
+            if let BootstrapStep::TransferPaired(approval)
+            | BootstrapStep::ReviewWriterPaired(approval) = step
+            {
+                if let Some(file) = self.local_publication {
+                    file.confirm(&d.custody()?, op)?;
+                }
+                approval.confirm(&custody, intent)?;
+            }
+            Ok::<_, ApiError>(())
+        };
         let original = check()?;
+        confirm_decisions()?;
         let sets = connect(&bound.archive)?;
         let (store, prefix) = sets.coordination();
         if prefix != bound.archive.prefix {
@@ -1024,15 +1024,15 @@ impl Request<'_> {
             {
                 return Err(mismatch());
             }
-            if let BootstrapStep::TransferPaired(approval) = step {
-                if let Some(file) = self.local_publication {
-                    file.confirm(&d.custody()?, op)?;
-                }
-                approval.confirm(&custody, intent)?;
-            }
-            Ok(())
+            confirm_decisions()
         };
         confirm()?;
+        // Only transfer requests may record or dispatch T. A review uses
+        // the same acknowledgement strictly to verify an existing seal.
+        let planning = !matches!(
+            step,
+            BootstrapStep::Transfer { .. } | BootstrapStep::TransferPaired(_)
+        );
         if planning
             && (journal.closed
                 || journal.bootstrap_excluded
@@ -1262,6 +1262,7 @@ impl Request<'_> {
             };
             let plan = match step {
                 BootstrapStep::WriterPlan { .. }
+                | BootstrapStep::ReviewWriterPaired(_)
                 | BootstrapStep::ApproveWriter { .. }
                 | BootstrapStep::ApproveDeployment { .. }
                 | BootstrapStep::PreflightWriter(_)
@@ -1549,6 +1550,12 @@ impl Request<'_> {
                         } else {
                             requirements
                         }
+                    } else if matches!(step, BootstrapStep::ReviewWriterPaired(_)) {
+                        json!({
+                            "epoch":done.epoch, "deployable":false,
+                            "authority_revision":live.revision, "approval_draft":draft,
+                            "projection_sha256":plan["projection_sha256"],
+                        })
                     } else {
                         json!({
                             "stage":"writer_plan","epoch":done.epoch,"phase_two_id":done.phase_two_id,
@@ -1723,6 +1730,7 @@ impl Request<'_> {
             };
             recheck()?;
             check_approval()?;
+            confirm_decisions()?;
             return Ok(Outcome::Plan(plan));
         }
         if authority.read()?.record != *record {

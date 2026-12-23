@@ -80,6 +80,8 @@
     operation_state_invalid: "A stored operation record is damaged. Nothing changed; check the server log.",
     seed_review_unbound: "Use the administrator account that created this tenant. The controller needs the matching writer publication approval.",
     seed_review_stale: "The operation changed during review. Check status again before reviewing the report.",
+    writer_review_unbound: "Use the administrator account that created this tenant. The controller needs the original publication approval and local transfer decision.",
+    writer_review_stale: "The operation changed during review. Check status again before reviewing the writer.",
     reader_plan_unbound: "Use the original Create administrator and operation ID. The controller needs the matching writer renewal.",
     reader_identity_shared: "Choose a managed identity distinct from the writer and controller.",
     reader_capacity_exceeded: "The encrypted data exceeds the per-copy capacity. Review the reader size and prepare the profile again.",
@@ -526,20 +528,20 @@
     }
   }
   const exact = (item, keys) => object(item) && Object.keys(item).length === keys.length && keys.every((key) => Object.hasOwn(item, key));
-  function seedReviewCandidate(op) {
+  function reviewCandidate(op, steps) {
     const seen = op?.observed;
     return op?.kind === "create" && op.phase === "reserved" && op.receipt_digest === null
       && typeof op.tenant_id === "string" && OPERATION_ID.test(op.tenant_id)
       && typeof op.request_digest === "string" && HEX64.test(op.request_digest)
       && seen?.reserved === true && seen.terminal === false && seen.routed === false
       && seen.release_pending === false && seen.cancellation_requested === false
-      && seen.journal_steps === 2 && seen.uncertain_steps === 0 && deliveryState(op).delivery?.acknowledged === true;
+      && seen.journal_steps === steps && seen.uncertain_steps === 0 && deliveryState(op).delivery?.acknowledged === true;
   }
   function seedReviewText(value, selected) {
     const op = value?.operation, review = value?.seed_review;
     const report = review?.report, ack = review?.acknowledgement, head = report?.archived;
     const valid = (value, pattern) => typeof value === "string" && pattern.test(value);
-    if (!seedReviewCandidate(op) || op.operation_id !== selected.operation_id || op.tenant_id !== selected.tenant_id
+    if (!reviewCandidate(op, 2) || op.operation_id !== selected.operation_id || op.tenant_id !== selected.tenant_id
       || op.request_digest !== selected.request_digest || !exact(review, ["report", "acknowledgement"])
       || !exact(report, ["report_id", "scope_id", "lineage", "epoch", "revision", "phase", "writer_id_prefix", "archived",
         "archived_unix_ms", "archive_status", "observation", "loss"])
@@ -561,7 +563,36 @@
       `Archived sequence: ${head.sequence} · Set: ${head.set_id}`,
       `Manifest SHA-256: ${head.manifest_sha256}`, `Chain SHA-256: ${head.chain_sha256}`,
       `Report ID: ${report.report_id}`, `Epoch: ${report.epoch} · Revision: ${report.revision}`,
-      "Review only. No loss was accepted and no writer was transferred or deployed. Transfer requires explicit approval on the command line.",
+      "Review only. No loss was accepted and no writer was transferred or deployed. Transfer requires a separate operator decision.",
+    ].join("\n");
+  }
+  function writerReviewText(value, selected) {
+    const op = value?.operation, review = value?.writer_review;
+    const draft = review?.approval_draft, files = review?.projection_sha256;
+    const paths = ["trust.json", "public-keys.json", "control-target.json", "archive-target.json", "archive-policy.json"];
+    const app = draft?.app_resource_id, match = typeof app === "string" && TD_APP_ID.exec(app);
+    const label = match && /^([a-z][a-z0-9-]{0,14})-[0-9a-f]{16}$/.exec(match[2])?.[1];
+    const listed = (resources) => Array.isArray(resources) && resources.some((id) => typeof id === "string" && id.toLowerCase() === app.toLowerCase());
+    const digest = (v) => typeof v === "string" && HEX64.test(v);
+    if (!exact(value, ["operation", "writer_review"]) || !reviewCandidate(op, 3)
+      || op.operation_id !== selected.operation_id || op.tenant_id !== selected.tenant_id || op.request_digest !== selected.request_digest
+      || !exact(review, ["epoch", "deployable", "authority_revision", "approval_draft", "projection_sha256"])
+      || review.epoch !== 2 || review.deployable !== false
+      || typeof review.authority_revision !== "string" || !OPERATION_ID.test(review.authority_revision)
+      || !exact(draft, ["app_resource_id", "config_digest", "receipt", "binding_sha256"])
+      || !label || label.endsWith("-") || label.includes("--") || match[1].endsWith(".")
+      || match[2] !== `${label}-${sha256Hex(`vlite.app-name/1\0${op.operation_id}\0${label}`).slice(0, 16)}`
+      || !listed(selected.desired?.resources) || !listed(op.desired?.resources)
+      || ![draft.config_digest, draft.receipt, draft.binding_sha256].every(digest)
+      || !exact(files, paths) || !paths.every((path) => digest(files[path]))) {
+      throw new Error("The server did not return a matching writer configuration. Check status before reviewing again.");
+    }
+    return [
+      `Tenant ${op.tenant_id} · Epoch 2 · Unclaimed writer · Revision ${review.authority_revision}`,
+      `Reserved app: ${app}`, `Transfer receipt: ${draft.receipt}`, `Configuration SHA-256: ${draft.config_digest}`,
+      `Review binding SHA-256: ${draft.binding_sha256}`, "Projected files (SHA-256):",
+      ...paths.map((path) => `${path}: ${files[path]}`),
+      "Preview only. Compare these values with the operator's writer plan. This does not approve, deploy or route the writer.",
     ].join("\n");
   }
   // A matching terminal replay carries no bundle. A reserved Create must include both public keys.
@@ -642,7 +673,7 @@
     if (!/^[0-9]+$/.test(text) || Number(text) < min || Number(text) > U32_MAX) throw new Error(`${label} must be a whole number from ${min} to ${U32_MAX}; no request sent`);
     return Number(text);
   }
-  const TD_READER_APP_ID = new RegExp(`^/subscriptions/${ARCHIVE_GUID}/resourceGroups/([a-z0-9_.()-]{1,90})/providers/Microsoft\\.App/containerApps/([^/]+)$`, "i");
+  const TD_APP_ID = new RegExp(`^/subscriptions/${ARCHIVE_GUID}/resourceGroups/([a-z0-9_.()-]{1,90})/providers/Microsoft\\.App/containerApps/([^/]+)$`, "i");
   function deploymentReadersPlan(requestId, principal, origin = "") {
     if (origin !== "" && (typeof origin !== "string" || !OPERATION_ID.test(origin))) {
       throw new Error("Original reader creation operation ID must be 32 lowercase hexadecimal characters; no request sent");
@@ -661,7 +692,7 @@
   }
   function plannedReaderApp(profile, plan) {
     const id = profile?.reader_app_id;
-    const match = typeof id === "string" && TD_READER_APP_ID.exec(id);
+    const match = typeof id === "string" && TD_APP_ID.exec(id);
     const owned = Array.isArray(profile?.resources) ? profile.resources.filter((resource) => resource?.ownership === "owned") : [];
     return match && !match[1].endsWith(".") && match[2] === plan.appName && owned.length === 1 && owned[0].id === id ? owned[0] : null;
   }
@@ -1005,7 +1036,7 @@
   const TD_FIELDS = ["operation", "name", "max-vectors", "resources", "secrets", "archive-target", "archive-request-id", "reader-trust", "readers-tenant", "readers-mode", "readers-min", "readers-max",
     "readers-routing", "readers-request-id", "readers-origin", "retire-tenant", "retire-receipt", "retire-reason", "ready-app", "ready-validator",
     ...TD_PREVIEW, ...TD_PROFILES.flatMap((p) => [`${p}-file`, `${p}-text`])].map(TD);
-  const TD_BUTTONS = ["check", "seed-review", "cancel", "create", "reader-plan", "readers", "retire", "ready"].map(TD);
+  const TD_BUTTONS = ["check", "seed-review", "writer-review", "cancel", "create", "reader-plan", "readers", "retire", "ready"].map(TD);
   // Delivery (DD-002): grant fields, consent boxes, action buttons and the one-time token box.
   const TD_GRANT_FIELDS = ["grant-name", "grant-days", "grant-graphs", ...DELIVERY_OPS.map((op) => `grant-op-${op}`)].map(TD);
   const TD_DELIVERY = ["issue", "ack-confirm", "acknowledge", "replace-confirm", "replace", "token-copy", "token-dismiss",
@@ -1206,8 +1237,10 @@
         : `Load operations shows the first ${DEPLOY_PAGE}. Nothing loads automatically.`;
       for (const id of [...TD_FIELDS, ...TD_BUTTONS]) $(id).disabled = !allowed;
       const shown = tdOp !== null && tdOperationField() === tdOp.operation_id;
-      const reviewable = allowed && shown && seedReviewCandidate(tdOp);
+      const reviewable = allowed && shown && reviewCandidate(tdOp, 2);
       $(TD("seed-review")).disabled = $(TD("seed-review")).hidden = !reviewable;
+      const transferred = allowed && shown && reviewCandidate(tdOp, 3);
+      $(TD("writer-review")).disabled = $(TD("writer-review")).hidden = !transferred;
       const releasing = shown && deploymentReleasePending(tdOp);
       const resend = releasing && tdCancelSavedFor(tdOp.operation_id) !== null;
       const refused = releasing && !resend && tdCancelRefused === tdOp.operation_id;
@@ -1217,6 +1250,7 @@
         : releasing ? (resend ? tdResendHelp(tdCancelSavedFor(tdOp.operation_id), " ") : refused ? RELEASE_REFUSED : RELEASE_LOST)
         : ended ? "This operation has ended, so it cannot be cancelled. Enter another operation ID to cancel a different one."
         : reviewable ? "Review seed loss report checks the encrypted archive with the original administrator's publication approval. It does not accept loss or transfer the writer."
+        : transferred ? "Review writer configuration checks the reserved app and file hashes before the writer claims the transfer. It requires the original administrator and retained local decisions."
         : "Check status reads the operation's current state. Cancel reads it again, shows what will be cancelled and asks you to confirm.";
       gateDelivery(allowed, shown);
     }
@@ -1494,26 +1528,28 @@
       }
       show(TD_MESSAGES.tdOperation, deploymentTerminal(op) ? "This operation has ended; it cannot be cancelled." : `Next step: ${typeof op.next_step === "string" ? op.next_step : "--"}`);
     }, deploymentExplain);
-    on(TD("seed-review"), "tdOperation", async (mark) => {
+    const reviewOperation = (action, query, steps, render) => on(TD(action), "tdOperation", async (mark) => {
       need("tenantDeployments");
       clearSeedReport();
-      const id = tdOperationId(), selected = tdOp, revision = reviewRevision;
-      if (selected?.operation_id !== id || !seedReviewCandidate(selected)) throw new Error("Check the Create status before reviewing its archived seed.");
-      const selectedNow = () => current(mark) && revision === reviewRevision && tdOperationField() === id;
+      const id = tdOperationId(), selected = tdOp, revision = reviewRevision, principal = tdPrincipal;
+      if (selected?.operation_id !== id || !reviewCandidate(selected, steps)) throw new Error("Check the Create status before reviewing it.");
+      const selectedNow = () => current(mark) && principal === tdPrincipal && revision === reviewRevision && tdOperationField() === id;
       let value;
       try {
-        value = await ctx.api("GET", `/v1/admin/tenant-deployment-operations/${id}?seed_review=true`, undefined,
-          { data: false, inspectorSummary: { action: "seed-review", operation: id } });
+        value = await ctx.api("GET", `/v1/admin/tenant-deployment-operations/${id}?${query}=true`, undefined,
+          { data: false, inspectorSummary: { action, operation: id } });
       } catch (error) {
         if (!selectedNow()) return;
         throw error;
       }
       if (!selectedNow()) return;
-      const text = seedReviewText(value, selected);
+      const text = render(value, selected);
       tdShowOperation(value.operation);
       show(TD_MESSAGES.tdOperation, "");
       show(TD("seed-report"), text);
     }, deploymentExplain);
+    reviewOperation("seed-review", "seed_review", 2, seedReviewText);
+    reviewOperation("writer-review", "writer_review", 3, writerReviewText);
     // A successor check only observes the existing admission.
     on(TD("ready"), "tdReady", async (mark) => {
       need("tenantDeployments");
@@ -1738,7 +1774,12 @@
     return {
       reset,
       gate,
-      capabilities(caps) { tdPrincipal = tdLastPrincipal = deploymentPrincipal(caps); tdShowReadersPlan(); tdCancelSweep(() => false); gate(); },
+      capabilities(caps) {
+        const principal = deploymentPrincipal(caps);
+        if (tdPrincipal !== principal) clearSeedReport();
+        tdPrincipal = tdLastPrincipal = principal;
+        tdShowReadersPlan(); tdCancelSweep(() => false); gate();
+      },
       disconnect(options = {}) {
         if (options?.sessionEnded === true) {
           const who = tdPrincipal ?? tdLastPrincipal;

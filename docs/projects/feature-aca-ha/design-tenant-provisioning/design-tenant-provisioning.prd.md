@@ -2013,6 +2013,14 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   projected file digests, including the reviewed disposable policy. It
   names but does not supply measured capacity. It cannot deliver secrets,
   dispatch an app or authorize the alternative launch.
+- **Controller writer preview:** Tenants can request `?writer_review=true`
+  on the original Create instead of `seed_review` after a settled local
+  transfer. Require the same authenticated principal, matching publication
+  grant, local transfer opt-in and separate retained decision. Verify local
+  file identities and bytes under the seed lock and reject journal version
+  changes. Reuse the unclaimed E2 plan checks. Return only epoch, authority
+  revision, `deployable:false`, approval draft and five file digests.
+  No ARM body, phase-two ID, repair, transfer, approval or routing by GET.
 - **Configuration review:** `approve_writer` compares a separately submitted
   draft to the re-derived original app, configuration and transfer receipt.
   Its digest binds the Create, target, fence, owner, original key projection,
@@ -2108,6 +2116,13 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   found neither a dedicated project nor inheritance on EmptyDir and its
   child. Both were retired. These probes neither measure the updated
   server in ACA nor establish effective storage quota (OD-006).
+- **Simultaneous storage observation (partial):** isolated Consumption app
+  `4076735251cc46759edb53706314fbe3` verified 102,027,264 bytes in EmptyDir
+  alongside 8,388,608 writable-layer bytes. Both exposed the same filesystem
+  size, not the 2 GiB ARM tier. No live replica field or Azure Monitor
+  metric supplied an enforced quota. The eviction detector could not verify
+  the environment in either window. The app was drained and deleted; the
+  [diagnostic](../../../HA-ACA.md) does not qualify an encrypted workload.
 - **Candidate capacity trial (partial):** `measure_capacity` binds the
   configuration approval, executing binary and exact proposed S8 record
   bytes by SHA-256. Regenerate the candidate file from the native root

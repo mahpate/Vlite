@@ -2249,6 +2249,14 @@ pub(super) async fn retire(
 pub(super) struct StatusQuery {
     #[serde(default)]
     seed_review: bool,
+    #[serde(default)]
+    writer_review: bool,
+}
+
+#[derive(Clone, Copy)]
+enum StatusReview {
+    Seed,
+    Writer,
 }
 
 pub(super) async fn operation_status(
@@ -2259,25 +2267,35 @@ pub(super) async fn operation_status(
     query: Result<Query<StatusQuery>, QueryRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let actor = rest_actor(&service, role, principal)?;
-    let Query(query) = query.map_err(|_| invalid_query("invalid seed_review option"))?;
+    let Query(query) = query.map_err(|_| invalid_query("invalid operation review option"))?;
+    let selected = match (query.seed_review, query.writer_review) {
+        (false, false) => None,
+        (true, false) => Some(StatusReview::Seed),
+        (false, true) => Some(StatusReview::Writer),
+        (true, true) => return Err(invalid_query("select only one operation review")),
+    };
     let deployments = configured(&service)?;
     blocking(move || {
-        if !query.seed_review {
+        let Some(selected) = selected else {
             return Ok(Json(
                 json!({"operation": status(&deployments, &operation)?}),
             ));
-        }
+        };
         let intent = load(&deployments, &operation)?;
         let (_, version) = deployments.ops.read_journal(&operation)?;
-        let review = bootstrap_writer::seed_review(&deployments, &intent, &actor)?;
+        let review = bootstrap_writer::publication_review(&deployments, &intent, &actor, selected)?;
         let status = view(&deployments, &intent)?;
+        let (field, stale) = match selected {
+            StatusReview::Seed => ("seed_review", "seed_review_stale"),
+            StatusReview::Writer => ("writer_review", "writer_review_stale"),
+        };
         if version.is_none() || deployments.ops.read_journal(&operation)?.1 != version {
             return Err(conflict(
-                "seed_review_stale",
-                "the journal changed during seed review",
+                stale,
+                "the journal changed during operation review",
             ));
         }
-        Ok(Json(json!({"operation": status, "seed_review": review})))
+        Ok(Json(json!({"operation": status, (field): review})))
     })
     .await
 }
@@ -5407,10 +5425,23 @@ mod tests {
         assert_eq!(denied["error"]["code"], "seed_review_unbound");
         assert!(denied.get("seed_review").is_none());
         assert_eq!(f.call("GET", &get("seed_review=false"), None).await.1, body);
+        let (status, denied) = f.call("GET", &get("writer_review=true"), None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{denied}");
+        assert_eq!(denied["error"]["code"], "writer_review_unbound");
+        assert!(denied.get("writer_review").is_none());
+        assert_eq!(
+            f.call("GET", &get("writer_review=false"), None).await.1,
+            body
+        );
         for query in [
             "seed_review=publish",
             "seed_review=true&seed_review=true",
             "seed_review=true&step=transfer",
+            "writer_review=true&seed_review=true",
+            "writer_review=true&writer_review=true",
+            "writer_review=true&step=approve_writer",
+            "writer_review=true&acknowledgement=accept",
+            "writer_review=deliver",
         ] {
             let (status, denied) = f.call("GET", &get(query), None).await;
             assert_eq!(status, StatusCode::BAD_REQUEST);

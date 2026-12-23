@@ -1000,6 +1000,7 @@ def exercise_tenant_deployments(browser):
         context, page, errors = mocked_page(browser, fake)
         control(page, "#admin-tenant-deployments")
         for selector in ("#tenant-deployment-refresh", "#tenant-deployment-next", "#tenant-deployment-check", "#tenant-deployment-seed-review",
+                         "#tenant-deployment-writer-review",
                          "#tenant-deployment-cancel", "#tenant-deployment-create", "#tenant-deployment-readers", "#tenant-deployment-reader-plan",
                          "#tenant-deployment-retire", "#tenant-deployment-name", "#tenant-deployment-writer-file",
                          "#tenant-deployment-issue", "#tenant-deployment-acknowledge", "#tenant-deployment-replace",
@@ -1017,6 +1018,7 @@ def exercise_tenant_deployments(browser):
     context, page, errors = mocked_page(browser, fake)
     control(page, "#admin-tenant-deployments")
     for selector in ("#tenant-deployment-refresh", "#tenant-deployment-next", "#tenant-deployment-check", "#tenant-deployment-seed-review",
+                     "#tenant-deployment-writer-review",
                      "#tenant-deployment-cancel", "#tenant-deployment-create", "#tenant-deployment-readers", "#tenant-deployment-reader-plan",
                      "#tenant-deployment-retire", "#tenant-deployment-name", "#tenant-deployment-writer-file",
                      "#tenant-deployment-issue", "#tenant-deployment-acknowledge", "#tenant-deployment-replace",
@@ -1191,6 +1193,15 @@ class TenantDeploymentWriteApi(TenantDeploymentApi):
                                "archived_unix_ms": None, "archive_status": None, "observation": None,
                                "loss": {"kind": "unknown"}},
                     "acknowledgement": {"report_id": "e" * 64, "expected_epoch": "1", "expected_revision": "b" * 32},
+                }
+            if method == "GET" and status == 200 and query == "writer_review=true":
+                result["writer_review"] = {
+                    "epoch": 2, "deployable": False, "authority_revision": "d" * 32,
+                    "approval_draft": {"app_resource_id": result["operation"]["desired"]["resources"][0],
+                                       "config_digest": sha("configuration"), "binding_sha256": sha("binding"),
+                                       "receipt": sha("transfer")},
+                    "projection_sha256": {name: sha(name) for name in (
+                        "trust.json", "public-keys.json", "control-target.json", "archive-target.json", "archive-policy.json")},
                 }
             return status, result, headers
         return super().api(method, path, query, body, headers)
@@ -1484,8 +1495,20 @@ def exercise_tenant_deployment_requests(browser):
     expect(report).to_contain_text("Archived sequence: 9007199254740993")
     expect(page.locator("#inspector")).not_to_contain_text("9007199254740993")
     assert [item["query"] for item in calls(fake, f"{DEPLOY_OPS}/{review['operation_id']}", "GET")] == ["", "seed_review=true"]
-    # Preview a first reader from the original Create, but decline the separate submission.
     review["observed"]["journal_steps"] = 3
+    writer_name = "writer-" + sha("vlite.app-name/1\0" + review["operation_id"] + "\0writer")[:16]
+    review["desired"]["resources"] = [
+        f"/subscriptions/12345678-1234-1234-1234-123456789abc/resourceGroups/rg/providers/Microsoft.App/containerApps/{writer_name}"]
+    control(page, "#tenant-deployment-check").click()
+    expect(page.locator("#tenant-deployment-seed-review")).to_be_hidden()
+    control(page, "#tenant-deployment-writer-review").click()
+    expect(report).to_contain_text("Preview only")
+    expect(report).to_contain_text(writer_name)
+    expect(report).to_contain_text(sha("binding"))
+    expect(report).to_contain_text(sha("archive-policy.json"))
+    expect(page.locator("#inspector")).not_to_contain_text(sha("binding"))
+    assert [item["query"] for item in calls(fake, f"{DEPLOY_OPS}/{review['operation_id']}", "GET")][-2:] == ["", "writer_review=true"]
+    # Preview a first reader from the original Create, but decline the separate submission.
     control(page, "#tenant-deployment-readers-tenant").fill(review["tenant_id"])
     control(page, "#tenant-deployment-readers-min").fill("1")
     control(page, "#tenant-deployment-readers-max").fill("3")

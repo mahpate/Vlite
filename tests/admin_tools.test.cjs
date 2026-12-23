@@ -37,7 +37,7 @@ const ids = ["tenant-list", "tenant-name", "tenant-max-vectors", "tenant-create"
   "cloud-backup-pin-id", "cloud-backup-force", "cloud-backup-unpin", "cloud-backup-sets-help", "cloud-backup-result",
   "auto-failover-status", "auto-failover-facts", "auto-failover-refresh", "auto-failover-toggle", "auto-failover-help", "auto-failover-result",
   "tenant-deployment-status", "tenant-deployment-list", "tenant-deployment-refresh", "tenant-deployment-next", "tenant-deployment-help", "tenant-deployment-result",
-  ...["operation", "operation-status", "operation-facts", "operation-help", "operation-message", "check", "seed-review", "seed-report", "cancel",
+  ...["operation", "operation-status", "operation-facts", "operation-help", "operation-message", "check", "seed-review", "writer-review", "seed-report", "cancel",
     "name", "max-vectors", "resources", "secrets", "archive-target", "archive-request-id", "reader-trust", "reader-trust-bundle", "create", "create-message",
     "readers-tenant", "readers-mode", "readers-present", "readers-request-id", "readers-origin", "readers-plan-help", "readers-min", "readers-max", "readers-routing", "readers", "readers-message",
     "reader-identity", "reader-client", "reader-domain", "reader-capacity", "reader-plan",
@@ -2133,6 +2133,7 @@ async function tenantDeploymentWriteTests() {
     ctx.responses.push({ operation: selected }, response);
     await el("check").click();
     assert.equal(el("seed-review").hidden, false);
+    assert.ok(el("writer-review").hidden);
     assert.equal(el("seed-report").textContent, "");
     await el("seed-review").click();
     assert.deepEqual(plain(ctx.calls.at(-1)), { method: "GET", path: `/v1/admin/tenant-deployment-operations/${A}?seed_review=true`,
@@ -2167,6 +2168,48 @@ async function tenantDeploymentWriteTests() {
     ctx.responses.push(response);
     await el("seed-review").click();
     assert.ok(el("seed-report").textContent.includes(sequence));
+    const name = `writer-${nodeSha(`vlite.app-name/1\0${A}\0writer`).slice(0, 16)}`;
+    const app = `/subscriptions/12345678-1234-1234-1234-123456789abc/resourceGroups/rg/providers/Microsoft.App/containerApps/${name}`;
+    const operation = { ...selected, observed: { ...selected.observed, journal_steps: 3 },
+      desired: { ...selected.desired, resources: [app.toLowerCase()] } };
+    const files = Object.fromEntries(["trust.json", "public-keys.json", "control-target.json", "archive-target.json", "archive-policy.json"]
+      .map((file) => [file, nodeSha(file)]));
+    const draft = { app_resource_id: app, receipt: RC, config_digest: nodeSha("config"), binding_sha256: nodeSha("binding") };
+    const writer = { epoch: 2, authority_revision: B, deployable: false, projection_sha256: files, approval_draft: draft };
+    const preview = { operation, writer_review: writer };
+    ctx.responses.push({ operation }, preview);
+    await el("check").click();
+    assert.ok(el("seed-review").hidden);
+    assert.equal(el("writer-review").hidden, false);
+    assert.equal(el("seed-report").textContent, "");
+    await el("writer-review").click();
+    assert.deepEqual(plain(ctx.calls.at(-1)), { method: "GET", path: `/v1/admin/tenant-deployment-operations/${A}?writer_review=true`,
+      options: { data: false, inspectorSummary: { action: "writer-review", operation: A } } });
+    for (const text of [app, ...Object.values(files), draft.config_digest, draft.binding_sha256, "Preview only"]) {
+      assert.ok(el("seed-report").textContent.includes(text));
+    }
+    for (const bad of [
+      { ...preview, operation: selected },
+      { ...preview, operation: { ...operation, tenant_id: B } },
+      { ...preview, operation: { ...operation, request_digest: A + A } },
+      ...[{ deployable: true }, { epoch: 3 }, { body: {} }, { projection_sha256: { ...files, "trust.json": "wrong" } },
+        { approval_draft: { ...draft, app_resource_id: app.replace("/rg/", "/other/") } },
+        { approval_draft: { ...draft, receipt: "invalid" } },
+      ].map((override) => ({ operation, writer_review: { ...writer, ...override } })),
+    ]) {
+      ctx.responses.push(bad);
+      await el("writer-review").click();
+      assert.equal(el("seed-report").textContent, "");
+      assert.match(el("operation-message").textContent, /did not return a matching/);
+    }
+    ctx.responses.push(() => { el("operation").value = B; el("operation").input(); return preview; });
+    await el("writer-review").click();
+    assert.equal(el("seed-report").textContent, "");
+    el("operation").value = A; el("operation").input();
+    ctx.responses.push(preview);
+    await el("writer-review").click();
+    assert.ok(el("seed-report").textContent.includes(draft.binding_sha256));
+    assert.equal(ctx.confirms.length, 0);
     tools.disconnect();
     assert.equal(el("seed-report").textContent, "");
     tools.capabilities(caps);

@@ -574,6 +574,23 @@ reported a 2 GiB memory limit. This was a Python layout probe, not a
 measurement by the updated server. It does not fill in the missing
 samples from the earlier recovery run.
 
+**Temporary storage visibility (diagnostic only).** On 2026-12-23, a
+West US 2 Consumption app without an identity (`4076735251cc46759edb53706314fbe3`,
+0.5 CPU, 1 GiB) held 102,027,264 bytes in `EmptyDir` and 8,388,608 bytes
+in its writable layer simultaneously. Allocated blocks and readback hashes
+matched for both files, with no restarts. Both paths reported a filesystem
+size of 21,039,001,600 bytes. ARM reported `ephemeralStorage: "2Gi"` for
+the app, not the revision. Neither number measures an enforced replica limit.
+
+None of the 31 Azure Monitor metric definitions or live replica/container
+fields reported temporary storage usage or quota. The storage detector
+mentions evictions but could not verify the environment for either the
+default window or an explicit window after creation. This does not rule
+out eviction. The test used marker files, not an encrypted writer. The
+revision drained to zero replicas, the app was deleted at 06:05:54 UTC
+and the protected inventory matched its baseline. The 13-record evidence
+seal has SHA-256 `182f8887eeaa7ce74ce919505cc1dfba90f171939e9773818c648a9f881112d9`.
+
 ## Planned or unplanned writer failover
 
 **When:** preparing a manual handoff after maintenance or writer loss in an
@@ -2571,8 +2588,8 @@ Unauthenticated requests return 401. A different administrator or missing
 or mismatched approval gives 409 `seed_review_unbound`. If the journal
 changes during review (`seed_review_stale`), check status again. An interrupted,
 damaged or transferred publication cannot be reviewed or repaired by GET.
-Omit `seed_review` or use `false` for status only; malformed, repeated
-or unknown parameters give 400 `invalid_query`.
+Both review options default to `false` (status only). Enabling both, or
+using malformed, repeated or unknown parameters, gives 400 `invalid_query`.
 
 `published` means the encrypted epoch-1 seed is archived, not that an app is
 serving. Review `seed_review.report` or the CLI's `bootstrap.report`
@@ -2627,9 +2644,27 @@ write, reconcile only with the original acknowledgement.
 
 A settled third journal step and the `first writer
 transfer recorded` message mean the transfer completed, **not** that the
-tenant is serving. Retain the decisions outside the watched names and
-remove any startup entries for this operation when moving on to other
-grants. Subsequent offline commands still require stopping the controller.
+tenant is serving.
+
+**Review the transferred writer while the controller runs.** Keep the
+publication grant and local transfer decision in place. In **Tenants**,
+as the original administrator, select **Check status** for the same Create,
+then **Review writer configuration**. This requests
+`GET /v1/admin/tenant-deployment-operations/{operation}?writer_review=true`.
+The controller verifies the encrypted seed, original key and paired trust,
+settled transfer and current unclaimed epoch-2 authority. If the grant,
+transfer opt-in or decision is missing, expect 409 `writer_review_unbound`.
+If the journal changes (`writer_review_stale`), check status again. A
+missing or interrupted transfer cannot be completed by this read.
+
+Compare `writer_review.approval_draft` (reserved app ID, configuration
+digest, transfer receipt and binding hash), `authority_revision` and the
+five `projection_sha256` values with the offline plan below. The preview
+is `deployable: false`. It omits the ARM body and phase-two ID. It does
+not record approval, send credentials, initialize Pending or route traffic.
+When moving on to other grants, preserve both decisions outside their
+watched names and remove the operation's startup entries. Offline commands
+still require stopping the controller.
 
 **Offline CLI decision.** Stop the controller to release its administrator
 lock. Remove any startup entries for the operation and preserve its local

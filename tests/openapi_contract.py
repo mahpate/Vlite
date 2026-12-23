@@ -208,12 +208,32 @@ class OpenApiTests(unittest.TestCase):
         status = paths[operation]["get"]
         self.assertTrue({"200", "400", "401", "403", "404", "409", "503"} <= set(status["responses"]))
         self.assertEqual([(p["name"], p["in"], p["schema"]) for p in status["parameters"]],
-                         [("seed_review", "query", {"type": "boolean", "default": False})])
-        self.assertFalse(status["parameters"][0].get("required", False))
+                         [(name, "query", {"type": "boolean", "default": False})
+                          for name in ("seed_review", "writer_review")])
+        self.assertFalse(any(p.get("required", False) for p in status["parameters"]))
         self.assertNotIn("requestBody", status)
         reply = status["responses"]["200"]["content"]["application/json"]["schema"]
         self.assertEqual(reply["required"], ["operation"])
         self.assertEqual(reply["properties"]["seed_review"], {"$ref": "#/components/schemas/TenantSeedReview"})
+        self.assertEqual(reply["properties"]["writer_review"], {"$ref": "#/components/schemas/TenantWriterReview"})
+        self.assertEqual(reply["not"], {"required": ["seed_review", "writer_review"]})
+        writer = schemas["TenantWriterReview"]
+        fields = writer["properties"]
+        self.assertEqual(set(fields), {"epoch", "deployable", "authority_revision", "approval_draft", "projection_sha256"})
+        self.assertEqual(fields["epoch"]["const"], 2)
+        self.assertIs(fields["deployable"]["const"], False)
+        self.assertEqual(fields["authority_revision"]["pattern"], "^[0-9a-f]{32}$")
+        for obj in (writer, fields["approval_draft"], fields["projection_sha256"]):
+            self.assertFalse(obj["additionalProperties"])
+            self.assertEqual(set(obj["required"]), set(obj["properties"]))
+        draft = fields["approval_draft"]["properties"]
+        files = fields["projection_sha256"]["properties"]
+        self.assertEqual(set(draft), {"app_resource_id", "config_digest", "receipt", "binding_sha256"})
+        self.assertEqual(set(files), {"trust.json", "public-keys.json", "control-target.json",
+                                     "archive-target.json", "archive-policy.json"})
+        for name, field in {**draft, **files}.items():
+            if name != "app_resource_id":
+                self.assertEqual(field, {"type": "string", "pattern": "^[0-9a-f]{64}$"})
         review = schemas["TenantSeedReview"]
         self.assertEqual(set(review["required"]), {"report", "acknowledgement"})
         acknowledgement = review["properties"]["acknowledgement"]

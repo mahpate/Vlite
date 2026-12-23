@@ -236,11 +236,19 @@ fn watched_creates_rotate_past_refusal_and_default_to_publication_only() {
         "local_writer_publication_invalid"
     );
     watch.poll(&d, Some(&log)).unwrap();
-    let review = bootstrap_writer::seed_review(&d, &second, &second.principal).unwrap();
+    let review =
+        bootstrap_writer::publication_review(&d, &second, &second.principal, StatusReview::Seed)
+            .unwrap();
     install(
         "transfer",
         &second,
         &transfer_decision(&second, &review["acknowledgement"]),
+    );
+    assert_eq!(
+        bootstrap_writer::publication_review(&d, &second, &second.principal, StatusReview::Writer)
+            .unwrap_err()
+            .code,
+        "writer_review_unbound"
     );
     for _ in 0..4 {
         watch.poll(&d, Some(&log)).unwrap();
@@ -410,7 +418,9 @@ fn watched_publication_needs_private_current_consent_and_separate_transfer() {
     fs::rename(&saved, &path).unwrap();
     let mut watch = PublicationWatch::default();
     watch.poll(&d, Some(&log)).unwrap();
-    let reviewed = bootstrap_writer::seed_review(&d, &intent, &intent.principal).unwrap();
+    let reviewed =
+        bootstrap_writer::publication_review(&d, &intent, &intent.principal, StatusReview::Seed)
+            .unwrap();
     let published = d.ops.read_journal(op).unwrap();
     assert_eq!(published.0.steps.len(), 2);
     let transfer = dir.path().join(format!("tenant-transfer-{op}.json"));
@@ -420,6 +430,13 @@ fn watched_publication_needs_private_current_consent_and_separate_transfer() {
     )
     .unwrap();
     fs::set_permissions(&transfer, fs::Permissions::from_mode(0o600)).unwrap();
+    let preview =
+        |actor| bootstrap_writer::publication_review(&d, &intent, actor, StatusReview::Writer);
+    assert!(
+        preview(&intent.principal).is_err(),
+        "a review cannot execute a pending decision"
+    );
+    assert_eq!(d.ops.read_journal(op).unwrap(), published);
     fs::write(&path, serde_json::to_string_pretty(&decision).unwrap()).unwrap();
     assert_eq!(
         watch.poll(&d, Some(&log)).unwrap_err().code,
@@ -430,11 +447,63 @@ fn watched_publication_needs_private_current_consent_and_separate_transfer() {
     assert_eq!(d.ops.read_journal(op).unwrap(), published);
     fs::remove_file(&path).unwrap();
     assert_eq!(
-        bootstrap_writer::seed_review(&d, &intent, &intent.principal)
+        bootstrap_writer::publication_review(&d, &intent, &intent.principal, StatusReview::Seed)
             .unwrap_err()
             .code,
         "seed_review_unbound"
     );
+    write(&decision);
+    let mut resumed = PublicationWatch::default();
+    resumed.poll(&d, Some(&log)).unwrap();
+    resumed.poll(&d, Some(&log)).unwrap();
+    let settled = d.ops.read_journal(op).unwrap();
+    let control = d.objects.read().unwrap().1;
+    let inventory = || (rest.memory.names(), meta.names(), data.names());
+    let before = inventory();
+    assert_eq!(
+        preview("another-admin").unwrap_err().code,
+        "writer_review_unbound"
+    );
+    let expected = preview(&intent.principal).unwrap();
+    assert_eq!(expected["deployable"], false);
+    for (file, error) in [
+        (&transfer, "local_writer_transfer_invalid"),
+        (&path, "local_writer_publication_invalid"),
+    ] {
+        let replaced = file.clone();
+        data.hook(Op::Get, "", move || {
+            let saved = replaced.with_extension("previous");
+            fs::rename(&replaced, &saved).unwrap();
+            fs::copy(saved, replaced).unwrap();
+        });
+        assert_eq!(preview(&intent.principal).unwrap_err().code, error);
+    }
+    assert_eq!(preview(&intent.principal).unwrap(), expected);
+    let mut wrong = decision.clone();
+    wrong["request"]["request_digest"] = json!("a".repeat(64));
+    write(&wrong);
+    assert_eq!(
+        preview(&intent.principal).unwrap_err().code,
+        "writer_review_unbound"
+    );
+    write(&decision);
+    let trust = d.ops.name(op, "reader-trust.json");
+    let pin = rest.memory.raw(&trust).unwrap();
+    rest.memory.remove(&trust);
+    assert!(preview(&intent.principal).is_err());
+    assert!(
+        rest.memory.raw(&trust).is_none(),
+        "review cannot repair trust"
+    );
+    rest.memory.set_raw(&trust, &pin);
+    fs::remove_file(&transfer).unwrap();
+    assert_eq!(
+        preview(&intent.principal).unwrap_err().code,
+        "writer_review_unbound"
+    );
+    assert_eq!(d.ops.read_journal(op).unwrap(), settled);
+    assert_eq!(d.objects.read().unwrap().1, control);
+    assert_eq!(inventory(), before);
 }
 
 #[test]
@@ -465,6 +534,12 @@ fn local_transfer_requires_private_exact_consent_even_on_interrupted_replay() {
     write(&decision);
     let before = d.ops.read_journal(op).unwrap();
     let no_archive = |_: &Target| -> Result<Sets, ApiError> { panic!("no archive access") };
+    assert_eq!(
+        bootstrap_writer::publication_review(&d, &intent, &intent.principal, StatusReview::Writer)
+            .unwrap_err()
+            .code,
+        "writer_review_unbound"
+    );
     assert!(
         TransferWatch::default()
             .poll(&d, Some(&log), op, no_archive)
@@ -621,8 +696,48 @@ fn local_transfer_requires_private_exact_consent_even_on_interrupted_replay() {
     let journal = d.ops.read_journal(op).unwrap();
     assert_eq!(sealed.record, dispatched.record);
     assert!(run().unwrap());
+    let stores = (meta.clone(), data.clone());
+    assert!(
+        d.loopback
+            .set(bootstrap_writer::Loopback {
+                connect: Box::new(move |t| Ok(Sets::new(
+                    stores.0.clone(),
+                    stores.1.clone(),
+                    false,
+                    t.prefix.clone()
+                ))),
+                probe: Box::new(|| panic!("no probe during review")),
+            })
+            .is_ok()
+    );
+    let d = Arc::new(d);
+    rest.app =
+        crate::server::configured_routes(rest.service.clone().with_tenant_deployments(d.clone()));
+    let admin = dir.path().to_owned();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .on_thread_start(move || model_overlay(&admin))
+        .enable_all()
+        .build()
+        .unwrap();
+    let route = format!("/v1/admin/tenant-deployment-operations/{op}?writer_review=true");
+    let review = || rt.block_on(rest.call("GET", &route, None));
+    let (status, response) = review();
+    assert_eq!(status, StatusCode::OK, "{}", response["error"]);
+    assert_eq!(
+        response["writer_review"]["authority_revision"],
+        sealed.record.revision
+    );
     assert_eq!(authority(), sealed);
     assert_eq!(d.ops.read_journal(op).unwrap(), journal);
+    let memory = rest.memory.clone();
+    let name = d.ops.name(op, "journal.json");
+    data.hook(Op::Get, "", move || {
+        memory.set_raw(&name, &memory.raw(&name).unwrap());
+    });
+    let (status, stale) = review();
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(stale["error"]["code"], "writer_review_stale");
+    assert!(stale.get("writer_review").is_none());
     assert!(reserved_create(&rest.snapshot(), &intent));
     assert!(rest.snapshot().record_for(&intent.tenant_id).is_none());
     assert!(!seed::custody::delivery::recorded(&d.ops, op).unwrap());
@@ -709,6 +824,7 @@ fn issue_running(rest: &mut Fixture, d: Arc<Deployments>, name: &str) -> (Intent
         ("step", json!({"kind":"publish","acknowledgement":{}})),
         ("step", json!({"kind":"publish_paired"})),
         ("step", json!({"kind":"review_paired"})),
+        ("step", json!({"kind":"review_writer_paired"})),
         ("step", json!({"kind":"transfer_paired"})),
         ("step", json!({"kind":"transfer"})),
         (
@@ -1497,7 +1613,7 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
     };
     assert!(review().is_err(), "a GET cannot publish a fresh seed");
     assert_eq!(
-        bootstrap_writer::seed_review(&d, &intent, "another-admin")
+        bootstrap_writer::publication_review(&d, &intent, "another-admin", StatusReview::Seed)
             .unwrap_err()
             .code,
         "seed_review_unbound"
@@ -3289,6 +3405,7 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
     let op;
     let tenant;
     let published;
+    let writer_review;
     {
         let d = Arc::new(with_publication_watch(admin));
         assert!(
@@ -3316,6 +3433,11 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             .build()
             .unwrap();
         let path = format!("/v1/admin/tenant-deployment-operations/{op}?seed_review=true");
+        let review_path = format!("/v1/admin/tenant-deployment-operations/{op}?writer_review=true");
+        assert_eq!(
+            rt.block_on(rest.call_as(None, "GET", &review_path, None)).0,
+            StatusCode::UNAUTHORIZED
+        );
         assert_eq!(
             rt.block_on(rest.call_as(None, "GET", &path, None)).0,
             StatusCode::UNAUTHORIZED
@@ -3416,6 +3538,11 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             assert!(matches!(hold_admin_dir(dir.path(), ""), Err(e) if e.code == "admin_dir_busy"));
         };
         check_locked();
+        assert_eq!(
+            rt.block_on(rest.call("GET", &review_path, None)).0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(d.ops.read_journal(op).unwrap(), before);
         let decision = transfer_decision(&intent, &inspected["acknowledgement"]).to_string();
         let temp = dir.path().join("decision.tmp");
         fs::write(&temp, &decision).unwrap();
@@ -3440,6 +3567,21 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
         assert_eq!(status["observed"]["terminal"], false);
         assert_eq!(status["observed"]["routed"], false);
         assert_eq!(status["observed"]["reserved"], true);
+        let settled = d.ops.read_journal(op).unwrap();
+        let (code, preview) = rt.block_on(rest.call("GET", &review_path, None));
+        assert_eq!(code, StatusCode::OK, "{}", preview["error"]);
+        assert_eq!(preview["operation"], status);
+        assert_eq!(preview, rt.block_on(rest.call("GET", &review_path, None)).1);
+        assert!(preview.get("seed_review").is_none());
+        writer_review = preview["writer_review"].clone();
+        assert_eq!(d.ops.read_journal(op).unwrap(), settled);
+        assert!(
+            d.ops
+                .get(&d.ops.name(op, "successor-approval.json"))
+                .unwrap()
+                .is_none()
+        );
+        check_locked();
         assert!(!seed::custody::delivery::recorded(&d.ops, op).unwrap());
         assert_eq!(
             connect(&target)
@@ -3529,6 +3671,16 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
     let mut launch = input.clone();
     launch["step"]["kind"] = json!("writer_plan");
     let writer = plan(&launch).unwrap();
+    let draft = &writer["bootstrap"];
+    assert_eq!(
+        writer_review,
+        json!({
+            "epoch":2, "deployable":false,
+            "authority_revision":draft["authority_revision"],
+            "approval_draft":draft["approval_draft"],
+            "projection_sha256":draft["plan"]["projection_sha256"],
+        })
+    );
     let mut probe = launch.clone();
     probe["step"]["kind"] = json!("probe_writer");
     let mut publish = launch.clone();
@@ -3932,6 +4084,32 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             assert_eq!(serving.record.base, before.base);
             assert_eq!(serving.record.head.as_ref().unwrap().sequence, 1);
             assert!(plan(&launch).is_err(), "no second launch after a claim");
+            let decision = seed::custody::first_writer::LocalTransfer::read(&custody, op)
+                .unwrap()
+                .unwrap();
+            let request = Request {
+                intent: &intent,
+                generation: input["expected_lifecycle_generation"].as_u64().unwrap(),
+                validator: input["validator"].as_str().unwrap(),
+                policy: &Admitted {
+                    revision: None,
+                    policy: serde_json::from_value(input["policy"].clone()).unwrap(),
+                },
+                local_publication: None,
+            };
+            assert!(
+                request
+                    .execute(
+                        &d,
+                        &seed::custody::first_writer::BootstrapStep::ReviewWriterPaired(decision),
+                        None,
+                        connect,
+                        || panic!("review cannot probe"),
+                        None,
+                    )
+                    .is_err(),
+                "no preclaim writer review after a claim"
+            );
             assert!(plan(&review).is_err(), "no stale review after a claim");
             assert!(plan(&deliver).is_err(), "no second create after a claim");
             assert!(plan(&sizing).is_err(), "no preclaim sizing after a claim");
