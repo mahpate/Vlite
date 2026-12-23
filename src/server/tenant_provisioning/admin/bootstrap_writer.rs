@@ -17,38 +17,28 @@ pub(super) struct Input {
     step: Step,
 }
 
-/// One operator-configured `renew_pending` request, retained typed so the
-/// pending worker can repeat exactly that step and nothing else.
-pub(super) struct Renewal {
+/// Common reviewed inputs, without authority to select a bootstrap step.
+pub(super) struct Review {
     pub(super) request_digest: String,
     generation: u64,
     validator: String,
     policy: Admitted,
-    acknowledgement: TransferAcknowledgement,
 }
 
-impl Renewal {
-    /// Only an acknowledged `renew_pending` request for a dedicated
-    /// managed writer identity on the default Azure endpoint.
-    pub(super) fn new(input: Input) -> Result<Self, &'static str> {
-        let Step::RenewPending { acknowledgement } = input.step else {
-            return Err("the request step must be renew_pending");
-        };
+impl Review {
+    fn checked(input: Input) -> Result<(Self, Step), &'static str> {
         if !input.ack_irreversible
             || !is_hex(&input.request_digest, 64)
             || input.expected_lifecycle_generation == 0
             || !ready::validator_valid(&input.validator)
-            || !is_hex(&acknowledgement.report_id, 64)
-            || acknowledgement.expected_epoch != DecimalU64::from(1)
-            || !is_hex(&acknowledgement.expected_revision, 32)
             || input.policy.disposable_writer.is_none()
             || input.policy.validate().is_err()
         {
             return Err(
-                "renew_pending needs the original create, validator, disposable policy and epoch-one acknowledgement",
+                "a writer grant needs the original create, validator, irreversible selection and disposable policy",
             );
         }
-        Ok(Self {
+        let review = Self {
             request_digest: input.request_digest,
             generation: input.expected_lifecycle_generation,
             validator: input.validator,
@@ -56,8 +46,11 @@ impl Renewal {
                 policy: input.policy,
                 revision: None,
             },
-            acknowledgement,
-        })
+        };
+        if review.managed_writer().is_none() {
+            return Err("a writer grant needs a dedicated managed writer on the default endpoint");
+        }
+        Ok((review, input.step))
     }
 
     pub(super) fn managed_writer(&self) -> Option<&str> {
@@ -83,6 +76,75 @@ impl Renewal {
     }
 }
 
+pub(super) struct Publication {
+    pub(super) review: Review,
+}
+
+impl Publication {
+    pub(super) fn new(input: Input) -> Result<Self, &'static str> {
+        let (review, Step::Publish {}) = Review::checked(input)? else {
+            return Err("the request step must be publish");
+        };
+        Ok(Self { review })
+    }
+
+    pub(super) fn publish(
+        &self,
+        d: &Deployments,
+        log: Option<&audit::Log>,
+        operation: &str,
+        connect: impl Fn(&Target) -> Result<Sets, ApiError>,
+    ) -> Result<(), ApiError> {
+        let intent = load(d, operation)?;
+        let request = self.review.request(&intent)?;
+        if !audit_event(
+            log,
+            action_event(
+                "worker:writer-publication",
+                operation,
+                "bootstrap-writer-publish",
+            ),
+        ) {
+            return Err(internal("cannot audit the first writer publication"));
+        }
+        match request.execute(
+            d,
+            &Step::PublishPaired,
+            None,
+            connect,
+            || Err(proof_refused()),
+            None,
+        )? {
+            Outcome::Published(_) => Ok(()),
+            _ => Err(state_invalid()),
+        }
+    }
+}
+
+/// Only the reviewed renewal carries a transfer acknowledgement.
+pub(super) struct Renewal {
+    pub(super) review: Review,
+    acknowledgement: TransferAcknowledgement,
+}
+
+impl Renewal {
+    pub(super) fn new(input: Input) -> Result<Self, &'static str> {
+        let (review, Step::RenewPending { acknowledgement }) = Review::checked(input)? else {
+            return Err("the request step must be renew_pending");
+        };
+        if !is_hex(&acknowledgement.report_id, 64)
+            || acknowledgement.expected_epoch != DecimalU64::from(1)
+            || !is_hex(&acknowledgement.expected_revision, 32)
+        {
+            return Err("renew_pending needs the epoch-one acknowledgement");
+        }
+        Ok(Self {
+            review,
+            acknowledgement,
+        })
+    }
+}
+
 const RENEWAL_ACTOR: &str = "worker:writer-renewal";
 
 /// The pending worker's renewal: the operator's exact request through the
@@ -95,7 +157,7 @@ pub(super) fn renew(
     connect: impl Fn(&Target) -> Result<Sets, ApiError>,
 ) -> Result<(), ApiError> {
     let intent = load(d, operation)?;
-    let request = renewal.request(&intent)?;
+    let request = renewal.review.request(&intent)?;
     if !audit_event(
         log,
         action_event(RENEWAL_ACTOR, operation, "bootstrap-writer-renew-pending"),
@@ -136,10 +198,10 @@ pub(super) fn ready(
     let (controller, grants) = d.writer_renewals.as_ref().ok_or_else(unbound)?;
     let renewal = grants
         .get(operation)
-        .filter(|r| r.validator == input.validator)
+        .filter(|r| r.review.validator == input.validator)
         .ok_or_else(unbound)?;
     let intent = load(d, operation)?;
-    let request = renewal.request(&intent)?;
+    let request = renewal.review.request(&intent)?;
     let step = Step::ProbeWriter {
         acknowledgement: renewal.acknowledgement.clone(),
     };
@@ -270,6 +332,7 @@ pub(super) fn execute_over<'a>(
     };
     let action = match &input.step {
         Step::Publish {} => "bootstrap-writer-publish",
+        Step::PublishPaired => return Err(state_invalid()),
         Step::Transfer { .. } => "bootstrap-writer-transfer",
         Step::WriterPlan { .. } => "bootstrap-writer-plan",
         Step::ApproveWriter { .. } => "bootstrap-writer-approve-configuration",

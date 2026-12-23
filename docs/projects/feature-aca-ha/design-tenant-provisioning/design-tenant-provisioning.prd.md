@@ -1947,6 +1947,15 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   encrypted handoff, publishes E1 and marks the control twin. Only a second
   request acknowledging the exact loss report may invoke decision 23's
   phase-two driver. No new intent, key, reservation or HTTPS transfer.
+- **Controller publication (partial):** `writer_publication_approvals`
+  accepts only an exact `publish` request per original Create, disjoint
+  from installer delivery and successor renewal. The locked controller
+  waits for acknowledgement, verifies existing signer and paired trust
+  without provisioning either, and uses the same fenced E1 journal and
+  original key. Process approvals serially without delaying the Pending
+  renewal thread. Retire a grant from the queue after verified publication;
+  a marked slot with an unsettled action still needs reconciliation.
+  Approval does not acknowledge loss, transfer, dispatch, activate or route.
 - **Replay:** reject prior history before selection. Verify settled evidence
   rather than recreating it, including the owner ETag and archived payload.
   Reconcile a lost journal settlement, guard hold or phase-two seal without

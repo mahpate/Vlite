@@ -37,6 +37,13 @@ pub(super) struct ApprovedInstaller {
     pub(super) validator: projection::Pending,
 }
 
+struct WriterPublications {
+    controller: String,
+    approvals: BTreeMap<String, bootstrap_writer::Publication>,
+    // Uploading an encrypted seed must not stall time-sensitive Pending renewals.
+    worker: control_state::PollThread,
+}
+
 /// The coordination objects one deployment surface works on.
 pub(in crate::server) struct Deployments {
     objects: Objects,
@@ -52,6 +59,7 @@ pub(in crate::server) struct Deployments {
     installer_delivery_approvals: BTreeMap<String, String>,
     /// Whether the pending worker runs the legacy installer refresh at all.
     legacy_refresh: bool,
+    writer_publications: Option<WriterPublications>,
     /// Configured `pending_writer_renewals` and the controller identity
     /// read with the control store; never installer delivery authority.
     writer_renewals: Option<(String, BTreeMap<String, bootstrap_writer::Renewal>)>,
@@ -86,6 +94,7 @@ impl Deployments {
             pending_refresh: None,
             installer_delivery_approvals: BTreeMap::new(),
             legacy_refresh: false,
+            writer_publications: None,
             writer_renewals: None,
             #[cfg(all(test, target_os = "linux"))]
             loopback: std::sync::OnceLock::new(),
@@ -170,6 +179,7 @@ impl Deployments {
         log: Option<Arc<audit::Log>>,
     ) -> std::io::Result<()> {
         let renewal_log = log.clone();
+        let publication_log = log.clone();
         self.start_pending_over(
             move |d, intent| {
                 let client_id = d.client_id()?;
@@ -206,7 +216,80 @@ impl Deployments {
                     bootstrap_writer::archive(target, controller)
                 })
             },
-        )
+        )?;
+        let result = self.start_publications_over(move |d, op, approval, controller| {
+            approval.publish(d, publication_log.as_deref(), op, |target| {
+                bootstrap_writer::archive(target, controller)
+            })
+        });
+        if result.is_err()
+            && let Some(worker) = &self.pending_refresh
+        {
+            worker.stop();
+        }
+        result
+    }
+
+    fn start_publications_over(
+        self: &Arc<Self>,
+        publish: impl Fn(&Self, &str, &bootstrap_writer::Publication, &str) -> Result<(), ApiError>
+        + Send
+        + 'static,
+    ) -> std::io::Result<()> {
+        let Some(publications) = &self.writer_publications else {
+            return Ok(());
+        };
+        let mut waiting: std::collections::VecDeque<_> =
+            publications.approvals.keys().cloned().collect();
+        let deployments = Arc::downgrade(self);
+        publications
+            .worker
+            .start("tenant-writer-publication", PENDING_INTERVAL, move || {
+                let Some(op) = waiting.pop_front() else {
+                    return;
+                };
+                let Some(d) = deployments.upgrade() else {
+                    return;
+                };
+                match d.publish_candidate(&op, &publish) {
+                    Ok(true) => return,
+                    Ok(false) => {}
+                    Err(error) => log_stderr(
+                        "warn",
+                        "tenant_provisioning",
+                        json!({"event":"tenant_writer_publication_failed","operation_id":op,"code":error.code}).to_string(),
+                    ),
+                }
+                waiting.push_back(op);
+            })
+    }
+
+    /// A successful verification retires the grant for this process. On
+    /// restart the durable bootstrap journal, not the queue, governs replay.
+    fn publish_candidate(
+        &self,
+        op: &str,
+        publish: impl FnOnce(&Self, &str, &bootstrap_writer::Publication, &str) -> Result<(), ApiError>,
+    ) -> Result<bool, ApiError> {
+        let publications = self
+            .writer_publications
+            .as_ref()
+            .ok_or_else(state_invalid)?;
+        let approval = publications.approvals.get(op).ok_or_else(state_invalid)?;
+        if !self
+            .objects
+            .read()?
+            .0
+            .pending_candidates()
+            .any(|id| id == op)
+            || !self.ops.delivery(op)?.is_some_and(|d| d.acknowledged)
+        {
+            return Ok(false);
+        }
+        // Do not require an unmarked slot: a crash can follow the permanent
+        // profile selection but precede settlement of the publication.
+        publish(self, op, approval, &publications.controller)?;
+        Ok(true)
     }
 
     /// An acknowledgement is not authority to create an app. Require a
@@ -337,7 +420,11 @@ impl Deployments {
         let mut candidates: Vec<_> = snapshot
             .pending_candidates()
             .filter(|op| {
-                self.legacy_refresh
+                (self.legacy_refresh
+                    && !self
+                        .writer_publications
+                        .as_ref()
+                        .is_some_and(|p| p.approvals.contains_key(*op)))
                     || self
                         .writer_renewals
                         .as_ref()
@@ -386,7 +473,7 @@ impl Deployments {
             if !reserved_create(snapshot, intent)
                 || snapshot.writer_profile(&intent.tenant_id)
                     != Some(crate::server::authority::WriterProfile::DisposableV1)
-                || intent.request_digest != renewal.request_digest
+                || intent.request_digest != renewal.review.request_digest
                 || aca::Profile::resolve(&loaded)?.installer_body(op).is_none()
             {
                 return Err(state_invalid());
@@ -410,8 +497,17 @@ impl Deployments {
     }
 
     pub(in crate::server) fn stop_pending(&self) {
+        // Signal both before joining: a long upload must not allow new
+        // installer dispatches to start during shutdown.
+        let publication = self
+            .writer_publications
+            .as_ref()
+            .and_then(|p| p.worker.begin_stop());
         if let Some(worker) = &self.pending_refresh {
             worker.stop();
+        }
+        if let Some(thread) = publication {
+            let _ = thread.join();
         }
     }
 
@@ -450,12 +546,15 @@ impl Service {
 /// proves over: the files it reads (`ready: {gateway_trust_file,
 /// authority_target_file, authority_shared_key_file?}`, the `ready` CLI's)
 /// `ready: "installed"` for a generated installer or `ready: "successor"`
-/// for an explicitly configured disposable writer. Nothing is contacted yet.
+/// for an explicitly configured disposable writer. `writer_publication_approvals`
+/// authorizes only encrypted seed archival, never delivery or renewal.
+/// Nothing is contacted yet.
 pub struct TenantDeploymentsConfig {
     source: control_state::Source,
     auto_seed_installer: bool,
     refresh_pending_installers: bool,
     installer_delivery_approvals: BTreeMap<String, String>,
+    writer_publication_approvals: BTreeMap<String, bootstrap_writer::Publication>,
     pending_writer_renewals: BTreeMap<String, bootstrap_writer::Renewal>,
     ready: Option<super::ready::Config>,
 }
@@ -473,7 +572,7 @@ struct InstallerApproval {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct WriterRenewal {
+struct WriterGrant {
     operation_id: String,
     request: bootstrap_writer::Input,
 }
@@ -490,7 +589,9 @@ struct ConfigFile {
     #[serde(default)]
     installer_delivery_approvals: Vec<InstallerApproval>,
     #[serde(default)]
-    pending_writer_renewals: Vec<WriterRenewal>,
+    writer_publication_approvals: Vec<WriterGrant>,
+    #[serde(default)]
+    pending_writer_renewals: Vec<WriterGrant>,
     #[serde(default)]
     shared_key_file: Option<PathBuf>,
     #[serde(default)]
@@ -523,16 +624,31 @@ impl TenantDeploymentsConfig {
                 ));
             }
         }
+        let mut publications = BTreeMap::new();
+        for entry in file.writer_publication_approvals {
+            let publication =
+                bootstrap_writer::Publication::new(entry.request).map_err(runtime_invalid)?;
+            if !is_hex(&entry.operation_id, 32)
+                || approvals.contains_key(&entry.operation_id)
+                || publications
+                    .insert(entry.operation_id, publication)
+                    .is_some()
+            {
+                return Err(runtime_invalid(
+                    "writer publication requires unique operation IDs without installer approvals",
+                ));
+            }
+        }
         let mut renewals = BTreeMap::new();
         for entry in file.pending_writer_renewals {
             let renewal = bootstrap_writer::Renewal::new(entry.request).map_err(runtime_invalid)?;
             if !is_hex(&entry.operation_id, 32)
                 || approvals.contains_key(&entry.operation_id)
-                || renewal.managed_writer().is_none()
+                || publications.contains_key(&entry.operation_id)
                 || renewals.insert(entry.operation_id, renewal).is_some()
             {
                 return Err(runtime_invalid(
-                    "pending writer renewals need unique operation IDs without installer approvals and a dedicated managed writer identity",
+                    "pending writer renewals require unique operation IDs without installer or publication approvals",
                 ));
             }
         }
@@ -546,6 +662,7 @@ impl TenantDeploymentsConfig {
             auto_seed_installer: file.auto_seed_installer,
             refresh_pending_installers: file.refresh_pending_installers,
             installer_delivery_approvals: approvals,
+            writer_publication_approvals: publications,
             pending_writer_renewals: renewals,
             ready: file.ready,
         })
@@ -573,28 +690,47 @@ impl TenantDeploymentsConfig {
             "admin_dir_busy: another process holds this admin directory's control-state lock"
                 .to_owned()
         })?;
-        // Renewal reuses bootstrap-writer's single read of the control
+        // Both grants reuse bootstrap-writer's single read of the control
         // target: a dedicated managed controller on the default endpoint.
-        let (deployments, writer_renewals) = if self.pending_writer_renewals.is_empty() {
-            let deployments = Deployments::connect(&self.source)
-                .map_err(|error| format!("{}: {}", error.code, error.message))?;
-            (deployments, None)
-        } else {
-            let (deployments, controller) = bootstrap_writer::connect(&self.source)?;
-            if self.pending_writer_renewals.values().any(|renewal| {
-                renewal
-                    .managed_writer()
-                    .is_none_or(|writer| writer.eq_ignore_ascii_case(&controller))
-            }) {
-                return Err(runtime_invalid(
-                    "the controller must not be a pending writer renewal's writer identity",
-                ));
-            }
-            (
-                deployments,
-                Some((controller, self.pending_writer_renewals)),
-            )
-        };
+        let (deployments, writer_publications, writer_renewals) =
+            if self.pending_writer_renewals.is_empty()
+                && self.writer_publication_approvals.is_empty()
+            {
+                let deployments = Deployments::connect(&self.source)
+                    .map_err(|error| format!("{}: {}", error.code, error.message))?;
+                (deployments, None, None)
+            } else {
+                let (deployments, controller) = bootstrap_writer::connect(&self.source)?;
+                if self
+                    .pending_writer_renewals
+                    .values()
+                    .map(|r| &r.review)
+                    .chain(
+                        self.writer_publication_approvals
+                            .values()
+                            .map(|p| &p.review),
+                    )
+                    .any(|review| {
+                        review
+                            .managed_writer()
+                            .is_none_or(|writer| writer.eq_ignore_ascii_case(&controller))
+                    })
+                {
+                    return Err(runtime_invalid(
+                        "the controller must not be a configured grant's writer identity",
+                    ));
+                }
+                (
+                    deployments,
+                    (!self.writer_publication_approvals.is_empty()).then(|| WriterPublications {
+                        controller: controller.clone(),
+                        approvals: self.writer_publication_approvals,
+                        worker: control_state::PollThread::default(),
+                    }),
+                    (!self.pending_writer_renewals.is_empty())
+                        .then_some((controller, self.pending_writer_renewals)),
+                )
+            };
         let deployments = match self.ready {
             Some(config) => deployments.with_ready(self.source.clone(), config),
             None => deployments,
@@ -606,6 +742,7 @@ impl TenantDeploymentsConfig {
             pending_refresh: (self.refresh_pending_installers || writer_renewals.is_some())
                 .then(control_state::PollThread::default),
             legacy_refresh: self.refresh_pending_installers,
+            writer_publications,
             writer_renewals,
             control: Some(self.source),
             ..deployments
@@ -8061,6 +8198,96 @@ mod tests {
     }
 
     #[test]
+    fn writer_publication_approvals_cannot_authorize_transfer_delivery_or_renewal() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, mut base) = runtime_files(dir.path());
+        let target = dir.path().join("managed.json");
+        let writer = "11111111-2222-4333-8444-555555555555";
+        let controller = "66666666-7777-4888-8999-aaaaaaaaaaaa";
+        let op = "a".repeat(32);
+        let request = renewal_request(writer, &"b".repeat(64));
+        let renewal = json!({"operation_id":op,"request":request});
+        let mut publication = renewal.clone();
+        publication["request"]["step"] = json!({"kind":"publish"});
+        base["shared_key_file"] = Value::Null;
+        base["target_file"] = json!(target);
+        let open = |client: &str, entries: Value, extra: Value| {
+            std::fs::write(
+                &target,
+                json!({"account":"acct","container":"control","prefix":"ops/","client_id":client})
+                    .to_string(),
+            )
+            .unwrap();
+            let mut doc = base.clone();
+            doc["writer_publication_approvals"] = entries;
+            doc.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            std::fs::write(&config, doc.to_string()).unwrap();
+            TenantDeploymentsConfig::read(&config)?.open(&dir.path().join("admin"))
+        };
+        let entries = json!([publication]);
+        let opened = open(controller, entries.clone(), json!({})).unwrap();
+        assert_eq!(
+            opened.0.writer_publications.as_ref().unwrap().controller,
+            controller
+        );
+        assert!(opened.0.pending_refresh.is_none());
+        assert!(opened.0.writer_renewals.is_none());
+        assert!(!opened.0.legacy_refresh && opened.0.installer_delivery_approvals.is_empty());
+        drop(opened);
+        let mut different = renewal.clone();
+        different["operation_id"] = json!("c".repeat(32));
+        drop(
+            open(
+                controller,
+                entries.clone(),
+                json!({"pending_writer_renewals":[different]}),
+            )
+            .unwrap(),
+        );
+        assert!(open(writer, entries.clone(), json!({})).is_err());
+        for extra in [
+            json!({"ready":"successor"}),
+            json!({"pending_writer_renewals":[renewal]}),
+            json!({"refresh_pending_installers":true,
+                "installer_delivery_approvals":[{"operation_id":op,"request_digest":request["request_digest"]}]}),
+        ] {
+            assert!(open(controller, entries.clone(), extra).is_err());
+        }
+        for bad in [
+            json!([publication, publication]),
+            json!([renewal]),
+            json!([{"operation_id":"A".repeat(32),"request":publication["request"]}]),
+        ] {
+            assert!(open(controller, bad, json!({})).is_err());
+        }
+        for (field, value) in [
+            ("ack_irreversible", json!(false)),
+            ("request_digest", json!("*")),
+            ("expected_lifecycle_generation", json!(0)),
+            ("validator", json!("")),
+            (
+                "step",
+                json!({"kind":"transfer","acknowledgement":request["step"]["acknowledgement"]}),
+            ),
+            ("step", json!({"kind":"publish","acknowledgement":{}})),
+            ("step", json!({"kind":"publish_paired"})),
+            (
+                "step",
+                json!({"kind":"publish_pending","acknowledgement":request["step"]["acknowledgement"]}),
+            ),
+        ] {
+            let mut bad = entries.clone();
+            bad[0]["request"][field] = value;
+            assert!(open(controller, bad, json!({})).is_err(), "{field}");
+        }
+        let mut bad = entries;
+        bad[0]["request"]["policy"]["target"]["client_id"] = Value::Null;
+        assert!(open(controller, bad, json!({})).is_err());
+    }
+
+    #[test]
     fn pending_writer_renewals_are_exact_typed_and_bound_to_a_dedicated_controller() {
         let directory = tempfile::tempdir().unwrap();
         let (config, base) = runtime_files(directory.path());
@@ -8090,7 +8317,9 @@ mod tests {
         assert!(!parsed.refresh_pending_installers);
         assert!(parsed.installer_delivery_approvals.is_empty());
         assert_eq!(
-            parsed.pending_writer_renewals[&"a".repeat(32)].request_digest,
+            parsed.pending_writer_renewals[&"a".repeat(32)]
+                .review
+                .request_digest,
             "b".repeat(64)
         );
         let other = json!({"operation_id":"c".repeat(32),"request_digest":"b".repeat(64)});

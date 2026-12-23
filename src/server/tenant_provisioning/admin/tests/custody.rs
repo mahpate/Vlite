@@ -1749,13 +1749,32 @@ mod linux {
 
     #[test]
     fn pending_runtime_joins_an_in_flight_control_read_on_service_close() {
+        join_controller_read(false);
+    }
+
+    #[test]
+    fn publication_alone_starts_and_joins_under_the_service_lock() {
+        join_controller_read(true);
+    }
+
+    fn join_controller_read(publication: bool) {
         use std::sync::mpsc;
         use std::time::Duration;
         let dir = seed_tests::private_dir();
         let memory = Arc::new(Memory::default());
         let mut deployments = open(&memory, dir.path());
-        reserved(&deployments, "contoso");
-        deployments.pending_refresh = Some(control_state::PollThread::default());
+        let intent = reserved(&deployments, "contoso").intent;
+        if publication {
+            let mut request = renewal_request(
+                "11111111-2222-4333-8444-555555555555",
+                &intent.request_digest,
+            );
+            request["step"] = json!({"kind":"publish"});
+            deployments =
+                first_writer::with_publication(deployments, &intent.operation_id, &request);
+        } else {
+            deployments.pending_refresh = Some(control_state::PollThread::default());
+        }
         let deployments = Arc::new(deployments);
         let service = Service::new(
             crate::Database::create_in_memory(1, crate::CreateOptions::default()).unwrap(),
@@ -1797,17 +1816,13 @@ mod linux {
             closed.recv_timeout(Duration::from_secs(5)).unwrap();
             read.try_recv().unwrap();
         });
-        assert!(
-            configured
-                .tenant_deployments
-                .as_ref()
-                .unwrap()
-                .pending_refresh
-                .as_ref()
-                .unwrap()
-                .begin_stop()
-                .is_none()
-        );
+        let deployed = configured.tenant_deployments.as_ref().unwrap();
+        let worker = if publication {
+            &deployed.writer_publications.as_ref().unwrap().worker
+        } else {
+            deployed.pending_refresh.as_ref().unwrap()
+        };
+        assert!(worker.begin_stop().is_none());
     }
 
     #[test]

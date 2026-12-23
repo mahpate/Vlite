@@ -142,6 +142,9 @@ pub(in crate::server::tenant_provisioning) struct Request<'a> {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(in crate::server::tenant_provisioning) enum BootstrapStep {
     Publish {},
+    /// The controller may only archive a Create with pre-existing paired trust.
+    #[serde(skip)]
+    PublishPaired,
     Transfer {
         acknowledgement: TransferAcknowledgement,
     },
@@ -544,7 +547,7 @@ impl Request<'_> {
         admission: Option<Admission<'_>>,
     ) -> Result<Outcome, ApiError> {
         let ack = match step {
-            BootstrapStep::Publish {} => None,
+            BootstrapStep::Publish {} | BootstrapStep::PublishPaired => None,
             BootstrapStep::Transfer { acknowledgement }
             | BootstrapStep::WriterPlan { acknowledgement }
             | BootstrapStep::PublishPending { acknowledgement }
@@ -627,6 +630,7 @@ impl Request<'_> {
         }
         let seed = &handoff.receipt;
         let custody = d.custody()?;
+        let paired = matches!(step, BootstrapStep::PublishPaired);
         let check = || {
             let (current, state) = candidate_seed(ops, d.objects(), intent)?;
             self.check_slot(ops, &state, seed)?;
@@ -639,6 +643,9 @@ impl Request<'_> {
             }
             storage::verify(ops, &profile, intent)?;
             ops.holds(op, &fence)?;
+            if paired {
+                custody.recorded_files(ops, &bound)?;
+            }
             custody.original(ops, &loaded, &profile, None)
         };
         let original = check()?;
@@ -753,6 +760,9 @@ impl Request<'_> {
                     return Err(mismatch());
                 }
                 bootstrap::check_fresh(&input, seed, &original)?;
+            }
+            if paired {
+                check()?;
             }
             let settled = matches!(
                 ops.record_fenced(op, &fence, &action)?,

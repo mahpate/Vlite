@@ -1767,10 +1767,20 @@ Optional startup settings in `--tenant-deployments-file` (not request fields):
   operator approval, an acknowledged read-only credential and all
   [installer checks](HA-ACA.md#approved-installer-worker). After the
   immutable delivery intent is recorded the worker never resends values.
+- `writer_publication_approvals` (array, default `[]`, **isolated tests only**):
+  each entry has only `operation_id` (32 lowercase hex digits) and `request`
+  (the complete reviewed [first writer request](HA-ACA.md#rehearse-the-first-encrypted-writer)
+  with `ack_irreversible: true` and `step: {"kind":"publish"}`). Requires a
+  paired Create, original seed and acknowledged read-only credential. The
+  controller and writer must use distinct managed identities at default Azure
+  endpoints. Recording this choice rules out cancellation and legacy install.
+  Only the encrypted epoch-1 archive is authorized, not loss acceptance,
+  transfer, app creation or routing. No duplicate IDs or overlap with either
+  installer delivery approvals or pending writer renewals.
 - `pending_writer_renewals` (array, default `[]`): each entry contains only
   `operation_id` (32 lowercase hex digits) and `request` (the full reviewed
   `bootstrap-writer` request with `step.kind: "renew_pending"`). No duplicate
-  IDs or overlap with installer delivery approvals. The controller and writer
+  IDs or overlap with installer delivery or publication approvals. The controller and writer
   must use distinct managed identities at default Azure endpoints. This
   [renewal worker](HA-ACA.md#successor-renewal-and-readiness) cannot publish
   a missing admission, transfer authority or approve an installation.

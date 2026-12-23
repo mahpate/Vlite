@@ -2428,8 +2428,8 @@ Start with an unrouted, reserved, linked encrypted Create with a generated
 installer, published seed and acknowledged live read-only credential. Request
 `?reader_trust=true` on Create to retain the reader verification bundle.
 If cancellation wins the journal update first, bootstrap is excluded even
-if the control write fails. Retry the same cancellation to finish it. Stop
-the admin server to release its lock. Use the **same** private Linux admin
+if the control write fails. Retry the same cancellation to finish it. For
+the CLI, stop the admin server to release its lock. Use the **same** private Linux admin
 directory, control object and operation ID, not a second Create or Transfer.
 The control target must identify a dedicated managed identity distinct from
 the writer's, on the default Azure endpoint. No shared key or alternate
@@ -2459,6 +2459,26 @@ client ID. Example test limits below are not qualified capacity:
   "step": {"kind":"publish"}
 }
 ```
+
+**Controller alternative for `publish` only.** For a paired dashboard Create,
+add `writer_publication_approvals` to `--tenant-deployments-file` and restart
+the controller. Each list entry contains only `operation_id` (the original
+Create ID) and `request` (the complete object above, not a filename). Never
+put a token or an acknowledgement of loss in the request. Omit the array
+or set it to `[]` to disable the worker. IDs must be unique and disjoint
+from `installer_delivery_approvals` and `pending_writer_renewals`.
+
+The controller waits for credential acknowledgement, verifies the original
+reservation, signer, pinned reader trust, seed and policy under its existing
+lock, and archives the seed. It checks one approval at a time, independently
+of Pending renewal. Audit actor `worker:writer-publication` records attempts,
+not success. Watch for `tenant_writer_publication_failed` and check the
+Create's `next_step` for loss review. A failed journal
+write after profile selection can be reconciled with the same approval.
+The worker stops processing that entry after verified publication. Remove
+the entry before transfer. To retrieve the report, stop the controller and
+run the CLI above with the **unchanged** `publish` request. This rechecks
+the archived seed; it does not create another one.
 
 `published` means the encrypted epoch-1 seed is archived, not that an app is
 serving. Review `bootstrap.report` independently. Loss is **unknown**, not
@@ -2827,8 +2847,8 @@ restart the controller. Each entry has exactly two fields:
 
 Use distinct controller and writer managed identities at the default Azure
 endpoints. The controller identity comes from the same read as the control
-store. Duplicate operations, overlap with `installer_delivery_approvals`
-and other steps fail startup. Omitting the array or setting it to `[]`
+store. Duplicate operations, overlap with `installer_delivery_approvals` or
+`writer_publication_approvals`, and other steps fail startup. Omitting the array or setting it to `[]`
 disables successor renewal. It does not enable `refresh_pending_installers`.
 
 The worker runs through at most eight candidates per batch, stops starting

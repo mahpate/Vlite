@@ -118,6 +118,19 @@ fn bootstrap_cannot_follow_a_legacy_installer_or_take_an_unfenced_step() {
     assert_eq!(d.ops.journal(op).unwrap(), journal);
 }
 
+fn publication(input: &Value) -> bootstrap_writer::Publication {
+    bootstrap_writer::Publication::new(serde_json::from_value(input.clone()).unwrap()).unwrap()
+}
+
+pub(super) fn with_publication(mut d: Deployments, op: &str, input: &Value) -> Deployments {
+    d.writer_publications = Some(WriterPublications {
+        controller: "66666666-7777-4888-8999-aaaaaaaaaaaa".into(),
+        approvals: BTreeMap::from([(op.to_owned(), publication(input))]),
+        worker: control_state::PollThread::default(),
+    });
+    d
+}
+
 fn issue(rest: &mut Fixture, mut d: Deployments, name: &str) -> (Intent, Value) {
     d.auto_seed_installer = true;
     let d = Arc::new(d);
@@ -168,6 +181,15 @@ fn issue(rest: &mut Fixture, mut d: Deployments, name: &str) -> (Intent, Value) 
         .unwrap_err()
     };
     assert_eq!(refuse(&input).code, "credential_delivery_unacknowledged");
+    assert_eq!(
+        publication(&input)
+            .publish(&d, None, op, |_| panic!(
+                "unacknowledged archive connection"
+            ))
+            .unwrap_err()
+            .code,
+        "credential_delivery_unacknowledged"
+    );
     let quote = rt.block_on(rest.status(op));
     let (status, accepted) = rt.block_on(rest.action(
         &quote,
@@ -181,6 +203,7 @@ fn issue(rest: &mut Fixture, mut d: Deployments, name: &str) -> (Intent, Value) 
         ("ack_irreversible", json!(false)),
         ("request_digest", json!(sha256_hex(b"another"))),
         ("step", json!({"kind":"publish","acknowledgement":{}})),
+        ("step", json!({"kind":"publish_paired"})),
         ("step", json!({"kind":"transfer"})),
         (
             "step",
@@ -782,8 +805,8 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
     let mut rest = fixture_with(false, Some(TOKEN));
     let admin = open(&rest.memory, dir.path());
     let (intent, input) = issue(&mut rest, admin, "contoso");
-    let d = open(&rest.memory, dir.path());
     let op = &intent.operation_id;
+    let d = with_publication(open(&rest.memory, dir.path()), op, &input);
     let tenant = &intent.tenant_id;
     let fence = seed_fence(&d.ops, op).unwrap();
     let handoff = seed::published(&d.ops, d.handoff().unwrap(), op).unwrap();
@@ -816,6 +839,58 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
     let execute = |value: &Value| {
         bootstrap_writer::execute(&d, None, op, value.to_string().as_bytes(), connect)
     };
+    let schedule = || {
+        d.publish_candidate(op, |d, op, approval, _| {
+            approval.publish(d, None, op, connect)
+        })
+    };
+    let delivery = d.ops.name(op, "delivery.json");
+    let acknowledged = rest.memory.raw(&delivery).unwrap();
+    rest.memory.remove(&delivery);
+    assert!(
+        !d.publish_candidate(op, |_, _, _, _| panic!("no acknowledgement"))
+            .unwrap()
+    );
+    rest.memory.set_raw(&delivery, &acknowledged);
+    let trust = d.ops.name(op, "reader-trust.json");
+    let pin = rest.memory.raw(&trust).unwrap();
+    rest.memory.remove(&trust);
+    assert!(schedule().is_err());
+    assert!(
+        rest.memory.raw(&trust).is_none(),
+        "never provision missing trust"
+    );
+    rest.memory.set_raw(&trust, b"{}");
+    assert_eq!(schedule().unwrap_err().code, "reader_trust_mismatch");
+    rest.memory.set_raw(&trust, &pin);
+    let refused = publication(&input).publish(&d, None, op, |target| {
+        rest.memory.remove(&trust);
+        connect(target)
+    });
+    assert!(
+        refused.is_err(),
+        "trust withdrawn before irreversible selection"
+    );
+    assert!(rest.memory.raw(&trust).is_none());
+    rest.memory.set_raw(&trust, &pin);
+    for (field, value) in [
+        ("expected_lifecycle_generation", json!(generation + 1)),
+        ("validator", json!("aaaaaaaaaaaa")),
+        ("request_digest", json!("0".repeat(64))),
+        ("policy", {
+            let mut policy = input["policy"].clone();
+            policy["target"]["prefix"] = json!("tenants/other/");
+            policy
+        }),
+    ] {
+        let mut stale = input.clone();
+        stale[field] = value;
+        assert!(
+            publication(&stale)
+                .publish(&d, None, op, |_| panic!("stale {field}"))
+                .is_err()
+        );
+    }
     let mut other = Admitted {
         policy: policy.policy.clone(),
         revision: policy.revision,
@@ -858,9 +933,13 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
         1,
         1,
     );
-    assert!(execute(&input).is_err());
+    assert!(schedule().is_err());
     let published = record();
     assert_eq!(published.record.epoch, 1);
+    assert_eq!(
+        rest.snapshot().writer_profile(tenant),
+        Some(WriterProfile::DisposableV1)
+    );
     assert_eq!(
         d.ops.journal(op).unwrap().steps[1].outcome,
         StepOutcome::Uncertain {}
@@ -869,11 +948,31 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
     let held = rest.memory.raw(&binding).unwrap();
     rest.memory.remove(&binding);
     assert!(
-        execute(&input).is_err(),
+        schedule().is_err(),
         "publication already implies a bound target"
     );
     assert!(rest.memory.raw(&binding).is_none());
     rest.memory.set_raw(&binding, &held);
+    let mut changed = input.clone();
+    changed["policy"]["disposable_writer"]["max_unarchived_commits"] = json!(9);
+    assert!(
+        publication(&changed)
+            .publish(&d, None, op, connect)
+            .is_err()
+    );
+    assert_eq!(
+        d.ops.journal(op).unwrap().steps[1].outcome,
+        StepOutcome::Uncertain {}
+    );
+    let archived = data.names();
+    assert!(schedule().unwrap());
+    assert!(matches!(
+        d.ops.journal(op).unwrap().steps[1].outcome,
+        StepOutcome::Settled { .. }
+    ));
+    assert_eq!(record(), published);
+    assert_eq!(data.names(), archived);
+    assert_eq!(fs::read(&key).unwrap(), original);
     let Outcome::Published(report) = run(None).unwrap() else {
         panic!()
     };
@@ -1079,6 +1178,11 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
     assert_eq!(second, landed);
     assert_eq!(second.record.base, first.record.head);
     assert_eq!(second.record.epoch, 2);
+    assert!(
+        schedule().is_err(),
+        "a publication grant cannot follow transfer"
+    );
+    assert_eq!(record(), second);
     assert!(second.record.writer_id.is_none() && second.record.head.is_none());
     let state = rest.snapshot();
     assert_eq!(
@@ -2170,6 +2274,68 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
     let (intent, mut input) = issue(&mut rest, admin, "bootstrap");
     let op = &intent.operation_id;
     let tenant = &intent.tenant_id;
+    {
+        let d = Arc::new(with_publication(reopen(), op, &input));
+        let log = Arc::new(audit::Log::open(dir.path()).unwrap());
+        let worker_log = log.clone();
+        let admin = dir.path().to_owned();
+        d.start_publications_over(move |d, op, approval, controller| {
+            model_overlay(&admin);
+            assert_eq!(controller, "66666666-7777-4888-8999-aaaaaaaaaaaa");
+            approval.publish(d, Some(&worker_log), op, local_sets)
+        })
+        .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !matches!(
+            d.ops.journal(op).unwrap().steps.get(1).map(|s| &s.outcome),
+            Some(StepOutcome::Settled { .. })
+        ) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no scheduled publication"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        std::thread::sleep(PENDING_INTERVAL + std::time::Duration::from_millis(500));
+        d.stop_pending();
+        let entries = log.tail(20).unwrap();
+        let events: Vec<_> = entries
+            .iter()
+            .filter(|e| e["actor"] == "worker:writer-publication")
+            .collect();
+        assert_eq!(events.len(), 1, "settled publication must quiesce");
+        let mut event = events[0].clone();
+        assert!(
+            event
+                .as_object_mut()
+                .unwrap()
+                .remove("unix_ms")
+                .unwrap()
+                .is_u64()
+        );
+        assert_eq!(
+            event,
+            json!({
+                "event":"tenant_deployment_action", "operation_id":op,
+                "actor":"worker:writer-publication", "action":"bootstrap-writer-publish"
+            })
+        );
+        assert_eq!(d.ops.journal(op).unwrap().steps.len(), 2);
+        assert!(reserved_create(&d.objects.read().unwrap().0, &intent));
+        assert!(d.ops.terminal(op).unwrap().is_none());
+        assert!(!seed::custody::delivery::recorded(&d.ops, op).unwrap());
+        let target: Target = serde_json::from_value(input["policy"]["target"].clone()).unwrap();
+        assert_eq!(
+            connect(&target)
+                .unwrap()
+                .read_authority()
+                .unwrap()
+                .unwrap()
+                .record
+                .epoch,
+            1
+        );
+    }
     let execute = |value: &Value| {
         let d = reopen();
         let log = audit::Log::open(dir.path()).unwrap();
