@@ -2234,6 +2234,17 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   the timestamped replica log and assignment activity confirmed the read
   during the grant. The assignment and Job are gone. Do not infer standing
   access, instantaneous revocation or storage admission from this test.
+  In `5b78239d2c6848e9b3179b683f4723e1` (2026-12-23, `c0d8d60d`),
+  the locked managed controller's eleven storage fields matched the
+  offline CLI for a manually approved 96-byte encrypted seed. Withdrawal
+  blocked review, the one-byte-short budget failed and the six-file
+  deployment review was idempotent. The ordinary CLI saw 25 managed quota
+  denials before an environment-only Reader grant propagated. Preflight
+  confirmed one app, 1,000 millicores and 2,048 MiB with overlap. Removing
+  the test operator record blocked preflight again. Delivery still refused
+  `encrypted_capacity_unqualified` without an intent or ARM mutation.
+  Both prefixes were emptied, the grant and Job removed and the protected
+  inventory verified. No serving or representative-load evidence.
 - **Successor delivery (partial):** `deliver_writer` reconstructs the reviewed
   file set and binds its create-only intent to the deployment review digest
   and version. Only a separate test admission currently permits dispatch.

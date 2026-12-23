@@ -3099,6 +3099,29 @@ send credentials, create an app or write a delivery intent. An existing
 delivery intent, a changed review version or a changed or expired preflight
 record invalidates the check. Both `qualified` and `deployable` stay false.
 
+**Managed preflight observation (not qualification).** On 2026-12-23,
+West US 2 Consumption Job `5b78239d2c6848e9b3179b683f4723e1` ran the
+ordinary `c0d8d60d` server with managed Blob access, 0.5 CPU, 1 GiB memory
+and ext4 `EmptyDir`. After paired HTTPS Create, acknowledgement, transfer
+and manual `/1` configuration approval, the controller retained its lock
+and returned the same storage review twice. Withdrawing the private
+configuration returned `capacity_review_unbound`; restoring it recovered
+the original result. All 30 Blob entries and their ETags were unchanged.
+After controller shutdown, all eleven fields matched the CLI. For this
+96-byte seed, the CLI accepted 95,940,896 bytes and refused one byte less.
+Repeating the six-file deployment review preserved its bytes and ETag.
+
+With an isolated compute-only operator record, the ordinary CLI reported
+25 usage denials (403) before `writer_preflight_checked` at 20:06:57 UTC.
+The Activity Log places the temporary environment Reader grant at 20:01:49
+and its removal at 20:07:13. The reported peak was one app, 1,000 millicores
+and 2,048 MiB including overlap. Removing the operator record restored
+`qualification_missing`. Delivery refused `encrypted_capacity_unqualified`
+without an intent. The writer image was declared, not deployed. Cleanup
+removed three data and 28 coordination entries, verified both prefixes
+empty and retired the Job. This does not establish standing permission,
+effective disk quota, a serving writer or a tenant route.
+
 **Writer delivery is not enabled on Azure.** The separate `deliver_writer`
 step uses the same fields with only `kind` changed. Missing or changed
 review evidence is refused, not repaired. Even after a successful preflight,
