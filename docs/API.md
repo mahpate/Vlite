@@ -1235,7 +1235,9 @@ not start without that read. In this mode:
   backend therefore serves several tenants, each confined to its own scope. A
   dedicated backend serves only its tenant.
 * The poll thread raises the minimum accepted `A` to every generation it
-  confirms, whether or not requests arrive. An envelope minted before a
+  confirms, whether or not requests arrive. Authentication and `/ready`
+  also enforce the generation of the snapshot or projection they read,
+  even before the poll notification arrives. An envelope minted before a
   revocation is refused once the backend has polled. A copy older than
   `s_ctl_ms` or an unreadable local elapsed clock fails closed (503
   `control_state_stale`). A generation lower than one already seen is

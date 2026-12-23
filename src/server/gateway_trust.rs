@@ -401,7 +401,7 @@ impl Trust {
     }
 
     /// A projection view over `reader`, which the test polls itself.
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(test)]
     pub(super) fn for_projection_test(
         verifier: Verifier,
         reader: Arc<Reader>,
@@ -440,6 +440,9 @@ impl Trust {
         let (grant, witness) = match &self.view {
             View::Full(feed) => {
                 let snapshot = feed.current()?;
+                // The cache can be visible before the poll callback runs.
+                // Enforce at least the generation used for this decision.
+                self.verifier.raise_minimum(snapshot.generation());
                 let grant = self
                     .verifier
                     .verify_with(token, now, |tenant| {
@@ -459,6 +462,7 @@ impl Trust {
             }
             View::Projection(reader) => {
                 let (projection, mut witness) = reader.witnessed()?;
+                self.verifier.raise_minimum(projection.source_generation());
                 let grant = self
                     .verifier
                     .verify_with_probe(
@@ -518,6 +522,7 @@ impl Trust {
                 (projection.source_generation(), pending, witness)
             }
         };
+        self.verifier.raise_minimum(generation);
         let mut body = json!({"status":"ready","generation":generation,
             "minimum_generation":self.verifier.minimum()});
         // The control worker's readiness proof binds this echo to its own

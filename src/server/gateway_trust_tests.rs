@@ -380,6 +380,9 @@ async fn backend_holds_the_highest_generation_and_accepts_rotation_overlap() {
         (status, body["error"]["code"].as_str()),
         (StatusCode::UNAUTHORIZED, Some("envelope_stale"))
     );
+    let (_, body) = call(&router, "GET", "/ready", &[]).await;
+    assert_eq!(body["generation"], 1);
+    assert_eq!(body["minimum_generation"], 3);
 }
 
 /// OD-004: a gateway forwards a signed-in dashboard user as a `user:`
@@ -563,6 +566,61 @@ fn a_projection_backend_does_not_start_without_a_readable_projection() {
         Ok(_) => panic!("a projection backend started without its projection"),
         Err(error) => assert!(error.starts_with("projection_unavailable: "), "{error}"),
     }
+}
+
+/// Poll manually, leaving the poller's notification to the verifier
+/// outstanding. Neither request path may depend on that notification.
+#[tokio::test]
+async fn a_new_projection_applies_before_the_poll_callback() {
+    use tenant_provisioning::projection::{Reader, tests as fixture};
+    let key = env::signer("k1", 1);
+    let mut backend = service();
+    let lineage = backend.lineage.unwrap();
+    let memory = fixture::world(false, lineage);
+    let pending = fixture::pending(AUDIENCE, lineage);
+    let publisher = fixture::publisher(&memory);
+    let source = Objects::new(memory.clone(), fixture::SOURCE);
+    let reader =
+        Arc::new(Reader::new(memory, fixture::NAME, fixture::T, fixture::S_CTL, None).unwrap());
+    let publish = || {
+        publisher.publish(fixture::T, Some(&pending), now).unwrap();
+        reader.poll().unwrap()
+    };
+    assert_eq!(publish(), 2);
+    backend.trust = Some(Arc::new(Trust::for_projection_test(
+        verifier(&[&key], 2),
+        reader.clone(),
+        AUDIENCE,
+    )));
+    let router = router(backend);
+    let get = async |generation| {
+        let token = key
+            .sign(&claims_for(
+                fixture::VALIDATOR,
+                Some(fixture::T),
+                lineage,
+                &[credentials::Op::Read],
+                generation,
+            ))
+            .unwrap();
+        let headers = [(principal_envelope::HEADER, token.as_str())];
+        call(&router, "GET", "/v1/collections", &headers).await
+    };
+    assert_eq!(get(2).await.0, StatusCode::OK);
+
+    source.update(now(), |c| Ok(c.clone())).unwrap();
+    assert_eq!(publish(), 3);
+    let (status, body) = get(2).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["error"]["code"], "envelope_stale");
+    assert_eq!(get(3).await.0, StatusCode::OK);
+
+    source.update(now(), |c| Ok(c.clone())).unwrap();
+    assert_eq!(publish(), 4);
+    let (status, body) = call(&router, "GET", "/ready", &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["generation"], 4);
+    assert_eq!(body["minimum_generation"], 4);
 }
 
 /// Polls `router`'s `/ready` until `done` holds (at most 5 s).
