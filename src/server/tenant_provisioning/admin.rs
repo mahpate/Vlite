@@ -63,6 +63,7 @@ pub(in crate::server) struct Deployments {
     /// Configured `pending_writer_renewals` and the controller identity
     /// read with the control store; never installer delivery authority.
     writer_renewals: Option<(String, BTreeMap<String, bootstrap_writer::Renewal>)>,
+    writer_initializations: BTreeMap<String, String>,
     #[cfg(all(test, target_os = "linux"))]
     loopback: std::sync::OnceLock<bootstrap_writer::Loopback>,
     /// The control target a serving process was opened over, whose
@@ -96,6 +97,7 @@ impl Deployments {
             legacy_refresh: false,
             writer_publications: None,
             writer_renewals: None,
+            writer_initializations: BTreeMap::new(),
             #[cfg(all(test, target_os = "linux"))]
             loopback: std::sync::OnceLock::new(),
             control: None,
@@ -212,7 +214,7 @@ impl Deployments {
             },
             move |d, op, renewal| {
                 let (controller, _) = d.writer_renewals.as_ref().ok_or_else(state_invalid)?;
-                bootstrap_writer::renew(d, renewal_log.as_deref(), op, renewal, |target| {
+                bootstrap_writer::refresh(d, renewal_log.as_deref(), op, renewal, |target| {
                     bootstrap_writer::archive(target, controller)
                 })
             },
@@ -465,8 +467,8 @@ impl Deployments {
         {
             return Ok(());
         }
-        // A configured renewal only repeats its exact request over the
-        // original reserved slot after the disposable writer transfer.
+        // Both initialization and renewal need the original reserved
+        // slot after the disposable writer transfer.
         if let Some(renewal) = self.writer_renewals.as_ref().and_then(|(_, r)| r.get(op)) {
             let loaded = self.ops.load(op)?;
             let intent = &loaded.intent;
@@ -556,6 +558,7 @@ pub struct TenantDeploymentsConfig {
     installer_delivery_approvals: BTreeMap<String, String>,
     writer_publication_approvals: BTreeMap<String, bootstrap_writer::Publication>,
     pending_writer_renewals: BTreeMap<String, bootstrap_writer::Renewal>,
+    pending_writer_initializations: BTreeMap<String, String>,
     ready: Option<super::ready::Config>,
 }
 
@@ -579,6 +582,13 @@ struct WriterGrant {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct PendingInitialization {
+    operation_id: String,
+    approval_sha256: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ConfigFile {
     target_file: PathBuf,
     object: String,
@@ -592,6 +602,8 @@ struct ConfigFile {
     writer_publication_approvals: Vec<WriterGrant>,
     #[serde(default)]
     pending_writer_renewals: Vec<WriterGrant>,
+    #[serde(default)]
+    pending_writer_initializations: Vec<PendingInitialization>,
     #[serde(default)]
     shared_key_file: Option<PathBuf>,
     #[serde(default)]
@@ -652,6 +664,19 @@ impl TenantDeploymentsConfig {
                 ));
             }
         }
+        let mut initializations = BTreeMap::new();
+        for entry in file.pending_writer_initializations {
+            if !renewals.contains_key(&entry.operation_id)
+                || !is_hex(&entry.approval_sha256, 64)
+                || initializations
+                    .insert(entry.operation_id, entry.approval_sha256)
+                    .is_some()
+            {
+                return Err(runtime_invalid(
+                    "each pending writer initialization needs a unique matching renewal and exact configuration approval digest",
+                ));
+            }
+        }
         if matches!(file.ready, Some(super::ready::Config::Successor)) && renewals.is_empty() {
             return Err(runtime_invalid(
                 "successor readiness requires pending_writer_renewals",
@@ -664,6 +689,7 @@ impl TenantDeploymentsConfig {
             installer_delivery_approvals: approvals,
             writer_publication_approvals: publications,
             pending_writer_renewals: renewals,
+            pending_writer_initializations: initializations,
             ready: file.ready,
         })
     }
@@ -744,6 +770,7 @@ impl TenantDeploymentsConfig {
             legacy_refresh: self.refresh_pending_installers,
             writer_publications,
             writer_renewals,
+            writer_initializations: self.pending_writer_initializations,
             control: Some(self.source),
             ..deployments
         })))
@@ -8371,6 +8398,26 @@ mod tests {
         .unwrap();
         assert_eq!(both.installer_delivery_approvals.len(), 1);
         assert_eq!(both.pending_writer_renewals.len(), 1);
+        let init = json!({"operation_id":"a".repeat(32),"approval_sha256":"c".repeat(64)});
+        let initial = json!({"pending_writer_renewals":[renewal(json!({}))],
+            "pending_writer_initializations":[init]});
+        assert!(
+            write(initial.clone()).is_ok(),
+            "a separate initial grant must pair with a renewal"
+        );
+        assert!(write(json!({"pending_writer_initializations":[init]})).is_err());
+        for invalid in [
+            Value::Null,
+            json!([init, init]),
+            json!([{"operation_id":"c".repeat(32),"approval_sha256":"c".repeat(64)}]),
+            json!([{"operation_id":"a".repeat(32),"approval_sha256":"*"}]),
+            json!([{"operation_id":"a".repeat(32),"approval_sha256":"C".repeat(64)}]),
+            json!([{"operation_id":"a".repeat(32),"approval_sha256":"c".repeat(64),"request":request}]),
+        ] {
+            let mut bad = initial.clone();
+            bad["pending_writer_initializations"] = invalid;
+            assert!(write(bad).is_err());
+        }
         let mut extra = renewal(json!({}));
         extra["note"] = json!(1);
         let mut step = renewal(json!({}));
@@ -8420,7 +8467,8 @@ mod tests {
         // Opening reuses bootstrap-writer's control read: the emulator,
         // shared-key fixture is refused, as is a writer acting as controller.
         let admin = directory.path().join("admin");
-        let renewals = json!({"ready":"successor","pending_writer_renewals": [renewal(json!({}))]});
+        let mut renewals = initial;
+        renewals["ready"] = json!("successor");
         let error = write(renewals.clone()).unwrap().open(&admin).err().unwrap();
         assert!(error.starts_with("invalid_target"), "{error}");
         let managed = directory.path().join("managed.json");
@@ -8446,6 +8494,10 @@ mod tests {
         let (bound, renewals) = opened.0.writer_renewals.as_ref().unwrap();
         assert_eq!(bound, controller);
         assert_eq!(renewals.len(), 1);
+        assert_eq!(
+            opened.0.writer_initializations[&"a".repeat(32)],
+            "c".repeat(64)
+        );
         assert!(opened.0.pending_refresh.is_some() && !opened.0.legacy_refresh);
         drop(opened);
         // Without renewals the legacy settings open exactly as before.

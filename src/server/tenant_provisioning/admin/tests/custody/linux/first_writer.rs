@@ -1346,6 +1346,120 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
         "successor_approval_missing"
     );
     assert!(rest.memory.raw(&approval_name).is_none());
+    // Independent controller-initialization scenarios, all starting from
+    // this same sealed transfer before the manual approval below.
+    {
+        use seed::custody::first_writer::BootstrapStep;
+        let mut automatic = approve.clone();
+        automatic["step"]["controller_pending"] = json!(true);
+        execute(&automatic).unwrap();
+        assert_eq!(
+            execute(&approve).unwrap_err().code,
+            "successor_approval_conflict"
+        );
+        let approved = rest.memory.raw(&approval_name).unwrap();
+        let digest = sha256_hex(&approved);
+        let spent = d.ops.name(op, "successor-pending-initialization.json");
+        let control = Arc::new(Memory::default());
+        let local = |target: &Target| {
+            if *target == policy.policy.target {
+                return connect(target);
+            }
+            Ok(Sets::new(
+                control.clone(),
+                control.clone(),
+                false,
+                target.prefix.clone(),
+            ))
+        };
+        let initialize = |sha: &str| {
+            request.execute(
+                &d,
+                &BootstrapStep::InitializePending {
+                    acknowledgement: ack.clone(),
+                    approval_sha256: sha.into(),
+                },
+                None,
+                local,
+                || panic!("initialization must not probe"),
+                None,
+            )
+        };
+        let mut manual = launch.clone();
+        manual["step"]["kind"] = json!("publish_pending");
+        assert_eq!(
+            execute(&manual).unwrap_err().code,
+            "successor_approval_mismatch"
+        );
+        manual["step"]["kind"] = json!("initialize_pending");
+        manual["step"]["approval_sha256"] = json!(digest);
+        assert_eq!(
+            execute(&manual).unwrap_err().code,
+            "operation_request_invalid"
+        );
+        assert_eq!(
+            initialize(&"0".repeat(64)).unwrap_err().code,
+            "successor_approval_mismatch"
+        );
+        rest.memory.fault(Op::Put, &spent, Fault::Before, 0, 1);
+        assert!(initialize(&digest).is_err());
+        assert!(control.names().is_empty());
+        assert!(rest.memory.raw(&spent).is_none());
+        rest.memory.fault(Op::Put, &spent, Fault::After, 0, 1);
+        assert_eq!(
+            initialize(&digest).unwrap_err().code,
+            "pending_initialization_spent"
+        );
+        assert_eq!(
+            initialize(&digest).unwrap_err().code,
+            "pending_initialization_spent"
+        );
+        assert!(control.names().is_empty());
+        rest.memory.remove(&spent);
+        let (store, name, same) = (rest.memory.clone(), approval_name.clone(), approved.clone());
+        rest.memory
+            .hook(Op::Put, &spent, move || store.set_raw(&name, &same));
+        assert_eq!(
+            initialize(&digest).unwrap_err().code,
+            "successor_approval_mismatch"
+        );
+        assert!(control.names().is_empty());
+        assert!(rest.memory.raw(&spent).is_some());
+        rest.memory.remove(&spent);
+        control.fault(Op::Put, "projection.json", Fault::Before, 0, 1);
+        assert_eq!(
+            initialize(&digest).unwrap_err().code,
+            "projection_indeterminate"
+        );
+        assert_eq!(
+            initialize(&digest).unwrap_err().code,
+            "pending_initialization_spent"
+        );
+        assert!(control.names().is_empty());
+        rest.memory.remove(&spent);
+        control.fault(Op::Put, "projection.json", Fault::After, 0, 1);
+        assert_eq!(
+            initialize(&digest).unwrap_err().code,
+            "projection_indeterminate"
+        );
+        let [name]: [String; 1] = control.names().try_into().unwrap();
+        let original = control.get(&name, 65_536).unwrap();
+        assert_eq!(
+            initialize(&digest).unwrap_err().code,
+            "pending_initialization_spent"
+        );
+        assert_eq!(control.get(&name, 65_536).unwrap().etag, original.etag);
+        control.remove(&name);
+        assert_eq!(
+            initialize(&digest).unwrap_err().code,
+            "pending_initialization_spent"
+        );
+        assert!(control.names().is_empty());
+        assert_eq!(record(), second);
+        assert_eq!(d.ops.journal(op).unwrap(), settled);
+        rest.memory.remove(&spent);
+        rest.memory.remove(&approval_name);
+    }
     rest.memory
         .fault(Op::Put, &approval_name, Fault::Before, 0, 1);
     assert!(execute(&approve).is_err());
@@ -1359,6 +1473,23 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
     );
     assert_eq!(approved["bootstrap"]["deployable"], false);
     let saved = rest.memory.raw(&approval_name).unwrap();
+    assert_eq!(
+        request
+            .execute(
+                &d,
+                &seed::custody::first_writer::BootstrapStep::InitializePending {
+                    acknowledgement: ack.clone(),
+                    approval_sha256: sha256_hex(&saved),
+                },
+                None,
+                connect,
+                || panic!("no probe"),
+                None,
+            )
+            .unwrap_err()
+            .code,
+        "successor_approval_mismatch"
+    );
     let stored: Value = serde_json::from_slice(&saved).unwrap();
     assert_eq!(stored["operation_id"], *op);
     assert_eq!(stored["approval"], *draft);
@@ -2487,23 +2618,30 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
     assert_eq!(transferred, execute(&input));
     let mut renew = input.clone();
     renew["step"]["kind"] = json!("renew_pending");
-    let mut d = reopen().with_ready(
-        control_state::Source {
-            target_file: dir.path().join("must-not-reread.json"),
-            object: "state.json".into(),
-            shared_key_file: None,
-        },
-        crate::server::tenant_provisioning::ready::Config::Successor,
-    );
-    d.pending_refresh = Some(control_state::PollThread::default());
+    let configured = || {
+        let mut d = reopen().with_ready(
+            control_state::Source {
+                target_file: dir.path().join("must-not-reread.json"),
+                object: "state.json".into(),
+                shared_key_file: None,
+            },
+            crate::server::tenant_provisioning::ready::Config::Successor,
+        );
+        d.pending_refresh = Some(control_state::PollThread::default());
+        d.writer_renewals = Some((
+            "66666666-7777-4888-8999-aaaaaaaaaaaa".into(),
+            BTreeMap::from([(
+                op.clone(),
+                bootstrap_writer::Renewal::new(serde_json::from_value(renew.clone()).unwrap())
+                    .unwrap(),
+            )]),
+        ));
+        d
+    };
     let renewal = |request: &Value| {
         bootstrap_writer::Renewal::new(serde_json::from_value(request.clone()).unwrap()).unwrap()
     };
-    d.writer_renewals = Some((
-        "66666666-7777-4888-8999-aaaaaaaaaaaa".into(),
-        BTreeMap::from([(op.clone(), renewal(&renew))]),
-    ));
-    let d = Arc::new(d);
+    let d = configured();
     let mut readers = input.clone();
     readers["step"]["kind"] = json!("reader_plan");
     readers["step"]["reader"] = json!({
@@ -2556,6 +2694,7 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
     assert_eq!(writer["bootstrap"]["plan"]["deployable"], false);
     let mut review = launch.clone();
     review["step"]["kind"] = json!("approve_writer");
+    review["step"]["controller_pending"] = json!(true);
     review["step"]["approval"] = writer["bootstrap"]["approval_draft"].clone();
     let approved = plan(&review).unwrap();
     assert_eq!(
@@ -2689,14 +2828,52 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
     let archive = archive_target::writer(&d.ops, &loaded, &profile).unwrap();
     let bound = runtime::bind(&d.ops, op, &archive.writer_identities[0]).unwrap();
     assert_eq!(plan(&renew).unwrap_err().code, "projection_pending_changed");
-    let started = plan(&publish).unwrap();
-    assert_eq!(started["bootstrap"]["stage"], "pending_published");
-    assert_eq!(started["bootstrap"]["witness_revision"], 1);
-    assert_eq!(started["bootstrap"]["generation"], state.generation());
-    assert_eq!(started["bootstrap"]["activated"], false);
-    assert_eq!(started["bootstrap"]["deployable"], false);
+    assert_eq!(
+        plan(&publish).unwrap_err().code,
+        "successor_approval_mismatch"
+    );
+    drop(d);
+    let approved_controller = || {
+        let mut d = configured();
+        d.writer_initializations.insert(
+            op.clone(),
+            sized["bootstrap"]["approval_sha256"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        );
+        Arc::new(d)
+    };
+    let spent = {
+        let d = approved_controller();
+        let log = audit::Log::open(dir.path()).unwrap();
+        d.refresh_next_with(
+            &mut String::new(),
+            |_, _| panic!("no legacy refresh"),
+            |d, op, renewal| bootstrap_writer::refresh(d, Some(&log), op, renewal, connect),
+        )
+        .unwrap();
+        let event = log.tail(1).unwrap().pop().unwrap();
+        assert_eq!(event["actor"], "worker:writer-initialization");
+        assert_eq!(event["action"], "bootstrap-writer-initialize-pending");
+        assert_eq!(event["operation_id"], *op);
+        assert_eq!(event.as_object().unwrap().len(), 5);
+        d.ops
+            .get(&d.ops.name(op, "successor-pending-initialization.json"))
+            .unwrap()
+            .unwrap()
+    };
+    // Reopening the same locked directory with the grant still configured
+    // must yield renewal only, never a second initialization.
+    let d = approved_controller();
+    let plan = |request: &Value| {
+        bootstrap_writer::execute(&d, None, op, request.to_string().as_bytes(), connect)
+    };
     let refreshed = plan(&renew).unwrap();
     assert_eq!(refreshed["bootstrap"]["witness_revision"], 2);
+    assert_eq!(refreshed["bootstrap"]["generation"], state.generation());
+    assert_eq!(refreshed["bootstrap"]["activated"], false);
+    assert_eq!(refreshed["bootstrap"]["deployable"], false);
     assert_eq!(d.objects.read().unwrap().1, control_version);
     assert_eq!(d.ops.journal(op).unwrap(), journal);
     assert_eq!(reopened.read_authority().unwrap().unwrap(), observation);
@@ -2728,12 +2905,19 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
         d.refresh_next_with(
             &mut String::new(),
             |_, _| panic!("no legacy refresh"),
-            |d, op, renewal| bootstrap_writer::renew(d, None, op, renewal, connect),
+            |d, op, renewal| bootstrap_writer::refresh(d, None, op, renewal, connect),
         )
     };
     let renewed = etag();
     renew_now().unwrap();
     assert_ne!(etag(), renewed);
+    assert_eq!(
+        d.ops
+            .get(&d.ops.name(op, "successor-pending-initialization.json"))
+            .unwrap()
+            .unwrap(),
+        spent
+    );
     let mut stale = Vec::new();
     for (field, value) in [
         ("expected_lifecycle_generation", json!(2)),
@@ -2913,7 +3097,7 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
                 |_, _| panic!("no legacy refresh"),
                 move |d, op, renewal| {
                     model_overlay(&admin);
-                    bootstrap_writer::renew(d, None, op, renewal, local_sets)
+                    bootstrap_writer::refresh(d, None, op, renewal, local_sets)
                 },
             )
             .unwrap();

@@ -1782,8 +1782,15 @@ Optional startup settings in `--tenant-deployments-file` (not request fields):
   `bootstrap-writer` request with `step.kind: "renew_pending"`). No duplicate
   IDs or overlap with installer delivery or publication approvals. The controller and writer
   must use distinct managed identities at default Azure endpoints. This
-  [renewal worker](HA-ACA.md#successor-renewal-and-readiness) cannot publish
-  a missing admission, transfer authority or approve an installation.
+  [renewal grant](HA-ACA.md#successor-renewal-and-readiness) alone cannot
+  publish a missing admission, transfer authority or approve an installation.
+- `pending_writer_initializations` (array, default `[]`, **isolated tests only**):
+  each entry has only a unique `operation_id` from `pending_writer_renewals`
+  and `approval_sha256` (64 lowercase hex digits from `capacity_requirements`).
+  The original `approve_writer` step must have selected `controller_pending: true`.
+  Authorizes one attempt to create the initial read-only admission after
+  manual transfer, not deployment or routing. Restarting cannot restore a
+  missing or withdrawn admission after the attempt is spent.
 - `ready` (optional): a files object, `"installed"` or `"successor"`. The
   last mode requires at least one configured renewal. Changing modes requires
   restarting the controller; the caller cannot select a mode or supply files.

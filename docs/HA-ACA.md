@@ -2555,6 +2555,14 @@ a replacement. `writer_configuration_approved` still reports
 `deployable: false`: it neither approves measured capacity nor sends
 credentials, starts a replica or activates routing.
 
+Choose who will start Pending validation **on the first approval**. For
+manual `publish_pending`, omit `step.controller_pending` (the default is
+`false`). For [controller initialization](#successor-renewal-and-readiness),
+include `"controller_pending":true` in the `approve_writer` step, **not**
+in `approval_draft`. This creates a distinct configuration approval that
+refuses manual `publish_pending`. Existing approvals remain manual: retrying
+cannot switch modes, even if the control projection is now absent.
+
 To size that approved writer **before any deployment**, repeat the same
 `step.acknowledgement` with `step.kind` set to `capacity_requirements` and
 no other step fields. The command regenerates the review and requires the
@@ -2840,8 +2848,8 @@ memory) invalidate the observation. Never infer the revision's reported
 profile from the app.
 
 **Pending validation is separate from deployment.** The writer reads its
-control projection before claiming. With the configuration approval still
-intact and the original epoch-2 transfer unclaimed, use the same
+control projection before claiming. For manual initialization, with the
+configuration approval intact and the original epoch-2 transfer unclaimed, use the same
 `bootstrap-writer` request with this `step`:
 
 ```json
@@ -2862,7 +2870,7 @@ response requires checking the current projection before retrying.
 
 #### Successor renewal and readiness
 
-Run `publish_pending` explicitly **before** starting the controller. The
+In manual mode, run `publish_pending` **before** starting the controller. The
 running controller holds `VLITE_ADMIN_DIR`; another command using that
 directory will fail with `admin_dir_busy`. To keep an existing admission
 fresh, add `pending_writer_renewals` to `--tenant-deployments-file` and
@@ -2879,6 +2887,37 @@ endpoints. The controller identity comes from the same read as the control
 store. Duplicate operations, overlap with `installer_delivery_approvals` or
 `writer_publication_approvals`, and other steps fail startup. Omitting the array or setting it to `[]`
 disables successor renewal. It does not enable `refresh_pending_installers`.
+
+For **controller initialization**, skip `publish_pending`. After manual
+transfer and configuration approval with `controller_pending: true`, keep
+the renewal entry above and add this field to the same startup file:
+
+```json
+{
+  "pending_writer_initializations": [
+    {
+      "operation_id": "<same Create operation as the renewal>",
+      "approval_sha256": "<bootstrap.approval_sha256 from capacity_requirements>"
+    }
+  ]
+}
+```
+
+Use the configuration approval digest, **not** the deployment approval
+digest. Omission or `[]` gives no initialization authority. Each entry
+must match a unique renewal and cannot supply a separate request. The
+worker uses that renewal's original acknowledgement, validator and policy.
+It checks the sealed, unclaimed epoch-2 transfer, custody and configuration
+before recording a single attempt in `successor-pending-initialization.json`
+under the Create. Only a confirmed new record permits a conditional create
+of an absent projection. The audit action `bootstrap-writer-initialize-pending`
+records an attempt, not success.
+
+If the attempt record exists, including after a lost response or restart,
+only renewal of an existing matching witness is possible. If the projection
+is missing, different or withdrawn, stop and reconcile the operation;
+**do not delete the attempt or change the approval**. This step cannot
+accept loss, transfer authority, deploy the writer or activate a route.
 
 The worker runs through at most eight candidates per batch, stops starting
 new work after one second and waits one second between batches. It checks

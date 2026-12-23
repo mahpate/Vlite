@@ -2195,6 +2195,15 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   The bounded worker and authenticated REST readiness check share the
   admin-directory lock and serialize on the same Create. Renewal cannot
   authorize initial publication, transfer or delivery.
+- **Controller initialization:** only an original `approve_writer` with
+  `controller_pending: true` selects controller instead of manual bootstrap.
+  Keep prior approvals manual. Require a separate `pending_writer_initializations`
+  entry binding the exact configuration SHA-256 and a matching configured
+  renewal. On the sealed, unclaimed E2, consume the attempt by create-only
+  record before creating an absent witness. Revalidate the record and
+  approval versions, custody and source. Conflicts, uncertain applied writes,
+  restart and withdrawal must not authorize another initial write. Subsequent
+  passes can only renew a matching admission. No ARM or activation authority.
 - **Successor observation:** `probe_writer` requires the verified claim,
   first head, installed policy, reviewed capacity linkage and an existing
   Pending witness. Check the internal ARM origin and latest ready revision

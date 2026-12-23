@@ -353,6 +353,7 @@ fn read(
 enum Publication {
     Explicit,
     Bootstrap,
+    Initial,
     Renewal,
 }
 
@@ -465,6 +466,17 @@ impl Publisher {
         self.update(tenant, Some(pending), Publication::Bootstrap, wall, check)
     }
 
+    /// A one-shot grant can create only the very first witness.
+    pub(super) fn initialize_pending(
+        &self,
+        tenant: &str,
+        pending: &Pending,
+        wall: impl Fn() -> u64,
+        check: impl FnOnce(&Snapshot) -> Result<(), ApiError>,
+    ) -> Result<Projection, ApiError> {
+        self.update(tenant, Some(pending), Publication::Initial, wall, check)
+    }
+
     /// A periodic refresh has no authority to start or restore admission.
     pub(super) fn renew_pending(
         &self,
@@ -502,7 +514,9 @@ impl Publisher {
         if !matches!(publication, Publication::Explicit)
             && match &current {
                 None => matches!(publication, Publication::Renewal),
-                Some((old, _, _)) => old.admission != admission,
+                Some((old, _, _)) => {
+                    matches!(publication, Publication::Initial) || old.admission != admission
+                }
             }
         {
             return Err(conflict(
@@ -1589,7 +1603,9 @@ pub(in crate::server) mod tests {
         assert_eq!(code(renew()), "projection_pending_changed");
         assert!(memory.raw(NAME).is_none());
         let bootstrap = || p.bootstrap_pending(T, &pending, || 1_000, |_| Ok(()));
-        bootstrap().unwrap();
+        let initial = || p.initialize_pending(T, &pending, || 1_000, |_| Ok(()));
+        assert_eq!(initial().unwrap().witness_revision(), 1);
+        assert_eq!(code(initial()), "projection_pending_changed");
         bootstrap().unwrap();
         let mut other = pending.clone();
         other.validator = "aaaaaaaaaaaa".into();
@@ -1605,6 +1621,7 @@ pub(in crate::server) mod tests {
         );
         assert_eq!(code(raced), "projection_conflict");
         let withdrawn = memory.raw(NAME).unwrap();
+        assert_eq!(code(initial()), "projection_pending_changed");
         assert_eq!(code(renew()), "projection_pending_changed");
         assert_eq!(code(bootstrap()), "projection_pending_changed");
         assert_eq!(memory.raw(NAME).unwrap(), withdrawn);
@@ -1626,6 +1643,12 @@ pub(in crate::server) mod tests {
             Ok(())
         };
         assert_eq!(
+            code(p.initialize_pending(T, &pending, wall, check)),
+            "projection_stale"
+        );
+        assert!(memory.raw(NAME).is_none());
+        time.set(1_000);
+        assert_eq!(
             code(p.bootstrap_pending(T, &pending, wall, check)),
             "projection_stale"
         );
@@ -1642,6 +1665,41 @@ pub(in crate::server) mod tests {
             assert_eq!(code(result), "projection_stale");
             assert_eq!(memory.raw(NAME), original);
         }
+    }
+
+    #[test]
+    fn initial_publication_pins_absence_and_rechecks_the_source() {
+        let memory = world(false, 0x1234);
+        let p = publisher(&memory);
+        let pending = pending("backend-t", 0x1234);
+        let raced = p.initialize_pending(
+            T,
+            &pending,
+            || 1_000,
+            |_| p.publish(T, None, || 1_000).map(drop),
+        );
+        assert_eq!(code(raced), "projection_conflict");
+        let withdrawn = memory.raw(NAME).unwrap();
+        assert_eq!(
+            code(p.initialize_pending(T, &pending, || 1_001, |_| Ok(()))),
+            "projection_pending_changed"
+        );
+        assert_eq!(memory.raw(NAME).unwrap(), withdrawn);
+
+        let memory = world(false, 0x1234);
+        let p = publisher(&memory);
+        let raced = p.initialize_pending(
+            T,
+            &pending,
+            || 1_000,
+            |_| {
+                p.source()
+                    .update(2, |c| c.request_cancel(T, OP, 1))
+                    .map(drop)
+            },
+        );
+        assert_eq!(code(raced), "projection_source_changed");
+        assert!(memory.raw(NAME).is_none());
     }
 
     #[test]

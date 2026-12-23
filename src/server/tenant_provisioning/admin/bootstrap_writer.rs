@@ -147,6 +147,49 @@ impl Renewal {
 
 const RENEWAL_ACTOR: &str = "worker:writer-renewal";
 
+/// A separate startup grant may spend one initialization attempt. Even a
+/// lost response leaves only ordinary, predecessor-bound renewal on restart.
+pub(super) fn refresh(
+    d: &Deployments,
+    log: Option<&audit::Log>,
+    operation: &str,
+    renewal: &Renewal,
+    connect: impl Fn(&Target) -> Result<Sets, ApiError>,
+) -> Result<(), ApiError> {
+    if let Some(digest) = d.writer_initializations.get(operation)
+        && seed::custody::first_writer::initialization_unused(&d.ops, operation)?
+    {
+        let intent = load(d, operation)?;
+        let request = renewal.review.request(&intent)?;
+        if !audit_event(
+            log,
+            action_event(
+                "worker:writer-initialization",
+                operation,
+                "bootstrap-writer-initialize-pending",
+            ),
+        ) {
+            return Err(internal(
+                "cannot audit the initial pending writer admission",
+            ));
+        }
+        return request
+            .execute(
+                d,
+                &Step::InitializePending {
+                    acknowledgement: renewal.acknowledgement.clone(),
+                    approval_sha256: digest.clone(),
+                },
+                None,
+                connect,
+                || Err(proof_refused()),
+                None,
+            )
+            .map(drop);
+    }
+    renew(d, log, operation, renewal, connect)
+}
+
 /// The pending worker's renewal: the operator's exact request through the
 /// same checked step, never a probe, publication, transfer or installer.
 pub(super) fn renew(
@@ -379,7 +422,9 @@ pub(super) fn execute_over<'a>(
     };
     let action = match &input.step {
         Step::Publish {} => "bootstrap-writer-publish",
-        Step::PublishPaired | Step::ReviewPaired => return Err(state_invalid()),
+        Step::PublishPaired | Step::ReviewPaired | Step::InitializePending { .. } => {
+            return Err(state_invalid());
+        }
         Step::Transfer { .. } => "bootstrap-writer-transfer",
         Step::WriterPlan { .. } => "bootstrap-writer-plan",
         Step::ApproveWriter { .. } => "bootstrap-writer-approve-configuration",

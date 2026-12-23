@@ -24,6 +24,15 @@ pub(in crate::server::tenant_provisioning) use probe::Probe;
 const BOOTSTRAP: &str = "seed-bootstrap";
 const TRANSFER: &str = "seed-bootstrap-transfer";
 const APPROVAL: &str = "successor-approval.json";
+const INITIALIZATION: &str = "successor-pending-initialization.json";
+
+pub(in crate::server::tenant_provisioning) fn initialization_unused(
+    ops: &Operations,
+    op: &str,
+) -> Result<bool, ApiError> {
+    Ok(ops.get(&ops.name(op, INITIALIZATION))?.is_none())
+}
+
 /// The total ephemeral storage ACA documents for a Consumption replica,
 /// which its EmptyDir volumes share with the container, for each exact
 /// supported writer or reader size. Any other size fails closed.
@@ -156,6 +165,8 @@ pub(in crate::server::tenant_provisioning) enum BootstrapStep {
     ApproveWriter {
         acknowledgement: TransferAcknowledgement,
         approval: WriterApproval,
+        #[serde(default)]
+        controller_pending: bool,
     },
     ApproveDeployment {
         acknowledgement: TransferAcknowledgement,
@@ -190,6 +201,11 @@ pub(in crate::server::tenant_provisioning) enum BootstrapStep {
     PublishPending {
         acknowledgement: TransferAcknowledgement,
     },
+    #[serde(skip)]
+    InitializePending {
+        acknowledgement: TransferAcknowledgement,
+        approval_sha256: String,
+    },
     RenewPending {
         acknowledgement: TransferAcknowledgement,
     },
@@ -215,18 +231,39 @@ pub(in crate::server::tenant_provisioning) struct WriterApproval {
 
 impl WriterApproval {
     /// The exact record an approval of this create keeps.
-    fn bytes(&self, intent: &Intent) -> Result<Vec<u8>, ApiError> {
-        serde_json::to_vec(&json!({
+    fn bytes(&self, intent: &Intent, controller_pending: bool) -> Result<Vec<u8>, ApiError> {
+        let mut record = json!({
             "schema":"vlite.seed-successor-approval/1",
             "operation_id":intent.operation_id, "request_digest":intent.request_digest,
             "tenant_id":intent.tenant_id, "approval":self
-        }))
-        .map_err(internal)
+        });
+        if controller_pending {
+            record["schema"] = json!("vlite.seed-successor-approval/2");
+            record["controller_pending"] = json!(true);
+        }
+        serde_json::to_vec(&record).map_err(internal)
     }
 
-    fn record(&self, ops: &Operations, intent: &Intent) -> Result<(), ApiError> {
+    // The original create-only approval selects the sole initializer. Older
+    // approvals may already have had a witness which was later deleted.
+    fn controller_pending(&self, intent: &Intent, bytes: &[u8]) -> Result<bool, ApiError> {
+        if bytes == self.bytes(intent, false)? {
+            Ok(false)
+        } else if bytes == self.bytes(intent, true)? {
+            Ok(true)
+        } else {
+            Err(approval_mismatch())
+        }
+    }
+
+    fn record(
+        &self,
+        ops: &Operations,
+        intent: &Intent,
+        controller_pending: bool,
+    ) -> Result<(), ApiError> {
         let name = ops.name(&intent.operation_id, APPROVAL);
-        let bytes = self.bytes(intent)?;
+        let bytes = self.bytes(intent, controller_pending)?;
         ops.create(&name, &bytes)?;
         if ops.get(&name)?.ok_or_else(indeterminate)?.0 != bytes {
             return Err(conflict(
@@ -236,6 +273,13 @@ impl WriterApproval {
         }
         Ok(())
     }
+}
+
+fn initialization_spent() -> ApiError {
+    conflict(
+        "pending_initialization_spent",
+        "the initial pending admission cannot be retried; inspect the existing witness",
+    )
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -555,6 +599,9 @@ impl Request<'_> {
             BootstrapStep::Transfer { acknowledgement }
             | BootstrapStep::WriterPlan { acknowledgement }
             | BootstrapStep::PublishPending { acknowledgement }
+            | BootstrapStep::InitializePending {
+                acknowledgement, ..
+            }
             | BootstrapStep::RenewPending { acknowledgement }
             | BootstrapStep::ProbeWriter { acknowledgement }
             | BootstrapStep::CapacityRequirements { acknowledgement }
@@ -581,6 +628,7 @@ impl Request<'_> {
             step,
             BootstrapStep::WriterPlan { .. }
                 | BootstrapStep::PublishPending { .. }
+                | BootstrapStep::InitializePending { .. }
                 | BootstrapStep::RenewPending { .. }
                 | BootstrapStep::ProbeWriter { .. }
                 | BootstrapStep::ApproveWriter { .. }
@@ -1069,6 +1117,7 @@ impl Request<'_> {
                 | BootstrapStep::ApproveDeployment { .. }
                 | BootstrapStep::DeliverWriter { .. }
                 | BootstrapStep::PublishPending { .. }
+                | BootstrapStep::InitializePending { .. }
                 | BootstrapStep::RenewPending { .. }
                 | BootstrapStep::ProbeWriter { .. }
                 | BootstrapStep::MeasureCapacity { .. }
@@ -1128,6 +1177,10 @@ impl Request<'_> {
                         "pending_published",
                         publisher.bootstrap_pending(tenant, &pending, unix_ms, check)?,
                     ),
+                    BootstrapStep::InitializePending { .. } => (
+                        "pending_initialized",
+                        publisher.initialize_pending(tenant, &pending, unix_ms, check)?,
+                    ),
                     BootstrapStep::RenewPending { .. } => (
                         "pending_renewed",
                         publisher.renew_pending(tenant, &pending, unix_ms, check)?,
@@ -1157,6 +1210,7 @@ impl Request<'_> {
                 | BootstrapStep::ApproveDeployment { .. }
                 | BootstrapStep::DeliverWriter { .. }
                 | BootstrapStep::PublishPending { .. }
+                | BootstrapStep::InitializePending { .. }
                 | BootstrapStep::RenewPending { .. }
                 | BootstrapStep::CapacityRequirements { .. }
                 | BootstrapStep::MeasureCapacity { .. }
@@ -1164,17 +1218,65 @@ impl Request<'_> {
                     if live == record.as_ref() && live.phase == authority::Phase::Recovering =>
                 {
                     let draft = review(&before.etag)?;
-                    if let BootstrapStep::ApproveWriter { approval, .. } = step {
+                    if let BootstrapStep::ApproveWriter {
+                        approval,
+                        controller_pending,
+                        ..
+                    } = step
+                    {
                         if *approval != draft {
                             return Err(approval_mismatch());
                         }
                         recheck()?;
-                        draft.record(ops, intent)?;
+                        draft.record(ops, intent, *controller_pending)?;
                         recheck()?;
                         return Ok(Outcome::ConfigurationApproved);
                     }
                     if let Some(held) = &held {
-                        if held.0 != draft.bytes(intent)? {
+                        let controller = draft.controller_pending(intent, &held.0)?;
+                        if let BootstrapStep::InitializePending {
+                            approval_sha256, ..
+                        } = step
+                        {
+                            if !controller || *approval_sha256 != sha256_hex(&held.0) {
+                                return Err(approval_mismatch());
+                            }
+                            let validate = || {
+                                recheck()?;
+                                check_approval()?;
+                                if ops
+                                    .get(&ops.name(op, delivery::SUCCESSOR_INTENT))?
+                                    .is_some()
+                                {
+                                    return Err(initialization_spent());
+                                }
+                                Ok(())
+                            };
+                            validate()?;
+                            let key = ops.name(op, INITIALIZATION);
+                            let bytes = serde_json::to_vec(&json!({
+                                "schema":"vlite.seed-successor-pending-initialization/1",
+                                "operation_id":op, "tenant_id":tenant,
+                                "approval_sha256":approval_sha256, "approval_version":held.1,
+                                "validator":self.validator, "acknowledgement":ack,
+                            }))
+                            .map_err(internal)?;
+                            // Spend before touching the projection. Readback of an
+                            // ambiguous create never authorizes another attempt.
+                            let version = ops
+                                .create_version(&key, &bytes)?
+                                .filter(|etag| !etag.trim().is_empty())
+                                .ok_or_else(initialization_spent)?;
+                            let spent = (bytes, version);
+                            return write_pending(&|| {
+                                validate()?;
+                                if ops.get(&key)?.as_ref() != Some(&spent) {
+                                    return Err(initialization_spent());
+                                }
+                                Ok(())
+                            });
+                        }
+                        if controller && matches!(step, BootstrapStep::PublishPending { .. }) {
                             return Err(approval_mismatch());
                         }
                         if matches!(
@@ -1436,10 +1538,13 @@ impl Request<'_> {
                     let claim = verified.writer_claim();
                     if claim.attempt.target != bound.archive
                         || verified.binding().authority_etag != before.etag
-                        || held.as_ref().ok_or_else(approval_mismatch)?.0 != draft.bytes(intent)?
                     {
                         return Err(approval_mismatch());
                     }
+                    draft.controller_pending(
+                        intent,
+                        &held.as_ref().ok_or_else(approval_mismatch)?.0,
+                    )?;
                     let installed = sets.installed_archive(live)?;
                     let captured = &installed.manifest.manifest.policy;
                     // The writer timestamps the policy when it configures
