@@ -3460,8 +3460,12 @@ is missing, different or withdrawn, stop and reconcile the operation;
 **do not delete the attempt or change the approval**. This step cannot
 accept loss, transfer authority, deploy the writer or activate a route.
 
-The worker runs through at most eight candidates per batch, stops starting
-new work after one second and waits one second between batches. It checks
+The worker processes up to eight operations per batch, stops starting
+new work after one second and waits one second between batches. With
+legacy installer refresh off, a watched Create waiting for a Pending
+decision advances the cursor without using one of those eight slots.
+The local check still counts against the time limit. Failures and legacy
+installer checks still use a slot. The worker checks
 the original reservation, seed, validator and approval on each renewal.
 After claim it also needs the verified first head, installed policy and
 claim-time capacity record. Watch for `tenant_pending_refresh_failed`.

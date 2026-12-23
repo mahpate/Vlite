@@ -495,27 +495,35 @@ impl Deployments {
             candidates.split_at(candidates.partition_point(|op| *op <= after.as_str()));
         let started = std::time::Instant::now();
         let mut failure = None;
-        for &op in next.iter().chain(wrapped).take(PENDING_BATCH) {
+        let mut remaining = PENDING_BATCH;
+        for &op in next.iter().chain(wrapped) {
             op.clone_into(after);
-            if let Err(error) = self.refresh_candidate(&snapshot, op, &mut refresh, &mut renew)
-                && let Some(previous) = failure.replace(error)
-            {
-                Self::log_refresh_failure(&previous);
+            match self.refresh_candidate(&snapshot, op, &mut refresh, &mut renew) {
+                Ok(false) => {}
+                Ok(true) => remaining -= 1,
+                Err(error) => {
+                    remaining -= 1;
+                    if let Some(previous) = failure.replace(error) {
+                        Self::log_refresh_failure(&previous);
+                    }
+                }
             }
-            if started.elapsed() >= PENDING_INTERVAL {
+            if remaining == 0 || started.elapsed() >= PENDING_INTERVAL {
                 break;
             }
         }
         failure.map_or(Ok(()), Err)
     }
 
+    /// Only a local watch still waiting for consent costs no work slot.
+    /// It still advances the cursor and consumes the batch's time budget.
     fn refresh_candidate(
         &self,
         snapshot: &Snapshot,
         op: &str,
         refresh: impl FnOnce(&Self, &Intent) -> Result<(), ApiError>,
         renew: impl FnOnce(&Self, &str, &bootstrap_writer::Renewal) -> Result<(), ApiError>,
-    ) -> Result<(), ApiError> {
+    ) -> Result<bool, ApiError> {
         let local = if bootstrap_writer::Renewal::watched(self, op) {
             bootstrap_writer::Renewal::poll(self, op)?
         } else {
@@ -527,14 +535,14 @@ impl Deployments {
             .and_then(|(_, r)| r.get(op))
             .or(local.as_ref());
         if renewal.is_none() && !self.legacy_refresh {
-            return Ok(());
+            return Ok(false);
         }
         if !self
             .ops
             .delivery(op)?
             .is_some_and(|record| record.acknowledged)
         {
-            return Ok(());
+            return Ok(true);
         }
         // Both initialization and renewal need the original reserved
         // slot after the disposable writer transfer.
@@ -557,13 +565,13 @@ impl Deployments {
             {
                 bootstrap_writer::Renewal::refuse(self, op)?;
             }
-            return result;
+            return result.map(|()| true);
         }
         if !self.legacy_refresh
             || (!self.installer_delivery_approvals.contains_key(op)
                 && !seed::custody::delivery::recorded(&self.ops, op)?)
         {
-            return Ok(());
+            return Ok(true);
         }
         let loaded = self.ops.load(op)?;
         if !pending_create(snapshot, &loaded.intent) {
@@ -572,7 +580,7 @@ impl Deployments {
         if aca::Profile::resolve(&loaded)?.installer_body(op).is_some() {
             refresh(self, &loaded.intent)?;
         }
-        Ok(())
+        Ok(true)
     }
 
     pub(in crate::server) fn stop_pending(&self) {

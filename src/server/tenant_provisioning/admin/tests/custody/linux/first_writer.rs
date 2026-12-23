@@ -271,9 +271,13 @@ fn prepare_pending(
     (intent, pending)
 }
 
-fn refresh_watched(d: &Deployments, audit: Option<&audit::Log>) -> Result<(), ApiError> {
+fn refresh_watched(
+    d: &Deployments,
+    audit: Option<&audit::Log>,
+    cursor: &mut String,
+) -> Result<(), ApiError> {
     d.refresh_next_with(
-        &mut String::new(),
+        cursor,
         |_, _| panic!("no installer"),
         |d, op, r| {
             bootstrap_writer::refresh(d, audit, op, r, |t| {
@@ -281,6 +285,45 @@ fn refresh_watched(d: &Deployments, audit: Option<&audit::Log>) -> Result<(), Ap
             })
         },
     )
+}
+
+#[test]
+fn waiting_creates_do_not_consume_the_watched_writers_renewal_batch() {
+    let dir = seed_tests::private_dir();
+    let mut rest = fixture_with(false, Some(TOKEN));
+    let (d, _, projection) = pending_controller(&rest, dir.path());
+    let log = audit::Log::open(dir.path()).unwrap();
+    let mut watch = bootstrap_writer::PublicationWatch::default();
+    let (intent, decision) = prepare_pending(&mut rest, &d, &log, &mut watch, "approved");
+    let op = &intent.operation_id;
+    install_decision(dir.path(), op, "pending", &decision);
+    let mut cursor = String::new();
+    refresh_watched(&d, Some(&log), &mut cursor).unwrap();
+    assert_eq!(&cursor, op);
+    let object = projection
+        .names()
+        .into_iter()
+        .find(|n| n.ends_with("projection.json"))
+        .unwrap();
+    let revision = || {
+        serde_json::from_slice::<projection::Projection>(&projection.raw(&object).unwrap())
+            .unwrap()
+            .witness_revision()
+    };
+    assert_eq!(revision(), 1);
+
+    // Start just after the last renewal. Every other Create has a validator
+    // but no local Pending decision, regardless of operation ID ordering.
+    for i in 0..PENDING_BATCH {
+        issue_running(&mut rest, d.clone(), &format!("waiting-{i}"));
+    }
+    assert_eq!(
+        d.objects.read().unwrap().0.pending_candidates().count(),
+        PENDING_BATCH + 1
+    );
+    refresh_watched(&d, Some(&log), &mut cursor).unwrap();
+    assert_eq!(revision(), 2);
+    assert_eq!(&cursor, op);
 }
 
 #[test]
@@ -316,7 +359,7 @@ fn busy_writer_does_not_stall_another_tenants_pending_admission() {
         values.sort();
         values
     };
-    let tick = || refresh_watched(&d, Some(&log));
+    let tick = || refresh_watched(&d, Some(&log), &mut String::new());
     let busy_tick = || {
         let lock = d.seed_lock(&busy).unwrap();
         let (send, recv) = std::sync::mpsc::channel();
@@ -362,7 +405,7 @@ fn watched_pending_requires_current_decisions_and_never_recreates_admission() {
     let write = |kind, value: &Value| install_decision(dir.path(), op, kind, value);
     let spent = d.ops.name(op, "successor-pending-initialization.json");
     let journal = d.ops.read_journal(op).unwrap();
-    let refresh = |audit| refresh_watched(&d, audit);
+    let refresh = |audit| refresh_watched(&d, audit, &mut String::new());
     let tick = || refresh(Some(&log));
     tick().unwrap();
     assert!(
