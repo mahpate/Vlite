@@ -2059,6 +2059,13 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   caps. Add one reference 4 KiB block per directory (12 including the root)
   and per database and spool tail. Do not infer a platform allocation
   guarantee or charge the same files again in a live sample.
+  Report `minimum_budget_bytes` using the same restart calculation as the
+  writer, at the restored size plus one policy growth window. Include the
+  larger of seed and replacement restore needs (maximum recovery bundle),
+  or the larger startup phase if it dominates, plus restart metadata and
+  the S8 minimum ledger overhead. Refuse a tier that cannot hold this
+  minimum or whose replacement would exceed the snapshot limit. A candidate
+  must still pass with its actual ceiling, envelope, overhead and reserve.
   Report `before_download` and `before_claim` separately as incremental
   byte and inode requirements. Before registration, charge the database
   and attempt layout in addition to the claim requirement. Check the

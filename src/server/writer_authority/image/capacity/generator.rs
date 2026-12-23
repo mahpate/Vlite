@@ -43,7 +43,7 @@ const ARCHITECTURE: &str = "x86_64";
 /// M:315, matched case-insensitively as PowerShell's `-match` does.
 const FIXTURE_PREFIXES: [&str; 2] = ["s7-harness-fixture", "s8-fixture"];
 const FILESYSTEMS: [&str; 5] = ["ext4", "xfs", "tmpfs", "overlay", "btrfs"];
-const MIN_OVERHEAD_BYTES: u64 = 2 * MAX_LEDGER_BYTES;
+pub(in crate::server::writer_authority) const MIN_OVERHEAD_BYTES: u64 = 2 * MAX_LEDGER_BYTES;
 
 /// The harness's `-AllowFixture` (M:315), which only the golden test uses.
 #[derive(Clone, Copy, PartialEq, Eq)]

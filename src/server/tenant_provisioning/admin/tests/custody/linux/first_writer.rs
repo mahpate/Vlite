@@ -2798,6 +2798,17 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
         downloaded
             .try_recv()
             .expect("the admitted exercise downloaded the image");
+        // The controller's lower bound must work as a real trial budget
+        // when the ceiling covers exactly one full growth window.
+        let minimum = capacity["minimum_budget_bytes"].as_u64().unwrap();
+        let grown = restore.database + write["growth_bytes"].as_u64().unwrap();
+        exact["restore_envelope"]["max_database_bytes"] = json!(grown);
+        exact["largest_spool_bytes"] = json!(grown);
+        exact["budget_bytes"] = json!(minimum);
+        execute(&with_record(&exact)).unwrap();
+        exact["budget_bytes"] = json!(minimum - 1);
+        let error = execute(&with_record(&exact)).unwrap_err();
+        assert!(error.message.contains("writer_image_space_insufficient"));
         let (approval, name, bytes) = (rest.memory.clone(), approval_name.clone(), saved.clone());
         meta.hook(Op::Put, "reader-pins/", move || {
             approval.set_raw(&name, &bytes)
@@ -3502,9 +3513,9 @@ fn writer_capacity_is_bounded_to_supported_consumption_sizes() {
             .as_u64()
             .unwrap())
         / 2;
-    let sized = capacity(&smallest, &rollover, growth, None).unwrap();
-    assert_eq!(sized["before_download"]["additional_bytes"], 1u64 << 30);
-    for growth in [growth + 1, u64::MAX] {
+    // This fills the entire tier at download. No possible capacity
+    // record could also restart the writer after it grows.
+    for growth in [growth, growth + 1, u64::MAX] {
         assert_eq!(
             capacity(&smallest, &rollover, growth, None)
                 .unwrap_err()
@@ -3512,22 +3523,37 @@ fn writer_capacity_is_bounded_to_supported_consumption_sizes() {
             "seed_successor_capacity_insufficient"
         );
     }
+    // A full growth window adds to the database and both spools on
+    // restart, as well as to the first write and its replacement copy.
+    let initial = sized["first_write"]["floor_bytes"].as_u64().unwrap();
+    let setup = crate::server::writer_authority::ClaimedAttempt::RESTART_METADATA_BYTES + (2 << 20);
+    let growth = ((1u64 << 30) - initial - setup) / 5;
+    let sized = capacity(&smallest, &rollover, growth, None).unwrap();
+    assert_eq!(sized["minimum_budget_bytes"], initial + setup + 5 * growth);
+    assert_eq!(
+        capacity(&smallest, &rollover, growth + 1, None)
+            .unwrap_err()
+            .code,
+        "seed_successor_capacity_insufficient"
+    );
     let large = body(json!({"cpu": 2, "memory": "4Gi"}));
     rollover.database = crate::server::cloud_backup::MAX_DATABASE_BYTES;
     assert!(capacity(&large, &rollover, 0, None).is_ok());
+    rollover.database -= 1;
+    // The first snapshot fits, but the replacement's next spool cannot.
     assert_eq!(
         capacity(&large, &rollover, 1, None).unwrap_err().code,
         "seed_successor_capacity_insufficient"
     );
-    // An independently dominant restore may still fill the tier exactly.
+    // A dominant restore and the mandatory setup may fill the tier exactly.
     let mut exact = RestorePlan {
         database: 100,
-        bundle: (1 << 30) - 300 - (64 << 20),
+        bundle: (1 << 30) - 300 - (64 << 20) - setup,
         segments: 50,
     };
     let sized = size(&smallest, &exact).unwrap();
-    assert_eq!(sized["restore"]["floor_bytes"], 1u64 << 30);
-    assert_eq!(sized["headroom_bytes"], 0);
+    assert_eq!(sized["minimum_budget_bytes"], 1u64 << 30);
+    assert_eq!(sized["headroom_bytes"], setup);
     exact.bundle += 1;
     assert_eq!(
         size(&smallest, &exact).unwrap_err().code,

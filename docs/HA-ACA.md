@@ -2809,9 +2809,9 @@ are:
 The command refuses with `seed_successor_capacity_unsupported` if the
 writer has any other size, a workload profile, a second container or any
 volume besides the `data` `EmptyDir` and `Secret` projections. It refuses
-with `seed_successor_capacity_insufficient` if any writer phase exceeds the
-allowance or the restored image plus permitted growth exceeds the snapshot
-size limit.
+with `seed_successor_capacity_insufficient` if a writer phase or the
+minimum restart budget exceeds the allowance, or if a snapshot would
+exceed the size limit at first write or on the subsequent restart.
 
 The result also binds the writer to its approval:
 
@@ -2861,6 +2861,16 @@ allows one 4 KiB block for each of 12 directories and each of two file
 tails (database and spool). This reference layout is not a measurement of
 your filesystem. The ledger rewrite headroom remains separate. Do not
 add the allowance to live samples that already count installed files.
+
+`bootstrap.minimum_budget_bytes` is the lower bound for the candidate's
+`budget_bytes`, not a recommended size. It uses the smallest database
+ceiling that covers the restored seed plus one full growth window. At that
+ceiling it takes the largest of the restore (including the maximum recovery
+bundle), first publication and first write, then adds the restart allowance
+and the minimum 2 MiB ledger overhead. The replacement still needs physical
+space for a write, not a second logical growth window. A larger ceiling,
+replay envelope or overhead can raise the required budget. Free reserve is
+separate; budget plus reserve must fit the tier and the measured volume.
 
 In the encrypted successor rehearsal, the writer checks first-write space
 again after the baseline upload, before publishing the first-head receipt

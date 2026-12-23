@@ -517,7 +517,7 @@ pub(in crate::server::tenant_provisioning) fn capacity(
     let insufficient = || {
         conflict(
             "seed_successor_capacity_insufficient",
-            "the encrypted baseline or first write exceeds the writer's storage or snapshot limit",
+            "the encrypted baseline, first write or subsequent restart exceeds the writer's storage or snapshot limit",
         )
     };
     let [baseline, write] =
@@ -531,7 +531,9 @@ pub(in crate::server::tenant_provisioning) fn capacity(
         .checked_add(write.additional_bytes)
         .ok_or_else(insufficient)?;
     let writer_floor = floor.max(baseline_floor).max(write_floor);
-    if writer_floor > allowance || download.additional_bytes > allowance {
+    let minimum_budget =
+        ClaimedAttempt::minimum_replacement_budget(restore, growth).map_err(|_| insufficient())?;
+    if minimum_budget > allowance || download.additional_bytes > allowance {
         return Err(insufficient());
     }
     if let Some(budget) = scratch_bytes
@@ -568,6 +570,7 @@ pub(in crate::server::tenant_provisioning) fn capacity(
         "before_download":{"additional_bytes":download.additional_bytes, "additional_inodes":download.inodes},
         "before_claim":{"additional_bytes":claim.additional_bytes, "additional_inodes":claim.inodes},
         "writer_floor_bytes":writer_floor,
+        "minimum_budget_bytes":minimum_budget,
         "headroom_bytes":allowance - floor
     }))
 }
@@ -1520,6 +1523,7 @@ impl Request<'_> {
                             "before_download":sized["before_download"],
                             "before_claim":sized["before_claim"],
                             "writer_floor_bytes":sized["writer_floor_bytes"],
+                            "minimum_budget_bytes":sized["minimum_budget_bytes"],
                             "restart_metadata_bytes":ClaimedAttempt::RESTART_METADATA_BYTES,
                             "headroom_bytes":sized["headroom_bytes"],
                             "next_step":"retain custody; measure and qualify the encrypted writer against these requirements; no writer was deployed",

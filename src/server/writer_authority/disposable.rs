@@ -809,23 +809,60 @@ impl ClaimedAttempt {
 
     // A new epoch must be able to publish the restored database as its own
     // baseline. Its configuration bundle can be larger than the seed's.
-    pub(super) fn baseline_fit(file: &CapacityFile, database: u64, growth: u64) -> Evidence<()> {
-        let restore = file.restore_peak(&RestorePlan {
+    fn baseline_restore(database: u64) -> RestorePlan {
+        RestorePlan {
             database,
             bundle: super::super::recovery_bundle::MAX_BYTES,
             segments: 0,
-        })?;
+        }
+    }
+
+    fn restart_budget(
+        database: u64,
+        growth: u64,
+        restore_peak: u64,
+        overhead: u64,
+    ) -> Evidence<u64> {
         let [baseline, write] = Self::startup_peaks(database, growth)?;
-        let budget = file
-            .budget_bytes
-            .checked_sub(file.overhead_bytes)
-            .and_then(|bytes| bytes.checked_sub(Self::RESTART_METADATA_BYTES))
+        database
+            .checked_add(baseline.additional_bytes.max(write.additional_bytes))
+            .and_then(|bytes| {
+                bytes
+                    .max(restore_peak)
+                    .checked_add(Self::RESTART_METADATA_BYTES)
+            })
+            .and_then(|bytes| bytes.checked_add(overhead))
+            .ok_or(Unknown::Capacity)
+    }
+
+    /// Before a record is chosen, use the smallest permitted ceiling and
+    /// ledger overhead. The actual record and free reserve can require more.
+    pub(in crate::server) fn minimum_replacement_budget(
+        seed: &RestorePlan,
+        growth: u64,
+    ) -> Evidence<u64> {
+        let ceiling = seed
+            .database
+            .checked_add(seed.segments)
+            .and_then(|bytes| bytes.checked_add(growth))
             .ok_or(Unknown::Capacity)?;
-        if restore.additional_bytes > budget
-            || database
-                .checked_add(baseline.additional_bytes.max(write.additional_bytes))
-                .is_none_or(|bytes| bytes > budget)
-        {
+        Self::restart_budget(
+            ceiling,
+            growth,
+            seed.needed().max(Self::baseline_restore(ceiling).needed()),
+            image::capacity::generator::MIN_OVERHEAD_BYTES,
+        )
+    }
+
+    pub(super) fn baseline_fit(file: &CapacityFile, database: u64, growth: u64) -> Evidence<()> {
+        let restore = file.restore_peak(&Self::baseline_restore(database))?;
+        let required = Self::restart_budget(
+            database,
+            growth,
+            restore.additional_bytes,
+            file.overhead_bytes,
+        )?;
+        if required > file.budget_bytes {
             return Err(Unknown::Capacity);
         }
         Ok(())
