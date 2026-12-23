@@ -1788,6 +1788,15 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
             stale["step"][field] = json!(sha256_hex(b"different"));
             assert_eq!(execute(&stale).unwrap_err().code, code, "{field}");
         }
+        // The seed plus one growth window fits, and so do the data and
+        // spools at the ceiling, but a replacement needs its own files too.
+        let ceiling = proposed["restore_envelope"]["max_database_bytes"]
+            .as_u64()
+            .unwrap();
+        let restart = write["floor_bytes"].as_u64().unwrap()
+            + 3 * (ceiling - restore.database)
+            + proposed["overhead_bytes"].as_u64().unwrap()
+            + capacity["restart_metadata_bytes"].as_u64().unwrap();
         for (pointer, value) in [
             (
                 "/largest_spool_bytes",
@@ -1802,6 +1811,7 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
                 restore.database + write["growth_bytes"].as_u64().unwrap() - 1,
             ),
             ("/budget_bytes", restore.needed() + (2u64 << 20)),
+            ("/budget_bytes", restart - 1),
             ("/free_reserve_bytes", 2u64 << 30),
             ("/free_reserve_bytes", u64::MAX),
             ("/restore_envelope/additional_peak_inodes", u64::MAX),
@@ -1820,7 +1830,9 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
             downloaded.try_recv().is_err(),
             "no seed payload before admission and pin"
         );
-        assert!(execute(&candidate).is_ok());
+        let mut exact = proposed.clone();
+        exact["budget_bytes"] = json!(restart);
+        execute(&with_record(&exact)).unwrap();
         downloaded
             .try_recv()
             .expect("the admitted exercise downloaded the image");
@@ -3221,7 +3233,13 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             assert!(claim_budget >= minimum && minimum > floor + file.overhead_bytes);
             // A fresh restart also needs the grown database, its retained
             // baseline and its replacement spool, with the same write budget.
-            let budget = claim_budget.max(minimum + 3 * write["growth_bytes"].as_u64().unwrap());
+            let budget = claim_budget.max(
+                minimum
+                    + 3 * write["growth_bytes"].as_u64().unwrap()
+                    + sized["bootstrap"]["restart_metadata_bytes"]
+                        .as_u64()
+                        .unwrap(),
+            );
             for (field, value, reserve, measured, fits) in [
                 ("/restore_envelope/max_bundle_bytes", 0, 0, used, false),
                 ("/budget_bytes", allowance + 1, 0, used, false),

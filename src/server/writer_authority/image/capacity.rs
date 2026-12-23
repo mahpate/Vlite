@@ -24,7 +24,7 @@ pub(in crate::server) const CAPACITY_SCHEMA: &str = "vlite.writer-image-capacity
 pub(in crate::server) const MAX_CAPACITY_FILE_BYTES: u64 = 16 * 1024;
 pub(in crate::server) const CAPACITY_DIR: &str = "capacity-v1";
 pub(in crate::server::writer_authority) const MAX_LEDGER_BYTES: u64 = 1024 * 1024;
-const MAX_VOLUME_BYTES: u64 = 4 * 1024;
+pub(in crate::server::writer_authority) const MAX_VOLUME_BYTES: u64 = 4 * 1024;
 const MAX_WALK_ENTRIES: usize = 100_000;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

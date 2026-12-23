@@ -7,6 +7,120 @@ const LIMIT: u64 = 192 * MIB;
 const BLOCK: u64 = 4096;
 const MOUNT: &str = "/pressure";
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acknowledged_growth_can_start_on_a_fresh_volume_with_the_original_budget() {
+    let metadata = ClaimedAttempt::RESTART_METADATA_BYTES;
+    for (spare, accepted) in [(0, false), (metadata - 1, false), (metadata, true)] {
+        restart_at_limit(spare, accepted).await;
+    }
+}
+
+async fn restart_at_limit(spare: u64, accepted: bool) {
+    use base64::{Engine as _, prelude::BASE64_STANDARD};
+    let key = crate::EncryptionKey::from_bytes([7; 32]);
+    let mut f = Fixture::encrypted_base(&key, true);
+    // Use neither the fixture's injected volume nor its synthetic filesystem.
+    let first = tempfile::tempdir().unwrap();
+    f.root = first.path().join("writer-images");
+    image::validate_root(&f.root).unwrap();
+    let measurement =
+        image::probe::command(&["--writer-image-root".into(), f.root.clone().into()]).unwrap();
+    let bytes = fs::metadata(f.env.dir.path().join("encrypted.vlite"))
+        .unwrap()
+        .len();
+    let growth = BUDGET.unwrap().1;
+    let ceiling = bytes + growth;
+    let [_, write] = ClaimedAttempt::startup_peaks(ceiling, growth).unwrap();
+    let overhead = 2 * MIB;
+    let budget = overhead + ceiling + write.additional_bytes + spare;
+    f.edit_capacity(|file| {
+        file["platform"] = measurement["platform"].clone();
+        file["measurement_sha256"] = json!(sha_hex(&serde_json::to_vec(&measurement).unwrap()));
+        file["overhead_bytes"] = json!(overhead);
+        file["budget_bytes"] = json!(budget);
+        let mut envelope = ClaimedAttempt::trial_envelope(bytes, 0, growth);
+        envelope.max_database_bytes = ceiling;
+        envelope.max_replay_segment_bytes = 4096;
+        file["restore_envelope"] = json!(envelope);
+    });
+    let file = CapacityFile::load(&f.capacity).unwrap();
+    let restore = |f: &Fixture| {
+        let mut authority = f.authority(BUDGET);
+        authority.set_encryption_key(Some(key.clone()));
+        let root = image::validate_root(&f.root).unwrap();
+        file.check_platform(&root).unwrap();
+        let volume = Volume::open(&root, &file).unwrap();
+        let usage = image::capacity::measure(&f.root).unwrap();
+        assert!(usage.used_inodes.is_some() && usage.used > 0);
+        let observed = f.store.read().unwrap();
+        let base = observed.record.base.clone().unwrap();
+        authority.image = Some(
+            authority
+                .restore_attempt(root, volume, observed, base)
+                .unwrap()
+                .0,
+        );
+        authority
+    };
+    let (service, router) = start_synchronous(&f, restore(&f), &key, true).await;
+    // Leave room for frame encoding but less than the new ledger alone.
+    let payload = vec![3; growth as usize - 1024];
+    let body = json!({"vector":[1.0,0.5,-1.0], "payload_base64":BASE64_STANDARD.encode(&payload)})
+        .to_string();
+    let original = f.store.read().unwrap();
+    let ledger = f.ledger();
+    let database = &service.writer_attempt.as_ref().unwrap().database;
+    let image_before = hash_file(database).unwrap();
+    let (status, _, result) = call(&router, "PUT", "/v1/vectors/3", &body).await;
+    if !accepted {
+        assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE);
+        assert_eq!(result["error"]["code"], "writer_image_space_insufficient");
+        assert_eq!(sequence(&service), 2);
+        assert_eq!(hash_file(database).unwrap(), image_before);
+        assert_eq!(f.store.read().unwrap(), original);
+        assert_eq!(f.ledger(), ledger);
+        assert_eq!(call(&router, "GET", "/ready", "").await.0, StatusCode::OK);
+        service.close().await.unwrap();
+        return;
+    }
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        result["error"]["code"]
+    );
+    let before = f.store.read().unwrap();
+    let head = before.record.head.as_ref().unwrap();
+    assert_eq!(head.sequence, 3);
+    assert!(head.index_sha256.is_none());
+    let saved = hash_file(database).unwrap();
+    assert!((ceiling - 1024..=ceiling).contains(&saved.1));
+    service.close().await.unwrap();
+    drop(router);
+    drop(service);
+    f.store
+        .prepare_transfer(&before, 2, &before.record.revision)
+        .unwrap();
+    let next = tempfile::tempdir().unwrap();
+    f.root = next.path().join("writer-images");
+    let (service, router) = start_synchronous(&f, restore(&f), &key, true).await;
+    assert_eq!(call(&router, "GET", "/ready", "").await.0, StatusCode::OK);
+    let head = f.record().head.unwrap();
+    assert_eq!((head.epoch, head.sequence), (3, 3));
+    let attempt = service.writer_attempt.as_ref().unwrap();
+    assert_eq!(hash_file(&attempt.database).unwrap(), saved);
+    let used = attempt.volume.sample().unwrap().used;
+    assert!(
+        used <= 2 * saved.1 + spare,
+        "database, spool and restart files: {used}"
+    );
+    {
+        let owner = service.database.read().unwrap();
+        assert!(owner.as_ref().unwrap().get(3).unwrap().unwrap().payload == payload);
+    }
+    service.close().await.unwrap();
+}
+
 fn fixture(key: &crate::EncryptionKey) -> Fixture {
     Fixture::encrypted_payloads(key, &vec![1; 1 << 20], Some(&vec![2; 1 << 18]))
 }

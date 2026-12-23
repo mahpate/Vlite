@@ -1412,6 +1412,7 @@ impl Request<'_> {
                             "first_publication":sized["first_publication"],
                             "first_write":sized["first_write"],
                             "writer_floor_bytes":sized["writer_floor_bytes"],
+                            "restart_metadata_bytes":ClaimedAttempt::RESTART_METADATA_BYTES,
                             "headroom_bytes":sized["headroom_bytes"],
                             "next_step":"retain custody; measure and qualify the encrypted writer against these requirements; no writer was deployed",
                         });

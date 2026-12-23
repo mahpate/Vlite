@@ -2007,6 +2007,13 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   publication includes claim and startup metadata. The first write includes
   the retained baseline, a replacement snapshot and the approved growth
   budget in both the database and replacement. Reject snapshot size overflow.
+  Report `restart_metadata_bytes` separately from those seed floors and
+  from ledger rewrite headroom. For a fresh volume, allow the installed
+  volume record and ledger, registration and claim, intent, image and
+  receipt, four runtime files and five initial journal lines at their size
+  caps. Add one reference 4 KiB block per directory (12 including the root)
+  and per database and spool tail. Do not infer a platform allocation
+  guarantee or charge the same files again in a live sample.
   After publishing the encrypted baseline, recheck the first write against
   the current volume sample before the first-head receipt opens admission.
   Count the retained spool only in measured use. A shortage must withhold
@@ -2072,8 +2079,11 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   Consumption allowance, reserve, restore and startup peaks before a pin
   or payload download. The database ceiling must cover the seed plus a
   growth window, stay within the reviewed spool ceiling and fit startup.
-  Require room for the maximum recovery bundle. Measure allocated scratch
-  against both budgets.
+  Require room for the maximum recovery bundle. After deducting overhead
+  and the restart allowance, the budget must cover each of the configured
+  restore peak and both startup peaks at the full database ceiling, not
+  just one growth window above the seed. Measure allocated scratch against
+  both budgets.
   Reconfirm the full encrypted seed and approval after the exercise.
   Return the exact measurement line, file digest and expected six-file
   writer projection. A caller-provided digest is **not** qualification or
@@ -2167,6 +2177,12 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   previous spool in measured use, not again in the new peak. Refusal
   before mutation leaves the writer usable; failures after commit remain
   ambiguous. The actual spool reservation is still conditional.
+  Check replacement startup at the current length plus permitted growth
+  before mutation, but at the acknowledged length on restart. The native
+  Linux regression checks that a budget one byte short returns 507 with
+  unchanged database, authority and ledger. At the boundary a grouped
+  PUT returns 204, and a fresh E3 volume restores the exact encrypted
+  image and payload under the original key and unchanged capacity file.
   Configure the archive on the
   claimed paths, stores and ledger, and confirm the first encrypted head
   before binding. A failed publication leaves the listener closed. This

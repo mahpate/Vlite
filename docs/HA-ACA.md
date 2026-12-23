@@ -2618,6 +2618,17 @@ the restored database once, not the released restore reservation.
   `max_unarchived_bytes` (`growth_bytes`) must fit in both the database
   and the replacement. Do not add the retained spool a second time.
 
+For a fresh replacement, budget `bootstrap.restart_metadata_bytes`
+**in addition to** the largest phase floor and `overhead_bytes`. The
+phase floors above describe the seed. Recalculate them at the proposed
+database ceiling and use the configured restore peak, not just the seed's
+restore size. The restart allowance covers the installed volume record
+and ledger, attempt records, runtime files and first journal entries. It
+allows one 4 KiB block for each of 12 directories and each of two file
+tails (database and spool). This reference layout is not a measurement of
+your filesystem. The ledger rewrite headroom remains separate. Do not
+add the allowance to live samples that already count installed files.
+
 In the encrypted successor rehearsal, the writer checks first-write space
 again after the baseline upload, before publishing the first-head receipt
 and opening the listener. The volume sample already includes the retained
@@ -2687,7 +2698,12 @@ must fit both the documented replica allowance and available space.
 `max_database_bytes` must cover the seed plus a full growth allowance
 and must not exceed the reviewed `largest_spool_bytes`. Allow the full
 8 MiB recovery bundle, not just the seed's bundle. Startup must fit at
-the database ceiling, including the retained and replacement spools.
+the database ceiling, including the retained and replacement spools
+and the fresh-volume allowance. Before a synchronous write, the writer
+checks that a replacement could restart after a full growth window.
+Insufficient space at that check returns `507 writer_image_space_insufficient`
+without committing the write. A replacement can still reopen the last
+acknowledged data even if another growth window no longer fits.
 The private keyed writer also checks its own volume before
 registering an attempt: the future database and its inode are additional
 to existing use and reservations. It checks the actual volume again at

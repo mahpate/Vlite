@@ -668,13 +668,17 @@ pub(in crate::server) struct ClaimedAttempt {
     sets: super::Sets,
 }
 
+const PUBLICATION_CALLS: u64 = 5;
+const CLAIM_AND_RUNTIME_BYTES: u64 = history::MAX_RECORD_BYTES
+    + 2 * image::MAX_WITNESS_BYTES
+    + 4 * super::super::backup_policy::MAX_FILE;
+
 /// A checkpoint can fall back to a full snapshot before upload registration.
 /// Budget a rotation at each journal call, including a previously failed append.
 /// The volume sample already counts prior spools, journals and abandoned files.
 fn publication_peak(database: u64, growth: u64) -> Evidence<Peak> {
     use image::journal::{MAX_LINE_BYTES, SUMMARY_MAX_BYTES};
-    const CALLS: u64 = 5;
-    const METADATA: u64 = CALLS * (MAX_LINE_BYTES + SUMMARY_MAX_BYTES)
+    const METADATA: u64 = PUBLICATION_CALLS * (MAX_LINE_BYTES + SUMMARY_MAX_BYTES)
         + 2 * image::capacity::MAX_LEDGER_BYTES
         + 4 * super::super::backup_policy::MAX_FILE;
     // Allow for the metered frames in both the database and the new copy.
@@ -689,7 +693,7 @@ fn publication_peak(database: u64, growth: u64) -> Evidence<Peak> {
     Ok(Peak {
         additional_bytes,
         // Summary/segment pairs, spool, ledger replacements and status files.
-        inodes: 2 * CALLS + 1 + 2 + 4,
+        inodes: 2 * PUBLICATION_CALLS + 1 + 2 + 4,
     })
 }
 
@@ -699,13 +703,10 @@ impl ClaimedAttempt {
     /// and initial policy/status. Leave room for these before the first cut.
     fn first_publication_peak(database: u64) -> Evidence<Peak> {
         let snapshot = publication_peak(database, 0)?;
-        let startup = image::history::MAX_RECORD_BYTES
-            + 2 * image::MAX_WITNESS_BYTES
-            + 4 * super::super::backup_policy::MAX_FILE;
         Ok(Peak {
             additional_bytes: snapshot
                 .additional_bytes
-                .checked_add(startup)
+                .checked_add(CLAIM_AND_RUNTIME_BYTES)
                 .ok_or(Unknown::Capacity)?,
             inodes: snapshot.inodes + 7,
         })
@@ -764,9 +765,27 @@ impl ClaimedAttempt {
         Ok(())
     }
 
+    // Live samples already count these files. A hypothetical replacement
+    // has no sample: budget their caps through the first confirmed baseline,
+    // separately from the ledger rewrite headroom. The fresh journal cannot
+    // rotate in one successful publication.
+    pub(in crate::server) const RESTART_METADATA_BYTES: u64 = {
+        // Reference 4 KiB layout: root, capacity, lineage, epoch, history,
+        // history-staging, intents, attempt, download, work, backup, staging.
+        // Record caps are block-aligned; allow tails for database and spool.
+        const DIRECTORIES: u64 = 12;
+        image::capacity::MAX_VOLUME_BYTES
+            + image::capacity::MAX_LEDGER_BYTES
+            + history::MAX_RECORD_BYTES
+            + image::MAX_WITNESS_BYTES
+            + CLAIM_AND_RUNTIME_BYTES
+            + PUBLICATION_CALLS * image::journal::MAX_LINE_BYTES
+            + (DIRECTORIES + 2) * 4096
+    };
+
     // A new epoch must be able to publish the restored database as its own
     // baseline. Its configuration bundle can be larger than the seed's.
-    fn baseline_fit(file: &CapacityFile, database: u64, growth: u64) -> Evidence<()> {
+    pub(super) fn baseline_fit(file: &CapacityFile, database: u64, growth: u64) -> Evidence<()> {
         let restore = file.restore_peak(&RestorePlan {
             database,
             bundle: super::super::recovery_bundle::MAX_BYTES,
@@ -776,6 +795,7 @@ impl ClaimedAttempt {
         let budget = file
             .budget_bytes
             .checked_sub(file.overhead_bytes)
+            .and_then(|bytes| bytes.checked_sub(Self::RESTART_METADATA_BYTES))
             .ok_or(Unknown::Capacity)?;
         if [restore, baseline, write]
             .iter()

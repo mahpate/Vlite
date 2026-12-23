@@ -175,6 +175,7 @@ impl CapacityTrial<'_> {
             revision: 0,
             measurement: Some(file.measurement()),
         };
+        let ceiling = file.restore_envelope.max_database_bytes;
         if file
             .budget_bytes
             .checked_add(file.free_reserve_bytes)
@@ -182,26 +183,20 @@ impl CapacityTrial<'_> {
             || plan
                 .database
                 .checked_add(self.growth)
-                .is_none_or(|bytes| bytes > largest)
+                .is_none_or(|bytes| bytes > ceiling)
+            || ceiling > largest
             || largest > file.budget_bytes
         {
             return Err(insufficient());
         }
-        // Only the envelope, not largest_spool_bytes, travels with the
-        // writer. Its snapshot ceiling must stay within the reviewed spool.
-        if file.restore_envelope.max_database_bytes > largest {
-            return Err(insufficient());
-        }
-        crate::server::writer_authority::ClaimedAttempt::replacement_fit(
-            &file,
-            plan.database,
-            self.growth,
-        )
-        .map_err(|_| insufficient())?;
+        // The empty scratch measurement excludes the replacement writer's
+        // own files. Check the whole mounted envelope, not just seed growth.
+        crate::server::writer_authority::ClaimedAttempt::baseline_fit(&file, ceiling, self.growth)
+            .map_err(|_| insufficient())?;
         admit(&fresh, &restore).map_err(|_| insufficient())?;
         crate::server::writer_authority::ClaimedAttempt::admit_planned(
             &fresh,
-            file.restore_envelope.max_database_bytes,
+            ceiling,
             self.growth,
         )
         .map_err(|_| insufficient())?;
