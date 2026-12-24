@@ -652,6 +652,140 @@ fn a_stale_admin_reimport_cannot_drop_the_candidate_but_may_revoke_it() {
 }
 
 #[test]
+fn application_key_rotation_survives_reimport_and_cannot_replace_the_validator() {
+    let w = reserved();
+    let (route, proof) = w.proven();
+    let validator = w.publish().unwrap();
+    w.ops
+        .acknowledge_delivery(w.op(), 1, id_of(&validator))
+        .unwrap();
+    w.objects
+        .update(NOW, |s| {
+            s.mark_writer_profile(w.tenant(), w.op(), authority::WriterProfile::DisposableV1)
+        })
+        .unwrap();
+    let (first, old) = minted_with(w.tenant(), LINEAGE, &grant().operations);
+    let issue = |s: &Snapshot| s.with_application_key(w.tenant(), w.op(), None, &first, NOW);
+    assert!(issue(&w.snapshot()).is_err());
+    w.activate(&route, &proof).unwrap();
+    for invalid in [
+        minted(OTHER),
+        minted_with(w.tenant(), LINEAGE + 1, &grant().operations).0,
+    ] {
+        assert!(
+            w.snapshot()
+                .with_application_key(w.tenant(), w.op(), None, &invalid, NOW)
+                .is_err()
+        );
+    }
+    w.objects.update(NOW, issue).unwrap();
+    let (second, new) = minted_with(w.tenant(), LINEAGE, &grant().operations);
+    let rotate = |s: &Snapshot| {
+        s.with_application_key(w.tenant(), w.op(), Some((1, first.id())), &second, NOW)
+    };
+    assert!(
+        w.snapshot()
+            .with_application_key(
+                w.tenant(),
+                w.op(),
+                Some((1, id_of(&validator))),
+                &second,
+                NOW
+            )
+            .is_err()
+    );
+    w.objects.update(NOW, rotate).unwrap();
+    assert!(w.objects.update(NOW, issue).is_err());
+    assert!(w.objects.update(NOW, rotate).is_err());
+    let reimport = Edit::Reimport(&w.credentials, &w.tenants);
+    let current = w.objects.apply(NOW, &reimport, None, None).unwrap();
+    assert_eq!(
+        current.application_key(w.tenant(), w.op()),
+        Some((2, second.id()))
+    );
+    assert!(current.authenticate(&old, NOW).is_err());
+    assert!(current.authenticate(&new, NOW).is_ok());
+    assert!(current.authenticate(&validator, NOW).is_ok());
+    assert_eq!(w.delivery().credential_id, id_of(&validator));
+    let raw = w.memory.raw(CONTROL).unwrap();
+    for history in [
+        vec![first.id(), SHARED_CREDENTIAL],
+        vec![first.id(), id_of(&validator)],
+        vec![second.id(), first.id()],
+        vec![first.id(), first.id()],
+    ] {
+        let mut state: Value = serde_json::from_slice(&raw).unwrap();
+        state["candidates"][0]["application_keys"] = serde_json::json!(history);
+        w.memory
+            .set_raw(CONTROL, &serde_json::to_vec(&state).unwrap());
+        assert_eq!(
+            w.objects.read().err().unwrap().code,
+            "control_state_invalid"
+        );
+    }
+    w.memory.set_raw(CONTROL, &raw);
+    w.objects
+        .apply(NOW, &Edit::Revoke(second.id().into()), None, None)
+        .unwrap();
+    let current = w.objects.apply(NOW, &reimport, None, None).unwrap();
+    assert!(current.authenticate(&new, NOW).is_err());
+    assert!(current.authenticate(&validator, NOW).is_ok());
+    let (third, winner) = minted_with(w.tenant(), LINEAGE, &grant().operations);
+    let predecessor = (2, second.id());
+    let competing = minted(w.tenant());
+    let replace = |s: &Snapshot| {
+        s.with_application_key(w.tenant(), w.op(), Some(predecessor), &competing, NOW)
+    };
+    let held = current
+        .reserve(
+            w.tenant(),
+            &"a".repeat(32),
+            Kind::SetReaders,
+            &sha(b"scale"),
+        )
+        .unwrap();
+    assert!(replace(&held).is_err());
+    // Both replacements quote the revoked key. Commit the winner between
+    // the other attempt's preparation and conditional write.
+    let objects = w.objects.clone();
+    let tenant = w.tenant().to_owned();
+    let create = w.op().to_owned();
+    let prior = second.id().to_owned();
+    control_state::on_prepared_for_test(Some(Box::new(move || {
+        objects
+            .update(NOW, |s| {
+                s.with_application_key(&tenant, &create, Some((2, &prior)), &third, NOW)
+            })
+            .unwrap();
+    })));
+    assert_eq!(
+        w.objects.update(NOW, replace).err().unwrap().code,
+        "application_key_stale"
+    );
+    let current = w.snapshot();
+    assert_eq!(
+        current.application_key(w.tenant(), w.op()),
+        Some((3, id_of(&winner)))
+    );
+    assert!(current.authenticate(&winner, NOW).is_ok());
+    assert!(current.live_credential(competing.id(), NOW).is_none());
+    assert!(current.authenticate(&new, NOW).is_err());
+    assert!(current.authenticate(&validator, NOW).is_ok());
+    w.suspend();
+    assert!(
+        w.snapshot()
+            .with_application_key(
+                w.tenant(),
+                w.op(),
+                Some((3, id_of(&winner))),
+                &minted(w.tenant()),
+                NOW
+            )
+            .is_err()
+    );
+}
+
+#[test]
 fn an_admin_reimport_after_activation_keeps_the_issued_credential() {
     let w = reserved();
     let (route, proof) = w.proven();

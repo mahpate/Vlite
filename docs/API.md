@@ -2020,7 +2020,34 @@ using tokens from the latest status. Results:
     any gate, and without a recorded seed the server still answers
     `seed_unrecorded`.
 
-Responses never include the idempotency key, profile contents or secrets.
-The only token a response carries is a freshly minted candidate's, as
-above. Audit events are `tenant_deployment_accepted` and
+* **Application access** is separate from the validator. Only the original
+  administrator of a successfully activated linked encrypted Create can
+  issue an application key, over HTTPS. Quote the Create's current
+  generations and `expected_receipt`. The server verifies the released
+  lifecycle slot, installed writer, original lineage, tenant admission and
+  route. A compatible reader change may have added or removed a reader
+  endpoint. A pending change, retirement or different writer does not
+  authorize issuance (`application_key_unavailable`).
+  * `issue-application-key` takes an explicit `grant` as above. The response
+    includes `application_key` with `generation` and `credential_id`, and
+    a one-time `token`. No acknowledgement is required. Use named collections
+    through the gateway; for example, select `collections`, `write`, `read`
+    to create a collection, write vectors and read them.
+  * `observed.application_key` in Create status is null before first issuance,
+    otherwise the last issued generation and ID, **not** proof it is live.
+    When unavailable, the field is omitted. If the response was lost, check
+    status. A completed replay omits the token; a retry after only the key
+    publication committed returns `application_key_stale` without reminting.
+  * `replace-application-key` takes a new grant, `ack_irreversible: true`
+    and the **application** `delivery_generation` and `credential_id`. One
+    conditional control-state write revokes the predecessor and publishes
+    the replacement. Stale references return 409 `application_key_stale`.
+    The validator and route are unchanged. Gateway replicas see the change
+    on control refresh. Control-state revocation and expiry still apply.
+  * Every issuance and rotation consumes one of the 256 credential entries
+    shared by the control state. Revoked and expired entries still count.
+    At capacity, `409 credential_limit` leaves the existing key unchanged.
+
+Responses never include the idempotency key or profile contents. Only a fresh
+credential response carries its one-time token. Audit events are `tenant_deployment_accepted` and
 `tenant_deployment_action`.

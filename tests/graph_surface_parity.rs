@@ -185,6 +185,51 @@ const APPROVED_OPENAPI_ADDITION_EDITS: &[(&str, &str)] = &[
         "candidate_revocation_unconfirmed (credential delivery).",
         "candidate_revocation_unconfirmed (credential delivery). pending_validation_read_only: linked encrypted installer issue, replacement and acknowledgement require read and permit only search and graph_read in addition.",
     ),
+    // ITEM-010: post-activation application access is separate from DD-002.
+    (
+        r##""name":"action","in":"path","required":true,"schema":{"type":"string","enum":["resume","cancel","issue-credentials","acknowledge-delivery","replace-credentials","rollback","release"]"##,
+        r##""name":"action","in":"path","required":true,"schema":{"type":"string","enum":["resume","cancel","issue-credentials","acknowledge-delivery","replace-credentials","issue-application-key","replace-application-key","rollback","release"]"##,
+    ),
+    (
+        r##""action":{"type":"string","enum":["resume","cancel","issue-credentials","acknowledge-delivery","replace-credentials","rollback","release"]"##,
+        r##""action":{"type":"string","enum":["resume","cancel","issue-credentials","acknowledge-delivery","replace-credentials","issue-application-key","replace-application-key","rollback","release"]"##,
+    ),
+    (
+        r##"Delivery never routes the tenant; activation still needs readiness proof."##,
+        r##"Delivery never routes the tenant; activation still needs readiness proof. After activation and release of the encrypted writer, the original Create administrator can issue-application-key with expected_receipt and an explicit grant. To recover or rotate, replace-application-key also requires the current application key generation and ID plus ack_irreversible true. This revokes only the previous application key, never the validator."##,
+    ),
+    (
+        r##""token":{"type":"string","description":"issue-credentials and replace-credentials, in the first response only: the candidate token, shown once and never stored; a replay omits it"}"##,
+        r##""application_key":{"type":"object","additionalProperties":false,"required":["generation","credential_id"],"properties":{"generation":{"type":"integer","minimum":1},"credential_id":{"type":"string"}}},"token":{"type":"string","description":"First issue or replacement response only, for a candidate or application key. Never stored; a replay omits it."}"##,
+    ),
+    (
+        r##"insecure_transport: issue-credentials and replace-credentials deliver"##,
+        r##"insecure_transport: issue-credentials, replace-credentials, issue-application-key and replace-application-key deliver"##,
+    ),
+    (
+        r##"operation_not_provisionable, seed_unrecorded, delivery_candidate_exists"##,
+        r##"application_key_unavailable (requires original actor and activated, released writer); application_key_stale (check application generation and ID); operation_not_provisionable, seed_unrecorded, delivery_candidate_exists"##,
+    ),
+    (
+        r##"release or replace-credentials without ack_irreversible"##,
+        r##"release, replace-credentials or replace-application-key without ack_irreversible"##,
+    ),
+    (
+        r##"issue-credentials and replace-credentials only: the candidate credential's explicit grant"##,
+        r##"Explicit grant for issue or replacement of a candidate or application key"##,
+    ),
+    (
+        r##""delivery_generation":{"type":"integer","minimum":1,"description":"acknowledge-delivery and replace-credentials only"}"##,
+        r##""delivery_generation":{"type":"integer","minimum":1,"description":"Current validator generation for acknowledgement or candidate replacement; current application generation for replace-application-key"}"##,
+    ),
+    (
+        r##""credential_id":{"type":"string","minLength":1,"description":"acknowledge-delivery and replace-credentials only"}"##,
+        r##""credential_id":{"type":"string","minLength":1,"description":"ID of the credential named by delivery_generation for acknowledgement or replacement"}"##,
+    ),
+    (
+        r##""credential_delivery":{"type":["object","null"],"description":"The candidate credential delivery, IDs only (never a token)""##,
+        r##""application_key":{"type":["object","null"],"description":"Activated linked Create with a released slot: last issued application key, null before first issue. Not a liveness assertion.","required":["generation","credential_id"],"properties":{"generation":{"type":"integer","minimum":1},"credential_id":{"type":"string"}}},"credential_delivery":{"type":["object","null"],"description":"The candidate credential delivery, IDs only (never a token)""##,
+    ),
     // DD-009 S3 (coordinator decision 12b and slice (c); REG-008 opt-in edit
     // approved 2026-12-02 under the user's delegation): a disposable writer
     // refuses the drill and restore routes with their own 409 codes.

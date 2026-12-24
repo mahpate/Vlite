@@ -517,6 +517,7 @@ fn encrypted_writer_with_repeated_rollover() {
                 }
             }
         },
+        |_| {},
     );
     assert_eq!(f.record().head.unwrap().sequence, 19);
     assert_eq!(f.env.pins(), 0);

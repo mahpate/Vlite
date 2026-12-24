@@ -136,6 +136,9 @@ struct Publication {
     generation: u64,
     credential_id: String,
     superseded: Vec<String>,
+    /// Issued only after activation. Oldest first; only the last may be live.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    application_keys: Vec<String>,
 }
 
 /// A credential ID as a delivery record may name it.
@@ -553,6 +556,7 @@ impl Snapshot {
             self.candidates.iter().flat_map(|publication| {
                 std::iter::once(publication.credential_id.as_str())
                     .chain(publication.superseded.iter().map(String::as_str))
+                    .chain(publication.application_keys.iter().map(String::as_str))
             }),
         );
         next.credentials.keep_restrictions(&imported_restrictions);
@@ -687,6 +691,7 @@ impl Snapshot {
             generation,
             credential_id: candidate.id().to_owned(),
             superseded: revoked.to_vec(),
+            application_keys: Vec::new(),
         };
         match published {
             Some(index) => next.candidates[index] = record,
@@ -737,6 +742,74 @@ impl Snapshot {
                 && p.credential_id == credential_id
                 && p.superseded == superseded
         })
+    }
+
+    pub(super) fn application_key(&self, tenant: &str, create: &str) -> Option<(u64, &str)> {
+        let keys = &self
+            .candidates
+            .iter()
+            .find(|p| p.tenant == tenant && p.operation_id == create)?
+            .application_keys;
+        Some((keys.len() as u64, keys.last()?))
+    }
+
+    /// The application key and its predecessor's revocation are one control
+    /// write. Never mutate the acknowledged validator or reset the key history.
+    pub(super) fn with_application_key(
+        &self,
+        tenant: &str,
+        create: &str,
+        expected: Option<(u64, &str)>,
+        candidate: &credentials::Candidate,
+        now: u64,
+    ) -> Result<Self, ApiError> {
+        self.admit(tenant)?;
+        let mut next = self.clone();
+        let publication = next
+            .candidates
+            .iter_mut()
+            .find(|p| p.tenant == tenant && p.operation_id == create)
+            .ok_or_else(Self::invalid)?;
+        if self.application_key(tenant, create) != expected
+            || self.writer_profile(tenant) != Some(WriterProfile::DisposableV1)
+            || !matches!(
+                self.lifecycle(tenant).map(|l| &l.slot),
+                Some(Slot::Released { .. })
+            )
+            || candidate.tenant() != Some(tenant)
+        {
+            return Err(lifecycle_error(
+                "application_key_stale",
+                "read the current released create and application key before issuing or replacing it",
+            ));
+        }
+        next.credentials =
+            self.credentials
+                .with_candidate(candidate, &publication.application_keys, now)?;
+        if !next
+            .credentials
+            .live_grant(candidate.id(), now)
+            .is_some_and(|grant| {
+                self.record_for(tenant)
+                    .is_some_and(|route| route.lineage == grant.lineage)
+            })
+        {
+            return Err(Self::invalid());
+        }
+        publication.application_keys.push(candidate.id().to_owned());
+        Ok(next)
+    }
+
+    pub(super) fn publishes_application_key(
+        &self,
+        tenant: &str,
+        create: &str,
+        generation: u64,
+        candidate: &credentials::Candidate,
+        now: u64,
+    ) -> bool {
+        self.application_key(tenant, create) == Some((generation, candidate.id()))
+            && self.credentials.publishes(candidate, now)
     }
 
     /// Scheduling hints only. Recheck live credentials, the operation and
@@ -1202,10 +1275,16 @@ impl Snapshot {
                     && hex_id(&p.operation_id, 32)
                     && tenants.insert(p.tenant.as_str())
                     && self.lifecycle(&p.tenant).is_some()
+                    && (p.application_keys.is_empty()
+                        || (self.writer_profile(&p.tenant) == Some(WriterProfile::DisposableV1)
+                            && self
+                                .credentials
+                                .valid_application_keys(&p.tenant, &p.application_keys)))
                     && p.generation == p.superseded.len() as u64 + 1
                     && p.superseded
                         .iter()
                         .chain([&p.credential_id])
+                        .chain(&p.application_keys)
                         .all(|id| delivery_id(id) && ids.insert(id.as_str()))
             })
     }

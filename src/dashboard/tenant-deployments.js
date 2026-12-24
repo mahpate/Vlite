@@ -147,7 +147,7 @@
     credential_view_unpublished: "This candidate is recorded but was never published as a live credential, so its token cannot work and it cannot be acknowledged. Replace it instead.",
     delivery_conflict: "The delivery record changed too often at the same moment. Select Check status, then try again shortly.",
     credential_candidate_exists: "A credential with the candidate's ID is already published. Select Check status; if a candidate is listed and you do not have its token, replace it.",
-    credential_limit: "The server already holds the maximum number of credentials. Revoke unused credentials (API keys), then select Check status: if a candidate is listed, replace it.",
+    credential_limit: "The control state is full. Revoked and expired keys still count. No key was published by this attempt. Ask the operator to review credential capacity.",
     candidate_revocation_unconfirmed: "The candidate being replaced is bound to another tenant and would stay live, so it was not replaced. Check the server log and report the operation ID to the server operator.",
     lifecycle_anchor_changed: "The tenant's lifecycle changed after this operation was planned. Nothing changed; check its status.",
     lifecycle_not_reserved: "The operation does not hold this tenant's reservation. Nothing changed; check its status.",
@@ -167,6 +167,8 @@
     candidate_generation_invalid: "The new credential generation does not match the recorded revocations, so it was not published. Check the server log and control-state records.",
     candidate_superseded: "A same or newer credential generation is already published, so this candidate was not published. Check the operation status before retrying.",
     control_state_generation_mismatch: "The stored control state does not match its generation. Nothing changed; check the server log.",
+    application_key_unavailable: "Use the original administrator and the successful Create after writer activation. Wait for any reader change to release the tenant, then check status.",
+    application_key_stale: "Check status for the current application key. If you lost its token, explicitly replace that key. This never replaces the validator.",
   };
   // Delivery actions: the same codes as above where they apply, with delivery-specific wording where the general text
   // speaks of tenant records or cancels. A failed issue or replace may still have recorded a candidate whose token
@@ -929,14 +931,29 @@
       : "";
     return { open: reason === "", reason, delivery };
   }
+  // Absence means unavailable (including old servers). Only an explicit null offers initial issuance.
+  function applicationState(op) {
+    const seen = op?.observed, key = seen?.application_key;
+    if (op?.kind !== "create" || op.phase !== "succeeded" || !OPERATION_ID.test(op.tenant_id ?? "")
+      || !/^[0-9a-f]{64}$/.test(op.receipt_digest ?? "") || seen?.routed !== true || seen.reserved !== false
+      || seen.terminal !== true || seen.release_pending !== false || seen.cancellation_requested !== false
+      || !deliveryState(op).delivery?.acknowledged) return null;
+    if (key === null) return { delivery: null };
+    if (!object(key) || !Number.isSafeInteger(key.generation) || key.generation <= 0
+      || typeof key.credential_id !== "string" || !/^[a-z2-7]{12}$/.test(key.credential_id)
+      || key.credential_id === seen.credential_delivery.credential_id) return null;
+    return { delivery: { generation: key.generation, credentialId: key.credential_id } };
+  }
   // The body quotes the status just read (stale generations are refused) and only the fields the action takes.
   function deliveryRequest(op, key, action, { grant, delivery } = {}) {
     if (!object(op) || typeof op.operation_id !== "string" || !OPERATION_ID.test(op.operation_id)
       || !Number.isSafeInteger(op.operation_generation) || !Number.isSafeInteger(op.lifecycle_generation)) {
       throw new Error("The server sent an unexpected operation status. Select Check status to read it again; nothing was sent.");
     }
-    if (!["issue-credentials", "acknowledge-delivery", "replace-credentials"].includes(action)) throw new Error(`Unknown delivery action ${action}.`);
-    const quoted = action !== "issue-credentials";
+    if (!["issue-credentials", "acknowledge-delivery", "replace-credentials", "issue-application-key", "replace-application-key"].includes(action)) throw new Error(`Unknown delivery action ${action}.`);
+    const application = action.endsWith("-application-key");
+    const quoted = !action.startsWith("issue-");
+    if (application && !applicationState(op)) throw new Error("Check the status of the activated Create. Nothing was sent.");
     if (quoted && !(object(delivery) && Number.isSafeInteger(delivery.generation) && delivery.generation > 0 && DELIVERY_CREDENTIAL.test(delivery.credentialId ?? ""))) {
       throw new Error("No recorded candidate to quote. Select Check status; nothing was sent.");
     }
@@ -947,9 +964,10 @@
         idempotency_key: key,
         expected_operation_generation: op.operation_generation,
         expected_lifecycle_generation: op.lifecycle_generation,
+        ...(application ? { expected_receipt: op.receipt_digest } : {}),
         ...(quoted ? { delivery_generation: delivery.generation, credential_id: delivery.credentialId } : {}),
         ...(action !== "acknowledge-delivery" ? { grant } : {}),
-        ...(action === "replace-credentials" ? { ack_irreversible: true } : {}),
+        ...(action.startsWith("replace-") ? { ack_irreversible: true } : {}),
       },
     };
   }
@@ -1102,7 +1120,7 @@
   const TD_BUTTONS = ["check", "seed-review", "writer-review", "capacity-review", "compute-review", "cancel", "create", "reader-plan", "readers", "retire", "ready"].map(TD);
   // Delivery (DD-002): grant fields, consent boxes, action buttons and the one-time token box.
   const TD_GRANT_FIELDS = ["grant-name", "grant-days", "grant-graphs", ...DELIVERY_OPS.map((op) => `grant-op-${op}`)].map(TD);
-  const TD_DELIVERY = ["issue", "ack-confirm", "acknowledge", "replace-confirm", "replace", "token-copy", "token-dismiss",
+  const TD_DELIVERY = ["issue", "application", "ack-confirm", "acknowledge", "replace-confirm", "replace", "token-copy", "token-dismiss",
     "ack-text", "replace-text", "token", "delivery-help"].map(TD);
   const TD_NOTES = TD_PROFILES.map((p) => TD(`${p}-note`));
   const TD_MESSAGES = { tdOperation: TD("operation-message"), tdCreate: TD("create-message"), tdReaders: TD("readers-message"), tdRetire: TD("retire-message"), tdDelivery: TD("delivery-message"), tdReady: TD("ready-message") };
@@ -1323,9 +1341,13 @@
       if (tdToken && tdOperationField() !== tdToken.operation) tdShowToken(null);
       for (const id of TD_GRANT_FIELDS) $(id).disabled = !allowed;
       const state = allowed && shown ? deliveryState(tdOp) : null;
+      const application = allowed && shown ? applicationState(tdOp) : null;
+      $(TD("application")).disabled = $(TD("application")).hidden = !application;
+      $(TD("application")).textContent = application?.delivery ? "Revoke and replace application key" : "Issue application key";
       // A token whose candidate the server no longer lists (replaced elsewhere) is useless: drop it. So is one whose
       // delivery closed (cancelled, released, ended or activated): the server revokes or no longer offers it.
-      if (tdToken && state && (!state.open || (state.delivery && !sameCandidate(tdToken, state.delivery)))) tdShowToken(null);
+      if (tdToken && state && (tdToken.application ? !sameCandidate(tdToken, application?.delivery)
+        : !state.open || (state.delivery && !sameCandidate(tdToken, state.delivery)))) tdShowToken(null);
       const candidate = state?.open ? state.delivery : null;
       const pending = candidate !== null && !candidate.acknowledged;
       // A consent box counts only for the candidate it named; any other status unticks it.
@@ -1340,6 +1362,7 @@
       $(TD("replace")).disabled = !pending || tdReplaceFor === null;
       $(TD("delivery-help")).textContent = !allowed ? tenantGate().reason
         : !shown ? "Enter a create operation's ID above and select Check status. Delivery applies only to a create that holds its tenant's reservation."
+        : application ? `The read-only validator stays separate. ${application.delivery ? `Application key ${application.delivery.credentialId}, generation ${application.delivery.generation}. Replacement revokes it.` : "No application key issued yet."} Choose only the operations your application needs. Use named collections through the gateway. No acknowledgement is required.`
         : !state.open ? state.reason
         : candidate === null ? "No credential issued yet. Choose the grant, then Issue. Issue needs HTTPS and a recorded seed (seed_unrecorded). The seed-writer step can run automatically for eligible encrypted installers. For validation, include collection read and choose only read-only permissions."
         : pending ? `Candidate ${named} is not acknowledged yet. If you hold its token, tick the first box and select Acknowledge. If its token was lost, tick the second box and select Replace.`
@@ -1575,8 +1598,9 @@
     // Always reads the operation first: Cancel must quote its current tokens.
     async function tdRead(mark, id) {
       clearSeedReport();
+      const revision = reviewRevision;
       const value = await ctx.api("GET", `/v1/admin/tenant-deployment-operations/${id}`, undefined, { data: false });
-      if (!current(mark)) return null;
+      if (!current(mark) || revision !== reviewRevision || tdOperationField() !== id) return null;
       if (!object(value?.operation) || value.operation.operation_id !== id) throw new Error("The server sent an unexpected operation status. Select Check status to try again.");
       tdShowOperation(value.operation);
       return value.operation;
@@ -1695,10 +1719,15 @@
     const DELIVERY_ACTIONS = { issue: "issue-credentials", acknowledge: "acknowledge-delivery", replace: "replace-credentials" };
     const deliveryExplain = (error) => {
       const text = deploymentExplain(error, DELIVERY_HINTS);
+      if (error?.application) {
+        const hint = "Check status for the application key. If its token was lost, replace that key, not the validator.";
+        if (text.includes(DELIVERY_UNKNOWN)) return text.replace(DELIVERY_UNKNOWN, hint);
+        return !Number.isInteger(error.status) || error.status >= 500 ? `${text}\n${hint}` : text;
+      }
       const unknown = error?.deliveryMint === true && (!Number.isInteger(error?.status) || error.status >= 500) && !text.includes(DELIVERY_UNKNOWN);
       return unknown ? `${text}\n${DELIVERY_UNKNOWN}` : text;
     };
-    async function tdDeliver(mark, verb) {
+    async function tdDeliver(mark, verb, application = false) {
       need("tenantDeployments");
       const id = tdOperationId();
       const grant = verb === "acknowledge" ? null : deliveryGrant({
@@ -1707,20 +1736,29 @@
       }, Date.now());
       show(TD_MESSAGES.tdDelivery, "Reading the operation's current status first…");
       const consent = verb === "acknowledge" ? tdAckFor : verb === "replace" ? tdReplaceFor : null;
+      const selected = application && applicationState(tdOp);
       const op = await tdRead(mark, id);
       if (!op) return;
-      const state = deliveryState(op), candidate = state.delivery;
-      const refused = !state.open ? state.reason
+      const state = deliveryState(op), active = application && applicationState(op);
+      const candidate = application ? active?.delivery : state.delivery;
+      const refused = application ? (!active || !selected || (verb === "issue" ? candidate !== null : !sameCandidate(selected.delivery, candidate))
+        ? "Application access changed. Check the current key before continuing." : "")
+        : !state.open ? state.reason
         : verb === "issue" ? (candidate ? `A credential was already issued for this operation (generation ${candidate.generation}, credential ID ${candidate.credentialId}).` : "")
         : !candidate ? "No credential has been issued for this operation yet."
         : candidate.acknowledged ? "This candidate is already acknowledged; delivery for this operation is done."
         : !sameCandidate(consent, candidate) ? "The candidate is not the one you confirmed (it changed, or the box was unticked). Read the details above and tick the box again."
         : "";
       if (refused) { show(TD_MESSAGES.tdDelivery, `${refused} Nothing was sent.`); return; }
-      const { path, body } = deliveryRequest(op, idempotencyKey(), DELIVERY_ACTIONS[verb], { grant, delivery: candidate });
+      const action = application ? (verb === "issue" ? "issue-application-key" : "replace-application-key") : DELIVERY_ACTIONS[verb];
+      const { path, body } = deliveryRequest(op, idempotencyKey(), action, { grant, delivery: candidate });
       const tenant = typeof op.tenant_id === "string" ? op.tenant_id : "--";
       const named = candidate ? `credential ID ${candidate.credentialId} (generation ${candidate.generation})` : "";
-      const confirm = verb === "issue" ? [
+      const confirm = application ? [
+        candidate ? `Permanently revoke application ${named} and replace it for tenant ${tenant}?` : `Issue an application key for tenant ${tenant}?`,
+        `Grant: ${deliveryGrantText(grant)}.`,
+        "This key grants access through the gateway. The validator is unchanged. Copy the new token now; it cannot be retrieved later.",
+      ] : verb === "issue" ? [
         `Issue the first credential for tenant ${tenant} (operation ${id})?`,
         `Grant: ${deliveryGrantText(grant)}.`,
         "Its token is shown once, on this page only, and is stored nowhere: copy it before you dismiss it or leave the page.",
@@ -1735,23 +1773,27 @@
       ];
       confirm.push("This does not route the tenant, deploy anything or enable production provisioning by itself.");
       if (!await ctx.confirm(confirm.join("\n"))) { if (current(mark)) show(TD_MESSAGES.tdDelivery, "Nothing was sent."); return; }
-      if (!current(mark)) return;
+      if (!current(mark) || (application && (tdOperationField() !== id || tdOp !== op))) return;
       if (verb !== "acknowledge") tdShowToken(null);
       show(TD_MESSAGES.tdDelivery, "Sending…");
-      const inspectorSummary = { action: DELIVERY_ACTIONS[verb], operation: id,
+      const inspectorSummary = { action, operation: id,
         ...(candidate ? { delivery_generation: candidate.generation, credential_id: candidate.credentialId } : {}),
         ...(grant ? { grant } : {}) };
       let value;
       try { value = await ctx.api("POST", path, body, { data: false, sensitive: true, inspectorSummary }); }
-      catch (error) { if (verb !== "acknowledge" && error && typeof error === "object") error.deliveryMint = true; throw error; }
+      catch (error) { if (verb !== "acknowledge" && error && typeof error === "object") { error.deliveryMint = true; error.application = application; } throw error; }
       // A late answer (signed out or reconnected meanwhile) is dropped with any token in it.
-      if (!current(mark)) return;
+      if (!current(mark) || (application && (tdOperationField() !== id || tdOp !== op))) return;
       const ack = deploymentAck(value, { operation: id });
-      const d = value?.delivery;
+      const d = application ? value?.application_key : value?.delivery;
       if (!ack || !object(d) || !Number.isSafeInteger(d.generation) || typeof d.credential_id !== "string" || !DELIVERY_CREDENTIAL.test(d.credential_id)
-        || !deliveryBound(verb, candidate, d, ack.observed?.credential_delivery, value.token)) {
+        || (application && (value.action !== action || !applicationState(ack)?.delivery || ack.tenant_id !== tenant
+          || ack.receipt_digest !== op.receipt_digest || ack.lifecycle_generation !== op.lifecycle_generation
+          || ack.operation_generation !== op.operation_generation || !sameCandidate(state.delivery, deliveryState(ack).delivery)))
+        || !deliveryBound(verb, candidate, d, application ? ack.observed?.application_key : ack.observed?.credential_delivery, value.token)) {
         const error = new Error("The server's answer did not confirm this delivery (it did not name this operation and exactly the candidate this request acted on). Any token in it was discarded.");
         if (verb !== "acknowledge") error.deliveryMint = true;
+        error.application = application;
         throw error;
       }
       tdAckFor = tdReplaceFor = null;
@@ -1764,13 +1806,15 @@
         return;
       }
       if (typeof value.token === "string" && value.token) {
-        tdShowToken({ value: value.token, generation: d.generation, credentialId: d.credential_id, operation: id, tenant: typeof ack.tenant_id === "string" ? ack.tenant_id : null });
-        show(TD_MESSAGES.tdDelivery, `${verb === "issue" ? "Issued" : "Replaced"}: candidate ${which}.${revoked} Copy its token from the box below now, store it safely, then Dismiss and Acknowledge. Issuing a credential does not activate a route.`);
+        tdShowToken({ value: value.token, generation: d.generation, credentialId: d.credential_id, operation: id, tenant: typeof ack.tenant_id === "string" ? ack.tenant_id : null, application });
+        show(TD_MESSAGES.tdDelivery, application ? `Application key ${which}. Copy the token now, store it safely, then Dismiss. The validator is unchanged.`
+          : `${verb === "issue" ? "Issued" : "Replaced"}: candidate ${which}.${revoked} Copy its token from the box below now, store it safely, then Dismiss and Acknowledge. Issuing a credential does not activate a route.`);
       } else {
-        show(TD_MESSAGES.tdDelivery, `The server answered without a token: this request had already been applied, and a token is returned only once. Candidate ${which}.${revoked} If you do not hold its token, replace it.`);
+        show(TD_MESSAGES.tdDelivery, `The server answered without a token: this request had already been applied, and a token is returned only once. ${application ? "Application key" : "Candidate"} ${which}.${revoked} If you do not hold its token, replace it.`);
       }
     }
     for (const verb of Object.keys(DELIVERY_ACTIONS)) on(TD(verb), "tdDelivery", (mark) => tdDeliver(mark, verb), deliveryExplain);
+    on(TD("application"), "tdDelivery", (mark) => tdDeliver(mark, applicationState(tdOp)?.delivery ? "replace" : "issue", true), deliveryExplain);
     const tdConsent = (box, set) => $(TD(box)).addEventListener("change", () => {
       const state = tdOp && tdOperationField() === tdOp.operation_id ? deliveryState(tdOp) : null;
       const candidate = state?.open && state.delivery && !state.delivery.acknowledged ? state.delivery : null;
@@ -1781,9 +1825,10 @@
     tdConsent("replace-confirm", (value) => { tdReplaceFor = value; });
     on(TD("token-copy"), "tdDelivery", async () => {
       if (!tdToken) throw new Error("No token to copy.");
-      if (typeof navigator === "undefined" || !navigator.clipboard) throw new Error("Clipboard unavailable (it needs HTTPS or localhost), so the token cannot be copied; it is never shown in full. If you cannot copy it, replace the candidate later.");
-      await navigator.clipboard.writeText(tdToken.value);
-      show(TD_MESSAGES.tdDelivery, "Token copied to the clipboard. Store it in a secret manager, then Dismiss and Acknowledge.");
+      const token = tdToken;
+      if (typeof navigator === "undefined" || !navigator.clipboard) throw new Error(`Clipboard unavailable (it needs HTTPS or localhost), so the token cannot be copied; it is never shown in full. If you cannot copy it, replace the ${token.application ? "application key" : "candidate"} later.`);
+      await navigator.clipboard.writeText(token.value);
+      if (token === tdToken) show(TD_MESSAGES.tdDelivery, `Token copied to the clipboard. Store it in a secret manager, then Dismiss${token.application ? "" : " and Acknowledge"}.`);
     }, deliveryExplain);
     on(TD("token-dismiss"), "tdDelivery", async () => {
       tdShowToken(null);

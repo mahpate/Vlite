@@ -779,10 +779,11 @@
       <p id="tenant-deployment-seed-report" class="td-message" role="status" aria-live="polite"></p>
     </fieldset>
     <details id="tenant-deployment-credentials">
-    <summary>Deliver the tenant's first API key</summary>
+    <summary>Tenant API keys: first key and application access</summary>
     <fieldset class="tenant-deployment-schedule td-form">
-      <legend>Deliver the tenant's first API key (create requests only)</legend>
-      <p class="field-help">Use <strong>Check status</strong> on a Create operation first. Issue and Replace require HTTPS. The server refuses Issue (<code>seed_unrecorded</code>) until the tenant's first database (seed) is recorded. The server's seed-writer step can run automatically for eligible encrypted installers. For a linked encrypted installer, this key validates the writer: select <strong>read</strong> and optionally <strong>search</strong> or <strong>graph_read</strong>. No other operations are allowed. Store the token when it appears: it is shown only once. Acknowledge only the key you stored. Acknowledgement lets a configured worker verify the writer and renew existing validation access. A new deployment also requires separate operator approval and platform checks.</p>
+      <legend>Deliver the first key or manage application access (Create requests only)</legend>
+      <p class="field-help">Use <strong>Check status</strong> on a Create operation first. Issue and Replace require HTTPS. The server refuses Issue (<code>seed_unrecorded</code>) until the tenant's first database (seed) is recorded. The server's seed-writer step can run automatically for eligible encrypted installers. For a linked encrypted installer, the first key validates the writer: select <strong>read</strong> and optionally <strong>search</strong> or <strong>graph_read</strong>. No other operations are allowed for this validator. Store its token before acknowledging it. Acknowledgement lets a configured worker verify the writer and renew existing validation access. A new deployment also requires separate operator approval and platform checks.</p>
+      <p class="field-help">After writer activation and release, the original administrator can issue a separate <strong>application key</strong> with the permissions the application needs. Copy the token now: it is returned only once. Replacing this key leaves the validator unchanged.</p>
       <div class="tenant-deployment-grid">
         <label>Key name (required, up to 64 characters)<input id="tenant-deployment-grant-name" data-admin maxlength="64" autocomplete="off"></label>
         <label>Expires in days (1 to 365; the key always expires)<input id="tenant-deployment-grant-days" data-admin type="number" min="1" max="365" step="1" value="30"></label>
@@ -803,6 +804,7 @@
       </fieldset>
       <div class="tenant-deployment-actions">
         <button id="tenant-deployment-issue" data-admin type="button" aria-describedby="tenant-deployment-delivery-help">Issue first key</button>
+        <button id="tenant-deployment-application" data-admin type="button" aria-describedby="tenant-deployment-delivery-help" hidden disabled>Issue application key</button>
       </div>
       <div class="secret-box" aria-live="polite">
         <p id="tenant-deployment-token">No credential token on this page.</p>

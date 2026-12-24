@@ -3760,6 +3760,79 @@ pub(super) fn reader_apps_with_enrollment(
     })
 }
 
+fn installed_route(
+    snapshot: &Snapshot,
+    create: &Intent,
+    receipt: &Receipt,
+    name: &str,
+) -> Option<Route> {
+    // A reader change may only have added, replaced or withdrawn the
+    // endpoint. Everything else must still be the sealed create's route.
+    let mut route = snapshot.record_for(&create.tenant_id)?.clone();
+    route.reader = None;
+    (is_bound_app_name(&create.operation_id, name)
+        && receipt.operation_id == create.operation_id
+        && receipt.request_digest == create.request_digest
+        && receipt.route_digest == control_state::route_digest(&route)
+        && writer_only(&route, create, receipt.lineage, receipt.epoch)
+        && route.audience == seed::custody::runtime::audience(&create.tenant_id)
+        && route
+            .writer
+            .strip_prefix("https://")
+            .and_then(|fqdn| Served::internal_fqdn(name, fqdn))
+            .is_some())
+    .then_some(route)
+}
+
+pub(super) fn application_unavailable() -> ApiError {
+    conflict(
+        "application_key_unavailable",
+        "an application key requires the original administrator and a released, activated encrypted writer",
+    )
+}
+
+/// Bind the latest release (possibly a reader change) to the original
+/// writer installation, using the exact snapshot the caller will CAS.
+pub(super) fn application_writer(
+    ops: &Operations,
+    snapshot: &Snapshot,
+    create: &Intent,
+    receipt: &Receipt,
+) -> Result<(), ApiError> {
+    let tenant = &create.tenant_id;
+    snapshot.admit(tenant)?;
+    let anchor = anchor_in(ops, create, snapshot, application_unavailable)?;
+    if anchor.operation_id != create.operation_id {
+        let reader = ops.load(&anchor.operation_id)?.intent;
+        if reader.kind() != Kind::SetReaders
+            || reader.tenant_id != *tenant
+            || anchor.receipt.operation_id != reader.operation_id
+            || anchor.receipt.request_digest != reader.request_digest
+            || anchor.receipt.lineage != receipt.lineage
+            || anchor.receipt.epoch != receipt.epoch
+        {
+            return Err(application_unavailable());
+        }
+    } else if anchor.receipt != *receipt {
+        return Err(application_unavailable());
+    }
+    let writer = ops
+        .binding(&create.operation_id)?
+        .ok_or_else(application_unavailable)?
+        .target
+        .app_resource_id;
+    let Some((resource_id::Type::ContainerApp, name)) = resource_id::parse(&writer) else {
+        return Err(application_unavailable());
+    };
+    if snapshot.writer_profile(tenant) != Some(authority::WriterProfile::DisposableV1)
+        || installed_route(snapshot, create, receipt, name).is_none()
+    {
+        return Err(application_unavailable());
+    }
+    seed::custody::first_writer::Installed::load(ops, create, receipt, &writer)?;
+    Ok(())
+}
+
 fn installed_reader_anchor(
     ops: &Operations,
     objects: &Objects,
@@ -3767,7 +3840,7 @@ fn installed_reader_anchor(
     planned: &str,
     enrollment: Option<reader_inputs::CredentialEnrollment<'_>>,
 ) -> Result<(String, InstalledWriter), ApiError> {
-    use seed::custody::{delivery, first_writer, runtime};
+    use seed::custody::{delivery, first_writer};
     let binding = archive_target::for_reader(ops, intent)?;
     let op = &binding.create_operation;
     let [writer] = binding.writer_apps.as_slice() else {
@@ -3799,30 +3872,16 @@ fn installed_reader_anchor(
             return Err(readers_unanchored());
         }
     }
-    // A reader change may only have added, replaced or withdrawn the
-    // endpoint. Everything else must still be the sealed create's route.
     let (snapshot, _) = objects.read()?;
-    let mut route = snapshot
-        .record_for(&intent.tenant_id)
-        .cloned()
-        .ok_or_else(readers_unanchored)?;
-    route.reader = None;
-    if !is_bound_app_name(op, name)
+    if create.tenant_id != intent.tenant_id
+        || create.request_digest != binding.create_request_digest
         || terminal.tenant_id != intent.tenant_id
         || terminal.request_digest != binding.create_request_digest
-        || receipt.operation_id != *op
-        || receipt.request_digest != binding.create_request_digest
-        || receipt.route_digest != control_state::route_digest(&route)
-        || !writer_only(&route, &create, receipt.lineage, receipt.epoch)
-        || route.audience != runtime::audience(&intent.tenant_id)
-        || route
-            .writer
-            .strip_prefix("https://")
-            .and_then(|fqdn| Served::internal_fqdn(name, fqdn))
-            .is_none()
     {
         return Err(readers_unanchored());
     }
+    let mut route =
+        installed_route(&snapshot, &create, &receipt, name).ok_or_else(readers_unanchored)?;
     let (projected_sha256, delivery_digest, successor) =
         match snapshot.writer_profile(&intent.tenant_id) {
             Some(authority::WriterProfile::DisposableV1) => {
@@ -4986,6 +5045,15 @@ fn anchor_of(
     mismatch: fn() -> ApiError,
 ) -> Result<Anchor, ApiError> {
     let (snapshot, _) = objects.read()?;
+    anchor_in(ops, intent, &snapshot, mismatch)
+}
+
+fn anchor_in(
+    ops: &Operations,
+    intent: &Intent,
+    snapshot: &Snapshot,
+    mismatch: fn() -> ApiError,
+) -> Result<Anchor, ApiError> {
     let Some(Slot::Released {
         operation_id,
         terminal_digest,

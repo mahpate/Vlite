@@ -564,6 +564,20 @@ async fn handle(State(gateway): State<Arc<Gateway>>, request: Request) -> Respon
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn installer_gateway(
+    feed: Arc<Feed>,
+    client: reqwest::Client,
+    signer: Signer,
+) -> Router {
+    let mut gateway = tests::gateway_on(feed, None);
+    let config = Arc::get_mut(&mut gateway).unwrap();
+    config.client = client;
+    config.signer = signer;
+    config.upstream_timeout = Duration::from_secs(10);
+    router(gateway)
+}
+
 /// The gateway's HTTP surface: everything goes through `forward`, except the
 /// dashboard's static assets when a `dashboard` block is configured.
 fn router(gateway: Arc<Gateway>) -> Router {

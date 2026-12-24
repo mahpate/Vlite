@@ -43,6 +43,233 @@ pub(super) struct Dispatched {
 }
 
 impl Dispatched {
+    pub(super) fn customer_traffic(
+        &self,
+        create: &Intent,
+        validator: &str,
+        writer: &crate::server::Service,
+        mount: &Path,
+        sets: &Sets,
+    ) -> String {
+        use crate::server::{
+            GatewayTrust, GatewayTrustConfig, gateway_mode, principal_envelope, serve_mode::unix_ms,
+        };
+        use evidence::https::fixture::Site;
+
+        let d = &self.controller;
+        let op = &create.operation_id;
+        let tenant = &create.tenant_id;
+        let original = d.objects.read().unwrap().0;
+        let route = original.record_for(tenant).unwrap();
+        assert!(route.reader.is_some());
+        let delivery = d.ops.delivered(op).unwrap();
+        assert_eq!(delivery.credential_id, id_of(validator));
+        let mut rest = fixture_with(false, Some(TOKEN));
+        rest.app = crate::server::configured_routes(
+            rest.service.clone().with_tenant_deployments(d.clone()),
+        );
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let quote = rt.block_on(rest.status(op));
+        let grant = json!({"name":"customer","operations":["read","write","collections"],"expires_unix_ms":now()+DAY});
+        for field in [
+            "operation_generation",
+            "lifecycle_generation",
+            "receipt_digest",
+        ] {
+            let mut stale = quote.clone();
+            stale[field] = if field == "receipt_digest" {
+                json!(sha256_hex(b"another receipt"))
+            } else {
+                json!(quote[field].as_u64().unwrap() + 1)
+            };
+            let (status, result) = rt.block_on(rest.action(
+                &stale,
+                "issue-application-key",
+                "customer",
+                json!({"grant":grant}),
+            ));
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(result["error"]["code"], "operation_generation_stale");
+        }
+        let TerminalOutcome::Succeeded { receipt } = d.ops.terminal(op).unwrap().unwrap().outcome
+        else {
+            panic!("expected activated writer");
+        };
+        let anchor = d.ops.name(
+            op,
+            &format!("successor-activation-{}.json", receipt.proof_digest),
+        );
+        let witness = self.fork.local.raw(&anchor).unwrap();
+        self.fork.local.set_raw(&anchor, b"{}");
+        assert!(aca::application_writer(&d.ops, &original, create, &receipt).is_err());
+        self.fork.local.set_raw(&anchor, &witness);
+        let issue = || {
+            rt.block_on(rest.action(
+                &quote,
+                "issue-application-key",
+                "customer",
+                json!({"grant":grant}),
+            ))
+        };
+        let (status, issued) = issue();
+        assert_eq!(status, StatusCode::OK, "{}", issued["error"]);
+        let first = issued["token"].as_str().unwrap();
+        let id = id_of(first);
+        assert_eq!(
+            issued["application_key"],
+            json!({"generation":1, "credential_id":id})
+        );
+        assert_ne!(id, delivery.credential_id);
+        let published = d.objects.read().unwrap().1;
+        let (status, replay) = issue();
+        assert_eq!(status, StatusCode::OK);
+        assert!(replay.get("token").is_none());
+        assert_eq!(replay["application_key"], issued["application_key"]);
+        let mut changed = grant.clone();
+        changed["name"] = json!("changed");
+        let (status, conflict) = rt.block_on(rest.action(
+            &quote,
+            "issue-application-key",
+            "customer",
+            json!({"grant":changed}),
+        ));
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(conflict["error"]["code"], "action_request_conflict");
+        // Lose just the completion write. The accepted request must not
+        // consume its own publication as a new grant.
+        let action = d.ops.name(
+            op,
+            &format!("actions/{}.json", sha256_hex(b"admin_token\0customer")),
+        );
+        let mut record: ActionRecord =
+            Operations::parse(&self.fork.local.raw(&action).unwrap()).unwrap();
+        record.result = None;
+        self.fork
+            .local
+            .set_raw(&action, &serde_json::to_vec(&record).unwrap());
+        let (status, lost) = issue();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(lost["error"]["code"], "application_key_stale");
+        assert!(lost.get("token").is_none());
+        let quote = rt.block_on(rest.status(op));
+        let replace =
+            |old: &str, ack: bool| {
+                rt.block_on(rest.action(&quote, "replace-application-key", "recover", json!({
+            "grant":grant,"credential_id":old,"delivery_generation":1,"ack_irreversible":ack
+        })))
+            };
+        assert_eq!(replace(id, false).0, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            replace(&delivery.credential_id, true).0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(d.objects.read().unwrap().1, published);
+        let (status, rotated) = replace(id, true);
+        assert_eq!(status, StatusCode::OK, "{}", rotated["error"]);
+        let token = rotated["token"].as_str().unwrap();
+        assert_eq!(
+            rotated["application_key"],
+            json!({"generation":2,"credential_id":id_of(token)})
+        );
+        let current = d.objects.read().unwrap().0;
+        assert_eq!(current.record_for(tenant), Some(route));
+        assert_eq!(current.lifecycle(tenant), original.lifecycle(tenant));
+        assert_eq!(d.ops.delivered(op).unwrap(), delivery);
+        let grant = current.authenticate(token, now()).unwrap();
+        assert_eq!(grant.tenant_id.as_ref(), Some(tenant));
+        assert_eq!(grant.lineage, route.lineage);
+        for secret in [first, token].map(secret_of) {
+            rest.assert_nowhere(secret);
+            for name in self.fork.local.names() {
+                assert!(
+                    !String::from_utf8_lossy(&self.fork.local.raw(&name).unwrap()).contains(secret)
+                );
+            }
+        }
+
+        let scratch = seed_tests::private_dir();
+        let mut config: Value =
+            serde_json::from_slice(&fs::read(mount.join("trust.json")).unwrap()).unwrap();
+        config["public_key_bundle_file"] = json!(mount.join("public-keys.json"));
+        let file = scratch.path().join("trust.json");
+        fs::write(&file, serde_json::to_vec(&config).unwrap()).unwrap();
+        let view = Arc::new(Memory::default());
+        let publisher = projection::Publisher::new(
+            d.objects.clone(),
+            view.clone(),
+            config["control_projection"]["store"]["object"]
+                .as_str()
+                .unwrap(),
+            config["s_ctl_ms"].as_u64().unwrap(),
+        )
+        .unwrap();
+        publisher.publish(tenant, None, unix_ms).unwrap();
+        let trust = GatewayTrust::start_projection_on(
+            GatewayTrustConfig::read(&file).unwrap(),
+            view,
+            Some(projection::ClockProof::for_test(50)),
+        )
+        .unwrap();
+        let host = route.writer.strip_prefix("https://").unwrap();
+        let site = Site::start(
+            host,
+            crate::server::routes(writer.clone().with_gateway_trust(&trust)),
+        );
+        let feed = Arc::new(control_state::Feed::new(d.objects.clone(), 10_000, 1_000).unwrap());
+        feed.poll_once().unwrap();
+        rest.app = gateway_mode::installer_gateway(
+            feed.clone(),
+            site.gateway_client(host),
+            principal_envelope::tests::signer("gateway", 8),
+        );
+        let call =
+            |key, method, path, body| rt.block_on(rest.call_as(Some(key), method, path, body));
+        let path = "/v1/collections/probe/vectors/1";
+        let vector = || Some(json!({"vector":[1.0,0.0]}));
+        assert_eq!(call(first, "GET", path, None).0, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            call(validator, "PUT", path, vector()).0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(token, "GET", "/v1/vectors/42", None).0,
+            StatusCode::FORBIDDEN
+        );
+        let (status, created) = call(
+            token,
+            "POST",
+            "/v1/collections",
+            Some(json!({"name":"probe", "dimensions":2})),
+        );
+        assert_eq!(status, StatusCode::CREATED, "{}", created["error"]);
+        let head = sets.read_authority().unwrap().unwrap().record.head.unwrap();
+        assert_eq!((head.epoch, head.sequence), (2, 5));
+        let (status, written) = call(token, "PUT", path, vector());
+        assert_eq!(status, StatusCode::NO_CONTENT, "{}", written["error"]);
+        let head = sets.read_authority().unwrap().unwrap().record.head.unwrap();
+        assert_eq!((head.epoch, head.sequence), (2, 6));
+        for key in [token, validator] {
+            let (status, read) = call(key, "GET", path, None);
+            assert_eq!(status, StatusCode::OK, "{}", read["error"]);
+            assert_eq!(read["vector"], json!([1.0, 0.0]));
+        }
+        d.objects
+            .apply(
+                now(),
+                &control_state::Edit::Revoke(id_of(token).to_owned()),
+                None,
+                None,
+            )
+            .unwrap();
+        feed.poll_once().unwrap();
+        assert_eq!(call(token, "GET", path, None).0, StatusCode::UNAUTHORIZED);
+        trust.stop();
+        grant.qualify("probe")
+    }
+
     pub(super) fn file(&self, name: &str) -> &[u8] {
         self.sent["properties"]["configuration"]["secrets"]
             .as_array()

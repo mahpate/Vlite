@@ -2220,6 +2220,16 @@ Start with no approvals. The file also accepts the existing `ready` settings.
    `AzureFile` and `NfsAzureFile` remain `storage_unqualified` for automatic
    deployment. Do not substitute test proofs.
 
+**Application access after activation.** The original administrator can
+select the successful encrypted successor Create on **Tenants**, check its
+status and choose **Issue application key** with an explicit grant and
+expiry. Copy the token once. Use named collections through the gateway. If
+the response is lost, check status and use **Revoke and replace application
+key** for that generation. This never rotates the read-only validator or
+changes routing. A new reservation blocks issuance. This path requires an
+independently activated and released writer; it does not enable ACA
+deployment, provide production clock evidence or qualify reader routing.
+
 **Recovery boundary.** Before `writer-key-delivery.json` exists, only the
 settled seed alone or that seed plus its exact unresolved `seed-install`
 under the same claim can proceed. The worker checks absence in ARM and

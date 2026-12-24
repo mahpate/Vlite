@@ -1942,6 +1942,14 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   consuming a new action key. An older unacknowledged grant can be replaced;
   evaluate its replacement, not the old permissions. Linked encrypted Creates
   without an installer retain ordinary grant rules.
+- **Post-activation application key:** the original Create administrator
+  quotes its receipt and current generations over HTTPS. Require an admitted
+  tenant, released slot, successful installation witness and matching
+  dedicated writer route, including after compatible reader changes. Publish
+  a separate, explicitly scoped key and retain its ID history on reimport.
+  Rotation must revoke the quoted application generation atomically and
+  leave the validator unchanged. A lost response never authorizes reissue.
+  A connected rehearsal uses a private activation copy, not ACA qualification.
 - **Problem:** a second Transfer cannot acquire a tenant already reserved by
   Create. Releasing Create would discard the authority for the original
   credential and seed. A settled bootstrap also used to allow a subsequent

@@ -145,9 +145,10 @@ BACKEND_ONLY = {
 GRAPH_ONLY = {("GET", "/v1/admin/graph/stats"): ("graph.js", "graph-stats")}
 
 # Tenant deployment operation actions (POST .../tenant-deployment-operations/{operation}/{action}): the dashboard
-# sends cancel and the three DD-002 delivery actions; the server's other actions stay API/CLI only. Together they
+# sends cancel, validator delivery and application key actions; the other actions stay API/CLI only. Together they
 # must be exactly the server's action verbs, so a new server action has to be classified here first.
-DASHBOARD_ACTIONS = {"cancel", "issue-credentials", "acknowledge-delivery", "replace-credentials"}
+DASHBOARD_ACTIONS = {"cancel", "issue-credentials", "acknowledge-delivery", "replace-credentials",
+                     "issue-application-key", "replace-application-key"}
 API_ONLY_ACTIONS = {"resume", "rollback", "release"}
 # Static routes beside {action} (the router prefers them), each inventoried with its own control above.
 DEDICATED_ROUTES = {"ready", "reader-plan", "seed-writer", "deliver-writer-key"}
@@ -237,7 +238,7 @@ def main():
     assert not actions & API_ONLY_ACTIONS, (
         f"The dashboard must never send the tenant deployment {sorted(actions & API_ONLY_ACTIONS)} action")
     assert actions == DASHBOARD_ACTIONS, (
-        f"The dashboard may only send the tenant deployment cancel and DD-002 delivery actions, found {sorted(actions)}")
+        f"The dashboard may only send tenant deployment cancel and credential actions, found {sorted(actions)}")
     console = scripts["console-tools.js"]
     for control in ["pitr-run", "cred-tenant", "cred-rpm", "cred-max-vectors", "cred-max-vectors-per-collection"]:
         assert f'id="{control}"' in markup and f'"{control}"' in console, f"Missing admin input/control #{control}"

@@ -944,7 +944,7 @@ impl Snapshot {
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
                 "credential_limit",
-                "too many active credentials; revoke some first",
+                "the control-state credential limit includes revoked and expired credentials",
             ));
         }
         let mut next = self.clone();
@@ -989,6 +989,17 @@ impl Snapshot {
         self.0
             .iter()
             .any(|entry| *entry == candidate.0 && entry.state(now) == "active")
+    }
+
+    pub(super) fn valid_application_keys(&self, tenant: &str, ids: &[String]) -> bool {
+        ids.len() <= self.0.len()
+            && ids.iter().enumerate().all(|(index, id)| {
+                self.0.iter().any(|entry| {
+                    entry.id == *id
+                        && entry.tenant_id.as_deref() == Some(tenant)
+                        && (index + 1 == ids.len() || entry.revoked_unix_ms.is_some())
+                })
+            })
     }
 }
 

@@ -999,7 +999,7 @@ const EXEMPT: &[(&str, &str, &str)] = &[
     (
         "POST",
         "/v1/admin/tenant-deployment-operations/{id}/{id}",
-        "only the DD-002 delivery grant names graphs (grant.graphs of issue-credentials and replace-credentials): grant patterns checked for shape only by credentials::candidate_grant through graph_binding, exactly like POST /v1/admin/users, which the matrix covers; no graph is looked up, resolved or opened",
+        "only the candidate or application key grant names graphs (grant.graphs of issue or replacement): grant patterns checked for shape only by credentials::candidate_grant through graph_binding, exactly like POST /v1/admin/users, which the matrix covers; no graph is looked up, resolved or opened",
     ),
 ];
 

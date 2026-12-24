@@ -65,6 +65,21 @@ impl Site {
         self.resolve(builder.add_root_certificate(self.ca.clone()), host)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(in crate::server::tenant_provisioning) fn gateway_client(
+        &self,
+        host: &str,
+    ) -> reqwest::Client {
+        reqwest::Client::builder()
+            .no_proxy()
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .add_root_certificate(self.ca.clone())
+            .resolve(host, self.address)
+            .build()
+            .unwrap()
+    }
+
     pub(super) fn resolve(
         &self,
         builder: reqwest::blocking::ClientBuilder,

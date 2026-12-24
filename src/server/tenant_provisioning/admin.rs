@@ -26,6 +26,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::{Mutex, Weak};
 
+mod application_key;
 mod bootstrap_writer;
 
 type SeedLocks = Mutex<BTreeMap<String, Weak<Mutex<()>>>>;
@@ -1051,17 +1052,21 @@ enum Verb {
     IssueCredentials,
     AcknowledgeDelivery,
     ReplaceCredentials,
+    IssueApplicationKey,
+    ReplaceApplicationKey,
     Rollback,
     Release,
 }
 
 impl Verb {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 9] = [
         Self::Resume,
         Self::Cancel,
         Self::IssueCredentials,
         Self::AcknowledgeDelivery,
         Self::ReplaceCredentials,
+        Self::IssueApplicationKey,
+        Self::ReplaceApplicationKey,
         Self::Rollback,
         Self::Release,
     ];
@@ -1073,6 +1078,8 @@ impl Verb {
             Self::IssueCredentials => "issue-credentials",
             Self::AcknowledgeDelivery => "acknowledge-delivery",
             Self::ReplaceCredentials => "replace-credentials",
+            Self::IssueApplicationKey => "issue-application-key",
+            Self::ReplaceApplicationKey => "replace-application-key",
             Self::Rollback => "rollback",
             Self::Release => "release",
         }
@@ -1082,9 +1089,15 @@ impl Verb {
         Self::ALL.into_iter().find(|verb| verb.name() == name)
     }
 
-    /// DD-002: a verb whose response carries a newly minted token.
+    fn application(self) -> bool {
+        matches!(
+            self,
+            Self::IssueApplicationKey | Self::ReplaceApplicationKey
+        )
+    }
+
     fn mints(self) -> bool {
-        matches!(self, Self::IssueCredentials | Self::ReplaceCredentials)
+        self.application() || matches!(self, Self::IssueCredentials | Self::ReplaceCredentials)
     }
 }
 
@@ -1099,14 +1112,14 @@ fn delivery_fields(
     let complete = request.delivery_generation.is_some_and(|g| g > 0)
         && request.credential_id.as_deref().is_some_and(text);
     let (grant, quote) = match verb {
-        Verb::IssueCredentials => (true, false),
+        Verb::IssueCredentials | Verb::IssueApplicationKey => (true, false),
         Verb::AcknowledgeDelivery => (false, true),
-        Verb::ReplaceCredentials => (true, true),
+        Verb::ReplaceCredentials | Verb::ReplaceApplicationKey => (true, true),
         _ => (false, false),
     };
     if request.grant.is_some() != grant || (quote && !complete) || (!quote && quoted) {
         return Err(invalid(
-            "issue-credentials takes a grant; acknowledge-delivery takes delivery_generation and credential_id; replace-credentials takes all three; no other action takes any",
+            "issue actions take a grant; acknowledge-delivery takes delivery_generation and credential_id; replacement takes all three; no other action takes any",
         ));
     }
     request
@@ -1654,6 +1667,17 @@ fn render(
         if target.deployment_id.is_some())
     {
         status["request_digest"] = json!(intent.request_digest);
+        if matches!(outcome, Some(TerminalOutcome::Succeeded { .. }))
+            && snapshot.writer_profile(&intent.tenant_id)
+                == Some(authority::WriterProfile::DisposableV1)
+            && matches!(
+                snapshot.lifecycle(&intent.tenant_id).map(|l| &l.slot),
+                Some(Slot::Released { .. })
+            )
+            && snapshot.record_for(&intent.tenant_id).is_some()
+        {
+            status["observed"]["application_key"] = application_key::view(snapshot, intent);
+        }
         if phase == "reserved" && !activated && journal.attempt.as_deref() == Some(SEED_ATTEMPT) {
             status["next_step"] = json!(match delivery {
                 _ if seed::custody::first_writer::started(journal) =>
@@ -1798,6 +1822,21 @@ fn available(
 ) -> Result<(), ApiError> {
     let ended = terminal.is_some();
     match verb {
+        Verb::IssueApplicationKey | Verb::ReplaceApplicationKey => {
+            if !matches!(payload, Payload::Create { .. })
+                || !matches!(terminal, Some(TerminalOutcome::Succeeded { .. }))
+            {
+                return Err(aca::application_unavailable());
+            }
+            if verb == Verb::ReplaceApplicationKey && !request.ack_irreversible {
+                return Err(ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "irreversible_ack_required",
+                    "replacing the application key revokes its previous generation and needs ack_irreversible: true",
+                ));
+            }
+            Ok(())
+        }
         Verb::Resume if !ended && pins_sets(payload) => Err(pin_scope_unproven()),
         Verb::Resume => Ok(()),
         // A sealed cancellation whose release was lost still holds the slot:
@@ -1987,7 +2026,7 @@ fn act(
     let proposed = delivery_fields(verb, &request, now)?;
     if verb.mints() && !private {
         return Err(unavailable_transition(
-            "a candidate credential is delivered only in the authenticated admin HTTPS response",
+            "a credential is delivered only in the authenticated admin HTTPS response",
         ));
     }
     let loaded = load_inputs(deployments, operation_id)?;
@@ -2049,6 +2088,9 @@ fn act(
                 holds(&snapshot, intent),
             )?;
             delivery_ready(deployments, &loaded, verb, &request, proposed, now)?;
+            if verb.application() {
+                application_key::check(&deployments.ops, &snapshot, intent, actor, &request)?;
+            }
             // DD-009 decision 23(a): no cancel of a transfer whose T may
             // have been dispatched is persisted.
             if transfer_authority.is_some() && terminal.is_none() {
@@ -2079,8 +2121,18 @@ fn act(
     };
     let mut minted = None;
     let mut delivery = None;
+    let mut application = None;
     match verb {
         Verb::Resume => {}
+        Verb::IssueApplicationKey | Verb::ReplaceApplicationKey => {
+            application = Some(application_key::publish(
+                deployments,
+                intent,
+                actor,
+                &request,
+                now,
+            )?);
+        }
         Verb::Cancel if transfer_authority.is_some() => {
             let authority = transfer_authority.ok_or_else(state_invalid)?;
             transfer::cancel(
@@ -2145,6 +2197,11 @@ fn act(
     // that last read drops the token (the action stays unfinished; a replay
     // is refused, never re-minted); one after it revokes the returned token.
     let mut token = None;
+    if let Some(key) = application {
+        let observed = &result["operation"]["observed"]["application_key"];
+        token = Some(key.deliver(deployments, intent, actor, &request, observed)?);
+        result["application_key"] = observed.clone();
+    }
     if let Some(minted) = minted {
         let (secret, current) =
             minted.deliver(&deployments.ops, &deployments.objects, intent, now)?;
@@ -2557,7 +2614,7 @@ pub(super) async fn operation_action(
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "insecure_transport",
-            "candidate credentials are delivered only over HTTPS: native TLS, or VLITE_TRUSTED_PROXY=1 with X-Forwarded-Proto: https",
+            "credentials are delivered only over HTTPS: native TLS, or VLITE_TRUSTED_PROXY=1 with X-Forwarded-Proto: https",
         ));
     }
     let input = body(input)?;
@@ -6198,6 +6255,32 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_application_key_requires_a_released_writer_and_https() {
+        for https in [false, true] {
+            let rest = fixture_over(true, Some(TOKEN), https, false);
+            let op = rest.seeded("before-activation").await;
+            let before = rest.memory.names();
+            let (status, body) = rest
+                .action(
+                    &op,
+                    "issue-application-key",
+                    "customer",
+                    json!({"grant":delivery_grant()}),
+                )
+                .await;
+            let (expected, code) = if https {
+                (StatusCode::CONFLICT, "application_key_unavailable")
+            } else {
+                (StatusCode::FORBIDDEN, "insecure_transport")
+            };
+            assert_eq!(status, expected, "{}", body["error"]);
+            assert_eq!(body["error"]["code"], code);
+            assert!(body.get("token").is_none());
+            assert_eq!(rest.memory.names(), before);
         }
     }
 

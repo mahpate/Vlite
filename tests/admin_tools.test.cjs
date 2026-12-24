@@ -42,7 +42,7 @@ const ids = ["tenant-list", "tenant-name", "tenant-max-vectors", "tenant-create"
     "readers-tenant", "readers-mode", "readers-present", "readers-request-id", "readers-origin", "readers-plan-help", "readers-min", "readers-max", "readers-routing", "readers", "readers-message",
     "reader-identity", "reader-client", "reader-domain", "reader-capacity", "reader-plan",
     "retire-tenant", "retire-receipt", "retire-reason", "retire", "retire-message",
-    "grant-name", "grant-days", "grant-graphs", "issue", "ack-confirm", "ack-text", "acknowledge", "replace-confirm", "replace-text", "replace",
+    "grant-name", "grant-days", "grant-graphs", "issue", "application", "ack-confirm", "ack-text", "acknowledge", "replace-confirm", "replace-text", "replace",
     "token", "token-copy", "token-dismiss", "delivery-help", "delivery-message",
     "ready-app", "ready-validator", "ready", "ready-message",
     ...["read", "search", "search_build", "write", "import", "index", "collections", "diagnostics", "backup", "graph_read", "graph_write"].map((op) => `grant-op-${op}`),
@@ -3487,7 +3487,7 @@ async function deliveryTests() {
   assert.match(DELIVERY_HINTS.insecure_transport, /needs HTTPS[\s\S]*cannot bypass/);
   assert.match(DELIVERY_HINTS.seed_unrecorded, /^No first database \(seed\) is recorded[\s\S]*Nothing was issued or published\.[\s\S]*seed-writer step[\s\S]*automatically/);
   assert.doesNotMatch(DELIVERY_HINTS.seed_unrecorded, /switched off|needs cloud execution/);
-  const deliveryMarkup = fs.readFileSync("src/dashboard/index.html", "utf8").match(/<legend>Deliver the tenant's first API key[^<]*<\/legend>\s*<p class="field-help">([\s\S]*?)<\/p>/);
+  const deliveryMarkup = fs.readFileSync("src/dashboard/index.html", "utf8").match(/<details id="tenant-deployment-credentials">[\s\S]*?<p class="field-help">([\s\S]*?)<\/p>/);
   assert.ok(deliveryMarkup, "static delivery help");
   const deliveryStatic = deliveryMarkup[1].replace(/<[^>]+>/g, "");
   assert.match(deliveryStatic, /refuses Issue \(seed_unrecorded\) until the tenant's first database \(seed\) is recorded\.[\s\S]*seed-writer step[\s\S]*automatically/);
@@ -3734,6 +3734,68 @@ async function deliveryTests() {
   await el("acknowledge").click();
   assert.match(el("delivery-message").textContent, /^HTTP 409: credential_view_unpublished: x\n[\s\S]*Replace it instead\.$/);
   assert.equal(el("delivery-message").textContent.includes(DELIVERY_UNKNOWN), false);
+
+  // The activated Create has a separate application key. Never quote the validator as its predecessor.
+  const active = (key, extra = {}) => op(B, { ...cand(1, "validator234", true), terminal: true, routed: true, reserved: false,
+    release_pending: false, cancellation_requested: false, application_key: key, ...extra }, { phase: "succeeded", receipt_digest: "b".repeat(64) });
+  const application = (key, token) => ({ action: key.generation === 1 ? "issue-application-key" : "replace-application-key",
+    operation: active(key), application_key: key, token });
+  assert.equal(el("application").hidden, true);
+  for (const invalid of [active(undefined), active(null, { routed: false }), active(null, { reserved: true }), active(dv(1, "validator234"))]) {
+    ctx.responses.push({ operation: invalid });
+    await el("check").click();
+    assert.equal(el("application").disabled, true);
+  }
+  ctx.responses.push({ operation: active(null) });
+  await el("check").click();
+  assert.equal(el("application").disabled, false);
+  assert.equal(el("issue").disabled, true);
+  choose("customer", ["collections", "write", "read"]);
+  ctx.responses.push({ operation: active(null) }, application(dv(1, ID1), TOKEN));
+  await el("application").click();
+  const issued = ctx.calls.at(-1);
+  assert.equal(issued.path, `/v1/admin/tenant-deployment-operations/${B}/issue-application-key`);
+  assert.equal(issued.body.expected_receipt, "b".repeat(64));
+  assert.equal(issued.body.credential_id, undefined);
+  assert.equal(issued.options.sensitive, true);
+  assert.match(el("delivery-message").textContent, /Application key generation 1/);
+  assert.match(el("token").textContent, /abcdefghijk2/);
+  assert.ok(!el("token").textContent.includes(SECRET));
+  assert.equal(el("acknowledge").disabled, true);
+  await el("token-copy").click();
+  assert.match(el("delivery-message").textContent, /replace the application key later/);
+  sandbox.navigator = { clipboard: { writeText: async (text) => { copied.push(text); } } };
+  await el("token-copy").click();
+  delete sandbox.navigator;
+  assert.equal(copied.at(-1), TOKEN);
+  assert.match(el("delivery-message").textContent, /then Dismiss\.$/);
+  ctx.responses.push({ operation: active(dv(1, ID1)) }, application(dv(2, ID2), `vlk_${ID2}_${SECRET}`));
+  await el("application").click();
+  const rotated = ctx.calls.at(-1);
+  assert.equal(rotated.path, `/v1/admin/tenant-deployment-operations/${B}/replace-application-key`);
+  assert.deepEqual([rotated.body.delivery_generation, rotated.body.credential_id, rotated.body.ack_irreversible], [1, ID1, true]);
+  assert.match(ctx.confirms.at(-1), /Permanently revoke application credential ID abcdefghijk2/);
+  assert.match(el("token").textContent, /generation 2, credential ID mnopqrstuvw3/);
+  before = sent();
+  ctx.responses.push({ operation: active(dv(3, ID1)) });
+  await el("application").click();
+  assert.equal(sent(), before + 1);
+  assert.equal(el("token").textContent, NO_TOKEN);
+  assert.match(el("delivery-message").textContent, /access changed/);
+  ctx.responses.push({ operation: active(dv(3, ID1)) }, application(dv(4, ID2), TOKEN));
+  await el("application").click();
+  assert.equal(el("token").textContent, NO_TOKEN);
+  assert.match(el("delivery-message").textContent, /discarded.*\n.*application key/);
+  assert.equal(JSON.stringify([...session]), sessionBefore);
+  before = sent();
+  ctx.responses.push(() => {
+    el("operation").value = C; el("operation").input();
+    return { operation: active(dv(3, ID1)) };
+  });
+  await el("application").click();
+  assert.equal(sent(), before + 1);
+  assert.equal(el("operation").value, C);
+  assert.equal(el("token").textContent, NO_TOKEN);
 
   // A token answer arriving after sign-out is dropped; sign-out also clears the grant.
   el("operation").value = C; el("operation").input();

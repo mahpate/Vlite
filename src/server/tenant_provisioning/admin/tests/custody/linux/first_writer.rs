@@ -1586,6 +1586,15 @@ fn issue(rest: &mut Fixture, mut d: Deployments, name: &str) -> (Intent, Value) 
 }
 
 fn issue_running(rest: &mut Fixture, d: Arc<Deployments>, name: &str) -> (Intent, Value) {
+    let (intent, input, _) = issue_with_validator(rest, d, name);
+    (intent, input)
+}
+
+fn issue_with_validator(
+    rest: &mut Fixture,
+    d: Arc<Deployments>,
+    name: &str,
+) -> (Intent, Value, String) {
     rest.app =
         crate::server::configured_routes(rest.service.clone().with_tenant_deployments(d.clone()));
     let admin = d.locked_admin.as_ref().unwrap().0.clone();
@@ -1681,7 +1690,7 @@ fn issue_running(rest: &mut Fixture, d: Arc<Deployments>, name: &str) -> (Intent
     }
     assert_eq!(d.ops.journal(op).unwrap(), before);
     rest.app = Router::new();
-    (intent, input)
+    (intent, input, issued["token"].as_str().unwrap().to_owned())
 }
 
 const DOMAIN: &str = "blue-1.westus2.azurecontainerapps.io";
@@ -4283,6 +4292,7 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
     let admin = reopen();
     admin.objects.create(rest.snapshot(), NOW).unwrap();
     let intent;
+    let validator_token;
     let mut input;
     let op;
     let tenant;
@@ -4325,7 +4335,7 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             move || model_overlay(&admin),
         )
         .unwrap();
-        (intent, input) = issue_running(&mut rest, d.clone(), "bootstrap");
+        (intent, input, validator_token) = issue_with_validator(&mut rest, d.clone(), "bootstrap");
         op = &intent.operation_id;
         tenant = &intent.tenant_id;
         rest.app = crate::server::configured_routes(
@@ -5485,10 +5495,38 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             small["step"]["reader"]["request_id"] = json!("abcdef01-2345-4678-8abc-0123456789ad");
             let exact_plan = plan(&small).expect("checkpoint envelopes are not follower bytes");
             assert_eq!(plan(&readers).unwrap(), planned);
-            // The four equal-sized vector writes fit, but a fifth will
-            // outgrow the approved reader without changing the claim.
+            // Admit exactly the four direct writes and the two gateway
+            // commits. The next direct write must still outgrow the plan.
             let frame = exact - measured["database_bytes"].as_u64().unwrap();
-            readers["step"]["reader"]["capacity_bytes"] = json!(exact + 3 * frame);
+            let size = copy.path().join("probe-size.vlite");
+            let mut sample = crate::Database::create_with_options(
+                &size,
+                3,
+                crate::CreateOptions {
+                    encryption: Some(crate::EncryptionKey::from_bytes([9; 32])),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let start = fs::metadata(&size).unwrap().len();
+            let name = format!("t{tenant}__probe");
+            sample
+                .create_collection(
+                    &name,
+                    crate::CollectionSpec {
+                        dimensions: 2,
+                        settings: Default::default(),
+                    },
+                )
+                .unwrap();
+            sample
+                .collection_mut(&name)
+                .unwrap()
+                .put(1, &[1.0, 0.0], &[])
+                .unwrap();
+            sample.close().unwrap();
+            let gateway_bytes = fs::metadata(&size).unwrap().len() - start;
+            readers["step"]["reader"]["capacity_bytes"] = json!(exact + 3 * frame + gateway_bytes);
             let planned = plan(&readers).unwrap();
             assert_eq!(reopened.read_authority().unwrap().unwrap(), serving);
             assert!(
@@ -5642,17 +5680,33 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             assert_eq!(d.objects.read().unwrap().1, control_version);
             assert_eq!(d.ops.journal(op).unwrap(), journal);
             assert_eq!(reopened.read_authority().unwrap().unwrap(), serving);
-            let delayed_scale =
-                strict_followers(&reopened, &dispatched, before.clone(), &key, put, snapshot);
+            let delayed_scale = strict_followers(
+                &reopened,
+                &dispatched,
+                before.clone(),
+                &key,
+                put,
+                snapshot,
+                || {
+                    dispatched.customer_traffic(
+                        &intent,
+                        &validator_token,
+                        service,
+                        mount,
+                        &reopened,
+                    )
+                },
+            );
             assert_eq!(d.objects.read().unwrap().1, control_version);
             assert!(d.ops.terminal(reader_op).unwrap().is_none());
-            // The fourth write extends the replacement snapshot.
+            // The replacement snapshot now also includes the gateway's
+            // collection creation and vector PUT as confirmed checkpoints.
             let next = reopened.read_authority().unwrap().unwrap().record;
             let (first, head) = (
                 serving.record.head.as_ref().unwrap(),
                 next.head.as_ref().unwrap(),
             );
-            assert_eq!((head.epoch, head.sequence), (2, 4));
+            assert_eq!((head.epoch, head.sequence), (2, 6));
             assert_ne!(head.set_id, first.set_id);
             assert_ne!(head.manifest_sha256, first.manifest_sha256);
             let mut expected = serving.record.clone();
@@ -5702,9 +5756,13 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             );
             assert_eq!(guards.current().unwrap().as_ref(), Some(&guard));
             assert_eq!(d.objects.read().unwrap().1, control_version);
-            assert_eq!(put(0.03125), 5);
+            assert_eq!(put(0.03125), 7);
             delayed_scale.check_after_growth(&reopened);
             advanced = Some(reopened.read_authority().unwrap().unwrap().record);
+        },
+        |db| {
+            let probe = db.collection(&format!("t{tenant}__probe")).unwrap();
+            assert_eq!(probe.get(1).unwrap().unwrap().vector, [1.0, 0.0]);
         },
     );
     // The full snapshot changed the set, not the confirmed position or claim.
@@ -5734,6 +5792,7 @@ fn strict_followers(
     key: &crate::EncryptionKey,
     put: &mut dyn FnMut(f32) -> u64,
     snapshot: &mut dyn FnMut() -> crate::server::authority::HeadRef,
+    customer_traffic: impl FnOnce() -> String,
 ) -> activation::DelayedReader {
     use crate::server::{
         ReaderApply, ReaderApplyConfig, ServeMode, Service,
@@ -5970,6 +6029,23 @@ fn strict_followers(
         names,
         readers.each_ref().map(|(_, service, _)| service.clone()),
     );
+    let collection = customer_traffic();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    for (_, service, app) in &readers {
+        while !matches!(try_read(app), Some((6, _))) {
+            assert!(service.reader_failure().is_none());
+            assert!(Instant::now() < deadline, "gateway write not applied");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let name = collection.clone();
+        let vector = rt
+            .block_on(service.run_read(move |db| {
+                assert_eq!(db.sequence, 6);
+                Ok(db.collection(&name)?.get(1)?.unwrap().vector.clone())
+            }))
+            .unwrap();
+        assert_eq!(vector, [1.0, 0.0]);
+    }
     for (apply, service, _) in readers {
         apply.stop();
         assert!(service.reader_failure().is_none());

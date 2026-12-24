@@ -1003,7 +1003,7 @@ def exercise_tenant_deployments(browser):
                          "#tenant-deployment-writer-review", "#tenant-deployment-capacity-review", "#tenant-deployment-compute-review",
                          "#tenant-deployment-cancel", "#tenant-deployment-create", "#tenant-deployment-readers", "#tenant-deployment-reader-plan",
                          "#tenant-deployment-retire", "#tenant-deployment-name", "#tenant-deployment-writer-file",
-                         "#tenant-deployment-issue", "#tenant-deployment-acknowledge", "#tenant-deployment-replace",
+                         "#tenant-deployment-issue", "#tenant-deployment-acknowledge", "#tenant-deployment-replace", "#tenant-deployment-application",
                          "#tenant-deployment-grant-name", "#tenant-deployment-token-copy"):
             expect(page.locator(selector)).to_be_disabled()
         for selector in ("#tenant-deployment-help", "#tenant-deployment-operation-help"):
@@ -1021,7 +1021,7 @@ def exercise_tenant_deployments(browser):
                      "#tenant-deployment-writer-review", "#tenant-deployment-capacity-review", "#tenant-deployment-compute-review",
                      "#tenant-deployment-cancel", "#tenant-deployment-create", "#tenant-deployment-readers", "#tenant-deployment-reader-plan",
                      "#tenant-deployment-retire", "#tenant-deployment-name", "#tenant-deployment-writer-file",
-                     "#tenant-deployment-issue", "#tenant-deployment-acknowledge", "#tenant-deployment-replace",
+                     "#tenant-deployment-issue", "#tenant-deployment-acknowledge", "#tenant-deployment-replace", "#tenant-deployment-application",
                      "#tenant-deployment-grant-name", "#tenant-deployment-token-copy"):
         expect(page.locator(selector)).to_be_disabled()
     expect(page.locator("#tenant-deployment-help")).to_contain_text("requires a super admin")

@@ -5118,6 +5118,7 @@ mod flow {
             &mut dyn FnMut(f32) -> u64,
             &mut dyn FnMut() -> HeadRef,
         ),
+        check_recovered: impl FnOnce(&crate::Database),
     ) {
         use crate::server::{
             admin::configured_service,
@@ -5385,15 +5386,18 @@ mod flow {
         let mut written = 0.5_f32;
         let mut expected = first.sequence + 1;
         let mut put = |value| {
-            let set = store.read().unwrap().record.head.unwrap().set_id;
+            // The connected rehearsal can also write through the gateway
+            // between these direct probes.
+            let prior = store.read().unwrap().record.head.unwrap();
+            assert_eq!(sequence(&service), prior.sequence);
             let body = json!({"vector": vec![value; dimensions]}).to_string();
             let (status, _, reply) = rt.block_on(call(&router, "PUT", path, &body));
             assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
-            expected += 1;
+            expected = prior.sequence + 1;
             assert_eq!(sequence(&service), expected);
             let head = store.read().unwrap().record.head.expect("a confirmed head");
             assert_eq!((head.epoch, head.sequence), (2, expected));
-            assert_eq!(head.set_id, set);
+            assert_eq!(head.set_id, prior.set_id);
             recoverable(&head);
             settled(&format!("checkpoint {expected}"));
             written = value;
@@ -5529,6 +5533,7 @@ mod flow {
             db.get(42).unwrap().expect("vector 42").vector,
             vec![written; dimensions]
         );
+        check_recovered(&db);
         let ledger = json_file(&root.join(image::capacity::CAPACITY_DIR).join("ledger.json"));
         assert_eq!(ledger["reservations"], json!([]));
     }
@@ -5575,6 +5580,7 @@ mod flow {
                 assert_eq!(fixture.record().head.unwrap().set_id, rolled.set_id);
                 live = true;
             },
+            |_| {},
         );
         assert!(live);
 

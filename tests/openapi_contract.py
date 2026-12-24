@@ -308,7 +308,8 @@ class OpenApiTests(unittest.TestCase):
         # DD-002: issue and replace refuse to mint over plain HTTP with 403
         # insecure_transport, and the action's 403 says so.
         forbidden = paths[acting]["post"]["responses"]["403"]["description"]
-        for named in ("insecure_transport", "issue-credentials", "replace-credentials"):
+        for named in ("insecure_transport", "issue-credentials", "replace-credentials",
+                      "issue-application-key", "replace-application-key"):
             self.assertIn(named, forbidden)
         # DD-009 decision 23(a): a transfer is cancelled only from the command
         # line, so the action's 409 names the refusal of its cancel here.
@@ -321,7 +322,16 @@ class OpenApiTests(unittest.TestCase):
                                (ROOT / "src" / "server" / "tenant_provisioning" / "admin.rs")
                                .read_text(encoding="utf-8")))
         self.assertEqual(verbs, {"resume", "cancel", "issue-credentials", "acknowledge-delivery",
-                                 "replace-credentials", "rollback", "release"})
+                                 "replace-credentials", "issue-application-key",
+                                 "replace-application-key", "rollback", "release"})
+        result = paths[acting]["post"]["responses"]["200"]["content"]["application/json"]["schema"]
+        self.assertEqual(set(result["properties"]["action"]["enum"]), verbs)
+        observed = schemas["TenantDeploymentOperation"]["properties"]["observed"]
+        for field in (result, observed):
+            self.assertEqual(set(field["properties"]["application_key"]["properties"]),
+                             {"generation", "credential_id"})
+        for code in ("application_key_unavailable", "application_key_stale"):
+            self.assertIn(code, paths[acting]["post"]["responses"]["409"]["description"])
         parameters = paths[acting].get("parameters", []) + paths[acting]["post"].get(
             "parameters", [])
         (declared,) = [p for p in parameters if p["name"] == "action"]
