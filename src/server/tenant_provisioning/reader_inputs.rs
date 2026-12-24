@@ -437,6 +437,20 @@ pub(super) struct Archive {
     pub(super) control_projection: Option<ProjectionTarget>,
 }
 
+impl Archive {
+    pub(super) fn managed_target(&self, client_id: Option<String>) -> cloud_backup::Target {
+        cloud_backup::Target {
+            account: self.account.clone(),
+            container: self.container.clone(),
+            coordination_container: self.coordination_container.clone(),
+            prefix: self.prefix.clone(),
+            endpoint: None,
+            auth: AuthMode::ManagedIdentity,
+            client_id,
+        }
+    }
+}
+
 /// Where a tenant's control projection is read: a managed-identity Blob
 /// location at the account's default endpoint, named create-only in the
 /// tenant's archive target record. A declaration of where it must be,
@@ -600,13 +614,7 @@ fn resolve_profile(
         return Err(projection_unbound());
     }
     // Approval before interpretation: unapproved content is not read.
-    let approval = approval.ok_or_else(|| {
-        ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "reader_approval_unavailable",
-            "no controller approval of these reader inputs is available",
-        )
-    })?;
+    let approval = approval.ok_or_else(approval_unavailable)?;
     if approval.reader_profile != *reader_profile
         || approval.scaling_rule != *scaling_rule
         || approval.tenant_id != *tenant_id
@@ -2784,6 +2792,14 @@ fn undelivered(message: &'static str) -> ApiError {
 
 fn mismatch(message: &'static str) -> ApiError {
     conflict("reader_input_binding_mismatch", message)
+}
+
+pub(super) fn approval_unavailable() -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "reader_approval_unavailable",
+        "no controller approval of these reader inputs is available",
+    )
 }
 
 fn unapproved() -> ApiError {

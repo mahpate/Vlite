@@ -2468,10 +2468,14 @@ the following, once:
 
    Two named operations take other paths before the create gates below:
    - A `set_readers` change for a present fleet reloads the writer/archive
-     binding and stored reader approval. Production has no authenticated
-     coordination, pin scope or fleet observer. Managed enrollment refuses
-     `reader_enrollment_unproven`; a legacy change that passes input checks
-     and preflight still refuses `pin_scope_unproven` before a claim.
+     binding and stored reader approval. For a managed writer, the worker
+     reads the claim and first-head receipts from the Create's archive,
+     never a destination supplied by the reader profile. It uses the
+     control target's explicit managed identity, distinct from the writer
+     and reader. Without that identity it refuses `reader_enrollment_unproven`.
+     Passing enrollment and preflight does not prove pin permissions or
+     fleet eligibility: production still refuses `pin_scope_unproven` before
+     a claim.
      This worker does not compose reader removal.
    - A [transfer](#transfer-a-managed-targets-writer-dd-009-command-line-only)
      requires the CLI and `--authority-target-file` for the bound store.

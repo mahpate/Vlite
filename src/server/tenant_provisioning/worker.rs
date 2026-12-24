@@ -46,19 +46,18 @@
 //! - Reader changes ([`readers`], EPIC-005): never auto-selected, so a
 //!   reader change can never starve a create. Named here, a present
 //!   `set_readers` change runs the reader composition
-//!   ([`readers::run`]) with [`readers::Evidence::none`]: after the held
+//!   ([`readers::run`]): after the held
 //!   and claim gates it rereads the tenant's store-bound archive record,
 //!   its control projection, the verified create's writer apps and the
 //!   administrator's stored, create-only reader approval of the change's
 //!   exact pair at that deployment and generation
 //!   ([`archive_target::for_reader`]), checks them against the change
 //!   ([`reader_inputs::resolve`]; no stored approval
-//!   `reader_approval_unavailable`). Managed enrollment lacks coordination
-//!   (`reader_enrollment_unproven`); legacy changes that pass preflight
+//!   `reader_approval_unavailable`). Managed enrollment reads the approved
+//!   archive as the controller. Changes that pass preflight still
 //!   refuse `pin_scope_unproven` before the claim. This entry point has
 //!   no pin scope or fleet observation source. [`readers::work_readers`]
-//!   composes the same gates with explicitly supplied evidence; no
-//!   production caller has any.
+//!   composes the same gates with explicitly supplied evidence.
 use super::*;
 
 mod readers;
@@ -487,19 +486,9 @@ pub(super) fn work(
         return Ok(None);
     };
     let (result, done) = match loaded.intent.kind() {
-        // The reader composition, with the store-bound archive it reloads
-        // itself and none of the evidence production lacks.
+        // Resolve production evidence only after reloading the Create binding.
         Kind::SetReaders => (
-            readers::run(
-                objects,
-                ops,
-                proofs,
-                &readers::Evidence::none(),
-                adapter,
-                &loaded,
-                attempt,
-                now,
-            ),
+            readers::run(objects, ops, proofs, None, adapter, &loaded, attempt, now),
             Outcome::Applied,
         ),
         _ => (

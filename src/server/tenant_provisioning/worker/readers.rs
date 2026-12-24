@@ -79,16 +79,12 @@
 //! flight) is not covered. A source error
 //! after the change publishes
 //! nothing and leaves the change claimed. Success is only a sealed
-//! `succeeded` outcome. Production ([`work`]) runs this same composition
-//! with [`Evidence::none`]: the tenant's store-bound archive record, its
-//! deployment link, its control projection, the verified create's writer
-//! apps and the stored approval are reread and checked (step 3). Managed
-//! enrollment lacks coordination (`reader_enrollment_unproven`). Legacy
-//! changes that pass preflight (step 4) still refuse before the claim at
-//! the missing pin scope (`pin_scope_unproven`). No production caller can
-//! supply any other [`Evidence`]: the offline authenticated collectors have no
-//! production providers. They establish no platform or clock qualification.
+//! `succeeded` outcome. Production ([`work`]) opens the managed enrollment
+//! archive from the verified Create, using the control store's identity.
+//! This read does not prove effective pin permissions or fleet eligibility.
+//! Changes that pass preflight still refuse before a claim without that proof.
 use super::*;
+use crate::server::cloud_backup;
 use crate::server::tenant_provisioning::archive_target;
 use crate::server::tenant_provisioning::reader_inputs;
 use std::rc::Rc;
@@ -99,8 +95,7 @@ use std::rc::Rc;
 /// Any missing part refuses before the claim. The rest is never a
 /// caller's: the tenant's writer archive, the verified create's writer
 /// apps and the administrator's stored reader approval are always reread
-/// from the store ([`archive_target::for_reader`]). No production source
-/// exists for these parts yet: production runs with [`Evidence::none`].
+/// from the store ([`archive_target::for_reader`]).
 pub(in crate::server::tenant_provisioning) struct Evidence {
     /// Opened by the trusted caller for the store-bound tenant archive.
     pub(in crate::server::tenant_provisioning) coordination:
@@ -114,8 +109,45 @@ pub(in crate::server::tenant_provisioning) struct Evidence {
 }
 
 impl Evidence {
-    /// Offline injection point. No production provider implements these
-    /// authenticated contracts, and `work` continues to use `none`.
+    /// The submitted reader profile is input to verify, never a locator
+    /// for the controller's own authenticated Blob reads.
+    fn production(
+        class: &reader_inputs::ReaderClass,
+        reader: &archive_target::Reader,
+        controller: Option<&str>,
+        connect: impl FnOnce(&cloud_backup::Target) -> Result<cloud_backup::Sets, ApiError>,
+    ) -> Result<Self, ApiError> {
+        let (reader_inputs::ReaderClass::Managed, Some(controller)) = (class, controller) else {
+            return Ok(Self::none());
+        };
+        let approval = reader
+            .approval
+            .as_ref()
+            .ok_or_else(reader_inputs::approval_unavailable)?;
+        if !reader_inputs::guid(controller)
+            || controller == "00000000-0000-0000-0000-000000000000"
+            || !approval.identity.valid()
+            || approval.identity.nil_client()
+            || reader.archive.writer_identities.is_empty()
+            || approval.identity.client_id.eq_ignore_ascii_case(controller)
+            || reader.archive.writer_identities.iter().any(|writer| {
+                writer.shares(&approval.identity)
+                    || writer.client_id.eq_ignore_ascii_case(controller)
+            })
+        {
+            return Err(conflict(
+                "reader_enrollment_unproven",
+                "strict enrollment requires a controller identity distinct from the workloads",
+            ));
+        }
+        let target = reader.archive.managed_target(Some(controller.to_owned()));
+        Ok(Self {
+            coordination: Some(Rc::new(connect(&target)?)),
+            ..Self::none()
+        })
+    }
+
+    /// Offline injection point for authenticated permission and fleet evidence.
     #[allow(dead_code)]
     pub(in crate::server::tenant_provisioning) fn collect(
         binding: &aca::evidence::Binding,
@@ -135,10 +167,8 @@ impl Evidence {
         })
     }
 
-    /// What production holds: no coordination port, pin scope or observation source. The
-    /// store-bound archive, writer apps and approval are still reread and
-    /// checked. Managed dispatch refuses `reader_enrollment_unproven`;
-    /// Legacy runs preflight and refuses its missing pin scope before the claim.
+    /// No controller identity means no managed enrollment port. Legacy
+    /// resolution does not use the strict enrollment port.
     pub(super) fn none() -> Self {
         Self {
             coordination: None,
@@ -247,7 +277,14 @@ pub(in crate::server::tenant_provisioning) fn work_readers(
     }
     let loaded = ops.load(operation)?;
     let (outcome, error) = match run(
-        objects, ops, proofs, evidence, adapter, &loaded, attempt, now,
+        objects,
+        ops,
+        proofs,
+        Some(evidence),
+        adapter,
+        &loaded,
+        attempt,
+        now,
     ) {
         Ok(()) => (Outcome::Applied, None),
         Err((outcome, error)) => (outcome, Some(error)),
@@ -259,8 +296,8 @@ pub(in crate::server::tenant_provisioning) fn work_readers(
     })
 }
 
-/// The composition itself, shared by [`work`] (production, with
-/// [`Evidence::none`]) and [`work_readers`]: the tenant's archive, the
+/// The composition itself, shared by [`work`] and [`work_readers`]:
+/// the tenant's archive, the
 /// verified create's writer apps and the stored reader approval are always
 /// what [`archive_target::for_reader`] rereads, and the retained inputs
 /// resolve against them; `evidence` adds only the coordination port, pin scope and observer.
@@ -269,7 +306,7 @@ pub(super) fn run(
     objects: &Objects,
     ops: &Operations,
     proofs: &Proofs,
-    evidence: &Evidence,
+    evidence: Option<&Evidence>,
     adapter: &Adapter<'_>,
     loaded: &Loaded,
     attempt: &str,
@@ -279,6 +316,27 @@ pub(super) fn run(
     let (initial, fence, class, binding_generation) = startable(objects, ops, loaded, attempt)?;
     let reader = archive_target::for_reader(ops, intent).map_err(blocked)?;
     let held = initial.attempt.as_deref() == Some(attempt);
+    let refuse = |mut error: ApiError| {
+        error.message = format!("{}; {}", error.message, unclaimed(held));
+        blocked(error)
+    };
+    let live;
+    let evidence = match evidence {
+        Some(evidence) => evidence,
+        None => {
+            live = Evidence::production(
+                &class,
+                &reader,
+                proofs
+                    .source
+                    .as_ref()
+                    .and_then(|(source, _)| source.controller()),
+                |target| cloud_backup::azure::connect(target, None),
+            )
+            .map_err(refuse)?;
+            &live
+        }
+    };
     let (resolved, verified) = reader_inputs::dispatch_change(
         ops,
         class,
@@ -287,10 +345,7 @@ pub(super) fn run(
         evidence.coordination.as_deref(),
         binding_generation,
     )
-    .map_err(|mut error| {
-        error.message = format!("{}; {}", error.message, unclaimed(held));
-        blocked(error)
-    })?;
+    .map_err(refuse)?;
     if let Some(scope) = &evidence.scope {
         scope
             .check_reader(objects, intent, &fence, &reader, &resolved)
@@ -1149,6 +1204,67 @@ pub(super) mod tests {
                 &key[..32]
             )
         }
+    }
+
+    #[test]
+    fn managed_worker_reads_the_create_archive_without_granting_pin_access() {
+        let f = Managed::new();
+        let id = &f.reader.id;
+        let loaded = f.w.ops.load(id).unwrap();
+        let stored = archive_target::for_reader(&f.w.ops, &loaded.intent).unwrap();
+        let controller = "99999999-8888-4777-8666-555555555555";
+        let class = reader_inputs::ReaderClass::Managed;
+        let before = state(&f.w, id);
+        let evidence = Evidence::production(&class, &stored, Some(controller), |target| {
+            assert_eq!(target.account, "contosoarchive");
+            assert_eq!(target.container, "sets");
+            assert_eq!(
+                target.coordination_container.as_deref(),
+                Some("coordination")
+            );
+            assert_eq!(target.prefix, "tenants/contoso/");
+            assert_eq!(target.client_id.as_deref(), Some(controller));
+            assert_eq!(target.auth, cloud_backup::AuthMode::ManagedIdentity);
+            assert!(target.endpoint.is_none());
+            Ok((*f.port).clone())
+        })
+        .unwrap();
+        let adapted = Adapted::default();
+        let run = || attempt(&f.w, (&full(), &evidence), &f.arm, id, ATTEMPT, &adapted);
+        refused(&run(), Outcome::Blocked, "pin_scope_unproven");
+        f.meta.remove(&f.verified.binding().claim.name);
+        refused(&run(), Outcome::Blocked, "reader_enrollment_unproven");
+        assert!(adapted.borrow().is_empty());
+        assert_eq!(state(&f.w, id), before);
+    }
+
+    #[test]
+    fn production_reader_refuses_workload_identities_and_missing_approval_before_archive_access() {
+        let f = Managed::new();
+        let id = &f.reader.id;
+        let before = state(&f.w, id);
+        let directory = tempfile::tempdir().unwrap();
+        let run = |client: &str| {
+            let proofs = Proofs::production(directory.path(), Some(client.into()), NOW);
+            f.w.attempt(&proofs, &f.arm, Some(id))
+        };
+        for client in [
+            READER_CLIENT,
+            "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE",
+            "00000000-0000-0000-0000-000000000000",
+            "invalid",
+        ] {
+            let done = run(client);
+            refused(&done, Outcome::Blocked, "reader_enrollment_unproven");
+            assert!(done.error.unwrap().message.contains("controller identity"));
+        }
+        f.w.memory.delete(&f.reader.approval_object()).unwrap();
+        refused(
+            &run("99999999-8888-4777-8666-555555555555"),
+            Outcome::Blocked,
+            "reader_approval_unavailable",
+        );
+        assert_eq!(state(&f.w, id), before);
     }
 
     #[test]

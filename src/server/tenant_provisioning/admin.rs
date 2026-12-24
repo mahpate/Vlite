@@ -3019,7 +3019,7 @@ pub(super) enum Command {
     Work {
         operation: Option<String>,
         attempt: String,
-        /// The managed identity for ARM tokens: the target's client ID.
+        /// Set when connecting the operation store, for ARM and enrollment.
         client_id: Option<String>,
         /// The locked admin directory holding the operator's preflight
         /// record ([`super::aca::preflight_evidence`]); none refuses
@@ -4646,6 +4646,16 @@ fn command_to(
         let (deployments, client) = bootstrap_writer::connect(&source)?;
         *controller = Some(client);
         deployments
+    } else if let Command::Work { client_id, .. } = &mut command {
+        let (sets, client) = cloud_recovery::connect_with_client(
+            &source.target_file,
+            source.shared_key_file.as_deref(),
+        )
+        .map_err(|error| format!("{}: {}", error.code, error.message))?;
+        *client_id = client;
+        let (store, prefix) = sets.coordination();
+        let (object, operations) = Deployments::names(&prefix, &source.object);
+        Deployments::new(store, &object, &operations)
     } else {
         Deployments::connect(&source)
             .map_err(|error| format!("{}: {}", error.code, error.message))?
@@ -5079,8 +5089,7 @@ pub(super) fn parse_command(
                         .map(|value| utf8("--operation", value))
                         .transpose()?,
                     attempt,
-                    client_id: crate::server::cloud_recovery::target_client_id(&source.target_file)
-                        .map_err(|error| error.to_string())?,
+                    client_id: None,
                     preflight: None,
                 },
             }

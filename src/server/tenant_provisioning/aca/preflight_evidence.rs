@@ -223,6 +223,7 @@ pub(in super::super) struct Resolved {
 /// both used only when a profile is resolved.
 pub(in super::super) struct Source {
     record: PathBuf,
+    controller: Option<String>,
     usages: Reader<dyn Usages>,
     rbac: Reader<dyn super::isolation::Rbac>,
 }
@@ -238,6 +239,7 @@ impl Source {
     /// The record under `admin_dir`, and usages and authorization listings
     /// read as the managed identity `client_id` selects.
     pub(in super::super) fn production(admin_dir: &Path, client_id: Option<String>) -> Self {
+        let controller = client_id.clone();
         let client = move || {
             ArmClient::new(
                 BTreeMap::new(),
@@ -248,9 +250,14 @@ impl Source {
         let rbac = client.clone();
         Self {
             record: admin_dir.join(RECORD),
+            controller,
             usages: Box::new(move || Ok(Box::new(client()?))),
             rbac: Box::new(move || Ok(Box::new(rbac()?))),
         }
+    }
+
+    pub(in super::super) fn controller(&self) -> Option<&str> {
+        self.controller.as_deref()
     }
 
     #[cfg(test)]
@@ -258,6 +265,7 @@ impl Source {
         let usages = std::sync::Mutex::new(Some(usages));
         Self {
             record,
+            controller: None,
             usages: Box::new(move || {
                 usages
                     .lock()

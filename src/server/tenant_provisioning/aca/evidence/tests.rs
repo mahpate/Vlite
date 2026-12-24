@@ -688,7 +688,7 @@ fn active_reads_open_only_the_approved_archive_with_the_controller_identity() {
     use crate::server::cloud_backup::{AuthMode, Target};
     let b = binding();
     assert_eq!(
-        probe::approved(&b, Some(CONTROLLER.into())),
+        b.archive.managed_target(Some(CONTROLLER.into())),
         Target {
             account: "contosoarchive".into(),
             container: "sets".into(),

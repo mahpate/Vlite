@@ -2646,6 +2646,14 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   followers before republishing the original endpoint.
   Permissions and management responses are fixtures. Routing remains
   writer-only throughout.
+- **Managed reader enrollment:** a named `work` operation now opens the
+  original Create's Blob archive with the controller identity from the
+  same target read as the operation store. A reader approval must exist
+  and the controller must differ from the approved reader and all writers.
+  The worker verifies the claim and first-head receipts before preflight.
+  This supersedes the earlier `Evidence::none()` description for managed
+  enrollment only. It supplies neither pin privileges nor a fleet observer
+  and does not change the historical S8 acceptance policy.
 - **Boundary:** transfer stops with the original reservation held and the
   unclaimed E2 base. Neither the generated Azure Files launch nor its
   approval authorizes a disposable successor. The ordinary server can start

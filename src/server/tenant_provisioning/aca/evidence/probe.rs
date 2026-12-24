@@ -2,7 +2,9 @@
 use super::*;
 use crate::server::{cloud_backup, reader_apply, reader_staleness as stamp};
 use axum::http::{HeaderMap, StatusCode};
-use cloud_backup::{AuthMode, ReaderPin, Target, azure};
+#[cfg(test)]
+use cloud_backup::{AuthMode, Target};
+use cloud_backup::{ReaderPin, azure};
 
 /// The tenant archive an Active probe reads, opened only from the accepted
 /// binding: its account, data and effective coordination containers, prefix
@@ -20,7 +22,7 @@ impl ArchiveReads {
         binding: &Binding,
         client_id: Option<String>,
     ) -> Result<Self, ApiError> {
-        let target = approved(binding, client_id);
+        let target = binding.archive.managed_target(client_id);
         let sets = azure::connect(&target, None).map_err(|_| unproven())?;
         Ok(Self {
             sets,
@@ -36,7 +38,7 @@ impl ArchiveReads {
         endpoint: &str,
         key: Vec<u8>,
     ) -> Result<Self, ApiError> {
-        let target = approved(binding, None);
+        let target = binding.archive.managed_target(None);
         let url = reqwest::Url::parse(endpoint).map_err(|_| unproven())?;
         if target.validate().is_err()
             || url.scheme() != "http"
@@ -85,21 +87,6 @@ impl ArchiveReads {
             authority,
             replicas,
         }
-    }
-}
-
-/// The approved archive as a managed-identity target at the account's
-/// default endpoint; [`azure::connect`] validates it.
-pub(super) fn approved(binding: &Binding, client_id: Option<String>) -> Target {
-    let archive = &binding.archive;
-    Target {
-        account: archive.account.clone(),
-        container: archive.container.clone(),
-        coordination_container: archive.coordination_container.clone(),
-        prefix: archive.prefix.clone(),
-        endpoint: None,
-        auth: AuthMode::ManagedIdentity,
-        client_id,
     }
 }
 

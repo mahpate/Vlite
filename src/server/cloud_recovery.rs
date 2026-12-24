@@ -247,9 +247,18 @@ pub(super) fn connect(
     target_file: &FilePath,
     key_file: Option<&FilePath>,
 ) -> Result<Sets, RecoveryError> {
+    connect_with_client(target_file, key_file).map(|(sets, _)| sets)
+}
+
+/// A worker must select its controller identity from the very same target
+/// that supplied its operation store, even if the mounted file rotates.
+pub(super) fn connect_with_client(
+    target_file: &FilePath,
+    key_file: Option<&FilePath>,
+) -> Result<(Sets, Option<String>), RecoveryError> {
     let target = read_target(target_file)?;
     let key = shared_key(&target, key_file)?;
-    Ok(cloud::azure::connect(&target, key)?)
+    Ok((cloud::azure::connect(&target, key)?, target.client_id))
 }
 
 /// Authority enrollment accepts only explicit private key files, never an
