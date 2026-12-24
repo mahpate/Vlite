@@ -5431,9 +5431,10 @@ fn exercise_create(deployment: &str, ordinary: bool) {
     launch["schema"] = json!("vlite.local-writer-deployment/2");
     launch["launch"] = json!(image::capacity::PENDING_PROFILE);
     let config_digest = sha256_hex(&fs::read(decision("configuration")).unwrap());
-    let execute = |simulated: &crate::server::tenant_provisioning::worker::Simulated,
-                   controller: &str,
-                   upgrade: bool| {
+    let execute_over = |simulated: &crate::server::tenant_provisioning::worker::Simulated,
+                        controller: &str,
+                        upgrade: bool,
+                        during_read: &dyn Fn()| {
         let mut watch = bootstrap_writer::capacity_watch::Watch::new(config_digest.clone());
         let mut tick = || {
             watch.poll_over(
@@ -5443,7 +5444,7 @@ fn exercise_create(deployment: &str, ordinary: bool) {
                 worker::Environment {
                     admin_dir: &admin_dir,
                     controller,
-                    simulated: Some(simulated),
+                    simulated: Some((simulated, during_read)),
                 },
                 connect,
             )
@@ -5458,9 +5459,13 @@ fn exercise_create(deployment: &str, ordinary: bool) {
         }
         tick()
     };
+    let execute = |simulated: &worker::Simulated, controller: &str, upgrade: bool| {
+        execute_over(simulated, controller, upgrade, &|| {})
+    };
     // The same deployment review cannot dispatch until the exact v2 launch
     // decision and a current private Pending grant are both present.
-    arm::refuse_successor_attempt(Some("rg-1"), |simulated, controller| {
+    let workload = &archive.writer_identities[0].resource_id;
+    arm::refuse_successor_attempt(Some("rg-1"), workload, |simulated, controller| {
         assert!(!execute(simulated, controller, false).unwrap());
         assert!(d.ops.get(&dispatch_name).unwrap().is_none());
         let mut wrong = launch.clone();
@@ -5481,14 +5486,17 @@ fn exercise_create(deployment: &str, ordinary: bool) {
     // The production binding refuses before any writer request or
     // delivery intent: without isolation evidence nothing is bound, and
     // evidence of another resource group does not hold the writer.
-    for (group, code) in [
-        (None, "create_primitive_unproven"),
-        (Some("rg-2"), "isolation_unproven"),
-        (Some("rg-1"), "qualification_missing"),
+    let other = format!("{workload}-other");
+    for (group, identity, code) in [
+        (None, workload, "create_primitive_unproven"),
+        (Some("rg-2"), workload, "isolation_unproven"),
+        (Some("rg-1"), &other, "isolation_unproven"),
+        (Some("rg-1"), workload, "qualification_missing"),
     ] {
         renew_now().unwrap();
         crate::server::tenant_provisioning::arm::refuse_successor_attempt(
             group,
+            identity,
             |simulated, controller| {
                 assert_eq!(
                     execute(simulated, controller, false).unwrap_err().code,
@@ -5506,13 +5514,20 @@ fn exercise_create(deployment: &str, ordinary: bool) {
             &archive.writer_identities[0],
             found,
             |simulated, controller| {
-                assert!(execute(simulated, controller, found.is_none()).unwrap());
-                let event = log.tail(1).unwrap().pop().unwrap();
-                assert_eq!(event["action"], "bootstrap-writer-deliver");
-                assert_eq!(
-                    event["decision_sha256"],
-                    sha256_hex(&fs::read(decision("deployment")).unwrap())
+                let before = etag();
+                assert!(
+                    execute_over(simulated, controller, found.is_none(), &|| {
+                        let event = log.tail(1).unwrap().pop().unwrap();
+                        assert_eq!(event["action"], "bootstrap-writer-deliver");
+                        assert_eq!(
+                            event["decision_sha256"],
+                            sha256_hex(&fs::read(decision("deployment")).unwrap())
+                        );
+                        renew_now().unwrap();
+                    })
+                    .unwrap()
                 );
+                assert_ne!(etag(), before);
             },
         )
     };
@@ -5522,7 +5537,7 @@ fn exercise_create(deployment: &str, ordinary: bool) {
     qualified["qualification"]["pending_writer_binary_sha256"] = json!("0".repeat(64));
     fs::write(&preflight, qualified.to_string()).unwrap();
     renew_now().unwrap();
-    arm::refuse_successor_attempt(Some("rg-1"), |simulated, controller| {
+    arm::refuse_successor_attempt(Some("rg-1"), workload, |simulated, controller| {
         assert_eq!(
             execute(simulated, controller, false).unwrap_err().code,
             "qualification_missing"
@@ -5532,13 +5547,31 @@ fn exercise_create(deployment: &str, ordinary: bool) {
     qualified["qualification"]["pending_writer_binary_sha256"] =
         json!(capacity.platform.binary_sha256);
     fs::write(&preflight, qualified.to_string()).unwrap();
+    // Live isolation must not hold the seed lock or pin the old Pending
+    // observation. Recheck both the preflight bytes and private consent.
+    arm::refuse_successor_attempt(Some("rg-1"), workload, |simulated, controller| {
+        let before = etag();
+        let result = execute_over(simulated, controller, false, &|| {
+            renew_now().unwrap();
+            fs::write(&preflight, format!("{qualified}\n")).unwrap();
+        });
+        assert_ne!(etag(), before);
+        assert_eq!(result.unwrap_err().code, "qualification_missing");
+        fs::write(&preflight, qualified.to_string()).unwrap();
+        let result = execute_over(simulated, controller, false, &|| {
+            fs::rename(decision("deployment"), decision("saved")).unwrap();
+        });
+        assert_eq!(result.unwrap_err().code, "local_writer_deployment_invalid");
+        fs::rename(decision("saved"), decision("deployment")).unwrap();
+    });
+    assert!(d.ops.get(&dispatch_name).unwrap().is_none());
     let scratch = live_scratch.path();
     let saved_scratch = tempfile::tempdir().unwrap();
     let original_scratch = saved_scratch.path().join("original");
     fs::rename(scratch, &original_scratch).unwrap();
     std::os::unix::fs::symlink(&admin_dir, scratch).unwrap();
     renew_now().unwrap();
-    arm::refuse_successor_attempt(Some("rg-1"), |simulated, controller| {
+    arm::refuse_successor_attempt(Some("rg-1"), workload, |simulated, controller| {
         assert_eq!(
             execute(simulated, controller, false).unwrap_err().code,
             "local_writer_capacity_invalid"

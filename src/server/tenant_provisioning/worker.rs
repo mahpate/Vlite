@@ -228,7 +228,7 @@ pub(super) struct Environment<'a> {
     pub(super) admin_dir: &'a std::path::Path,
     pub(super) controller: &'a str,
     #[cfg(test)]
-    pub(super) simulated: Option<&'a Simulated>,
+    pub(super) simulated: Option<(&'a Simulated, &'a dyn Fn())>,
 }
 
 /// Test-only overrides of an [`Environment`]: a loopback ARM base, its
@@ -252,6 +252,66 @@ impl Simulated {
     }
 }
 
+/// Kept on the stack for one operation. Live RBAC can take longer than a
+/// Pending publication, so let the renewal worker run throughout the read.
+pub(super) struct Prepared<'a> {
+    environment: &'a Environment<'a>,
+    operation: &'a str,
+    record: &'a aca::preflight_evidence::SuccessorRecord<'a>,
+    isolation: Option<aca::isolation::Isolated>,
+}
+
+impl Environment<'_> {
+    pub(super) fn with_isolation<T>(
+        &self,
+        operation: &str,
+        run: impl FnOnce(Prepared<'_>) -> Result<T, ApiError>,
+    ) -> Result<T, ApiError> {
+        let source = aca::preflight_evidence::Source::production(
+            self.admin_dir,
+            Some(self.controller.to_owned()),
+        );
+        let record = source.successor_record()?;
+        let prove = || {
+            #[cfg(test)]
+            if let Some((simulated, during_read)) = self.simulated {
+                during_read();
+                return Ok(simulated.isolation.clone());
+            }
+            record.isolation()
+        };
+        let isolation = prove()?;
+        record.unchanged()?;
+        run(Prepared {
+            environment: self,
+            operation,
+            record: &record,
+            isolation,
+        })
+    }
+
+    fn successor_client(
+        &self,
+        successor: &super::seed::custody::delivery::Successor<'_>,
+    ) -> Result<arm::ArmClient, ApiError> {
+        let controller = Some(self.controller.to_owned());
+        #[cfg(test)]
+        if let Some((simulated, _)) = self.simulated {
+            return arm::ArmClient::successor_for_test(
+                &simulated.base,
+                successor,
+                simulated.identity(),
+                controller,
+            );
+        }
+        arm::ArmClient::for_successor(
+            successor,
+            crate::server::cloud_backup::azure::IdentitySource::from_env(),
+            controller,
+        )
+    }
+}
+
 /// ITEM-010: the reviewed `successor`'s sealed writer key delivery, served
 /// to `deliver` and dropped with it: [`delivery_arm`]'s isolation binding
 /// of the original operation's one writer body, built only for the
@@ -262,7 +322,7 @@ impl Simulated {
 /// locked admin directory declares a boundary that a live RBAC read proves
 /// now, with the writer inside it.
 pub(super) fn successor_delivery<T>(
-    environment: &Environment<'_>,
+    prepared: &Prepared<'_>,
     successor: &super::seed::custody::delivery::Successor<'_>,
     deliver: impl FnOnce(
         &dyn super::seed::custody::delivery::Transport,
@@ -270,52 +330,21 @@ pub(super) fn successor_delivery<T>(
         &dyn aca::preflight_evidence::Usages,
     ) -> Result<T, ApiError>,
 ) -> Result<T, ApiError> {
-    let controller = Some(environment.controller.to_owned());
-    #[cfg(test)]
-    if let Some(simulated) = environment.simulated {
-        let client = arm::ArmClient::successor_for_test(
-            &simulated.base,
-            successor,
-            simulated.identity(),
-            controller,
-        )?;
-        return bound_successor(environment, client, successor, deliver);
+    if prepared.operation != successor.operation_id() {
+        return Err(super::conflict(
+            "isolation_unproven",
+            "the isolation read was for another writer operation",
+        ));
     }
-    let client = arm::ArmClient::for_successor(
-        successor,
-        crate::server::cloud_backup::azure::IdentitySource::from_env(),
-        controller,
-    )?;
-    bound_successor(environment, client, successor, deliver)
-}
-
-fn bound_successor<T>(
-    environment: &Environment<'_>,
-    client: arm::ArmClient,
-    successor: &super::seed::custody::delivery::Successor<'_>,
-    deliver: impl FnOnce(
-        &dyn super::seed::custody::delivery::Transport,
-        &aca::preflight_evidence::SuccessorRecord<'_>,
-        &dyn aca::preflight_evidence::Usages,
-    ) -> Result<T, ApiError>,
-) -> Result<T, ApiError> {
-    let source = aca::preflight_evidence::Source::production(
-        environment.admin_dir,
-        Some(environment.controller.to_owned()),
-    );
-    let record = source.successor_record()?;
-    let isolation = || {
-        #[cfg(test)]
-        if let Some(simulated) = environment.simulated {
-            return Ok(simulated.isolation.clone());
-        }
-        record.isolation()
-    };
+    prepared.record.unchanged()?;
+    let client = prepared.environment.successor_client(successor)?;
     let bodies = BTreeMap::from([(successor.writer().to_owned(), successor.body().clone())]);
-    let client = bind(client, successor.operation_id(), &bodies, isolation)?;
+    let client = bind(client, successor.operation_id(), &bodies, || {
+        Ok(prepared.isolation.clone())
+    })?;
     let mut delivery = client.key_delivery(&successor.owner())?;
     delivery.bind_successor(successor.files())?;
-    deliver(&delivery, &record, &client)
+    deliver(&delivery, prepared.record, &client)
 }
 
 /// Binds `client` to `operation_id`'s creates when `isolation` proves a
@@ -329,13 +358,18 @@ fn bind(
     let Some(isolated) = isolation()? else {
         return Ok(client);
     };
-    if !bodies
-        .keys()
-        .all(|id| aca::isolation::contains(&isolated, id))
-    {
+    if !bodies.iter().all(|(id, body)| {
+        aca::isolation::contains(&isolated, id)
+            && (matches!(aca::at(body, &["identity"]), Ok(None))
+                || reader_inputs::identity(body).is_ok_and(|workload| {
+                    isolated
+                        .workload_identities
+                        .contains(&workload.to_ascii_lowercase())
+                }))
+    }) {
         return Err(super::conflict(
             "isolation_unproven",
-            "a desired resource lies outside the proven isolation boundary",
+            "a desired resource or workload identity lies outside the proven isolation boundary",
         ));
     }
     Ok(client
@@ -1829,6 +1863,7 @@ mod tests {
                     "/subscriptions/00000000-0000-0000-0000-000000000000/resourcegroups/{group}"
                 ),
                 actuator_object_id: "11111111-1111-1111-1111-111111111111".into(),
+                workload_identities: BTreeSet::new(),
                 digest: "d".repeat(64),
             }))
         };
@@ -1838,6 +1873,36 @@ mod tests {
         let unbound = bind(client(&inside), op, &inside, || Ok(None)).unwrap();
         assert!(!Arm::dispatches_new_creates(&unbound));
         let code = |result: Result<arm::ArmClient, ApiError>| result.err().unwrap().code;
+        let workload = format!(
+            "{}/providers/Microsoft.ManagedIdentity/userAssignedIdentities/reader-a",
+            proved("rg-1").unwrap().unwrap().resource_group
+        );
+        let mut app = inside.clone();
+        app.get_mut(&writer("contoso")).unwrap()["identity"] = json!({
+            "type":"UserAssigned","userAssignedIdentities":{&workload:{}}
+        });
+        let assigned = || {
+            let mut proof = proved("rg-1")?.unwrap();
+            proof
+                .workload_identities
+                .insert(workload.to_ascii_lowercase());
+            Ok(Some(proof))
+        };
+        assert_eq!(
+            code(bind(client(&app), op, &app, || proved("rg-1"))),
+            "isolation_unproven"
+        );
+        assert!(
+            bind(client(&app), op, &app, assigned)
+                .unwrap()
+                .dispatches_new_creates()
+        );
+        app.get_mut(&writer("contoso")).unwrap()["identity"]["userAssignedIdentities"]
+            [format!("{workload}-other")] = json!({});
+        assert_eq!(
+            code(bind(client(&app), op, &app, assigned)),
+            "isolation_unproven"
+        );
         assert_eq!(
             code(bind(client(&inside), op, &inside, || proved("rg-10"))),
             "isolation_unproven"

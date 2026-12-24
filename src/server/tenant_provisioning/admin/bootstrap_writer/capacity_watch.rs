@@ -254,8 +254,7 @@ impl Watch {
                 doc.step
             };
         let renewal;
-        let version;
-        let mut platform = None;
+        let mut version = None;
         if launch && let Some((input, etag)) = ReviewedWriter::pending(&d.ops, &intent, &step)? {
             self.launching = true;
             if seed::custody::first_writer::initialization_unused(&d.ops, op)? {
@@ -267,12 +266,7 @@ impl Watch {
                 return Err(DecisionKind::Pending.invalid());
             }
             request.local_pending = Some(pending);
-            version = etag;
-            platform = Some(Platform::Pending {
-                environment,
-                review_version: &version,
-                work_dir: &work_dir,
-            });
+            version = Some(etag);
             event["action"] = json!("bootstrap-writer-deliver");
             event["pending_sha256"] = json!(pending.decision.digest);
             step = Step::DeliverWriter(input);
@@ -282,9 +276,20 @@ impl Watch {
             .append(event, true)
             .map_err(|_| failed())?;
         request.local_capacity = Some(&local);
-        let Outcome::Plan(plan) =
-            request.execute(d, &step, None, connect, || Err(proof_refused()), platform)?
-        else {
+        let execute = |platform: Option<Platform<'_>>| {
+            request.execute(d, &step, None, connect, || Err(proof_refused()), platform)
+        };
+        let outcome = match version {
+            Some(ref version) => environment.with_isolation(op, |prepared| {
+                execute(Some(Platform::Pending {
+                    prepared,
+                    review_version: version,
+                    work_dir: &work_dir,
+                }))
+            })?,
+            None => execute(None)?,
+        };
+        let Outcome::Plan(plan) = outcome else {
             return Err(state_invalid());
         };
         let event = if matches!(step, Step::DeliverWriter(_)) {

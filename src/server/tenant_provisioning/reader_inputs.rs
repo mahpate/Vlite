@@ -2550,7 +2550,7 @@ fn lower_guid(v: &str) -> bool {
 /// group rule), checked through that parser on the same scope. The name
 /// follows ARM's `userAssignedIdentities` rule: 3-128 letters, digits,
 /// hyphens and underscores, starting with a letter or digit (ASCII only).
-fn user_assigned(id: &str) -> bool {
+pub(super) fn user_assigned(id: &str) -> bool {
     const FIXED: [(usize, &str); 5] = [
         (1, "subscriptions"),
         (3, "resourceGroups"),

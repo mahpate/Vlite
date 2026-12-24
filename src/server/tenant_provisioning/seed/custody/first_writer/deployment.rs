@@ -38,11 +38,18 @@ pub(super) fn unqualified() -> ApiError {
 pub(in crate::server::tenant_provisioning) struct Admission<'a> {
     digest: &'a str,
     version: &'a str,
-    environment: worker::Environment<'a>,
-    pending: Option<(&'a Directory, &'a Path, &'a CapacityFile)>,
-    /// Test-only: a recorder serving in place of the bound transport.
+    launch: Launch<'a>,
+}
+
+enum Launch<'a> {
+    Pending(
+        worker::Prepared<'a>,
+        &'a Directory,
+        &'a Path,
+        &'a CapacityFile,
+    ),
     #[cfg(all(test, target_os = "linux"))]
-    recorded: Option<(&'a dyn delivery::Transport, &'a dyn Usages)>,
+    Recorded(&'a dyn delivery::Transport, &'a dyn Usages, &'a Path),
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -58,20 +65,14 @@ impl<'a> Admission<'a> {
         Self {
             digest,
             version,
-            environment: worker::Environment {
-                admin_dir,
-                controller: "",
-                simulated: None,
-            },
-            pending: None,
-            recorded: Some((transport, usages)),
+            launch: Launch::Recorded(transport, usages, admin_dir),
         }
     }
 }
 
 impl<'a> Admission<'a> {
     pub(super) fn pending(
-        environment: worker::Environment<'a>,
+        prepared: worker::Prepared<'a>,
         digest: &'a str,
         version: &'a str,
         custody: &'a Directory,
@@ -81,10 +82,7 @@ impl<'a> Admission<'a> {
         Self {
             digest,
             version,
-            environment,
-            pending: Some((custody, work_dir, capacity)),
-            #[cfg(all(test, target_os = "linux"))]
-            recorded: None,
+            launch: Launch::Pending(prepared, custody, work_dir, capacity),
         }
     }
 
@@ -98,13 +96,14 @@ impl<'a> Admission<'a> {
             &dyn Usages,
         ) -> Result<T, ApiError>,
     ) -> Result<T, ApiError> {
-        #[cfg(all(test, target_os = "linux"))]
-        if let Some((transport, usages)) = self.recorded {
-            let source =
-                aca::preflight_evidence::Source::production(self.environment.admin_dir, None);
-            return deliver(transport, &source.successor_record()?, usages);
+        match &self.launch {
+            Launch::Pending(prepared, ..) => worker::successor_delivery(prepared, writer, deliver),
+            #[cfg(all(test, target_os = "linux"))]
+            Launch::Recorded(transport, usages, admin_dir) => {
+                let source = aca::preflight_evidence::Source::production(admin_dir, None);
+                deliver(*transport, &source.successor_record()?, *usages)
+            }
         }
-        worker::successor_delivery(&self.environment, writer, deliver)
     }
 }
 
@@ -257,11 +256,11 @@ impl Reviewed {
         let record = self.intent(intent)?;
         let delivered = admitted.deliver(&writer, |arm, evidence, usages| {
             let before_create = || {
-                #[cfg(all(test, target_os = "linux"))]
-                if admitted.recorded.is_some() {
-                    return Ok(());
-                }
-                let (custody, path, file) = admitted.pending.ok_or_else(unqualified)?;
+                let (custody, path, file) = match &admitted.launch {
+                    Launch::Pending(_, custody, path, file) => (custody, path, file),
+                    #[cfg(all(test, target_os = "linux"))]
+                    Launch::Recorded(..) => return Ok(()),
+                };
                 evidence.check_pending_image(&self.approval.image, &self.approval.binary_sha256)?;
                 local_transfer::Trial::check_work(custody, path)?;
                 file.check_pending_storage(path).map_err(|_| unqualified())

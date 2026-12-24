@@ -70,6 +70,22 @@ struct IsolationRecord {
     /// means strict; `null` or an empty list is invalid.
     #[serde(default, deserialize_with = "present")]
     relaxed_actuator_roles: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "present")]
+    workload_identities: Option<Vec<String>>,
+}
+
+impl IsolationRecord {
+    fn workloads(&self) -> Result<BTreeSet<String>, ApiError> {
+        match &self.workload_identities {
+            None => Ok(BTreeSet::new()),
+            Some(ids) => super::isolation::workload_identities(
+                ids,
+                &self.resource_group,
+                &self.actuator_identity,
+            )
+            .ok_or_else(record_invalid),
+        }
+    }
 }
 
 fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
@@ -169,6 +185,7 @@ impl Record {
                 .relaxed_actuator_roles
                 .as_ref()
                 .is_none_or(|r| super::isolation::relaxed_roles(r).is_some())
+                && i.workloads().is_ok()
         });
         if record.schema != SCHEMA
             || environment != Some(resource_id::Type::ManagedEnvironment)
@@ -335,6 +352,7 @@ impl Source {
             hosts: declared.actuator_hosts.clone(),
             inherited,
             relaxed,
+            workload_identities: declared.workloads()?,
         };
         let reader = (self.rbac)()?;
         super::isolation::prove(&*reader, &boundary, &declared.actuator_identity).map(Some)
@@ -478,15 +496,21 @@ impl SuccessorRecord<'_> {
         self.current_record().map(|_| ())
     }
 
-    fn current_record(&self) -> Result<&Record, ApiError> {
-        let (record, version) = self.pinned.as_ref().ok_or_else(Self::missing)?;
-        let qualified = record.qualification.as_ref().ok_or_else(Self::missing)?;
-        if self
-            .source
-            .read_version()?
-            .is_none_or(|(_, current)| current != *version)
-            || qualified.expires_unix_ms <= crate::server::serve_mode::unix_ms()
+    pub(in super::super) fn unchanged(&self) -> Result<(), ApiError> {
+        let current = self.source.read_version()?;
+        if current.as_ref().map(|(_, version)| version)
+            != self.pinned.as_ref().map(|(_, version)| version)
         {
+            return Err(Self::missing());
+        }
+        Ok(())
+    }
+
+    fn current_record(&self) -> Result<&Record, ApiError> {
+        let (record, _) = self.pinned.as_ref().ok_or_else(Self::missing)?;
+        let qualified = record.qualification.as_ref().ok_or_else(Self::missing)?;
+        self.unchanged()?;
+        if qualified.expires_unix_ms <= crate::server::serve_mode::unix_ms() {
             return Err(Self::missing());
         }
         Ok(record)
@@ -1365,6 +1389,38 @@ mod tests {
                 ),
                 "preflight_record_invalid",
                 "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn workload_identities_are_strict_distinct_in_group_and_not_the_actuator() {
+        let (mut doc, group, _, _) = attested_record(None);
+        let prefix = format!("{group}/providers/Microsoft.ManagedIdentity/userAssignedIdentities");
+        let controller = format!("{prefix}/controller");
+        doc["isolation"]["actuator_identity"] = json!(controller);
+        let writer = format!("{prefix}/writer");
+        let reader = format!("{prefix}/reader");
+        doc["isolation"]["workload_identities"] = json!([writer, reader]);
+        let section = Record::parse(&bytes(&doc)).unwrap().isolation.unwrap();
+        assert_eq!(
+            section.workloads().unwrap(),
+            [writer.to_ascii_lowercase(), reader.to_ascii_lowercase()].into()
+        );
+        for bad in [
+            json!(null),
+            json!([]),
+            json!(writer),
+            json!([group]),
+            json!([writer, writer.to_uppercase()]),
+            json!([controller.to_uppercase()]),
+            json!([writer.replace("/tenants/", "/tenants-other/")]),
+            json!([format!("{prefix}/bad.name")]),
+        ] {
+            doc["isolation"]["workload_identities"] = bad;
+            assert_eq!(
+                Record::parse(&bytes(&doc)).unwrap_err().code,
+                "preflight_record_invalid"
             );
         }
     }

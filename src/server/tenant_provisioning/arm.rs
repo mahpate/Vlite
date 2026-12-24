@@ -7638,12 +7638,17 @@ mod tests {
     /// `base`: its identity endpoint, and, with a `group`, isolation evidence
     /// of that resource group held by the token's actuator.
     #[cfg(target_os = "linux")]
-    fn simulated(base: &str, group: Option<&str>) -> super::super::worker::Simulated {
+    fn simulated(
+        base: &str,
+        group: Option<&str>,
+        workload: &str,
+    ) -> super::super::worker::Simulated {
         let isolation = group.map(|group| super::super::aca::isolation::Isolated {
             resource_group: format!(
                 "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/{group}"
             ),
             actuator_object_id: ACTUATOR.into(),
+            workload_identities: [workload.to_ascii_lowercase()].into(),
             digest: "d".repeat(64),
         });
         super::super::worker::Simulated {
@@ -7725,7 +7730,10 @@ mod tests {
         }
         let (listener, base) = bind();
         let fake = serve(listener, steps);
-        run(&simulated(&base, Some("rg-1")), CLIENT_ID);
+        run(
+            &simulated(&base, Some("rg-1"), &identity.resource_id),
+            CLIENT_ID,
+        );
         let seen = fake.finish();
         let mut puts = seen.iter().filter(|r| r.line == line("PUT", id));
         let sent = puts
@@ -7742,11 +7750,12 @@ mod tests {
     #[cfg(target_os = "linux")]
     pub(in crate::server::tenant_provisioning) fn refuse_successor_attempt(
         group: Option<&str>,
+        workload: &str,
         run: impl FnOnce(&super::super::worker::Simulated, &str),
     ) {
         let (listener, base) = bind();
         let fake = serve(listener, vec![]);
-        run(&simulated(&base, group), CLIENT_ID);
+        run(&simulated(&base, group, workload), CLIENT_ID);
         assert!(fake.finish().is_empty());
     }
 
@@ -7855,7 +7864,7 @@ mod tests {
         let code =
             |body: &Value, files: &[super::super::seed::custody::runtime::FileProjection; 6]| {
                 let mut code = None;
-                refuse_successor_attempt(Some("rg-1"), |env, controller| {
+                refuse_successor_attempt(Some("rg-1"), MI_ID, |env, controller| {
                     code = Some(
                         successor_transport(env, controller, body, files, unserved)
                             .unwrap_err()

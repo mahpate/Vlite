@@ -191,7 +191,7 @@ pub(in crate::server::tenant_provisioning) struct Request<'a> {
 pub(in crate::server::tenant_provisioning) enum Platform<'a> {
     Preflight(&'a aca::preflight_evidence::Source),
     Pending {
-        environment: worker::Environment<'a>,
+        prepared: worker::Prepared<'a>,
         review_version: &'a str,
         work_dir: &'a Path,
     },
@@ -1732,7 +1732,7 @@ impl Request<'_> {
                             }
                             let admission = match platform {
                                 Some(Platform::Pending {
-                                    environment,
+                                    prepared,
                                     review_version,
                                     work_dir,
                                 }) => {
@@ -1745,7 +1745,7 @@ impl Request<'_> {
                                         return Err(deployment::unqualified());
                                     }
                                     Some(Admission::pending(
-                                        environment,
+                                        prepared,
                                         expected,
                                         review_version,
                                         &custody,

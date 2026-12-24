@@ -79,6 +79,12 @@
 //! manage classic alert rules there: a stated, accepted widening. The
 //! digest uses its own domain (`vlite.isolation/3-relaxed`) and binds the
 //! sorted role GUIDs; strict and attested digests are unchanged.
+//!
+//! **Workload identities (opt-in).** Only the actuator may use the built-in
+//! Managed Identity Operator exception, on each named workload identity
+//! itself, never on the group or the actuator. Read each identity's own
+//! grants and require an active unconditional assignment there. The create
+//! adapter checks the actual app's identity against this proof.
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -86,6 +92,9 @@ use std::collections::{BTreeMap, BTreeSet};
 const APP_CONTROL: &str = "Microsoft.App/* (any non-read action)";
 const APP_WRITE: &str = "Microsoft.App/containerApps/write";
 const ENVIRONMENT_JOIN: &str = "Microsoft.App/managedEnvironments/join/action";
+const ASSIGN: &str = "Microsoft.ManagedIdentity/userAssignedIdentities/assign/action";
+const OPERATOR_ASSIGN: &str = "Microsoft.ManagedIdentity/userAssignedIdentities/*/assign/action";
+const IDENTITY_OPERATOR: &str = "f1a07417-d97a-45cb-824c-7a7467783830";
 
 /// Actions outside `Microsoft.App` that let a principal run code as the
 /// actuator identity or change the grants themselves.
@@ -95,7 +104,7 @@ const PRIVILEGED: &[&str] = &[
     "Microsoft.Authorization/roleEligibilitySchedules/write",
     "Microsoft.Authorization/roleEligibilityScheduleRequests/write",
     "Microsoft.Authorization/roleAssignmentScheduleRequests/write",
-    "Microsoft.ManagedIdentity/userAssignedIdentities/assign/action",
+    ASSIGN,
     "Microsoft.ManagedIdentity/userAssignedIdentities/write",
     "Microsoft.ManagedIdentity/userAssignedIdentities/federatedIdentityCredentials/write",
 ];
@@ -123,6 +132,23 @@ pub(in super::super) struct Boundary {
     /// provisioning group in place of the exact-literal grants. Empty is
     /// strict mode.
     pub(in super::super) relaxed: BTreeSet<String>,
+    pub(in super::super) workload_identities: BTreeSet<String>,
+}
+
+pub(in super::super) fn workload_identities(
+    ids: &[String],
+    group: &str,
+    actuator: &str,
+) -> Option<BTreeSet<String>> {
+    let set: BTreeSet<_> = ids.iter().map(|id| id.to_ascii_lowercase()).collect();
+    (!set.is_empty()
+        && set.len() == ids.len()
+        && set.iter().all(|id| {
+            reader_inputs::user_assigned(id)
+                && in_group(group, id)
+                && !id.eq_ignore_ascii_case(actuator)
+        }))
+    .then_some(set)
 }
 
 /// A well-formed relaxed set: at least one distinct GUID, each in
@@ -223,6 +249,7 @@ pub(in super::super) struct Surface<'a> {
 pub(in super::super) struct Isolated {
     pub(in super::super) resource_group: String,
     pub(in super::super) actuator_object_id: String,
+    pub(in super::super) workload_identities: BTreeSet<String>,
     pub(in super::super) digest: String,
 }
 
@@ -330,6 +357,7 @@ struct GrantProperties {
     #[serde(default)]
     scope: Option<String>,
     condition: Option<Value>,
+    delegated_managed_identity_resource_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -353,6 +381,9 @@ struct Permission {
     actions: Vec<String>,
     #[serde(default)]
     not_actions: Vec<String>,
+    #[serde(default)]
+    data_actions: Vec<String>,
+    condition: Option<Value>,
 }
 
 fn listing<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<Vec<T>, ApiError> {
@@ -383,7 +414,11 @@ fn granted(definition: &Definition) -> BTreeSet<&'static str> {
         .copied()
         .filter(|action| {
             definition.properties.permissions.iter().any(|p| {
-                p.actions.iter().any(|a| glob(a, action))
+                // Azure publishes the top-level assign right with an extra
+                // wildcard segment. Count it even for a non-operator role.
+                p.actions
+                    .iter()
+                    .any(|a| glob(a, action) || (*action == ASSIGN && glob(a, OPERATOR_ASSIGN)))
                     && !p.not_actions.iter().any(|n| glob(n, action))
             })
         })
@@ -402,6 +437,34 @@ fn granted(definition: &Definition) -> BTreeSet<&'static str> {
         rights.insert(exact.unwrap_or(APP_CONTROL));
     }
     rights
+}
+
+fn workload_operator(key: &str, definition: &Definition) -> bool {
+    let [permission] = definition.properties.permissions.as_slice() else {
+        return false;
+    };
+    key == IDENTITY_OPERATOR
+        && definition.properties.role_type.as_deref() == Some("BuiltInRole")
+        && permission.condition.is_none()
+        && permission.data_actions.is_empty()
+        && permission.not_actions.is_empty()
+        && permission
+            .actions
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(OPERATOR_ASSIGN))
+        && permission.actions.iter().all(|a| {
+            [
+                OPERATOR_ASSIGN,
+                "Microsoft.ManagedIdentity/userAssignedIdentities/*/read",
+                "Microsoft.Authorization/*/read",
+                "Microsoft.Insights/alertRules/*",
+                "Microsoft.Resources/subscriptions/resourceGroups/read",
+                "Microsoft.Resources/deployments/*",
+                "Microsoft.Support/*",
+            ]
+            .iter()
+            .any(|allowed| a.eq_ignore_ascii_case(allowed))
+        })
 }
 
 fn permits_app_write(definition: &Definition, relaxed: bool) -> bool {
@@ -491,6 +554,17 @@ pub(in super::super) fn prove(
         return Err(unproven("the declared isolation boundary is invalid"));
     }
     let mut scopes: Vec<String> = vec![boundary.resource_group.clone(), identity.to_owned()];
+    for workload in &boundary.workload_identities {
+        if workload.eq_ignore_ascii_case(identity)
+            || !reader_inputs::user_assigned(workload)
+            || !in_group(&boundary.resource_group, workload)
+        {
+            return Err(unproven(
+                "the workload identity is outside the declared boundary",
+            ));
+        }
+        scopes.push(workload.clone());
+    }
     for host in &boundary.hosts {
         let app = reader
             .app(host)
@@ -628,7 +702,9 @@ pub(in super::super) fn evaluate(
         let roles: Vec<String> = boundary.relaxed.iter().cloned().collect();
         relaxed_roles(&roles).ok_or_else(|| unproven("the relaxed actuator roles are invalid"))?
     };
-    let mut digest = if !relaxed.is_empty() {
+    let mut digest = if !boundary.workload_identities.is_empty() {
+        b"vlite.isolation/4-workloads\0".to_vec()
+    } else if !relaxed.is_empty() {
         b"vlite.isolation/3-relaxed\0".to_vec()
     } else if attested.is_some() {
         b"vlite.isolation/2-attested\0".to_vec()
@@ -659,6 +735,11 @@ pub(in super::super) fn evaluate(
         digest.push(4);
         digest.extend_from_slice(role.as_bytes());
     }
+    for workload in &boundary.workload_identities {
+        digest.push(5);
+        digest.extend_from_slice(workload.as_bytes());
+    }
+    let mut assigned = BTreeSet::new();
     let mut actuator_creates = false;
     for surface in surfaces {
         if !scope(surface.scope) {
@@ -682,8 +763,9 @@ pub(in super::super) fn evaluate(
                 && relaxed.contains(&key)
                 && rights.iter().all(|r| RELAXED_MAY.contains(r));
             let app_write = permits_app_write(&definition, relaxed_role);
+            let operator = workload_operator(&key, &definition);
             if definitions
-                .insert(key, (rights, relaxed_role, app_write))
+                .insert(key, (rights, relaxed_role, app_write, operator))
                 .is_some()
             {
                 return Err(unproven("a role definition is listed twice"));
@@ -699,7 +781,7 @@ pub(in super::super) fn evaluate(
             let p = grant.properties;
             let principal =
                 guid(&p.principal_id).ok_or_else(|| unproven("a principal ID is invalid"))?;
-            let (rights, relaxed_role, app_write) = definition_key(&p.role_definition_id)
+            let (rights, relaxed_role, app_write, operator) = definition_key(&p.role_definition_id)
                 .as_ref()
                 .and_then(|key| definitions.get(key))
                 .ok_or_else(|| unproven("an assignment's role definition was not read"))?;
@@ -720,6 +802,22 @@ pub(in super::super) fn evaluate(
             }
             let service_principal = p.principal_type.as_deref() == Some("ServicePrincipal");
             let scope = p.scope.as_deref();
+            if *operator && service_principal {
+                let id = scope
+                    .map(str::to_ascii_lowercase)
+                    .filter(|id| boundary.workload_identities.contains(id))
+                    .ok_or_else(|| {
+                        unproven("identity assignment is not scoped to a declared workload")
+                    })?;
+                if active
+                    && p.condition.is_none()
+                    && p.delegated_managed_identity_resource_id.is_none()
+                    && surface.scope.eq_ignore_ascii_case(&id)
+                {
+                    assigned.insert(id);
+                }
+                continue;
+            }
             let at_group = if *relaxed_role && service_principal {
                 scope.and_then(|s| within(s, &group)).ok_or_else(|| {
                     unproven("the actuator holds a relaxed role outside the provisioning group")
@@ -744,9 +842,15 @@ pub(in super::super) fn evaluate(
             "the actuator holds no container app write in the boundary",
         ));
     }
+    if assigned != boundary.workload_identities {
+        return Err(unproven(
+            "a workload identity lacks an active scoped assignment",
+        ));
+    }
     Ok(Isolated {
         resource_group: group,
         actuator_object_id: actuator,
+        workload_identities: assigned,
         digest: sha256_hex(&digest),
     })
 }
@@ -804,6 +908,7 @@ mod tests {
             hosts: vec![HOST.into()],
             inherited: None,
             relaxed: BTreeSet::new(),
+            workload_identities: BTreeSet::new(),
         }
     }
 
@@ -1416,6 +1521,27 @@ mod tests {
     }
 
     #[test]
+    fn managed_identity_operator_is_not_a_read_only_role() {
+        let operator = "f1a07417-d97a-45cb-824c-7a7467783830";
+        let defs = definitions(&[(
+            operator,
+            &[
+                "Microsoft.ManagedIdentity/userAssignedIdentities/*/read",
+                "Microsoft.ManagedIdentity/userAssignedIdentities/*/assign/action",
+            ],
+            &[],
+        )]);
+        for principal in [MI, OTHER] {
+            let mut grants = BASE.to_vec();
+            grants.push((principal, "ServicePrincipal", operator));
+            assert_eq!(
+                run(&grants, &[], &defs).unwrap_err().code,
+                "isolation_unproven"
+            );
+        }
+    }
+
+    #[test]
     fn foreign_writers_wildcards_groups_and_eligibility_refuse() {
         let defs = definitions(&[
             (
@@ -1696,12 +1822,14 @@ mod tests {
     }
 
     const IDENTITY: &str = "/subscriptions/82506e98-9fdb-41f5-ab67-031005041a26/resourceGroups/ids/providers/Microsoft.ManagedIdentity/userAssignedIdentities/actuator";
+    const WORKLOAD: &str = "/subscriptions/82506e98-9fdb-41f5-ab67-031005041a26/resourceGroups/vlite-prov/providers/Microsoft.ManagedIdentity/userAssignedIdentities/tenant-writer";
 
     /// Serves the listings of each scope and each definition by ID, and
     /// records every path read.
     struct Fake {
         group: Vec<u8>,
         identity: Vec<u8>,
+        workload: Vec<u8>,
         host: Vec<u8>,
         environment: Vec<u8>,
         app: Option<serde_json::Value>,
@@ -1723,6 +1851,7 @@ mod tests {
                 return Ok(match scope {
                     RG => self.group.clone(),
                     IDENTITY => self.identity.clone(),
+                    id if id.eq_ignore_ascii_case(WORKLOAD) => self.workload.clone(),
                     HOST => self.host.clone(),
                     ENV => self.environment.clone(),
                     other => panic!("unexpected scope {other}"),
@@ -1754,6 +1883,7 @@ mod tests {
         Fake {
             group: assignments(group),
             identity: assignments(identity),
+            workload: assignments(&[]),
             host: assignments(&[]),
             environment: assignments(&[]),
             app: Some(json!({
@@ -1767,6 +1897,87 @@ mod tests {
             read: Default::default(),
             fail: None,
         }
+    }
+
+    #[test]
+    fn only_the_actuators_active_operator_grant_on_the_named_identity_qualifies() {
+        let mut boundary = boundary();
+        boundary
+            .workload_identities
+            .insert(WORKLOAD.to_ascii_lowercase());
+        let grant =
+            |principal, role, scope| scoped(&[(principal, "ServicePrincipal", role, Some(scope))]);
+        let granted = || {
+            let mut reader = fake(BASE, &[]);
+            reader.defs["value"].as_array_mut().unwrap().push(json!({
+                "id":def_id(IDENTITY_OPERATOR), "properties":{"type":"BuiltInRole","permissions":[{
+                    "actions":[
+                        "Microsoft.ManagedIdentity/userAssignedIdentities/*/read",
+                        "Microsoft.ManagedIdentity/userAssignedIdentities/*/assign/action",
+                        "Microsoft.Authorization/*/read", "Microsoft.Insights/alertRules/*",
+                        "Microsoft.Resources/subscriptions/resourceGroups/read",
+                        "Microsoft.Resources/deployments/*", "Microsoft.Support/*"
+                    ], "notActions":[], "dataActions":[], "condition":null
+                }]}
+            }));
+            reader.group =
+                with_base(&[(MI, "ServicePrincipal", IDENTITY_OPERATOR, Some(WORKLOAD))]);
+            reader.workload = grant(MI, IDENTITY_OPERATOR, WORKLOAD);
+            reader
+        };
+        let prove_workload = |reader: &Fake| prove(reader, &boundary, IDENTITY);
+        let reader = granted();
+        assert_eq!(
+            prove_workload(&reader).unwrap().workload_identities,
+            boundary.workload_identities
+        );
+        assert!(prove(&reader, &boundary, WORKLOAD).is_err());
+        let mut reader = granted();
+        reader.eligible = std::mem::replace(&mut reader.workload, scoped(&[]));
+        assert!(prove_workload(&reader).is_err());
+        for (principal, role, scope) in [
+            (MI, IDENTITY_OPERATOR, RG),
+            (MI, IDENTITY_OPERATOR, SUBSCRIPTION),
+            (MI, IDENTITY_OPERATOR, IDENTITY),
+            (OTHER, IDENTITY_OPERATOR, WORKLOAD),
+            (MI, OWNER, WORKLOAD),
+        ] {
+            let mut reader = granted();
+            reader.workload = grant(principal, role, scope);
+            assert!(prove_workload(&reader).is_err());
+        }
+        for (field, value) in [
+            ("condition", json!("conditional")),
+            ("principalType", json!("Group")),
+            ("delegatedManagedIdentityResourceId", json!(IDENTITY)),
+        ] {
+            let mut reader = granted();
+            let mut listing: Value = serde_json::from_slice(&reader.workload).unwrap();
+            listing["value"][0]["properties"][field] = value;
+            reader.workload = serde_json::to_vec(&listing).unwrap();
+            assert!(prove_workload(&reader).is_err());
+        }
+        let mut reader = granted();
+        let role = reader.defs["value"]
+            .as_array_mut()
+            .unwrap()
+            .last_mut()
+            .unwrap();
+        role["properties"]["type"] = json!("CustomRole");
+        assert!(prove_workload(&reader).is_err());
+        let mut reader = granted();
+        let role = reader.defs["value"]
+            .as_array_mut()
+            .unwrap()
+            .last_mut()
+            .unwrap();
+        role["properties"]["permissions"][0]["actions"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(
+                "Microsoft.ManagedIdentity/userAssignedIdentities/write"
+            ));
+        assert!(prove_workload(&reader).is_err());
     }
 
     #[test]

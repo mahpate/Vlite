@@ -3417,6 +3417,22 @@ group that contains the app. The controller's live isolation check uses
 the managed identity and the locked administrator directory's preflight
 record. Neither the record alone nor the operator's review grants admission.
 
+For apps with a managed identity, set `isolation.workload_identities` in
+that record to the full resource IDs of the dedicated writer and reader
+identities. Use distinct identities in the provisioning group, never the
+controller identity. Assign the controller **Managed Identity Operator**
+on each named identity, not on the group or subscription. Container Apps
+Contributor alone cannot attach identities. The controller reads each
+identity's assignments and eligibilities; only an active, unconditional,
+nondelegated built-in grant on the identity itself qualifies. Each app
+must request exactly one of the proven identities. This does not grant
+storage access or replace the inherited-administrator review.
+
+The controller reads Azure permissions before taking the operation's seed
+lock, so Pending renewal can continue during the read. It checks the pinned
+record again, takes the lock, rechecks the private decisions and uses the
+current Pending witness. It never shares a proof between operations.
+
 Delivery checks the original reservation, key, transfer, review versions
 and current Pending witness. After confirming app absence and managed
 identity association, it checks the generated writer's rollout budget

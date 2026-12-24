@@ -2371,10 +2371,14 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   the original operation, writer, owner, body and six files from custody,
   not from caller-supplied ARM inputs. Require the generated EmptyDir,
   token and runtime volumes. Use the controller identity and locked
-  preflight record to verify isolation, bind the operation and actuator
-  and pin the six file digests. The connected Linux rehearsal substitutes
+  preflight record to verify isolation before taking the seed lock so
+  Pending can renew. Bind the proof to this operation, recheck the record
+  and private decisions, and pin the six file digests. Require an active
+  built-in Managed Identity Operator assignment to the actuator on the
+  app's exact `isolation.workload_identities` entry, not the resource
+  group. The connected Linux rehearsal substitutes
   loopback identity and ARM endpoints and simulated isolation evidence.
-  Missing or wrong-group evidence prevents both the writer request and
+  Missing, wrong-group or wrong-identity evidence prevents both the writer request and
   delivery intent. Matching evidence permits one eight-secret PUT and
   read-only retry without another scratch allocation. Standalone CLI
   delivery still returns `encrypted_capacity_unqualified`. This is not a
