@@ -2475,7 +2475,11 @@ the following, once:
      and reader. Without that identity it refuses `reader_enrollment_unproven`.
      Passing enrollment and preflight does not prove pin permissions or
      fleet eligibility: production still refuses `pin_scope_unproven` before
-     a claim.
+     a claim. Only a named encrypted reader create can request the original
+     tenant key and reader startup token after these gates. The adapter
+     retains the admin lock, verifies the operation and enrollment, and
+     reopens private custody at staging. Automatic selection and readback
+     do not acquire credentials.
      This worker does not compose reader removal.
    - A [transfer](#transfer-a-managed-targets-writer-dd-009-command-line-only)
      requires the CLI and `--authority-target-file` for the bound store.

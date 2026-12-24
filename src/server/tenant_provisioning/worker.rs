@@ -164,11 +164,10 @@ pub(super) fn production_arm(
         let identity = crate::server::cloud_backup::azure::IdentitySource::from_env;
         // An existing reader is not this operation's bound create. Keep
         // its exact body for readback, without opening a credential source.
-        if operation_id.is_none()
-            && bodies
-                .values()
-                .any(|body| matches!(aca::reader_delivery(body), Ok(Some(_))))
-        {
+        let reader = bodies
+            .values()
+            .any(|body| matches!(aca::reader_delivery(body), Ok(Some(_))));
+        if operation_id.is_none() && reader {
             return Ok(Box::new(arm::ArmClient::reader_readback(
                 bodies.clone(),
                 identity(),
@@ -184,7 +183,7 @@ pub(super) fn production_arm(
         };
         // Only an operation-bound adapter with custody-backed reader tokens
         // may send a reader's declared secrets; any other keeps refusing them.
-        let client = match &reader_tokens {
+        let client = match reader_tokens.as_ref().filter(|_| reader) {
             Some(tokens) => arm::ArmClient::with_reader_source(
                 bodies.clone(),
                 identity(),
@@ -2027,7 +2026,7 @@ mod tests {
             operation: Some(id.clone()),
             attempt: "worker-1".into(),
             client_id: None,
-            preflight: Some(dir.path().to_owned()),
+            preflight: Some(Arc::new(admin::hold_admin_dir(dir.path(), "").unwrap())),
         };
         let error = admin::run(&w.deployments(), &w.store, None, command(), NOW).unwrap_err();
         assert_eq!(error.code, "qualification_missing");

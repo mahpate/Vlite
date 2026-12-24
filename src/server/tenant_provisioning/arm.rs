@@ -222,7 +222,7 @@ impl Drop for Staged {
     }
 }
 
-fn reader_source_refused() -> ApiError {
+pub(super) fn reader_source_refused() -> ApiError {
     super::conflict(
         "reader_secret_source_unproven",
         "no authorized source materializes a reader's declared secret generation",

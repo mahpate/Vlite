@@ -886,21 +886,25 @@ pub(super) fn first_reader(
     let key = format!("tenant-seed-{op}.key");
     let admin = &source.locked_admin.as_ref().unwrap().0;
     fs::copy(admin.join(&key), dir.path().join(&key)).unwrap();
-    let d = lock_admin(Deployments::new(fork.clone(), &object, &prefix), dir.path());
+    let mut d = lock_admin(Deployments::new(fork.clone(), &object, &prefix), dir.path());
     let token = dir.path().join(format!("tenant-reader-token-{tenant}.key"));
-    let acquire = d.reader_source().unwrap();
+    let held = Arc::new(d.locked_admin.take().unwrap());
+    let named = Some(reader.operation_id.as_str());
+    assert!(d.work_reader_source(None, Some(&held)).is_none());
+    assert!(d.work_reader_source(named, None).is_none());
+    let acquire = d.work_reader_source(named, Some(&held)).unwrap();
+    assert!(d.custody().is_err());
     let app = &resolved.reader.resource;
-    let credentials = || {
-        acquire(ReaderRequest {
-            operation: &reader.operation_id,
-            tenant,
-            app,
-            body: &resolved.profile.bodies()[app],
-            files: &resolved.secrets,
-            key_ref: resolved.key_secret_ref.as_deref(),
-            enrollment: Some(enrollment),
-        })
+    let request = || ReaderRequest {
+        operation: &reader.operation_id,
+        tenant,
+        app,
+        body: &resolved.profile.bodies()[app],
+        files: &resolved.secrets,
+        key_ref: resolved.key_secret_ref.as_deref(),
+        enrollment: Some(enrollment),
     };
+    let credentials = || acquire(request());
     assert!(credentials().is_err());
     assert!(!token.exists());
     assert!(proof.clocked && proof.authenticated);
@@ -1001,6 +1005,35 @@ pub(super) fn first_reader(
     let installed = planned.installed.unwrap();
     assert_eq!(installed.create, *op);
     assert!(installed.check_enrollment(None).is_err());
+    let lock = dir.path().join(CONTROL_STATE_LOCK);
+    let original_lock = dir.path().join("held.lock");
+    fs::rename(&lock, &original_lock).unwrap();
+    fs::File::create_new(&lock).unwrap();
+    for invalid in [
+        ReaderRequest {
+            operation: op,
+            ..request()
+        },
+        ReaderRequest {
+            key_ref: None,
+            ..request()
+        },
+        ReaderRequest {
+            enrollment: None,
+            ..request()
+        },
+    ] {
+        assert_eq!(
+            acquire(invalid).err().unwrap().code,
+            "reader_secret_source_unproven"
+        );
+    }
+    assert_eq!(
+        credentials().err().unwrap().code,
+        "seed_key_custody_unproven"
+    );
+    assert!(!token.exists());
+    fs::rename(&original_lock, &lock).unwrap();
     // Approve the exact-fit plan on a separate copy of the activated
     // controller. Delay it until the same writer has replaced its baseline.
     let copy = Fork::snapshot(&*fork, "bootstrap/");
@@ -1027,21 +1060,26 @@ pub(super) fn first_reader(
     let early = Arc::new(Fork::snapshot(&*exact.0.ops.store, "bootstrap/"));
     let early_dir = seed_tests::private_dir();
     fs::copy(admin.join(&key), early_dir.path().join(&key)).unwrap();
-    let early_controller = lock_admin(
-        Deployments::new(early.clone(), &object, &prefix),
-        early_dir.path(),
-    );
+    let early_controller = Deployments::new(early.clone(), &object, &prefix);
+    model_overlay(early_dir.path());
+    let early_source = early_controller
+        .work_reader_source(
+            Some(id),
+            Some(&Arc::new(hold_admin_dir(early_dir.path(), "").unwrap())),
+        )
+        .unwrap();
+    assert!(matches!(hold_admin_dir(early_dir.path(), ""), Err(e) if e.code == "admin_dir_busy"));
     assert!(
         dispatch(
             &early_controller,
             &exact.1,
             &fit,
             enrollment.port,
-            arm::ReaderAttempt::Create(early_controller.reader_source().unwrap()),
+            arm::ReaderAttempt::Create(early_source),
         )
         .is_some()
     );
-    drop(early_controller);
+    assert!(hold_admin_dir(early_dir.path(), "").is_ok());
     model_overlay(dir.path());
     let started = Deployments::new(early, &object, &prefix);
     assert!(
@@ -1056,7 +1094,7 @@ pub(super) fn first_reader(
         reader,
         resolved,
         enrollment.port,
-        arm::ReaderAttempt::Create(d.reader_source().unwrap()),
+        arm::ReaderAttempt::Create(acquire.clone()),
     )
     .unwrap();
     assert!(token.exists());
@@ -1065,6 +1103,8 @@ pub(super) fn first_reader(
         first.database.unwrap().writer_binding()["projected_sha256"] == installed.projected_sha256
     );
     assert!(first.token.expose() == credentials().unwrap().token.expose());
+    drop(acquire);
+    d.locked_admin = Some(Arc::try_unwrap(held).unwrap());
     assert!(
         dispatch(
             &d,

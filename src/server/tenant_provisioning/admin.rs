@@ -164,6 +164,30 @@ impl Deployments {
         seed::custody::Directory::open(self.locked_admin.as_ref())
     }
 
+    /// Keep the lock alive with the adapter, but open private custody only
+    /// when staging a named, enrolled reader's first encrypted launch.
+    fn work_reader_source(
+        &self,
+        operation: Option<&str>,
+        admin: Option<&Arc<(PathBuf, ControlStateLock)>>,
+    ) -> Option<super::arm::ReaderTokens> {
+        let operation = operation?.to_owned();
+        let admin = Arc::clone(admin?);
+        let ops = self.ops.clone();
+        let objects = self.objects.clone();
+        Some(Arc::new(move |request| {
+            if request.operation != operation
+                || request.key_ref.is_none()
+                || request.enrollment.is_none()
+            {
+                return Err(super::arm::reader_source_refused());
+            }
+            seed::custody::Directory::open(Some(&admin))?
+                .reader_credentials(&ops, &objects, request)
+        }))
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
     fn reader_source(&self) -> Result<super::arm::ReaderTokens, ApiError> {
         let custody = self.custody()?;
         let ops = self.ops.clone();
@@ -3024,7 +3048,7 @@ pub(super) enum Command {
         /// The locked admin directory holding the operator's preflight
         /// record ([`super::aca::preflight_evidence`]); none refuses
         /// preflight.
-        preflight: Option<PathBuf>,
+        preflight: Option<Arc<(PathBuf, ControlStateLock)>>,
     },
     /// DD-009 decision 23(a): the loss report of the target's authority
     /// ([`transfer::report`]); read-only, unaudited.
@@ -4225,16 +4249,13 @@ pub(super) fn run_to(
             // live usages; with no admin directory, preflight refuses before
             // the adapter is built or anything is claimed.
             &match &preflight {
-                Some(directory) => {
-                    super::worker::Proofs::production(directory, client_id.clone(), now)
-                }
+                Some(admin) => super::worker::Proofs::production(&admin.0, client_id.clone(), now),
                 None => super::worker::Proofs::default(),
             },
             &super::worker::production_arm(
                 client_id,
-                preflight.clone(),
-                // Without private custody the adapter refuses reader creation.
-                deployments.reader_source().ok(),
+                preflight.as_ref().map(|admin| admin.0.clone()),
+                deployments.work_reader_source(operation.as_deref(), preflight.as_ref()),
             ),
             operation.as_deref(),
             &attempt,
@@ -4631,9 +4652,6 @@ fn command_to(
     let (mut command, source, admin_dir) = parse_command(args)?;
     let (directory, lock) = hold_admin_dir(&admin_dir, USAGE)
         .map_err(|error| format!("{}: {}", error.code, error.message))?;
-    if let Command::Work { preflight, .. } = &mut command {
-        *preflight = Some(directory.clone());
-    }
     if let Command::Ready { control, .. } = &mut command {
         *control = Some(source.clone());
     }
@@ -4674,8 +4692,11 @@ fn command_to(
             locked_admin: Some((directory, lock)),
             ..deployments
         }
+    } else if let Command::Work { preflight, .. } = &mut command {
+        *preflight = Some(Arc::new((directory, lock)));
+        deployments
     } else {
-        // The lock still spans the command, but workers receive no custody handle.
+        // The lock still spans the command.
         deployments
     };
     *ran = true;

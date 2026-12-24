@@ -45,9 +45,9 @@
 //!   ([`reader_delivery`]: one replica-local EmptyDir and one generation of
 //!   existing ACA secret file projections), so a reader never mounts writer
 //!   (or any shared) storage; readback refuses any other live or
-//!   active-revision storage ([`storage_drift`]). No source materializes
-//!   those secrets, so the production adapter refuses such a body
-//!   (`reader_secret_source_unproven`). Every proof (pin scope,
+//!   active-revision storage ([`storage_drift`]). Only a named, bound
+//!   encrypted reader create can use the worker's private credential
+//!   source, after enrollment and the other gates. Every proof (pin scope,
 //!   observation) can be collected offline only from independent authenticated
 //!   sources ([`evidence`]); none has a production provider. Stop proofs remain
 //!   test-only: production refuses (ITEM-008, OD-002, OD-005).
