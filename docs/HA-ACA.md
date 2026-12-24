@@ -2295,7 +2295,12 @@ encrypted disposable launch from a simulated ARM request. It substitutes
 loopback Blob access, the local bind address and the measured Docker
 platform. It checks the E2 baseline before service, signed validator reads,
 denied writes, rejection of the startup bearer for data access and refusal
-of a second writer in that epoch. The Create stays reserved.
+of a second writer in that epoch. While the writer is live, a separate
+ordinary server starts with the generated first-reader arguments and a
+test startup token. It verifies the actual loopback claim and first-head
+receipts, pins the baseline and serves a signed Pending read. The check
+opens the reader's local copy with the tenant key and refuses plaintext.
+The Create stays reserved; this is not an Azure deployment.
 
 Separately, the runner checks a standalone encrypted `DisposableV1` writer
 in a separate Linux test process. The parent receives HTTP 204 over a

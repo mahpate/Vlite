@@ -154,7 +154,7 @@ fn writer_ingress(base: &str, host: &str) -> Site {
     Site::start(host, router)
 }
 
-struct Runtime {
+pub(in super::super) struct Runtime {
     _bin: tempfile::TempDir,
     server: std::path::PathBuf,
     image: String,
@@ -246,11 +246,143 @@ impl Runtime {
         }
         cmd
     }
+
+    fn reader_command(
+        &self,
+        role: &Value,
+        mounts: &[(&str, &Path)],
+        database_key: &str,
+        name: &str,
+        revision: &str,
+    ) -> Command {
+        let mut cmd = self.command("create", role, mounts, database_key);
+        for var in role["env"].as_array().unwrap() {
+            if let Some(text) = var["value"].as_str() {
+                let name = var["name"].as_str().unwrap();
+                assert!(name.starts_with("VLITE_HA_PROJECTION_"));
+                cmd.args(["--env", name]).env(name, text);
+            }
+        }
+        cmd.args([
+            "--network=host",
+            "--env",
+            &format!("CONTAINER_APP_REPLICA_NAME={name}"),
+            "--env",
+            &format!("CONTAINER_APP_REVISION={revision}"),
+            &self.image,
+        ]);
+        for arg in role["args"].as_array().unwrap() {
+            cmd.arg(match arg.as_str().unwrap() {
+                "0.0.0.0:8080" => "127.0.0.1:0",
+                other => other,
+            });
+        }
+        cmd
+    }
+
+    pub(in super::super) fn with_strict_reader(
+        &self,
+        spec: &reader_inputs::Spec,
+        sets: &crate::server::cloud_backup::Sets,
+        transferred: &crate::server::authority::Record,
+        database_key: &str,
+        check: impl FnOnce(&str, &Path),
+    ) {
+        use crate::server::reader_apply::enrollment;
+        let generated = reader_inputs::generate(spec).unwrap();
+        let profile: Value = serde_json::from_slice(&generated.profile).unwrap();
+        let template = &profile["resources"][1]["body"]["properties"]["template"];
+        let role = &template["containers"][0];
+        let data = seed_tests::private_dir();
+        let startup = seed_tests::private_dir();
+        let runtime = seed_tests::private_dir();
+        let mut bearer = [0; 32];
+        getrandom::fill(&mut bearer).unwrap();
+        write_private(
+            startup.path(),
+            "backend.token",
+            sha256_hex(&bearer).as_bytes(),
+        )
+        .unwrap();
+        write_private(
+            startup.path(),
+            "emulator.key",
+            std::env::var("VLITE_AZURITE_ACCOUNT_KEY")
+                .unwrap()
+                .as_bytes(),
+        )
+        .unwrap();
+        let file = |name: &str| {
+            let path = format!("{}/{name}", aca::READER_SECRET_MOUNT);
+            let entry = profile["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|f| f["path"] == path)
+                .unwrap();
+            local_reader_file(name, entry["content"].clone())
+        };
+        // Authenticate the ordinary writer's actual Azurite locator and both
+        // receipts, not a digest patched into a managed enrollment.
+        let archive = serde_json::to_vec(&file("archive-target.json")).unwrap();
+        let verified = enrollment::verify(
+            sets,
+            &spec.archive.prefix,
+            &archive,
+            enrollment::Expect {
+                lifecycle: Some(transferred.clone()),
+                route_binding_generation: 0,
+            },
+        )
+        .unwrap();
+        for mount in template["volumes"][0]["secrets"].as_array().unwrap() {
+            let name = mount["path"].as_str().unwrap();
+            let mut doc = file(name);
+            if name == "reader.json" {
+                doc["enrollment_target"] = json!(verified.target());
+            }
+            write_private(runtime.path(), name, &serde_json::to_vec(&doc).unwrap()).unwrap();
+        }
+        let mounts = [
+            ("vlite-config", runtime.path()),
+            ("vlite-token", startup.path()),
+            ("vlite-data", data.path()),
+        ];
+        for (_, path) in mounts {
+            self.prepare_mount(path);
+        }
+        let name = spec.reader_app_id.rsplit('/').next().unwrap();
+        let mut reader = Container::create(&mut self.reader_command(
+            role,
+            &mounts,
+            database_key,
+            "strict-reader",
+            &format!("{name}--local"),
+        ));
+        check(
+            &reader.start(),
+            &data.path().join("reader-a/database.vlite"),
+        );
+    }
+}
+
+fn local_reader_file(name: &str, mut doc: Value) -> Value {
+    let emulator = "/run/vlite-token/emulator.key";
+    match name {
+        "archive-target.json" | "control-target.json" => {
+            doc = json!(local(serde_json::from_value(doc).unwrap()));
+        }
+        "trust.json" => doc["control_projection"]["store"]["shared_key_file"] = json!(emulator),
+        "reader.json" => doc["shared_key_file"] = json!(emulator),
+        "public-keys.json" => {}
+        _ => unreachable!(),
+    }
+    doc
 }
 
 // Use the dispatched argv and secrets. Only the loopback Blob transport,
 // listen address and measured platform differ from the managed template.
-pub(in super::super) fn with_successor(sent: &Value, check: impl FnOnce(&str)) {
+pub(in super::super) fn with_successor(sent: &Value, check: impl FnOnce(&str, &Runtime)) {
     let template = &sent["properties"]["template"];
     let role = &template["containers"][0];
     let secrets = sent["properties"]["configuration"]["secrets"]
@@ -359,7 +491,7 @@ pub(in super::super) fn with_successor(sent: &Value, check: impl FnOnce(&str)) {
     launch(Some(("VLITE_HA_PROJECTION_GENERATION", "2")), true)
         .expect_refusal("writer_authority_base_mismatch");
     let mut writer = launch(None, true);
-    check(&writer.start());
+    check(&writer.start(), &docker);
     launch(None, true).expect_refusal("writer_authority_claimed");
 }
 
@@ -1512,7 +1644,6 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
     let runtime = seed_tests::private_dir();
     let startup = seed_tests::private_dir();
     let replica = seed_tests::private_dir();
-    let emulator_file = "/run/vlite-token/emulator.key";
     write_private(startup.path(), "backend.token", secret(5).as_bytes()).unwrap();
     write_private(startup.path(), "emulator.key", key.as_bytes()).unwrap();
     let reader_template = &reader["properties"]["template"];
@@ -1521,18 +1652,7 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
         let mount = &reader_template["volumes"][0]["secrets"][index];
         assert_eq!(mount["secretRef"], delivered[index]["name"]);
         assert_eq!(mount["path"], *name);
-        let mut doc: Value = serde_json::from_str(secret(index)).unwrap();
-        match *name {
-            "archive-target.json" | "control-target.json" => {
-                doc = json!(local(serde_json::from_value(doc).unwrap()));
-            }
-            "trust.json" => {
-                doc["control_projection"]["store"]["shared_key_file"] = json!(emulator_file)
-            }
-            "reader.json" => doc["shared_key_file"] = json!(emulator_file),
-            "public-keys.json" => {}
-            _ => unreachable!(),
-        }
+        let doc = local_reader_file(name, serde_json::from_str(secret(index)).unwrap());
         write_private(runtime.path(), name, &serde_json::to_vec(&doc).unwrap()).unwrap();
     }
     assert_eq!(
@@ -1548,29 +1668,7 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
             ("vlite-token", startup.path()),
             ("vlite-data", data),
         ];
-        let mut cmd = docker.command("create", role, &mounts, secret(6));
-        for var in role["env"].as_array().unwrap() {
-            if let Some(text) = var["value"].as_str() {
-                let name = var["name"].as_str().unwrap();
-                assert!(name.starts_with("VLITE_HA_PROJECTION_"));
-                cmd.args(["--env", name]).env(name, text);
-            }
-        }
-        cmd.args([
-            "--network=host",
-            "--env",
-            &format!("CONTAINER_APP_REPLICA_NAME={name}"),
-            "--env",
-            &format!("CONTAINER_APP_REVISION={revision_name}"),
-            &image,
-        ]);
-        for arg in role["args"].as_array().unwrap() {
-            cmd.arg(match arg.as_str().unwrap() {
-                "0.0.0.0:8080" => "127.0.0.1:0",
-                other => other,
-            });
-        }
-        cmd
+        docker.reader_command(role, &mounts, secret(6), name, &revision_name)
     };
     let mut cmd = reader_command("reader-local", replica.path());
     let second_data = seed_tests::private_dir();

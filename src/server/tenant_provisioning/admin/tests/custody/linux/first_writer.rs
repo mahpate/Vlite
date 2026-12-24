@@ -5477,8 +5477,12 @@ fn exercise_create(deployment: &str, ordinary: bool) {
     assert_eq!(d.objects.read().unwrap().1, control_version);
     renew_now().unwrap();
     if ordinary {
-        use crate::server::{principal_envelope::HEADER, tenant_provisioning::validator_bound};
-        delivery::installer_process::with_successor(&sent, |base| {
+        use crate::server::{
+            principal_envelope::HEADER,
+            reader_staleness::{CHALLENGE, OBSERVATION},
+            tenant_provisioning::{reader_inputs, validator_bound},
+        };
+        delivery::installer_process::with_successor(&sent, |base, docker| {
             let serving = reopened.read_authority().unwrap().unwrap().record;
             assert!(serving.writer_id.is_some());
             let head = serving.head.as_ref().unwrap();
@@ -5543,6 +5547,64 @@ fn exercise_create(deployment: &str, ordinary: bool) {
                     .status(),
                 StatusCode::FORBIDDEN
             );
+            let settings: reader_inputs::FirstReader =
+                serde_json::from_value(readers["step"]["reader"].clone()).unwrap();
+            let keys = files
+                .iter()
+                .find(|f| f.filename == "public-keys.json")
+                .unwrap();
+            let spec = settings
+                .spec(
+                    &d.ops,
+                    &loaded,
+                    &profile,
+                    &d.ops.binding(op).unwrap().unwrap().target,
+                    serde_json::from_slice(&keys.bytes).unwrap(),
+                )
+                .unwrap();
+            docker.with_strict_reader(&spec, &reopened, &before, encryption, |reader, slot| {
+                assert_ne!(reader, base);
+                let ready = client
+                    .get(format!("{reader}/ready"))
+                    .send()
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap();
+                let status: Value = serde_json::from_slice(&ready.bytes().unwrap()).unwrap();
+                assert_eq!(status["admission"], "pending");
+                assert_eq!(status["operation_id"], *op);
+                assert_eq!(
+                    status["secret_projection"]["files"]
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    5
+                );
+                let reply = client
+                    .get(format!("{reader}/v1/collections"))
+                    .header(HEADER, sign())
+                    .header(CHALLENGE, "a".repeat(64))
+                    .send()
+                    .unwrap();
+                assert_eq!(reply.status(), StatusCode::OK);
+                assert!(reply.headers().contains_key(OBSERVATION));
+                assert_eq!(reply.headers()["x-vlite-epoch"], "2");
+                assert_eq!(reply.headers()["x-vlite-applied-sequence"], "0");
+                let pins = reopened.reader_pin_snapshot(&head.set_id).unwrap();
+                assert_eq!(pins.len(), 1);
+                assert_eq!(
+                    pins[0].pin.reason,
+                    crate::server::reader_apply::pin_reason("strict-reader")
+                );
+                assert!(crate::Database::open_read_only(slot).is_err());
+                let copy = crate::Database::open_read_only_encrypted(slot, &key).unwrap();
+                assert_eq!(copy.lineage(), Some(lineage));
+                assert_eq!(copy.sequence, head.sequence);
+                assert_eq!(
+                    client.get(format!("{base}/ready")).send().unwrap().status(),
+                    StatusCode::OK
+                );
+            });
             assert_eq!(reopened.read_authority().unwrap().unwrap().record, serving);
             assert!(reserved_create(&d.objects.read().unwrap().0, &intent));
         });

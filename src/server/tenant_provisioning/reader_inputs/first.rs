@@ -14,30 +14,23 @@ pub(in crate::server::tenant_provisioning) struct FirstReader {
     pub(in crate::server::tenant_provisioning) capacity_bytes: u64,
 }
 
+fn invalid() -> ApiError {
+    profile_invalid(
+        "the encrypted reader needs the original linked writer and a distinct reader identity",
+    )
+}
+
 impl FirstReader {
-    pub(in crate::server::tenant_provisioning) fn plan(
+    pub(in crate::server::tenant_provisioning) fn spec(
         &self,
         ops: &Operations,
-        create: &Intent,
+        loaded: &Loaded,
+        profile: &aca::Profile,
         target: &TargetBinding,
         public_keys: Value,
-        sets: &cloud_backup::Sets,
-        landed: &Record,
-    ) -> Result<(Value, VerifiedEnrollment), ApiError> {
-        let invalid = || {
-            profile_invalid(
-                "the encrypted reader needs the original linked writer and a distinct reader identity",
-            )
-        };
-        let (loaded, profile, _) = archive_target::linked_writer(ops, &target.target_id)?;
-        let Payload::Create {
-            archive_target: Some(original),
-            ..
-        } = &create.payload
-        else {
-            return Err(invalid());
-        };
-        if loaded.intent != *create || self.identity.nil_client() || !self.identity.valid() {
+    ) -> Result<Spec, ApiError> {
+        let create = &loaded.intent;
+        if self.identity.nil_client() || !self.identity.valid() {
             return Err(invalid());
         }
         if !text(&self.request_id) || self.request_id.len() > 256 {
@@ -60,8 +53,8 @@ impl FirstReader {
         let host = aca_host(&name, location, domain).ok_or_else(|| {
             endpoint_invalid("the reader must use its writer's ACA region and internal domain")
         })?;
-        let spec = Spec {
-            encrypted_operation: Some(op.clone()),
+        Ok(Spec {
+            encrypted_operation: Some(op),
             tenant_id: create.tenant_id.clone(),
             reader_app_id: format!("{parent}/{name}"),
             environment_id: target.environment_resource_id.clone(),
@@ -88,10 +81,37 @@ impl FirstReader {
             max_lifetime_ms: runtime::MAX_LIFETIME_MS,
             readiness_propagation_ms: runtime::PROPAGATION_MS,
             control_object: runtime::CONTROL_OBJECT.into(),
-            archive: archive_target::writer(ops, &loaded, &profile)?,
+            archive: archive_target::writer(ops, loaded, profile)?,
             identity: self.identity.clone(),
             public_keys,
+        })
+    }
+
+    pub(in crate::server::tenant_provisioning) fn plan(
+        &self,
+        ops: &Operations,
+        create: &Intent,
+        target: &TargetBinding,
+        public_keys: Value,
+        sets: &cloud_backup::Sets,
+        landed: &Record,
+    ) -> Result<(Value, VerifiedEnrollment), ApiError> {
+        let (loaded, profile, _) = archive_target::linked_writer(ops, &target.target_id)?;
+        let Payload::Create {
+            archive_target: Some(original),
+            ..
+        } = &create.payload
+        else {
+            return Err(invalid());
         };
+        if loaded.intent != *create {
+            return Err(invalid());
+        }
+        let spec = self.spec(ops, &loaded, &profile, target, public_keys)?;
+        let op = spec.encrypted_operation.as_deref().ok_or_else(invalid)?;
+        let body = profile
+            .installer_body(&create.operation_id)
+            .ok_or_else(invalid)?;
         let pair = generate(&spec)?;
         let bytes = retained_archive_target(&pair.profile)?;
         let verified = enrollment::verify(
@@ -107,7 +127,8 @@ impl FirstReader {
         let mut pair = with_enrollment(pair, &spec.archive.prefix, &verified)?;
         let mut doc: Value = serde_json::from_slice(&pair.profile).map_err(|_| invalid())?;
         doc["schema"] = json!(INTERNAL_SCHEMA);
-        doc["resources"][0]["body"]["properties"] = json!({"defaultDomain":domain});
+        doc["resources"][0]["body"]["properties"] =
+            json!({"defaultDomain":self.environment_default_domain});
         if let Some(entries) = body.pointer("/properties/configuration/registries") {
             let server = entries[0]["server"].as_str().ok_or_else(invalid)?;
             doc["resources"][1]["body"]["properties"]["configuration"]["registries"] =
@@ -119,7 +140,7 @@ impl FirstReader {
             &pair.scaling,
             &spec.archive,
             Some(&verified),
-            &op,
+            op,
             std::slice::from_ref(&target.app_resource_id),
             (self.min_replicas, self.max_replicas),
         )?;
@@ -147,7 +168,7 @@ impl FirstReader {
             },
         };
         request.validate()?;
-        if let Some(prior) = ops.read_intent(&op)? {
+        if let Some(prior) = ops.read_intent(op)? {
             if prior.principal != create.principal
                 || prior.tenant_id != create.tenant_id
                 || prior.idempotency_key_digest != sha256_hex(self.request_id.as_bytes())
@@ -160,7 +181,7 @@ impl FirstReader {
                     "the reader request ID is already in use",
                 ));
             }
-            let retained = ops.load(&op)?;
+            let retained = ops.load(op)?;
             if retained.intent != prior
                 || retained.contents.len() != 2
                 || retained.contents.get(&approval.reader_profile) != Some(&pair.profile)
