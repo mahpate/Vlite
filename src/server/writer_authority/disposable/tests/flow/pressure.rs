@@ -1,4 +1,4 @@
-//! Native Linux allocation, not a fault-barrier injection or an ACA capacity approval.
+//! Native Linux allocation, not an injected space reading or an ACA capacity approval.
 use super::*;
 use std::{fs, io::Read, os::unix::fs::MetadataExt, time::Instant};
 
@@ -335,7 +335,7 @@ fn bounded_restore(serve: bool) {
             .enable_all()
             .build()
             .unwrap();
-        rt.block_on(async {
+        let recovered = rt.block_on(async {
             let (service, router) = start_synchronous(&f, authority, &key, true).await;
             assert_eq!(call(&router, "GET", "/ready", "").await.0, StatusCode::OK);
             samples.push(sample(start, "ready", &f.root));
@@ -349,12 +349,45 @@ fn bounded_restore(serve: bool) {
             assert_eq!(fs::metadata(&filler).unwrap().blocks(), occupied);
             assert!(free() >= reserve);
             samples.push(sample(start, "first_ack", &f.root));
+            fs::remove_file(&filler).unwrap();
+            let acknowledged = hash_file(&retained).unwrap();
+            let unconfirmed = serving_pressure(&f, service, router, start, &mut samples).await;
+            let confirmed = f.store.read().unwrap();
+            assert_eq!(confirmed.record.head.as_ref(), Some(&head));
+            f.store
+                .prepare_transfer(&confirmed, 2, &confirmed.record.revision)
+                .unwrap();
+            let replacement = Path::new("/replacement");
+            empty_pressure_mount(replacement);
+            assert_ne!(
+                fs::metadata(mount).unwrap().dev(),
+                fs::metadata(replacement).unwrap().dev()
+            );
+            f.root = replacement.join("writer-images");
+            let next = restore_native(&f, &key, &file);
+            let (path, _) = next.image_paths().unwrap();
+            assert_eq!(hash_file(&path).unwrap(), acknowledged);
+            let (service, router) = start_synchronous(&f, next, &key, true).await;
+            assert_eq!(call(&router, "GET", "/ready", "").await.0, StatusCode::OK);
+            let fresh = f.record().head.unwrap();
+            assert_eq!((fresh.epoch, fresh.sequence), (3, head.sequence));
+            assert_ne!(fresh.set_id, head.set_id);
+            assert!(fresh.index_sha256.is_none());
+            samples.push(sample(start, "replacement_ready", &f.root));
             service.close().await.unwrap();
+            let db = crate::Database::open_read_only_encrypted(&path, &key).unwrap();
+            assert_eq!(db.sequence, head.sequence);
+            assert_eq!(db.len(), 3);
+            assert_eq!(db.get(3).unwrap().unwrap().vector, [1.0, 0.5, -1.0]);
+            assert!(db.get(4).unwrap().is_none());
+            (head.sequence, unconfirmed, fresh)
         });
+        let (acknowledged, unconfirmed, fresh) = recovered;
         println!(
             "VLITE_CAPACITY {}",
             json!({"required_bytes":required, "reserve_bytes":reserve, "samples":samples,
-                "acknowledged_sequence":3})
+                "acknowledged_sequence":acknowledged, "unconfirmed_sequence":unconfirmed,
+                "recovered_epoch":fresh.epoch, "recovered_sequence":fresh.sequence})
         );
         return;
     }
@@ -466,6 +499,86 @@ fn bounded_restore(serve: bool) {
             "retained_charge_bytes":charge, "quarantine_complete":false
         })
     );
+}
+
+async fn serving_pressure(
+    f: &Fixture,
+    service: Service,
+    router: axum::Router,
+    start: Instant,
+    samples: &mut Vec<Value>,
+) -> u64 {
+    let attempt = service.writer_attempt.as_ref().unwrap();
+    let saved = hash_file(&attempt.database).unwrap();
+    let confirmed = f.store.read().unwrap();
+    let ledger = f.ledger();
+    let competitor = Path::new(MOUNT).join("competitor.bin");
+    occupy(&competitor, BLOCK);
+    let (status, _, body) = call(&router, "PUT", "/v1/vectors/4", VECTOR).await;
+    assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE);
+    assert_eq!(body["error"]["code"], "writer_image_space_insufficient");
+    assert_eq!(sequence(&service), 3);
+    assert_eq!(hash_file(&attempt.database).unwrap(), saved);
+    assert_eq!(f.store.read().unwrap(), confirmed);
+    assert_eq!(f.ledger(), ledger);
+    assert_eq!(call(&router, "GET", "/ready", "").await.0, StatusCode::OK);
+    samples.push(sample(start, "precommit_refused", &f.root));
+    fs::remove_file(&competitor).unwrap();
+
+    // The first state replacement in archive_cycle follows the group's
+    // durable local commit, before any checkpoint upload or head CAS.
+    const RUN: &str = "pressure-after-commit";
+    const AT: Barrier = Barrier::BeforeBackupStateWrite;
+    let site = service.writer_fence.barrier_site().unwrap();
+    let _armed = Disarming::arm(RUN, &[AT], &site);
+    let state = attempt.backup_state.join("state.json");
+    let previous = hash_file(&state).unwrap();
+    assert!(
+        !tree(&attempt.backup_state)
+            .iter()
+            .any(|name| name.starts_with(".state.json."))
+    );
+    let pending = tokio::spawn({
+        let router = router.clone();
+        async move { call(&router, "PUT", "/v1/vectors/4", VECTOR).await }
+    });
+    wait_arrival_async(RUN, AT, &site).await;
+    let unconfirmed = sequence(&service);
+    assert_eq!(unconfirmed, 4);
+    assert!(hash_file(&attempt.database).unwrap().1 > saved.1);
+    assert!(service.writer_fence.admit_read().is_err());
+    assert!(service.writer_fence.admit_mutation().is_err());
+    assert_eq!(f.store.read().unwrap(), confirmed);
+    occupy(&competitor, 0);
+    samples.push(sample(start, "postcommit_full", &f.root));
+    release_async(RUN, AT, &site).await;
+    let (status, _, body) = pending.await.unwrap();
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(body["error"]["code"], "write_outcome_unknown");
+    assert_eq!(free(), 0);
+    assert_eq!(hash_file(&state).unwrap(), previous);
+    assert!(tree(&attempt.backup_state).iter().any(|name| {
+        name.starts_with(".state.json.")
+            && name.ends_with(".tmp")
+            && fs::metadata(attempt.backup_state.join(name)).unwrap().len() == 0
+    }));
+    fs::remove_file(&competitor).unwrap();
+    assert!(*service.writer_stop_signal().unwrap().borrow());
+    for (method, route, body) in [
+        ("GET", "/ready", ""),
+        ("GET", "/v1/vectors/4", ""),
+        ("PUT", "/v1/vectors/4", VECTOR),
+    ] {
+        assert_eq!(
+            call(&router, method, route, body).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+    assert_eq!(sequence(&service), unconfirmed);
+    assert_eq!(f.store.read().unwrap(), confirmed);
+    samples.push(sample(start, "writer_stopped", &f.root));
+    service.close().await.unwrap();
+    unconfirmed
 }
 
 #[test]

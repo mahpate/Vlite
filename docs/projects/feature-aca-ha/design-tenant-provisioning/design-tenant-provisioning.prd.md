@@ -2259,6 +2259,15 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   threshold refuse before registration or payload reads. A separate
   exact-fit run retains the filler through the real claim, first baseline,
   ready router and synchronous acknowledgement at epoch 2 sequence 3.
+  Competing allocation outside the image then leaves one block free:
+  a grouped PUT must refuse with 507 without modifying the database,
+  ledger or authority. Repeat with space available until the local
+  commit at sequence 4, then fill the mount before the archive status
+  write. Require a 502, unchanged authority and persistent refusal of
+  readiness, reads and writes even after freeing space. Manual transfer
+  must recover the exact acknowledged ciphertext on a separate mount
+  at epoch 3 sequence 3, without the unconfirmed vector. This exercises
+  a pre-publication failure, not an ACA replica quota or eviction.
   Real ENOSPC during download leaves the failed
   reservation charged even if quarantine cannot be persisted. Reopening
   the ledger refuses at the former threshold, then restores under a new

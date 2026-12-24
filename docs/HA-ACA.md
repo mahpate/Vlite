@@ -2311,8 +2311,22 @@ but the listener must stay closed and the charge must remain intact.
 
 The second case keeps the filler in place from the exact threshold
 through claim, initial snapshot, `/ready` and the first synchronous
-write. It checks the acknowledged archive head and the empty reservation
-ledger. The third case uses the separate 256 MiB temporary filesystem for a
+write. It then consumes real blocks outside the writer directory on the
+same mount. With one block free, a grouped PUT returns
+`507 writer_image_space_insufficient` without changing the database,
+reservation ledger or archive head. The writer stays ready.
+
+After space is restored, the same PUT commits locally at sequence 4.
+The test pauses the archive before its first status-file replacement
+and fills the mount. The PUT returns `502 write_outcome_unknown`, not an
+acknowledgement. Freeing space does not revive this writer: readiness,
+reads and writes return 503. An explicit transfer to a separate empty
+mount recovers the byte-identical encrypted database at the acknowledged
+sequence 3 and publishes a new epoch 3 baseline. Vector 4 is absent
+because this failure preceded archive publication. A 502 alone does
+**not** establish that a write was lost; do not blindly replay it.
+
+The third case uses the separate 256 MiB temporary filesystem for a
 writer that acknowledges writes after archival, replaces snapshots and
 recovers through sequence 19.
 
