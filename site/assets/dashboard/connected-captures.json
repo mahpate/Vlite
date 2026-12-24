@@ -6,7 +6,7 @@
   "capabilities": {
     "version": "0.7.13"
   },
-  "source_git_sha": "046421329db0aae7493f188873da8f35c91673ad",
+  "source_git_sha": "2c23ac0d5d6b70da07ebeedacfadf04ab985333b",
   "source_git_dirty": false,
   "format_version": 5,
   "source_assets": {
@@ -17,11 +17,11 @@
     "graph.css": "fd125471b3613335c91ec0f9cc68b1499c25a27fbfe1f683a825544cab9efe9c",
     "graph.js": "02976f38ff2a4a23b5621b2639140d9082aea425cf75cb8b0d10925696554795",
     "graph3d.js": "0ef3b257f0304211838dd46417a89197df819da168e4aae465e7b59cd7a323c5",
-    "index.html": "a161c6c19f59ca42d0a5aeb1f92fab94962a790c5cb1c065e7b8a73bfab8c25c",
+    "index.html": "0c26273b40adcb2a0dfc92fcde06ee2a78357a5e944ec9664ca58e56c9d3080b",
     "navigation.js": "a262207d5b933cd1d6fa422cdb00933f5c352624da04cdacfedefd861867ddb6",
     "observability.js": "654e4c4323b566daf0bac4b4b16bfdd1716e8e4ec1375ecad5d7d548e81f075a",
     "style.css": "fa15156e23b486ac43693ea5f5c616f99266db538be6ee7d9424edc5605e0f52",
-    "tenant-deployments.js": "96018588c009ab67870ad313a7c8774efc419cad1d48fbec43fb1b1bd46484b0"
+    "tenant-deployments.js": "aaae5975cc59f21ea046bb8cb7cfa4283e8ced78dcbfa76834f21225b7d01a49"
   },
   "theme_sha256": "4192ff7fd37dcf8221b558863c4a55112557f6e7a3bee90c0a8045207a96987f",
   "shared_assets": {
@@ -78,12 +78,12 @@
     {
       "file": "current-search.png",
       "workspace": "Search",
-      "sha256": "02f87c3e9d2e701b55b097bb562d885580fe90918241a02463a5ec7d45d0fc36"
+      "sha256": "0ff1c148c3abfbfd1824b57855fc2caa28bb808a023a7a6a1ee5a50b32549cf5"
     },
     {
       "file": "current-hybrid.png",
       "workspace": "Search",
-      "sha256": "7b64e62560531b0e2affcf8066f0a8e195b64a3e5fda4628b8b73034ef090827"
+      "sha256": "5d47f9d4bc389e62030997c6cbbf35dc6889e6c7e545260867a9d67d6139be23"
     },
     {
       "file": "current-retrieval.png",
@@ -123,17 +123,17 @@
     {
       "file": "current-observability.png",
       "workspace": "Observability",
-      "sha256": "5dc36e51d42dcb43e4276b0c4aa9b28d9b31466f2855fd502af3625ad6d6ff5b"
+      "sha256": "9516b568d826e936164c64bb57037a2f4b27022dc79051f3fb395a0591e7c01d"
     },
     {
       "file": "current-feed.png",
       "workspace": "Observability",
-      "sha256": "24523911d03bbb9a9bd247e681c2b5f3b766bbabb81ff35278a0012f930a2943"
+      "sha256": "04b194c3f4447b2396aada0b50e32391952888cb13e08fb73b684e0de2091835"
     },
     {
       "file": "current-administration.png",
       "workspace": "Administration",
-      "sha256": "6385f60af6d80e05e41e81328dae9ac1c0ccd04a307f953dc0be963bfedc189a"
+      "sha256": "82069a7a1fce01e3f494bcc198ef6d7f10d2054970db1c4a36f1700bf92ba6e9"
     },
     {
       "file": "current-users.png",
@@ -143,7 +143,7 @@
     {
       "file": "current-backups.png",
       "workspace": "Administration",
-      "sha256": "144795d303ce233251e4d63f7effc889dd9b5f17e3cae56ac669e8023471f49f"
+      "sha256": "0469a9bedc69c6fafdb90d971506f1d69523572aba04520b07f87ac25252e15b"
     },
     {
       "file": "current-compaction.png",
@@ -153,12 +153,12 @@
     {
       "file": "current-credentials.png",
       "workspace": "Administration",
-      "sha256": "d5898bb22d57f9fd0d332310370cff7a0a30085650863fefca3f5a8dafe7b935"
+      "sha256": "7d4e08c7b951176419b339e68c1d3362755fe8d2f58863707488130d1734abe0"
     },
     {
       "file": "current-tenants.png",
       "workspace": "Administration",
-      "sha256": "2cc66043955d56a6ad8c75cde30d8b9161610d6c35bf0a0a41e3c03d5b9c8fcf"
+      "sha256": "95b024d3aa5512f1787c161574344448cf3f5978482121be356124a4d70bf569"
     },
     {
       "file": "current-automation.png",
@@ -178,12 +178,12 @@
     {
       "file": "current-replication.png",
       "workspace": "Administration",
-      "sha256": "33235b602ecfd1ca30fa18881c70acc2f77913bdbe9161f9ed2e86bb7e3c1c87"
+      "sha256": "b196a02bd47b89f3aa0c74010d9d2b287b22ec2ca88b4d75e8d92dbfdeeda5ce"
     },
     {
       "file": "current-developer.png",
       "workspace": "Developer Console",
-      "sha256": "d589d9d9d84e7fe2d374ef97406bb957f30fc5a4cb9de28cc3dc3256d9c66e53"
+      "sha256": "66a530771e38ff02b0bc7d1e8c6e3892fd2c15965217a31b17edc9d51893284e"
     },
     {
       "file": "current-overview-dark.png",
