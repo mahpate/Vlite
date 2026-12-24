@@ -290,6 +290,9 @@ pub(in crate::server::tenant_provisioning) enum BootstrapStep {
     ReaderPlan {
         acknowledgement: TransferAcknowledgement,
         reader: reader_inputs::FirstReader,
+        // A preview remains available after withdrawal. Approval does not.
+        #[serde(skip)]
+        require_pending: bool,
     },
 }
 
@@ -1972,6 +1975,22 @@ impl Request<'_> {
                         )?;
                         verified.reverify(&sets)?;
                         confirm_delivery()?;
+                        if matches!(
+                            step,
+                            BootstrapStep::ReaderPlan {
+                                require_pending: true,
+                                ..
+                            }
+                        ) {
+                            let (snapshot, _) = d.objects().read()?;
+                            self.check_slot(ops, &snapshot, seed)?;
+                            publisher()?.observe_pending(
+                                tenant,
+                                &self.pending(seed),
+                                &snapshot,
+                                unix_ms,
+                            )?;
+                        }
                         reader_plan["expected_writer_projection"] = expected;
                         reader_plan
                     } else {

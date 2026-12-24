@@ -40,7 +40,7 @@ const ids = ["tenant-list", "tenant-name", "tenant-max-vectors", "tenant-create"
   ...["operation", "operation-status", "operation-facts", "operation-help", "operation-message", "check", "seed-review", "writer-review", "capacity-review", "compute-review", "seed-report", "cancel",
     "name", "max-vectors", "resources", "secrets", "archive-target", "archive-request-id", "reader-trust", "reader-trust-bundle", "create", "create-message",
     "readers-tenant", "readers-mode", "readers-present", "readers-request-id", "readers-origin", "readers-plan-help", "readers-min", "readers-max", "readers-routing", "readers", "readers-message",
-    "reader-identity", "reader-client", "reader-domain", "reader-capacity", "reader-plan",
+    "reader-identity", "reader-client", "reader-domain", "reader-capacity", "reader-plan", "approve-readers",
     "retire-tenant", "retire-receipt", "retire-reason", "retire", "retire-message",
     "grant-name", "grant-days", "grant-graphs", "issue", "application", "ack-confirm", "ack-text", "acknowledge", "replace-confirm", "replace-text", "replace",
     "token", "token-copy", "token-dismiss", "delivery-help", "delivery-message",
@@ -2682,6 +2682,7 @@ async function tenantDeploymentWriteTests() {
       body, options: { data: false, inspectorSummary: { action: "reader-plan", operation: A } } });
     assert.equal(ctx.confirms.length, confirms);
     assert.deepEqual([el("reader-text").value, el("scaling-text").value], submission.contents);
+    assert.ok(el("approve-readers").hidden && el("approve-readers").disabled);
     el("readers-max").input();
     assert.deepEqual([el("reader-text").value, el("scaling-text").value], ["", ""]);
     ctx.responses.push(response, { duplicate: false, operation: op(operation, { kind: "set_readers", phase: "accepted" }) }, listed());
@@ -2690,6 +2691,27 @@ async function tenantDeploymentWriteTests() {
     assert.equal(ctx.confirms.length, confirms + 1);
     assert.deepEqual(plain(ctx.calls.at(-2).body), submission);
     assert.equal(el("reader-client").value, "");
+    assert.equal(el("approve-readers").hidden, false);
+    const sent = ctx.calls.length;
+    ctx.answer = false;
+    await el("approve-readers").click();
+    assert.equal(ctx.calls.length, sent);
+    assert.match(ctx.confirms.at(-1), /Approve the first reader plan/);
+    assert.ok(ctx.confirms.at(-1).includes(digests.reader_profile));
+    ctx.answer = true;
+    const receipt = { operation_id: A, reader_operation_id: operation, tenant_id: T, deployment_id: "blue", generation: 1, ...digests, duplicate: true };
+    ctx.responses.push({ reader_approval: { ...receipt, reader_operation_id: B } }, { reader_approval: receipt });
+    await el("approve-readers").click();
+    assert.match(el("readers-message").textContent, /did not confirm/);
+    assert.deepEqual(plain(ctx.calls.at(-1)), {
+      method: "POST", path: `/v1/admin/tenant-deployment-operations/${A}/approve-readers`,
+      body: { reader: body, reader_operation_id: operation, writer_projection_sha256: RC, approval_draft: plan.approval_draft },
+      options: { data: false, inspectorSummary: { action: "approve-readers", operation: A } },
+    });
+    await el("approve-readers").click();
+    assert.deepEqual(plain(ctx.calls.at(-1)), plain(ctx.calls.at(-2)));
+    assert.match(el("readers-message").textContent, /Already approved/);
+    assert.ok(el("approve-readers").hidden && el("approve-readers").disabled);
   }
   const refusedReaders = async (message, confirmations = 0) => {
     const calls = ctx.calls.length, confirms = ctx.confirms.length;

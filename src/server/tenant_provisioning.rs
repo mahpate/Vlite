@@ -4018,6 +4018,10 @@ pub(super) fn routes() -> Router<Service> {
             post(admin::operation_reader_plan),
         )
         .route(
+            "/v1/admin/tenant-deployment-operations/{operation}/approve-readers",
+            post(admin::operation_approve_readers),
+        )
+        .route(
             "/v1/admin/tenant-deployment-operations/{operation}/ready",
             post(admin::operation_ready),
         )

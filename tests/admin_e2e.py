@@ -1002,6 +1002,7 @@ def exercise_tenant_deployments(browser):
         for selector in ("#tenant-deployment-refresh", "#tenant-deployment-next", "#tenant-deployment-check", "#tenant-deployment-seed-review",
                          "#tenant-deployment-writer-review", "#tenant-deployment-capacity-review", "#tenant-deployment-compute-review",
                          "#tenant-deployment-cancel", "#tenant-deployment-create", "#tenant-deployment-readers", "#tenant-deployment-reader-plan",
+                         "#tenant-deployment-approve-readers",
                          "#tenant-deployment-retire", "#tenant-deployment-name", "#tenant-deployment-writer-file",
                          "#tenant-deployment-issue", "#tenant-deployment-acknowledge", "#tenant-deployment-replace", "#tenant-deployment-application",
                          "#tenant-deployment-grant-name", "#tenant-deployment-token-copy"):
@@ -1020,6 +1021,7 @@ def exercise_tenant_deployments(browser):
     for selector in ("#tenant-deployment-refresh", "#tenant-deployment-next", "#tenant-deployment-check", "#tenant-deployment-seed-review",
                      "#tenant-deployment-writer-review", "#tenant-deployment-capacity-review", "#tenant-deployment-compute-review",
                      "#tenant-deployment-cancel", "#tenant-deployment-create", "#tenant-deployment-readers", "#tenant-deployment-reader-plan",
+                     "#tenant-deployment-approve-readers",
                      "#tenant-deployment-retire", "#tenant-deployment-name", "#tenant-deployment-writer-file",
                      "#tenant-deployment-issue", "#tenant-deployment-acknowledge", "#tenant-deployment-replace", "#tenant-deployment-application",
                      "#tenant-deployment-grant-name", "#tenant-deployment-token-copy"):
@@ -1057,6 +1059,7 @@ class TenantDeploymentWriteApi(TenantDeploymentApi):
         self.fail = []  # (status, code, recorded first) for the next submissions and cancels
         self.bump_on_read = False  # the operation changes right after its status is read
         self.actions = {}  # (operation, key) -> the stored cancel and its result
+        self.reader_plans = {}
         self.release_fails = False  # the next cancel seals the operation but fails to release its reservation
         self.older_server = False  # refuses a new cancel for an ended operation, as servers before that recovery do
         self.rejected_token = None  # an access token refused with a non-JSON 401, as a proxy in front might answer
@@ -1089,6 +1092,8 @@ class TenantDeploymentWriteApi(TenantDeploymentApi):
         operation = deployment(index, kind=request["kind"], tenant_id=tenant or "c" * 31 + f"{index:x}",
                                phase="reserved" if request["kind"] == "create" else "accepted", desired=request,
                                next_step=HOSTILE)
+        if request["kind"] == "set_readers" and body["idempotency_key"] in self.reader_plans:
+            operation["operation_id"] = self.reader_plans[body["idempotency_key"]][1]["reader_operation_id"]
         self.operations.append(operation)
         self.keys[body["idempotency_key"]] = (fingerprint, operation)
         return self.error(*failure[:2]) if failure else (202, {"duplicate": False, "operation": operation}, {})
@@ -1132,12 +1137,24 @@ class TenantDeploymentWriteApi(TenantDeploymentApi):
             hashes = {"reader_profile": sha(profile), "scaling_rule": sha(rule)}
             request = {"kind": "set_readers", "tenant_id": tenant, "fleet": {
                 "state": "present", "read_routing": "writer_only", **bounds, **hashes}}
-            return 200, {"operation_id": rest[0], "tenant_id": tenant, "reader_plan": {
+            plan = {
                 "stage": "reader_plan", "reader_operation_id": reader,
                 "submission": {"idempotency_key": key, "request": request, "contents": [profile, rule]},
                 "approval_draft": {"deployment_id": "blue", "generation": 1, "approval": {
                     "tenant_id": tenant, "reader_app_id": app, "identity": body["identity"], "endpoint": endpoint, **hashes}},
-                "expected_writer_projection": {"role": "writer", "deployment_id": "blue", "projection_sha256": "e" * 64}}}, {}
+                "expected_writer_projection": {"role": "writer", "deployment_id": "blue", "projection_sha256": "e" * 64}}
+            self.reader_plans[key] = (rest[0], plan, body)
+            return 200, {"operation_id": rest[0], "tenant_id": tenant, "reader_plan": plan}, {}
+        if method == "POST" and rest[1:] == ["approve-readers"]:
+            key = body["reader"]["request_id"]
+            create, plan, settings = self.reader_plans[key]
+            assert create == rest[0] and self.keys[key][1]["operation_id"] == plan["reader_operation_id"]
+            assert body == {"reader": settings, "reader_operation_id": plan["reader_operation_id"],
+                            "writer_projection_sha256": "e" * 64, "approval_draft": plan["approval_draft"]}
+            fleet = plan["submission"]["request"]["fleet"]
+            return 200, {"reader_approval": {"operation_id": create, "tenant_id": operation["tenant_id"],
+                         "reader_operation_id": plan["reader_operation_id"], "deployment_id": "blue", "generation": 1,
+                         "reader_profile": fleet["reader_profile"], "scaling_rule": fleet["scaling_rule"], "duplicate": False}}, {}
         if method != "POST" or rest[1:] != ["cancel"]:
             return self.error(404, "tenant_deployment_action_unknown")
         assert set(body) <= {"idempotency_key", "expected_operation_generation", "expected_lifecycle_generation",
@@ -1555,6 +1572,20 @@ def exercise_tenant_deployment_requests(browser):
     control(page, "#tenant-deployment-readers").click()
     confirm(page, "Planned reader app:", accept=False)
     assert len(fake.operations) == before
+    approval = f"{DEPLOY_OPS}/{review['operation_id']}/approve-readers"
+    expect(page.locator("#tenant-deployment-approve-readers")).to_be_hidden()
+    control(page, "#tenant-deployment-readers").click()
+    confirm(page, "Planned reader app:")
+    control(page, "#tenant-deployment-approve-readers").click()
+    confirm(page, "Approve the first reader plan", accept=False)
+    assert not posts(approval)
+    control(page, "#tenant-deployment-approve-readers").click()
+    confirm(page, "Approve the first reader plan")
+    expect(page.locator("#tenant-deployment-readers-message")).to_contain_text("Approved first reader plan")
+    expect(page.locator("#tenant-deployment-approve-readers")).to_be_hidden()
+    assert len(posts(approval)) == 1
+    expect(page.locator("#inspector")).not_to_contain_text("55555555abcd")
+    expect(page.locator("#inspector")).not_to_contain_text("approval_draft")
     deployment_overflow(page)
     # Losing authentication during a real form submission leaves no inspector contents in the hidden dashboard.
     control(page, "#tenant-deployment-name").fill("Session boundary")

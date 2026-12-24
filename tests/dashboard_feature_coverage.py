@@ -204,6 +204,7 @@ ADMIN_SPECIAL = {
     "obs-refresh", "webhook-list", "tenant-list", "compaction-refresh", "compaction-cancel", "cloud-backup-unpin",
     "tenant-deployment-refresh", "tenant-deployment-create", "tenant-deployment-readers", "tenant-deployment-retire",
     "tenant-deployment-check", "tenant-deployment-cancel", "tenant-deployment-ready", "tenant-deployment-reader-plan",
+    "tenant-deployment-approve-readers",
 }
 ADMIN_DYNAMIC = {
     "/v1/admin/tenants/{id}": '`/v1/admin/tenants/${value}`',
@@ -335,6 +336,10 @@ chain("POST", "/v1/admin/tenant-deployment-operations/{operation}/{action}", "te
 chain("POST", "/v1/admin/tenant-deployment-operations/{operation}/reader-plan", "tenant-deployment-reader-plan", (
     ('on(TD("reader-plan"),', 'ctx.api("POST", `/v1/admin/tenant-deployment-operations/${id}/reader-plan`, body,'),
     ('on(TD("reader-plan"),', "firstReaderDocuments(value, id, tenant, body, plan)"),
+), "tenant-deployments.js")
+chain("POST", "/v1/admin/tenant-deployment-operations/{operation}/approve-readers", "tenant-deployment-approve-readers", (
+    ('on(TD("approve-readers"),', 'await ctx.confirm(confirmation)'),
+    ('on(TD("approve-readers"),', 'ctx.api("POST", `/v1/admin/tenant-deployment-operations/${create}/approve-readers`, body,'),
 ), "tenant-deployments.js")
 # Check writer readiness posts the writer app and validator only; the server takes every file from its configuration.
 chain("POST", "/v1/admin/tenant-deployment-operations/{operation}/ready", "tenant-deployment-ready", (
@@ -603,6 +608,8 @@ def checker_regressions(sources, scripts, html):
          "${id}/ready`", "${id}/cancel`"),
         ("rest:POST /v1/admin/tenant-deployment-operations/{operation}/reader-plan",
          "${id}/reader-plan`", "${id}/ready`"),
+        ("rest:POST /v1/admin/tenant-deployment-operations/{operation}/approve-readers",
+         "${create}/approve-readers`", "${create}/reader-plan`"),
     ):
         script = INVENTORY[key].script
         assert sources[script].count(before) == 1, f"Update mutation fixture: {before}"

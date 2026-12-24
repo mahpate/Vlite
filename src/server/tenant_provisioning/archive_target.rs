@@ -772,7 +772,7 @@ const APPROVAL_SCHEMA: &str = "vlite.reader-approval/1";
 /// the tenant a deployment is linked to. The caller names the deployment
 /// and target generation it believes it approves; both must be the
 /// store's.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ApprovalRequest {
     pub(super) deployment_id: String,
@@ -817,8 +817,8 @@ fn approval_mismatch() -> ApiError {
     )
 }
 
-/// The admin approval writer (`vlite-server tenant-deployment
-/// approve-readers`): binds `request`'s approval create-only to the tenant
+/// The CLI and live controller approval writer: binds `request`'s
+/// approval create-only to the tenant
 /// `request.deployment_id` is linked to, after rereading that link and the
 /// tenant's binding exactly as [`for_tenant`] does. The request's
 /// generation and the approval's tenant must be the store's. An identical

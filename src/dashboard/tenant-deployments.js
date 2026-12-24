@@ -96,6 +96,8 @@
     seed_successor_capacity_unsupported: "The writer size has no supported storage allowance. Ask the server operator to review the writer configuration.",
     seed_successor_capacity_insufficient: "The writer cannot fit the restore, first write or restart within the configured limits. Ask the operator to review the storage requirements.",
     reader_plan_unbound: "Use the original Create administrator and operation ID. The controller needs the matching writer renewal.",
+    reader_approval_mismatch: "The recorded request no longer matches this first reader plan. Review the original Create, writer projection and reader settings again.",
+    reader_approval_conflict: "A different approval already exists for these reader documents. Ask the operator to reconcile it before proceeding.",
     reader_identity_shared: "Choose a managed identity distinct from the writer and controller.",
     reader_capacity_exceeded: "The encrypted data exceeds the per-copy capacity. Review the reader size and prepare the profile again.",
     reader_storage_insufficient: "The reader's storage cannot fit initialization. Review the replica size and available space.",
@@ -820,6 +822,7 @@
       || approval.identity?.resource_id !== body.identity.resource_id || approval.endpoint !== `https://${plan.appName}.internal.${body.environment_default_domain}`
       || witness?.role !== "writer" || typeof witness.deployment_id !== "string" || !witness.deployment_id
       || witness.deployment_id !== result.approval_draft.deployment_id
+      || !Number.isSafeInteger(result.approval_draft.generation) || result.approval_draft.generation < 1
       || typeof witness.projection_sha256 !== "string" || !HEX64.test(witness.projection_sha256)
       || !Array.isArray(submission.contents) || submission.contents.length !== 2) throw invalid();
     const [reader, scaling] = submission.contents;
@@ -844,7 +847,8 @@
       || rule.min_replicas !== body.min_replicas || rule.max_replicas !== body.max_replicas
       || fleet.reader_profile !== approval.reader_profile || fleet.scaling_rule !== approval.scaling_rule
       || readerDigest !== fleet.reader_profile || scalingDigest !== fleet.scaling_rule) throw invalid();
-    return { reader, scaling, projection: witness.projection_sha256 };
+    return { reader, scaling, approval: { reader: body, reader_operation_id: plan.operation,
+      writer_projection_sha256: witness.projection_sha256, approval_draft: result.approval_draft } };
   }
   function deploymentRetireSubmission(form) {
     const tenant = tenantId(form?.tenant);
@@ -1117,7 +1121,7 @@
   const TD_FIELDS = ["operation", "name", "max-vectors", "resources", "secrets", "archive-target", "archive-request-id", "reader-trust", "readers-tenant", "readers-mode", "readers-min", "readers-max",
     "readers-routing", "readers-request-id", "readers-origin", "retire-tenant", "retire-receipt", "retire-reason", "ready-app", "ready-validator",
     ...TD_PREVIEW, ...TD_PROFILES.flatMap((p) => [`${p}-file`, `${p}-text`])].map(TD);
-  const TD_BUTTONS = ["check", "seed-review", "writer-review", "capacity-review", "compute-review", "cancel", "create", "reader-plan", "readers", "retire", "ready"].map(TD);
+  const TD_BUTTONS = ["check", "seed-review", "writer-review", "capacity-review", "compute-review", "cancel", "create", "reader-plan", "readers", "approve-readers", "retire", "ready"].map(TD);
   // Delivery (DD-002): grant fields, consent boxes, action buttons and the one-time token box.
   const TD_GRANT_FIELDS = ["grant-name", "grant-days", "grant-graphs", ...DELIVERY_OPS.map((op) => `grant-op-${op}`)].map(TD);
   const TD_DELIVERY = ["issue", "application", "ack-confirm", "acknowledge", "replace-confirm", "replace", "token-copy", "token-dismiss",
@@ -1166,8 +1170,13 @@
     // Keep only a fingerprint, not profile text, for the lifetime of the page.
     const tdSentPlans = new Map();
     let tdReadersRevision = 0;
-    let prepared = null;
+    let prepared = null, readerReview = null;
+    function clearReaderReview() {
+      readerReview = null;
+      $(TD("approve-readers")).disabled = $(TD("approve-readers")).hidden = true;
+    }
     function clearPrepared() {
+      clearReaderReview();
       if (!prepared) return;
       for (const name of ["reader", "scaling"]) {
         const text = $(TD(`${name}-text`));
@@ -1301,6 +1310,7 @@
     function tdShowOperation(op) {
       clearSeedReport();
       if (prepared && prepared.operation !== op.operation_id) clearPrepared();
+      if (readerReview && (readerReview.body.reader_operation_id !== op.operation_id || op.phase !== "accepted")) clearReaderReview();
       const view = deploymentView(op);
       tdOp = op;
       $(TD("operation")).value = view.operation ?? "";
@@ -1318,6 +1328,7 @@
         : `Load operations shows the first ${DEPLOY_PAGE}. Nothing loads automatically.`;
       for (const id of [...TD_FIELDS, ...TD_BUTTONS]) $(id).disabled = !allowed;
       const shown = tdOp !== null && tdOperationField() === tdOp.operation_id;
+      $(TD("approve-readers")).disabled = $(TD("approve-readers")).hidden = !allowed || !shown || !readerReview;
       const reviewable = allowed && shown && reviewCandidate(tdOp, 2);
       $(TD("seed-review")).disabled = $(TD("seed-review")).hidden = !reviewable;
       const transferred = allowed && shown && reviewCandidate(tdOp, 3);
@@ -1511,7 +1522,13 @@
         const view = tdShowOperation(ack);
         throw new Error(`This Create operation has already ended (${view.headline}), so the server returns no reader trust for it and no bundle is shown. Select Check status to see how it ended.`);
       }
+      const review = form === "tdReaders" && prepared && tdPending[form] === entry && principal === tdPrincipal
+        && ack.phase === "accepted" && !deploymentTerminal(ack) && !ack.observed?.cancellation_requested
+        && prepared.approval.reader_operation_id === ack.operation_id && prepared.approval.approval_draft.approval.tenant_id === ack.tenant_id
+        && prepared.reader === contents[0] && prepared.scaling === contents[1]
+        ? { create: prepared.operation, body: prepared.approval } : null;
       if (tdPending[form] === entry) tdClearForm(form);
+      if (review) readerReview = review;
       const view = tdShowOperation(ack);
       show(TD_MESSAGES[form], [
         request.kind === "create"
@@ -1521,6 +1538,7 @@
         `Next step: ${typeof ack.next_step === "string" ? ack.next_step : "--"}`,
         `Operation ID: ${view.operation ?? "--"} (now in the operation box below, where Cancel withdraws it)`,
         `Tenant ID: ${view.tenant ?? "--"}`,
+        ...(review ? ["Review the recorded settings with Approve first reader plan. No approval has been sent."] : []),
         ...(bundle ? [
           `Paired reader trust: the PUBLIC reader verification bundle (delivery generation ${bundle.delivery_generation}) is shown below as plain text for the reader profile. It created no reader, approval, activation or deployment.`,
           "Verify the operator key independently with the administrator before using it. The page does not keep it.",
@@ -1576,7 +1594,7 @@
       tdShowReadersPlan();
       $(TD("reader-text")).value = documents.reader;
       $(TD("scaling-text")).value = documents.scaling;
-      show(TD_MESSAGES.tdReaders, `Prepared ${plan.appName}. Expected writer projection SHA-256: ${documents.projection}. Review both documents before recording. Editing the settings clears the preview. Nothing was recorded or deployed.`);
+      show(TD_MESSAGES.tdReaders, `Prepared ${plan.appName}. Expected writer projection SHA-256: ${documents.approval.writer_projection_sha256}. Review both documents before recording. Editing the settings clears the preview. Nothing was recorded or deployed.`);
     }, deploymentExplain);
     on(TD("readers"), "tdReaders", (mark) => tdSubmit(mark, "tdReaders", async () => {
       const present = $(TD("readers-mode")).value === "present";
@@ -1587,6 +1605,41 @@
         reader: present ? await tdProfile("reader", "Reader profile") : "", scaling: present ? await tdProfile("scaling", "Scaling rule") : "",
       });
     }), deploymentExplain);
+    on(TD("approve-readers"), "tdReaders", async (mark) => {
+      need("tenantDeployments");
+      const review = readerReview;
+      if (!review || tdOperationField() !== review.body.reader_operation_id) return;
+      const { create, body } = review, { reader, approval_draft: draft } = body, approved = draft.approval;
+      const selected = () => current(mark) && readerReview === review && tdOperationField() === body.reader_operation_id;
+      const confirmation = [
+        `Approve the first reader plan for tenant ${approved.tenant_id}?`,
+        `Create: ${create}. Reader: ${body.reader_operation_id}.`,
+        `${approved.endpoint} with ${reader.min_replicas} to ${reader.max_replicas} replicas, ${reader.capacity_bytes} bytes per copy.`,
+        `Identity: ${reader.identity.resource_id} (${reader.identity.client_id}).`,
+        `Deployment: ${draft.deployment_id}, generation ${draft.generation}.`,
+        `Reader profile: ${approved.reader_profile}. Scaling rule: ${approved.scaling_rule}.`,
+        `Writer projection: ${body.writer_projection_sha256}.`,
+        "Approval is permanent for these documents. It does not deploy an app or change routing.",
+      ].join("\n");
+      if (!await ctx.confirm(confirmation) || !selected()) return;
+      let value;
+      try {
+        value = await ctx.api("POST", `/v1/admin/tenant-deployment-operations/${create}/approve-readers`, body,
+          { data: false, inspectorSummary: { action: "approve-readers", operation: create } });
+      } catch (error) {
+        if (!selected()) return;
+        throw error;
+      }
+      if (!selected()) return;
+      const receipt = value?.reader_approval;
+      if (receipt?.operation_id !== create || receipt.reader_operation_id !== body.reader_operation_id
+        || receipt.tenant_id !== approved.tenant_id || receipt.deployment_id !== draft.deployment_id || receipt.generation !== draft.generation
+        || receipt.reader_profile !== approved.reader_profile || receipt.scaling_rule !== approved.scaling_rule || typeof receipt.duplicate !== "boolean") {
+        throw new Error("The server did not confirm this reader approval. Retry the same approval without changing the plan.");
+      }
+      clearReaderReview();
+      show(TD_MESSAGES.tdReaders, `${receipt.duplicate ? "Already approved" : "Approved"} first reader plan ${receipt.reader_operation_id}. No app was deployed or route changed.`);
+    }, deploymentExplain);
     on(TD("retire"), "tdRetire", (mark) => tdSubmit(mark, "tdRetire", async () => deploymentRetireSubmission({
       tenant: $(TD("retire-tenant")).value, receipt: $(TD("retire-receipt")).value, reason: $(TD("retire-reason")).value,
     })), deploymentExplain);
@@ -1888,7 +1941,7 @@
       gate,
       capabilities(caps) {
         const principal = deploymentPrincipal(caps);
-        if (tdPrincipal !== principal) clearSeedReport();
+        if (tdPrincipal !== principal) { clearSeedReport(); clearPrepared(); }
         tdPrincipal = tdLastPrincipal = principal;
         tdShowReadersPlan(); tdCancelSweep(() => false); gate();
       },

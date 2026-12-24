@@ -2511,6 +2511,16 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   endpoint, bounds and document digests before filling the writer-only
   submission. Preview must not record an intent, renew Pending, provision
   credentials, grant approval, call ARM or change a route.
+- **First reader approval:** after the exact reader request is accepted,
+  the original administrator can separately confirm **Approve first reader
+  plan** in Tenants. `POST /v1/admin/tenant-deployment-operations/{operation}/approve-readers`
+  takes the Create ID, regenerates the plan under the running controller's
+  lock and checks the submitted operation, retained documents, quoted draft
+  and expected writer projection digest. Unlike preview, approval and retries
+  require current published Pending admission for the original reservation;
+  never renew or recreate it here. Store only the regenerated approval
+  through the CLI's create-only writer. Audit a new decision, not an identical
+  retry. Approval establishes neither pin permissions nor serving readiness.
 - **Reader inputs:** `reader_plan` requires the original acknowledgement,
   held Create, recorded signer and trust bundle, serving E2 and verified
   claim and first-head receipts. Reconstruct the exact writer review from

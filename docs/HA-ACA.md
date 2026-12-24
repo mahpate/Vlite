@@ -2180,7 +2180,9 @@ names. To prepare these artifacts separately, the reader generator accepts
 `-IncludeSubmission -ApprovalArchiveGeneration <archive generation>` and
 returns `Submission`, `Path` and `ApprovalDraft` in addition to the profiles.
 
-Only after independent review, save the approved draft as private UTF-8 JSON
+For a first encrypted reader prepared by the running controller, use
+**Approve first reader plan** in **Tenants** as described below. For the
+offline CLI path, only after independent review, save the approved draft as private UTF-8 JSON
 (`ConvertTo-Json -Depth 20`). In a controlled window release the controller's
 admin-directory lock, then use the same store and directory:
 
@@ -3704,6 +3706,27 @@ not the browser. The reply uses `reader_plan` in place of the CLI's
 `bootstrap` below. Reusing a recorded reader request ID with different
 inputs returns `operation_request_conflict`. Previewing neither records an
 intent nor renews validation, issues a credential, approves or deploys.
+
+After recording the unchanged documents, select **Approve first reader plan**.
+Check the tenant, app, identity, replica limits, capacity and digests in the
+confirmation. This is a separate create-only approval, not permission to
+launch. The controller retains its administrator lock. If you leave the
+form, prepare and record the same request with the original UUID and
+settings before approving it. Do not generate a new UUID to retry.
+
+For REST, post to
+`/v1/admin/tenant-deployment-operations/{operation}/approve-readers` using
+the **Create** ID in the path. Send the original preview input as `reader`,
+the preview's `reader_operation_id` and `approval_draft`, and
+`expected_writer_projection.projection_sha256` as `writer_projection_sha256`.
+The controller regenerates the plan against the current writer and renewal,
+checks the retained documents and records only the matching server-generated
+draft. Check `reader_approval` for both operation IDs, tenant, deployment,
+generation and document digests. An identical retry while waiting returns
+`duplicate: true`. Approval and retries require the writer's published
+Pending admission to be current. If it is withdrawn, you can still preview
+the plan with the matching renewal, but neither action restores admission.
+Approval does not issue a key, start an app or change routing.
 
 Compare `bootstrap.expected_writer_projection` with `secret_projection`
 from the intended writer's authenticated `/ready` response. The expected

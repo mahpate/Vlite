@@ -112,6 +112,7 @@ INVENTORY = {
     # ITEM-010 Check writer readiness: its own static route, never an {action} verb.
     ("POST", "/v1/admin/tenant-deployment-operations/{operation}/ready"): ("tenant-deployments.js", "tenant-deployment-ready"),
     ("POST", "/v1/admin/tenant-deployment-operations/{operation}/reader-plan"): ("tenant-deployments.js", "tenant-deployment-reader-plan"),
+    ("POST", "/v1/admin/tenant-deployment-operations/{operation}/approve-readers"): ("tenant-deployments.js", "tenant-deployment-approve-readers"),
     # The dashboard sends cancel and the DD-002 first-credential delivery actions (tenant-deployment-issue,
     # -acknowledge and -replace; the one-time token is shown only on the page, never stored). Resume, rollback and
     # release stay API/CLI only.
@@ -151,7 +152,7 @@ DASHBOARD_ACTIONS = {"cancel", "issue-credentials", "acknowledge-delivery", "rep
                      "issue-application-key", "replace-application-key"}
 API_ONLY_ACTIONS = {"resume", "rollback", "release"}
 # Static routes beside {action} (the router prefers them), each inventoried with its own control above.
-DEDICATED_ROUTES = {"ready", "reader-plan", "seed-writer", "deliver-writer-key"}
+DEDICATED_ROUTES = {"ready", "reader-plan", "approve-readers", "seed-writer", "deliver-writer-key"}
 ACTION_PATH = re.compile(
     r"tenant-deployment-operations/\$\{[^}]+\}/(?:([a-z-]+)|\$\{\s*([A-Za-z_$][\w$]*)\s*\})")
 

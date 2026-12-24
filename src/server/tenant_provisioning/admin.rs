@@ -2265,6 +2265,19 @@ fn accepted_event(actor: &str, accepted: &Accepted) -> Value {
     })
 }
 
+fn reader_approval_event(actor: &str, view: &Value) -> Value {
+    json!({
+        "event": "tenant_deployment_readers_approved",
+        "actor": actor,
+        "deployment_id": view["deployment_id"],
+        "tenant_id": view["tenant_id"],
+        "operation_id": view["operation_id"],
+        "generation": view["generation"],
+        "reader_profile": view["reader_profile"],
+        "scaling_rule": view["scaling_rule"],
+    })
+}
+
 fn action_event(actor: &str, operation_id: &str, action: &str) -> Value {
     json!({
         "event": "tenant_deployment_action",
@@ -2682,6 +2695,36 @@ pub(super) async fn operation_reader_plan(
         bootstrap_writer::reader_plan(&deployments, &operation, &actor, reader).map(Json)
     })
     .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ReaderApproval {
+    reader: reader_inputs::FirstReader,
+    reader_operation_id: String,
+    writer_projection_sha256: String,
+    approval_draft: archive_target::ApprovalRequest,
+}
+
+pub(super) async fn operation_approve_readers(
+    State(service): State<Service>,
+    Path(operation): Path<String>,
+    role: Option<Extension<Role>>,
+    principal: Option<Extension<users::Principal>>,
+    input: Result<Json<ReaderApproval>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let actor = rest_actor(&service, role, principal)?;
+    let input = body(input)?;
+    let deployments = configured(&service)?;
+    let (view, new) = {
+        let actor = actor.clone();
+        blocking(move || bootstrap_writer::approve_readers(&deployments, &operation, &actor, input))
+            .await?
+    };
+    if new {
+        record(&service, reader_approval_event(&actor, &view));
+    }
+    Ok(Json(json!({"reader_approval":view})))
 }
 
 /// The writer and validator a `ready` names; every store and trust file
@@ -4185,19 +4228,7 @@ pub(super) fn run_to(
             let (view, new) =
                 super::archive_target::approve_readers(&deployments.ops, &parse(&request)?)?;
             if new {
-                audit_event(
-                    log,
-                    json!({
-                        "event": "tenant_deployment_readers_approved",
-                        "actor": CLI_ACTOR,
-                        "deployment_id": view["deployment_id"],
-                        "tenant_id": view["tenant_id"],
-                        "operation_id": view["operation_id"],
-                        "generation": view["generation"],
-                        "reader_profile": view["reader_profile"],
-                        "scaling_rule": view["scaling_rule"],
-                    }),
-                );
+                audit_event(log, reader_approval_event(CLI_ACTOR, &view));
             }
             Ok(json!({"reader_approval": view}))
         }
@@ -5382,6 +5413,17 @@ mod tests {
         let (status, result) = f.call("POST", &path, Some(reader.clone())).await;
         assert_eq!(status, StatusCode::CONFLICT, "{result}");
         assert_eq!(result["error"]["code"], "reader_plan_unbound");
+        let approve = format!("/v1/admin/tenant-deployment-operations/{id}/approve-readers");
+        assert_eq!(
+            f.call_as(None, "POST", &approve, Some(reader.clone()))
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            f.call("POST", &approve, Some(reader.clone())).await.0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
         for key in [
             "step",
             "policy",

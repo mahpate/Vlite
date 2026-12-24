@@ -117,7 +117,7 @@ class OpenApiTests(unittest.TestCase):
         source = (ROOT / "src" / "server" / "tenant_provisioning.rs").read_text(encoding="utf-8")
         routes = re.search(r"fn routes\(\).*?\n}", source, re.S).group(0)
         served = set(re.findall(r'"(/v1/admin/tenant-deployment[^"]*)",?\s*(get|post)\(', routes))
-        self.assertEqual(len(served), 11, served)
+        self.assertEqual(len(served), 12, served)
         # Every served route is documented, with no extra method.
         for path, method in served:
             self.assertTrue(path in paths, f"{path} is not in src/openapi.json")
@@ -130,7 +130,7 @@ class OpenApiTests(unittest.TestCase):
             return paths[path]["post"]["requestBody"]["content"]["application/json"]["schema"]
 
         submits = [path for path, method in served
-                   if method == "post" and not path.endswith(("{action}", "/ready", "/reader-plan", "/seed-writer", "/deliver-writer-key"))]
+                   if method == "post" and not path.endswith(("{action}", "/ready", "/reader-plan", "/approve-readers", "/seed-writer", "/deliver-writer-key"))]
         self.assertEqual(len(submits), 4)
         for path in submits:
             self.assertEqual(body(path), submission, path)
@@ -170,6 +170,13 @@ class OpenApiTests(unittest.TestCase):
         plan = reply["properties"]["reader_plan"]
         self.assertEqual(plan["properties"]["submission"], submission)
         self.assertEqual(plan["properties"]["stage"]["const"], "reader_plan")
+        approve = "/v1/admin/tenant-deployment-operations/{operation}/approve-readers"
+        approval = body(approve)
+        self.assertFalse(approval["additionalProperties"])
+        self.assertEqual(set(approval["required"]), {"reader", "reader_operation_id", "writer_projection_sha256", "approval_draft"})
+        self.assertEqual(approval["properties"]["reader"], request)
+        self.assertEqual(set(approval["properties"]), set(approval["required"]))
+        self.assertTrue({"200", "401", "403", "404", "409", "422", "503"} <= set(paths[approve]["post"]["responses"]))
         # ITEM-010: ready names only the writer app and validator; every file comes from the server's config.
         ready = paths["/v1/admin/tenant-deployment-operations/{operation}/ready"]["post"]
         request = body("/v1/admin/tenant-deployment-operations/{operation}/ready")

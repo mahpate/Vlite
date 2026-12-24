@@ -2045,7 +2045,7 @@ fn local_sets(target: &Target) -> Result<Sets, ApiError> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn check_successor_https(
+fn check_successor_https<R>(
     d: &Arc<Deployments>,
     intent: &Intent,
     input: &Value,
@@ -2053,7 +2053,8 @@ fn check_successor_https(
     service: &crate::server::Service,
     mount: &std::path::Path,
     connect: impl Fn(&Target) -> Result<Sets, ApiError>,
-    activate_copy: impl FnOnce((Proof, Route)) -> activation::Dispatched,
+    approve_reader: impl FnOnce() -> R,
+    activate_copy: impl FnOnce((Proof, Route), R) -> activation::Dispatched,
 ) -> activation::Dispatched {
     use crate::server::{
         GatewayTrust, GatewayTrustConfig,
@@ -2108,6 +2109,7 @@ fn check_successor_https(
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Case {
         Valid,
+        Activate,
         Moved(usize),
         Revision,
         Overlong,
@@ -2118,10 +2120,13 @@ fn check_successor_https(
         Withdrawn,
     }
     let mut capture = std::cell::OnceCell::new();
+    let mut approve = Some(approve_reader);
+    let mut approved = None;
     let mut activate = Some(activate_copy);
     let mut sent = None;
     for case in [
         Case::Valid,
+        Case::Activate,
         Case::Moved(2),
         Case::Moved(3),
         Case::Revision,
@@ -2212,7 +2217,7 @@ fn check_successor_https(
         let result = bootstrap_writer::execute_over(d, None, op, &bytes, &connect, None, || {
             Ok(Probe {
                 http,
-                capture: (case == Case::Valid).then_some(&capture),
+                capture: (case == Case::Activate).then_some(&capture),
                 origin: Box::new(|id, owner, body| {
                     assert_eq!(id, plan["app_resource_id"]);
                     assert_eq!(owner, format!("{}:{tenant}", aca::OWNER_TAG));
@@ -2367,7 +2372,11 @@ fn check_successor_https(
                 report["proof"],
                 result.as_ref().unwrap()["bootstrap"]["proof"]
             );
-            sent = Some(activate.take().unwrap()(capture.take().unwrap()));
+        } else if case == Case::Activate {
+            sent = Some(activate.take().unwrap()(
+                capture.take().unwrap(),
+                approved.take().unwrap(),
+            ));
         }
         drop(site);
         trust.stop();
@@ -2378,7 +2387,12 @@ fn check_successor_https(
         );
         let signed = matches!(
             case,
-            Case::Valid | Case::Moved(3) | Case::Denied | Case::Listing | Case::Withdrawn
+            Case::Valid
+                | Case::Activate
+                | Case::Moved(3)
+                | Case::Denied
+                | Case::Listing
+                | Case::Withdrawn
         );
         assert_eq!(
             reads.load(Ordering::SeqCst),
@@ -2387,7 +2401,7 @@ fn check_successor_https(
         );
         if matches!(case, Case::Denied | Case::Listing) {
             assert_eq!(result.unwrap_err().code, "validator_unauthenticated");
-        } else if case != Case::Valid {
+        } else if !matches!(case, Case::Valid | Case::Activate) {
             assert_eq!(result.unwrap_err().code, "readiness_unproven", "{case:?}");
         } else {
             let observed = &result.unwrap()["bootstrap"];
@@ -2397,6 +2411,11 @@ fn check_successor_https(
             assert_eq!(observed["witness_revision"], witness["witness_revision"]);
             assert_eq!(observed["generation"], witness["generation"]);
             assert_eq!(origins.get(), 3);
+        }
+        if case == Case::Valid {
+            // Approval uses the installed loopback. Take activation evidence
+            // only after approval, against the next fresh Pending revision.
+            approved = Some(approve.take().unwrap()());
         }
     }
     let withdrawn = store.get(&object, 65_536).unwrap().etag;
@@ -5926,6 +5945,18 @@ fn exercise_create(deployment: &str, ordinary: bool) {
                 .enable_all()
                 .build()
                 .unwrap();
+            let approval_path =
+                format!("/v1/admin/tenant-deployment-operations/{op}/approve-readers");
+            let approve =
+                |body: &Value| rt.block_on(rest.call("POST", &approval_path, Some(body.clone())));
+            let approval = json!({
+                "reader":readers["step"]["reader"],
+                "reader_operation_id":reader_op,
+                "writer_projection_sha256":prepared["expected_writer_projection"]["projection_sha256"],
+                "approval_draft":prepared["approval_draft"],
+            });
+            assert_eq!(approve(&approval).0, StatusCode::NOT_FOUND);
+            assert!(d.ops.read_intent(reader_op).unwrap().is_none());
             let (status, accepted) = rt.block_on(rest.call(
                 "POST",
                 &format!("/v1/admin/tenant-deployments/{tenant}/readers"),
@@ -5950,21 +5981,106 @@ fn exercise_create(deployment: &str, ordinary: bool) {
                 dispatch().err().unwrap().code,
                 "reader_approval_unavailable"
             );
-            let draft = serde_json::from_value(prepared["approval_draft"].clone()).unwrap();
-            assert!(archive_target::approve_readers(&d.ops, &draft).unwrap().1);
-            let (resolved, verified) = dispatch().unwrap();
-            assert_eq!((resolved.min_replicas, resolved.max_replicas), (1, 3));
-            assert!(resolved.key_secret_ref.is_some());
+            let pending = dir.path().join(format!("tenant-pending-{op}.json"));
+            let paused = pending.with_extension("paused");
+            fs::rename(&pending, &paused).unwrap();
+            assert_eq!(approve(&approval).1["error"]["code"], "reader_plan_unbound");
+            fs::rename(&paused, &pending).unwrap();
             assert_eq!(
-                resolved.endpoint,
-                format!(
-                    "https://{}.internal.blue-1.westus2.azurecontainerapps.io",
-                    aca::bound_app_name(reader_op, "reader").unwrap()
+                bootstrap_writer::approve_readers(
+                    &d,
+                    op,
+                    "other",
+                    serde_json::from_value(approval.clone()).unwrap()
                 )
+                .unwrap_err()
+                .code,
+                "reader_approval_mismatch"
             );
-            let verified = verified.unwrap();
-            assert_eq!(verified.target().source_revision, before.revision);
-            assert!(d.ops.journal(reader_op).unwrap().steps.is_empty());
+            // Use the same controller and loopback archive as the live ready route.
+            let approve_first = || {
+                let request_approval = |body: &Value| {
+                    renew_now().unwrap();
+                    let before = etag();
+                    let reply = approve(body);
+                    assert_eq!(etag(), before, "approval must not renew Pending");
+                    reply
+                };
+                for (path, value) in [
+                    ("/reader_operation_id", json!(op)),
+                    ("/writer_projection_sha256", json!("0".repeat(64))),
+                    (
+                        "/approval_draft/approval/reader_profile",
+                        json!("0".repeat(64)),
+                    ),
+                    (
+                        "/approval_draft/approval/endpoint",
+                        json!("https://other.internal"),
+                    ),
+                    ("/reader/max_replicas", json!(2)),
+                ] {
+                    let mut wrong = approval.clone();
+                    *wrong.pointer_mut(path).unwrap() = value;
+                    assert_eq!(request_approval(&wrong).0, StatusCode::CONFLICT, "{path}");
+                }
+                assert_eq!(
+                    dispatch().err().unwrap().code,
+                    "reader_approval_unavailable"
+                );
+                for duplicate in [false, true] {
+                    let (status, reply) = request_approval(&approval);
+                    assert_eq!(status, StatusCode::OK, "{}", reply["error"]["code"]);
+                    let view = &reply["reader_approval"];
+                    assert_eq!(view["duplicate"], duplicate);
+                    assert_eq!(view["operation_id"], *op);
+                    assert_eq!(view["reader_operation_id"], reader_op);
+                    assert_eq!(
+                        view["reader_profile"],
+                        prepared["approval_draft"]["approval"]["reader_profile"]
+                    );
+                    assert!(view.get("approval").is_none());
+                }
+                let events = rest
+                    .service
+                    .admin
+                    .audit_log
+                    .as_ref()
+                    .unwrap()
+                    .tail(20)
+                    .unwrap();
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(
+                            |event| event["event"] == "tenant_deployment_readers_approved"
+                                && event["operation_id"] == *op
+                                && event["actor"] == intent.principal
+                        )
+                        .count(),
+                    1
+                );
+                assert_eq!(d.objects.read().unwrap().1, control_version);
+                assert_eq!(reopened.read_authority().unwrap().unwrap(), serving);
+                assert!(
+                    !dir.path()
+                        .join(format!("tenant-reader-token-{tenant}.key"))
+                        .exists()
+                );
+                let (resolved, verified) = dispatch().unwrap();
+                assert_eq!((resolved.min_replicas, resolved.max_replicas), (1, 3));
+                assert!(resolved.key_secret_ref.is_some());
+                assert_eq!(
+                    resolved.endpoint,
+                    format!(
+                        "https://{}.internal.blue-1.westus2.azurecontainerapps.io",
+                        aca::bound_app_name(reader_op, "reader").unwrap()
+                    )
+                );
+                let verified = verified.unwrap();
+                assert_eq!(verified.target().source_revision, before.revision);
+                assert!(d.ops.journal(reader_op).unwrap().steps.is_empty());
+                (resolved, verified)
+            };
             let dispatched = check_successor_https(
                 &d,
                 &intent,
@@ -5973,7 +6089,8 @@ fn exercise_create(deployment: &str, ordinary: bool) {
                 service,
                 mount,
                 connect,
-                |proof| {
+                approve_first,
+                |proof, (resolved, verified)| {
                     activation::first_reader(
                         &d,
                         &intent,
@@ -5990,6 +6107,7 @@ fn exercise_create(deployment: &str, ordinary: bool) {
             );
             // Withdrawn: the scheduler refuses, writing nothing.
             let withdrawn = etag();
+            assert_eq!(approve(&approval).1["error"]["code"], "readiness_unproven");
             // Planning uses the original operator's renewal, not the caller's
             // bootstrap settings. Even a fresh plan must not re-open admission.
             let path = format!("/v1/admin/tenant-deployment-operations/{op}/reader-plan");
@@ -6028,8 +6146,6 @@ fn exercise_create(deployment: &str, ordinary: bool) {
             assert_eq!(d.ops.read_journal(op).unwrap(), before_plan);
             assert_eq!(renew_now().unwrap_err().code, "projection_pending_changed");
             assert_eq!(etag(), withdrawn);
-            let pending = dir.path().join(format!("tenant-pending-{op}.json"));
-            let paused = pending.with_extension("paused");
             fs::rename(&pending, &paused).unwrap();
             renew_now().unwrap();
             assert_eq!(preview(&readers).1["error"]["code"], "reader_plan_unbound");

@@ -1033,6 +1033,16 @@ pub(super) fn reader_plan(
     actor: &str,
     reader: reader_inputs::FirstReader,
 ) -> Result<Value, ApiError> {
+    verified_reader_plan(d, operation, actor, reader, false)
+}
+
+fn verified_reader_plan(
+    d: &Deployments,
+    operation: &str,
+    actor: &str,
+    reader: reader_inputs::FirstReader,
+    require_pending: bool,
+) -> Result<Value, ApiError> {
     let unbound = || {
         conflict(
             "reader_plan_unbound",
@@ -1057,6 +1067,7 @@ pub(super) fn reader_plan(
     let step = Step::ReaderPlan {
         acknowledgement: renewal.acknowledgement.clone(),
         reader,
+        require_pending,
     };
     let result = renewal
         .request(&intent)?
@@ -1081,6 +1092,62 @@ pub(super) fn reader_plan(
         })),
         _ => Err(state_invalid()),
     }
+}
+
+pub(super) fn approve_readers(
+    d: &Deployments,
+    operation: &str,
+    actor: &str,
+    input: ReaderApproval,
+) -> Result<(Value, bool), ApiError> {
+    let mismatch = || {
+        conflict(
+            "reader_approval_mismatch",
+            "approval requires the original administrator's exact submitted first reader plan and writer projection",
+        )
+    };
+    // Require the intent before planning: FirstReader::plan checks both
+    // retained documents byte-for-byte when the operation already exists.
+    let id = &input.reader_operation_id;
+    let accepted = load(d, id)?;
+    if accepted.principal != actor
+        || accepted.tenant_id != input.approval_draft.approval.tenant_id
+        || !matches!(
+            accepted.payload,
+            Payload::SetReaders {
+                fleet: Fleet::Present { .. },
+                ..
+            }
+        )
+    {
+        return Err(mismatch());
+    }
+    let verified = verified_reader_plan(d, operation, actor, input.reader, true)?;
+    let plan = &verified["reader_plan"];
+    let draft: archive_target::ApprovalRequest =
+        serde_json::from_value(plan["approval_draft"].clone()).map_err(internal)?;
+    if plan["reader_operation_id"] != *id
+        || plan["expected_writer_projection"]["projection_sha256"] != input.writer_projection_sha256
+        || draft != input.approval_draft
+        || d.ops.read_intent(id)?.as_ref() != Some(&accepted)
+    {
+        return Err(mismatch());
+    }
+    let journal = d.ops.journal(id)?;
+    let (snapshot, _) = d.objects.read()?;
+    if journal.closed
+        || journal.attempt.is_some()
+        || snapshot.withdrawn(&accepted.tenant_id, id)
+        || d.ops.terminal(id)?.is_some()
+    {
+        return Err(conflict(
+            "operation_not_provisionable",
+            "only a waiting first reader request can be approved",
+        ));
+    }
+    let (mut view, new) = archive_target::approve_readers(&d.ops, &draft)?;
+    view["reader_operation_id"] = json!(id);
+    Ok((view, new))
 }
 
 pub(super) fn ready(
