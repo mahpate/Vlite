@@ -926,6 +926,118 @@ mod linux {
         ));
     }
 
+    #[tokio::test]
+    async fn linked_encrypted_create_without_an_installer_keeps_ordinary_write_grants() {
+        let dir = seed_tests::private_dir();
+        let rest = fixture();
+        let d = open(&rest.memory, dir.path());
+        let op = reserved(&d, "contoso").intent.operation_id;
+        seed_writer(&d, None, CLI_ACTOR, "contoso", None).unwrap();
+        let (status, body) = rest
+            .action(
+                &rest.status(&op).await,
+                "issue-credentials",
+                "issue",
+                json!({"grant":delivery_grant()}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{}", body["error"]);
+        let id = id_of(body["token"].as_str().unwrap());
+        assert!(
+            rest.snapshot()
+                .live_grant(id, now())
+                .unwrap()
+                .allows(credentials::Op::Write)
+        );
+        let (status, _) = rest
+            .action(
+                &body["operation"],
+                "acknowledge-delivery",
+                "ack",
+                json!({"delivery_generation":1,"credential_id":id}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn installer_delivery_preserves_the_ability_to_replace_an_unusable_validator() {
+        let dir = seed_tests::private_dir();
+        let rest = fixture();
+        let d = open(&rest.memory, dir.path());
+        let op = &Operations::operation_id(CLI_ACTOR, "contoso");
+        let intent = reserved_with(&d, "contoso", |p| bound_installer(p, op)).intent;
+        seed_writer(&d, None, CLI_ACTOR, "contoso", None).unwrap();
+        let quote = rest.status(op).await;
+        let refused = |(status, body): (StatusCode, Value)| {
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(body["error"]["code"], "pending_validation_read_only");
+            assert!(body.get("token").is_none());
+        };
+        let before = rest.memory.names();
+        refused(
+            rest.action(
+                &quote,
+                "issue-credentials",
+                "issue",
+                json!({"grant":delivery_grant()}),
+            )
+            .await,
+        );
+        assert_eq!(rest.memory.names(), before);
+        assert!(d.ops.delivery(op).unwrap().is_none());
+
+        // A previous server could publish a write grant. Acknowledging it
+        // would prevent both bootstrap and the only supported replacement.
+        let mut old = direct_grant();
+        old.operations.push("write".into());
+        let issued = publish_candidate(&d.ops, &d.objects, &intent, &old, now()).unwrap();
+        let old_id = id_of(issued.token());
+        let quote = rest.status(op).await;
+        let before = rest.memory.names();
+        let ack = json!({"delivery_generation":1,"credential_id":old_id});
+        refused(
+            rest.action(&quote, "acknowledge-delivery", "ack", ack.clone())
+                .await,
+        );
+        let mut replace = ack;
+        replace["ack_irreversible"] = json!(true);
+        replace["grant"] = delivery_grant();
+        replace["grant"]["operations"] = json!(["search"]);
+        refused(
+            rest.action(&quote, "replace-credentials", "replace", replace.clone())
+                .await,
+        );
+        assert_eq!(rest.memory.names(), before);
+        assert!(!d.ops.delivery(op).unwrap().unwrap().acknowledged);
+        assert!(rest.snapshot().live_grant(old_id, now()).is_some());
+
+        replace["grant"]["operations"] = json!(["read", "search", "graph_read"]);
+        replace["grant"]["graphs"] = json!(["demo"]);
+        let (status, body) = rest
+            .action(&quote, "replace-credentials", "replace", replace)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{}", body["error"]);
+        assert!(rest.snapshot().live_grant(old_id, now()).is_none());
+        let id = id_of(body["token"].as_str().unwrap());
+        let (status, _) = rest
+            .action(
+                &body["operation"],
+                "acknowledge-delivery",
+                "ack",
+                json!({"delivery_generation":2,"credential_id":id}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(d.ops.delivered(op).unwrap().credential_id, id);
+        assert_eq!(
+            seed::custody::delivery::pending_validator(&d, &intent)
+                .unwrap()
+                .validator,
+            id
+        );
+    }
+
     fn installer_share(p: &mut Value, child: &str, account: &str, share: &str, nfs: bool) {
         let volume = &mut p["resources"][0]["body"]["properties"]["template"]["volumes"][0];
         volume["storageName"] = json!(child);

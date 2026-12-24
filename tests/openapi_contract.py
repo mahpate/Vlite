@@ -314,6 +314,8 @@ class OpenApiTests(unittest.TestCase):
         # line, so the action's 409 names the refusal of its cancel here.
         self.assertIn("transfer_cli_only",
                       paths[acting]["post"]["responses"]["409"]["description"])
+        self.assertIn("pending_validation_read_only",
+                      paths[acting]["post"]["responses"]["409"]["description"])
         # The action enum is exactly the verbs the handler parses.
         verbs = set(re.findall(r'Self::\w+ => "([a-z-]+)"',
                                (ROOT / "src" / "server" / "tenant_provisioning" / "admin.rs")

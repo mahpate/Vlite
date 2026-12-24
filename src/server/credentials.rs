@@ -112,6 +112,20 @@ fn parse_ops(names: &[String]) -> Result<u16, ApiError> {
     })
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct GrantOps(u16);
+
+impl GrantOps {
+    pub(super) fn allows(self, op: Op) -> bool {
+        self.0 & bit(op) != 0
+    }
+
+    pub(super) fn allows_only(self, ops: &[Op]) -> bool {
+        let listed = ops.iter().fold(0, |mask, op| mask | bit(*op));
+        self.0 & !listed == 0
+    }
+}
+
 fn op_list() -> String {
     OPS.iter().map(|(_, n)| *n).collect::<Vec<_>>().join(", ")
 }
@@ -190,13 +204,16 @@ impl Grant {
             .as_ref()
             .is_none_or(|id| name.starts_with(&format!("t{id}__")))
     }
+    pub(super) fn operations(&self) -> GrantOps {
+        GrantOps(self.ops)
+    }
+
     pub(super) fn allows(&self, op: Op) -> bool {
-        self.ops & bit(op) != 0
+        self.operations().allows(op)
     }
     /// Whether every operation the grant allows is one of `ops`.
     pub(super) fn allows_only(&self, ops: &[Op]) -> bool {
-        let listed = ops.iter().fold(0, |mask, op| mask | bit(*op));
-        self.ops & !listed == 0
+        self.operations().allows_only(ops)
     }
 
     /// Cheap name pre-check before the collection is resolved.
@@ -847,7 +864,7 @@ pub(super) fn candidate_grant(
     graphs: Option<&[String]>,
     expires_unix_ms: u64,
     now: u64,
-) -> Result<u16, ApiError> {
+) -> Result<GrantOps, ApiError> {
     if name.is_empty() || name.len() > 64 || name.chars().any(char::is_control) {
         return Err(unprocessable("name must be 1..64 printable characters"));
     }
@@ -858,7 +875,7 @@ pub(super) fn candidate_grant(
             "expires_unix_ms must be in the future and at most 365 days ahead",
         ));
     }
-    Ok(ops)
+    Ok(GrantOps(ops))
 }
 
 /// Mints a candidate bound to `tenant` and the seeded `lineage`, covering
@@ -875,7 +892,7 @@ pub(super) fn candidate(
     expires_unix_ms: u64,
     now: u64,
 ) -> Result<(Candidate, String), ApiError> {
-    let ops = candidate_grant(name, operations, graphs, expires_unix_ms, now)?;
+    let GrantOps(ops) = candidate_grant(name, operations, graphs, expires_unix_ms, now)?;
     let secret = random_secret()?;
     let entry = Entry {
         id: random_id()?,

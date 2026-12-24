@@ -1959,6 +1959,12 @@ using tokens from the latest status. Results:
   answers `transition_unavailable`). Each verb takes only its own fields
   (otherwise 422 `operation_request_invalid`), checked before anything is
   persisted.
+  * A linked encrypted installer uses this candidate for writer validation.
+    Require `read`; only `search` and `graph_read` may be added. Issue and
+    replacement reject other grants with 409 `pending_validation_read_only`
+    before minting or revoking a key. Acknowledgement checks the published
+    grant too: replace an incompatible unacknowledged key from an older
+    server first. Other creates keep the ordinary credential rules.
   * `issue-credentials` takes an explicit `grant` (`name`, `operations`,
     optional `graphs`, `expires_unix_ms` at most 365 days ahead; checked by
     the credential API's rules). It mints the tenant's first candidate

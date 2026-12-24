@@ -1090,7 +1090,11 @@ impl Verb {
 
 /// DD-002: refuses delivery fields a verb does not take, or lacks, before
 /// anything is read or persisted.
-fn delivery_fields(verb: Verb, request: &ActionRequest, now: u64) -> Result<(), ApiError> {
+fn delivery_fields(
+    verb: Verb,
+    request: &ActionRequest,
+    now: u64,
+) -> Result<Option<credentials::GrantOps>, ApiError> {
     let quoted = request.delivery_generation.is_some() || request.credential_id.is_some();
     let complete = request.delivery_generation.is_some_and(|g| g > 0)
         && request.credential_id.as_deref().is_some_and(text);
@@ -1105,16 +1109,19 @@ fn delivery_fields(verb: Verb, request: &ActionRequest, now: u64) -> Result<(), 
             "issue-credentials takes a grant; acknowledge-delivery takes delivery_generation and credential_id; replace-credentials takes all three; no other action takes any",
         ));
     }
-    if let Some(input) = &request.grant {
-        credentials::candidate_grant(
-            &input.name,
-            &input.operations,
-            input.graphs.as_deref(),
-            input.expires_unix_ms,
-            now,
-        )?;
-    }
-    Ok(())
+    request
+        .grant
+        .as_ref()
+        .map(|input| {
+            credentials::candidate_grant(
+                &input.name,
+                &input.operations,
+                input.graphs.as_deref(),
+                input.expires_unix_ms,
+                now,
+            )
+        })
+        .transpose()
 }
 
 /// The delivery an action reports: IDs and generations, never a secret.
@@ -1672,12 +1679,16 @@ fn render(
     status
 }
 
-fn load(deployments: &Deployments, operation_id: &str) -> Result<Intent, ApiError> {
+fn load_inputs(deployments: &Deployments, operation_id: &str) -> Result<Loaded, ApiError> {
     // Also keeps a caller-chosen ID out of object names.
     if !is_hex(operation_id, 32) {
         return Err(not_found());
     }
-    Ok(deployments.ops.load(operation_id)?.intent)
+    deployments.ops.load(operation_id)
+}
+
+fn load(deployments: &Deployments, operation_id: &str) -> Result<Intent, ApiError> {
+    Ok(load_inputs(deployments, operation_id)?.intent)
 }
 
 fn view(deployments: &Deployments, intent: &Intent) -> Result<Value, ApiError> {
@@ -1865,9 +1876,10 @@ fn available(
 /// seeded lineage, so an unpublished one is replaced, never acknowledged.
 fn delivery_ready(
     deployments: &Deployments,
-    intent: &Intent,
+    loaded: &Loaded,
     verb: Verb,
     request: &ActionRequest,
+    proposed: Option<credentials::GrantOps>,
     now: u64,
 ) -> Result<(), ApiError> {
     if !matches!(
@@ -1876,13 +1888,25 @@ fn delivery_ready(
     ) {
         return Ok(());
     }
+    let intent = &loaded.intent;
     let id = &intent.operation_id;
     let seed = recorded_seed(&deployments.ops.journal(id)?).ok_or_else(seed_unrecorded)?;
     let current = deployments.ops.delivery(id)?;
+    // This delivery doubles as the installer's Pending validator. Once
+    // acknowledged, an incompatible grant can no longer be replaced.
+    let installer = matches!(&intent.payload, Payload::Create { archive_target: Some(target), .. }
+        if target.deployment_id.is_some())
+        && aca::Profile::resolve(loaded)?.installer_body(id).is_some();
+    let check_grant = || {
+        if installer {
+            seed::custody::delivery::check_installer_ops(proposed.ok_or_else(state_invalid)?)?;
+        }
+        Ok(())
+    };
     if verb == Verb::IssueCredentials {
         return match current {
             Some(_) => Err(candidate_recorded()),
-            None => Ok(()),
+            None => check_grant(),
         };
     }
     let Some(delivery) = current.filter(|delivery| {
@@ -1895,7 +1919,7 @@ fn delivery_ready(
         return if delivery.acknowledged {
             Err(delivery_stale())
         } else {
-            Ok(())
+            check_grant()
         };
     }
     let (snapshot, _) = deployments.objects.read()?;
@@ -1905,13 +1929,22 @@ fn delivery_ready(
         delivery.generation,
         &delivery.credential_id,
         &delivery.revoked,
-    ) && snapshot.live_credential(&delivery.credential_id, now)
-        == Some((Some(intent.tenant_id.clone()), seed.lineage));
-    if !published {
+    );
+    let Some(grant) = snapshot
+        .live_grant(&delivery.credential_id, now)
+        .filter(|grant| {
+            published
+                && grant.tenant_id.as_ref() == Some(&intent.tenant_id)
+                && grant.lineage == seed.lineage
+        })
+    else {
         return Err(conflict(
             "credential_view_unpublished",
             "the candidate is not published live for this tenant; replace it instead",
         ));
+    };
+    if installer && !delivery.acknowledged {
+        seed::custody::delivery::check_installer_grant(&snapshot, intent, &grant)?;
     }
     Ok(())
 }
@@ -1951,13 +1984,14 @@ fn act(
     {
         return Err(invalid("expected_receipt must be a SHA-256 hex digest"));
     }
-    delivery_fields(verb, &request, now)?;
+    let proposed = delivery_fields(verb, &request, now)?;
     if verb.mints() && !private {
         return Err(unavailable_transition(
             "a candidate credential is delivered only in the authenticated admin HTTPS response",
         ));
     }
-    let intent = load(deployments, operation_id)?;
+    let loaded = load_inputs(deployments, operation_id)?;
+    let intent = &loaded.intent;
     // DD-009 decision 23(a): a transfer is cancelled only from the command
     // line, over exactly its target's coordination store.
     let transfer_authority = match (verb, &intent.payload) {
@@ -1995,7 +2029,7 @@ fn act(
             let journal = deployments.ops.journal(operation_id)?;
             let terminal = deployments.ops.terminal(operation_id)?;
             let (snapshot, _) = deployments.objects.read()?;
-            let current = tokens(&intent, &snapshot, &journal, terminal.as_ref());
+            let current = tokens(intent, &snapshot, &journal, terminal.as_ref());
             let quoted = Tokens {
                 operation_generation: request.expected_operation_generation,
                 lifecycle_generation: request.expected_lifecycle_generation,
@@ -2012,13 +2046,13 @@ fn act(
                 &request,
                 &intent.payload,
                 terminal.as_ref().map(|t| &t.outcome),
-                holds(&snapshot, &intent),
+                holds(&snapshot, intent),
             )?;
-            delivery_ready(deployments, &intent, verb, &request, now)?;
+            delivery_ready(deployments, &loaded, verb, &request, proposed, now)?;
             // DD-009 decision 23(a): no cancel of a transfer whose T may
             // have been dispatched is persisted.
             if transfer_authority.is_some() && terminal.is_none() {
-                transfer::check_cancellable(&deployments.ops, &intent)?;
+                transfer::check_cancellable(&deployments.ops, intent)?;
             }
             let record = ActionRecord {
                 schema: SCHEMA.to_owned(),
@@ -2053,7 +2087,7 @@ fn act(
                 &deployments.ops,
                 &deployments.objects,
                 authority,
-                &intent,
+                intent,
                 now,
             )?;
         }
@@ -2064,18 +2098,16 @@ fn act(
                     ..
                 }) => return Err(super::ended()),
                 Some(_) => {}
-                None => request_cancel(&deployments.ops, &deployments.objects, &intent, now)?,
+                None => request_cancel(&deployments.ops, &deployments.objects, intent, now)?,
             }
             // Idempotent: completes a release an earlier attempt sealed.
-            deployments
-                .ops
-                .release(&deployments.objects, &intent, now)?;
+            deployments.ops.release(&deployments.objects, intent, now)?;
         }
         // A re-applied mint is refused by the delivery record, so a lost
         // response is never answered with another token: the administrator
         // replaces it instead.
         Verb::IssueCredentials | Verb::ReplaceCredentials | Verb::AcknowledgeDelivery => {
-            delivery_ready(deployments, &intent, verb, &request, now)?;
+            delivery_ready(deployments, &loaded, verb, &request, proposed, now)?;
             let (ops, objects) = (&deployments.ops, &deployments.objects);
             let grant = request.grant.as_ref().map(GrantInput::grant);
             match (
@@ -2085,11 +2117,11 @@ fn act(
                 &request.credential_id,
             ) {
                 (Verb::IssueCredentials, Some(grant), _, _) => {
-                    minted = Some(publish_candidate(ops, objects, &intent, &grant, now)?);
+                    minted = Some(publish_candidate(ops, objects, intent, &grant, now)?);
                 }
                 (Verb::ReplaceCredentials, Some(grant), Some(generation), _) => {
                     minted = Some(replace_published_candidate(
-                        ops, objects, &intent, generation, &grant, now,
+                        ops, objects, intent, generation, &grant, now,
                     )?);
                 }
                 (Verb::AcknowledgeDelivery, None, Some(generation), Some(credential_id)) => {
@@ -2103,7 +2135,7 @@ fn act(
         // Refused by `available` before any record was written.
         _ => return Err(state_invalid()),
     }
-    let mut result = json!({"action": verb.name(), "operation": view(deployments, &intent)?});
+    let mut result = json!({"action": verb.name(), "operation": view(deployments, intent)?});
     // The delivery an action reports is the one it produced, never a later
     // re-read: a minted token is released only beside the exact candidate it
     // was recorded as. The operation view above is read first; `deliver`
@@ -2115,7 +2147,7 @@ fn act(
     let mut token = None;
     if let Some(minted) = minted {
         let (secret, current) =
-            minted.deliver(&deployments.ops, &deployments.objects, &intent, now)?;
+            minted.deliver(&deployments.ops, &deployments.objects, intent, now)?;
         token = Some(secret);
         delivery = Some(current);
     }

@@ -3562,6 +3562,7 @@ async function deliveryTests() {
   const keys = [];
   for (const [error, hint, unknown] of [
     [fail(409, "seed_unrecorded"), /No first database \(seed\) is recorded[\s\S]*seed-writer step[\s\S]*automatically/, false],
+    [fail(409, "pending_validation_read_only"), /select read.*search and graph_read.*unacknowledged key.*Replace/, false],
     [fail(403, "insecure_transport"), /needs HTTPS[\s\S]*cannot bypass this/, false],
     [fail(422, "invalid_input"), /refused the grant/, false],
     [fail(503, "operation_store_unavailable"), /./, true],

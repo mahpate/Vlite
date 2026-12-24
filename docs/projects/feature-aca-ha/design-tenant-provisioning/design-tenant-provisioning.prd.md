@@ -1935,6 +1935,13 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
 
 ### ITEM-010 first encrypted writer under the original Create (partial)
 
+- **Validator delivery:** for a linked encrypted installer, require `read`
+  with only optional `search` and `graph_read` before accepting or applying
+  Issue or Replace. Check the live published grant before acknowledgement.
+  Refuse incompatible grants with `pending_validation_read_only` without
+  consuming a new action key. An older unacknowledged grant can be replaced;
+  evaluate its replacement, not the old permissions. Linked encrypted Creates
+  without an installer retain ordinary grant rules.
 - **Problem:** a second Transfer cannot acquire a tenant already reserved by
   Create. Releasing Create would discard the authority for the original
   credential and seed. A settled bootstrap also used to allow a subsequent

@@ -2201,8 +2201,11 @@ Start with no approvals. The file also accepts the existing `ready` settings.
    resolve the cause and retry with the **same** principal, UUID and body.
    Concurrent duplicates share a per-operation lock. An interrupted manifest
    publication reuses the recorded database; never replace the original key.
-2. Issue the read-only candidate, store its one-time token privately and
-   acknowledge that exact credential. The worker never mints it. Neither
+2. Issue the validator with `read` and optionally `search` or `graph_read`
+   (with graph names). Store its one-time token privately and acknowledge
+   that exact credential. If an older server issued an incompatible key,
+   **Replace** it before acknowledgement. Acknowledged keys cannot be
+   replaced by this flow. The worker never mints the key. Neither
    acknowledgement nor the two flags authorize a fresh ARM create.
 3. Independently review the retained request and its intended resources.
    From authenticated status copy `operation_id` and `request_digest`

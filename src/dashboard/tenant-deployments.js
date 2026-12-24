@@ -174,6 +174,7 @@
   const DELIVERY_UNKNOWN = "If this was Issue or Replace, a candidate may have been recorded without its token reaching this page. Select Check status: if an unacknowledged candidate is listed and you do not hold its token, replace it.";
   const DELIVERY_HINTS = {
     ...DEPLOY_HINTS,
+    pending_validation_read_only: "For this encrypted installer, select read. Only search and graph_read are optional. If Check status shows an unsuitable unacknowledged key, use Replace with the corrected grant before acknowledging it.",
     invalid_input: "The server refused the grant (the first line says why: name, operations, graphs or expiry). Nothing was issued. Fix the grant and try again.",
     operation_generation_stale: "The operation changed after its status was read, so nothing was recorded. Select Check status, then try again.",
     operation_not_provisionable: "This create does not hold an uncancelled, unactivated reservation, so no credential can be delivered for it. Nothing changed.",

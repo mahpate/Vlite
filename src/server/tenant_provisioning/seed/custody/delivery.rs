@@ -1193,17 +1193,24 @@ fn check_validator(
     check_installer_grant(snapshot, intent, &grant)
 }
 
+pub(in crate::server::tenant_provisioning) fn check_installer_ops(
+    ops: credentials::GrantOps,
+) -> Result<(), ApiError> {
+    if !ops.allows(credentials::Op::Read) || !ops.allows_only(projection::READ_ONLY) {
+        return Err(conflict(
+            "pending_validation_read_only",
+            "the installer requires read and permits only search and graph_read in addition",
+        ));
+    }
+    Ok(())
+}
+
 pub(in crate::server::tenant_provisioning) fn check_installer_grant(
     snapshot: &Snapshot,
     intent: &Intent,
     grant: &credentials::Grant,
 ) -> Result<(), ApiError> {
-    if !grant.allows(credentials::Op::Read) || !grant.allows_only(projection::READ_ONLY) {
-        return Err(conflict(
-            "pending_validation_read_only",
-            "the installer needs a read-only candidate with collection read access",
-        ));
-    }
+    check_installer_ops(grant.operations())?;
     snapshot.admit(&intent.tenant_id)
 }
 
