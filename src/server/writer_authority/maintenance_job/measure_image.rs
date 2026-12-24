@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::server::{
+    ApiError,
     authority::{HeadRef, Phase, Record},
     cloud_backup::{self as cloud, Sets, archive::RestorePlan, work::Spool},
     freshness_clock, ops,
@@ -88,7 +89,16 @@ pub(super) fn command(
     if observed.record.epoch != epoch || observed.record.revision != revision {
         return Err(conflict());
     }
-    measure(&authority.sets, &observed, &key, &work, budget, now, trial).map(|(report, _)| report)
+    measure(
+        &authority.sets,
+        &observed,
+        &key,
+        &work,
+        budget,
+        || Ok(now),
+        trial,
+    )
+    .map(|(report, _)| report)
 }
 
 fn conflict() -> String {
@@ -290,7 +300,7 @@ pub(in crate::server) fn measure_encrypted_image(
     key: &crate::EncryptionKey,
     work: &Path,
     budget: u64,
-    now: u64,
+    before_pin: impl FnOnce() -> Result<u64, ApiError>,
     trial: Option<CapacityTrial<'_>>,
 ) -> Result<(Value, Option<CapacityFile>), String> {
     measure(
@@ -299,7 +309,7 @@ pub(in crate::server) fn measure_encrypted_image(
         key,
         work,
         budget,
-        now,
+        before_pin,
         trial.map(Trial::Seed),
     )
 }
@@ -310,7 +320,7 @@ fn measure(
     key: &crate::EncryptionKey,
     work: &Path,
     budget: u64,
-    now: u64,
+    before_pin: impl FnOnce() -> Result<u64, ApiError>,
     trial: Option<Trial<'_>>,
 ) -> Result<(Value, Option<CapacityFile>), String> {
     check_scratch(work)?;
@@ -385,8 +395,14 @@ fn measure(
         if candidate.is_some() {
             scratch.check(scratch.payload, 3)?;
         }
+        // Planning can block on archive reads. Consume live consent only
+        // after the candidate fits, immediately before the first mutation.
         let pin = sets
-            .pin_reader(&head.set_id, "encrypted image exercise", now)
+            .pin_reader(
+                &head.set_id,
+                "encrypted image exercise",
+                before_pin().map_err(restore_error)?,
+            )
             .map_err(restore_error)?;
         let measured = exercise(sets, record, head, &pin.id, key, scratch, plan);
         if let Err(error) = sets.release_reader(&head.set_id, &pin.id) {

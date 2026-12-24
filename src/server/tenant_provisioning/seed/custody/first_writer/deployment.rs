@@ -3,7 +3,7 @@
 use super::*;
 use aca::preflight_evidence::{SuccessorRecord, Usages};
 
-const REVIEW: &str = "successor-deployment-approval.json";
+pub(super) const REVIEW: &str = "successor-deployment-approval.json";
 
 pub(super) fn compute_peak(
     ops: &Operations,

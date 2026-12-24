@@ -2818,7 +2818,10 @@ empty object below; an empty or partial review is refused.
 
 Choose `controller_pending` explicitly: `false` for manual Pending, `true`
 for separately granted controller initialization. The first recorded choice
-is immutable. Install the reviewed file without overwriting an existing one:
+is immutable. To wait for a separate live capacity request, also include
+`"watch_capacity":true` before installing this file. It defaults off and
+does not change the recorded approval. Install the reviewed file without
+overwriting an existing one:
 
 ```sh
 mv -nT -- "$configuration" "tenant-configuration-$op.json" && test ! -e "$configuration"
@@ -2851,7 +2854,7 @@ not amounts to add together. The allowance is shared with the writable
 container layer. These are the same calculations as `capacity_requirements`
 below, not measured free space. Both `qualified` and `deployable` are false.
 No scratch directory is accepted, no witness is published and no app is
-created. The offline measurement is still separate.
+created. Actual measurement requires a separate private request.
 
 On `capacity_review_unbound`, check the original account and retained
 decisions. On `successor_approval_missing`, check for confirmed approval;
@@ -3147,6 +3150,57 @@ This is a candidate for comparison, **not** independent
 approval, effective quota evidence, deployment or a route. `qualified` and
 `deployable` remain false. None of these preclaim steps is available after
 the writer claims the transfer.
+
+**Measure and review while the controller holds the lock.** On Linux/amd64,
+use the dynamic configuration decision with `watch_capacity:true`. Leave
+the publication, transfer and configuration files in place. Independently
+read `successor-approval.json` from the Create's operation prefix and verify
+its contents. Use the digest and ETag from the same read, preserving any
+ETag quotes. Install `tenant-capacity-<operation>.json` atomically under
+the same private file rules, with a 64 KiB limit for the escaped record.
+Replace `step` below with the complete `measure_capacity` object above.
+Use a canonical absolute scratch path outside the admin directory.
+
+```json
+{
+  "schema":"vlite.local-writer-capacity/1", "operation_id":"<create-id>",
+  "configuration_sha256":"<SHA-256 of exact tenant-configuration file bytes>",
+  "approval_version":"<exact configuration approval ETag>",
+  "step":{}
+}
+```
+
+The controller audits the request and checks the candidate before taking
+a temporary reader pin. It creates `tenant-trial-<operation>.json` once,
+then records the SHA-256 of the complete private result in that file before
+publishing `tenant-measured-<operation>.json` without replacement. On
+`tenant_writer_capacity_measured`, verify the result digest and
+`capacity_sha256` against the exact request bytes. Inspect `bootstrap`
+as described above. Restart reuses the result, not a new measurement.
+If the trial is incomplete, the result is missing or the two disagree,
+retain both files and reconcile the archive pin and scratch space. Do
+not remove the trial marker to force a retry.
+
+Only after independently reviewing the result, install a separate private
+`tenant-deployment-<operation>.json` (4,096 bytes maximum). Replace
+`approval` with the entire `bootstrap.deployment_draft` object:
+
+```json
+{
+  "schema":"vlite.local-writer-deployment/1", "operation_id":"<create-id>",
+  "capacity_sha256":"<SHA-256 of exact tenant-capacity file bytes>",
+  "measured_sha256":"<SHA-256 of exact tenant-measured file bytes>",
+  "approval":{}
+}
+```
+
+`tenant_writer_deployment_reviewed` confirms the same create-only approval
+as `approve_deployment` below. Neither decision initializes Pending, sends
+credentials to ACA or authorizes routing. HTTP requests cannot install
+these files. For a refused input, inspect the error and retained state.
+Withdraw the refused capacity or deployment decision and wait for
+`tenant_writer_capacity_waiting` or `tenant_writer_deployment_review_waiting`
+before reinstalling it. Editing in place does not rearm the watch.
 
 **Managed ACA observation (not qualification).** On 2026-12-23, West US 2
 Consumption Job `7d626563c29f40ca9dbf7554655e3e5b` ran the ordinary

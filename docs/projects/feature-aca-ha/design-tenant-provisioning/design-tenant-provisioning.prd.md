@@ -2219,6 +2219,16 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   writer projection. A caller-provided digest is **not** qualification or
   deployment authority. Effective replica quota, workload peaks and
   independent encrypted approval remain outstanding.
+- **Live capacity and deployment review (partial):** `watch_capacity`
+  defaults off in the private configuration decision. The running controller
+  accepts only a separate `measure_capacity` request pinned to that file
+  and the immutable approval bytes and ETag. Consume a durable trial marker
+  before the archive pin; never repeat an interrupted exercise on restart.
+  Publish a private create-only result. Require another decision quoting
+  both file digests and the complete draft before reproducing the capacity
+  file and recording the deployment review. Recheck the original custody,
+  journal, approval version and held files across blocking reads. Neither
+  decision initializes Pending, authorizes ARM dispatch or changes routing.
 - **Managed ACA candidate observation (partial):** Consumption Job
   `7d626563c29f40ca9dbf7554655e3e5b` (2026-12-23, `bc386b02`) used
   the controller identity and Azure Blob storage for paired REST Create,

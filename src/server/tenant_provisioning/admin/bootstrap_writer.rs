@@ -5,9 +5,11 @@ use crate::server::{
     cloud_backup::{AuthMode, Sets, Target, azure},
 };
 use seed::custody::first_writer::{
-    BootstrapStep as Step, DecisionFile, DecisionKind, LocalPending, LocalTransfer, Outcome,
-    PairedConfiguration, Platform, Probe, Request,
+    BootstrapStep as Step, DecisionFile, DecisionKind, LocalCapacity, LocalPending, LocalTransfer,
+    Outcome, PairedConfiguration, Platform, Probe, Request,
 };
+
+mod capacity_watch;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -77,6 +79,7 @@ impl Review {
             policy: &self.policy,
             local_publication: None,
             local_pending: None,
+            local_capacity: None,
         })
     }
 }
@@ -119,6 +122,8 @@ struct ConfigurationDocument {
     publication_sha256: String,
     transfer_sha256: String,
     controller_pending: bool,
+    #[serde(default)]
+    watch_capacity: bool,
     writer_review: Value,
 }
 
@@ -253,6 +258,7 @@ enum Watched {
         publication_sha256: String,
         refused: bool,
     },
+    Capacity(capacity_watch::Watch),
     Done,
 }
 
@@ -269,16 +275,20 @@ impl PublicationWatch {
                     let event = match self.states.get(&self.after) {
                         Some(Watched::Transfer(_)) => "tenant_writer_transfer_failed",
                         Some(Watched::Configuration { .. }) => "tenant_writer_configuration_failed",
+                        Some(Watched::Capacity(watch)) => watch.failure_event(),
                         _ => "tenant_writer_publication_failed",
                     };
-                    log_stderr(
-                        "warn",
-                        "tenant_provisioning",
-                        json!({
-                            "event":event, "operation_id":self.after, "code":error.code
-                        })
-                        .to_string(),
-                    );
+                    let mut failure = json!({
+                        "event":event, "operation_id":self.after, "code":error.code
+                    });
+                    if error.code == "seed_successor_measurement_failed"
+                        && error
+                            .message
+                            .starts_with("maintenance_pin_release_failed: ")
+                    {
+                        failure["recovery"] = json!(error.message);
+                    }
+                    log_stderr("warn", "tenant_provisioning", failure.to_string());
                 }
             }
         }
@@ -350,13 +360,18 @@ impl PublicationWatch {
                 }
                 let result = local_configuration(d, grants, log, op, publication_sha256);
                 *refused = result.is_err();
-                if result? {
+                if let Some(next) = result? {
                     log_stderr(
                         "info",
                         "tenant_provisioning",
                         json!({"event":"tenant_writer_configuration_approved","operation_id":op})
                             .to_string(),
                     );
+                    self.states.insert(op.to_owned(), next);
+                }
+            }
+            Some(Watched::Capacity(watch)) => {
+                if watch.poll(d, grants, log, op)? {
                     self.states.insert(op.to_owned(), Watched::Done);
                 }
             }
@@ -578,14 +593,21 @@ fn local_configuration(
     log: Option<&audit::Log>,
     op: &str,
     publication_sha256: &str,
-) -> Result<bool, ApiError> {
+) -> Result<Option<Watched>, ApiError> {
     if DecisionKind::Configuration.absent(&d.custody()?, op)? {
-        return Ok(false);
+        return Ok(None);
     }
     let intent = load(d, op)?;
     let Some(configuration) = read_configuration(d, grants, &intent, Some(publication_sha256))?
     else {
-        return Ok(false);
+        return Ok(None);
+    };
+    let next = if configuration.doc.watch_capacity {
+        Watched::Capacity(capacity_watch::Watch::new(
+            configuration.file.digest.clone(),
+        ))
+    } else {
+        Watched::Done
     };
     let (grant, decision) = configuration.into_pair();
     let request = grant.request(&intent)?;
@@ -609,7 +631,7 @@ fn local_configuration(
         || Err(proof_refused()),
         None,
     )? {
-        Outcome::ConfigurationApproved => Ok(true),
+        Outcome::ConfigurationApproved => Ok(Some(next)),
         _ => Err(state_invalid()),
     }
 }
@@ -1209,6 +1231,7 @@ pub(super) fn execute_over<'a>(
         policy: &policy,
         local_publication: None,
         local_pending: None,
+        local_capacity: None,
     };
     let action = match &input.step {
         Step::Publish {} => "bootstrap-writer-publish",

@@ -2,8 +2,6 @@
 use super::*;
 use crate::server::unique_json::UniqueJson;
 
-const LIMIT: u64 = 4096;
-
 fn invalid() -> ApiError {
     conflict(
         "local_writer_transfer_invalid",
@@ -16,6 +14,10 @@ pub(in crate::server::tenant_provisioning) enum DecisionKind {
     Publication,
     Transfer,
     Configuration,
+    Capacity,
+    Trial,
+    Measured,
+    Deployment,
     Pending,
 }
 
@@ -27,6 +29,14 @@ pub(in crate::server::tenant_provisioning) struct DecisionFile {
 }
 
 impl DecisionKind {
+    fn limit(self) -> u64 {
+        match self {
+            Self::Capacity => 64 * 1024, // Includes the escaped S8 record.
+            Self::Measured => 128 * 1024,
+            _ => 4096,
+        }
+    }
+
     pub(in crate::server::tenant_provisioning) fn invalid(self) -> ApiError {
         match self {
             Self::Transfer => invalid(),
@@ -37,6 +47,18 @@ impl DecisionKind {
             Self::Configuration => conflict(
                 "local_writer_configuration_invalid",
                 "the private writer configuration must match the original create and local decisions",
+            ),
+            Self::Capacity => conflict(
+                "local_writer_capacity_invalid",
+                "the private capacity request must match the approved writer configuration",
+            ),
+            Self::Trial | Self::Measured => conflict(
+                "local_writer_measurement_unverified",
+                "retain the trial and measurement for reconciliation; do not retry the exercise",
+            ),
+            Self::Deployment => conflict(
+                "local_writer_deployment_invalid",
+                "the private deployment decision must match the measured writer projection",
             ),
             Self::Pending => conflict(
                 "local_writer_pending_invalid",
@@ -53,6 +75,10 @@ impl DecisionKind {
             Self::Publication => "publication",
             Self::Transfer => "transfer",
             Self::Configuration => "configuration",
+            Self::Capacity => "capacity",
+            Self::Trial => "trial",
+            Self::Measured => "measured",
+            Self::Deployment => "deployment",
             Self::Pending => "pending",
         };
         Ok(directory.path.join(format!("tenant-{kind}-{op}.json")))
@@ -84,12 +110,16 @@ impl DecisionKind {
         };
         let meta = file.metadata().map_err(|_| invalid())?;
         let info = facts(&file).map_err(|_| invalid())?;
-        if !meta.is_file() || meta.len() > LIMIT || info.links != 1 || info.private != Some(true) {
+        if !meta.is_file()
+            || meta.len() > self.limit()
+            || info.links != 1
+            || info.private != Some(true)
+        {
             return Err(invalid());
         }
         let mut bytes = Vec::new();
         (&file)
-            .take(LIMIT + 1)
+            .take(self.limit() + 1)
             .read_to_end(&mut bytes)
             .map_err(|_| invalid())?;
         if bytes.len() as u64 != meta.len() {
@@ -104,6 +134,80 @@ impl DecisionKind {
             },
             document,
         )))
+    }
+}
+
+/// Spend the attempt before taking an archive pin. An empty or incomplete
+/// receipt after interruption requires reconciliation, not another download.
+pub(super) struct Trial(File);
+
+impl Trial {
+    pub(super) fn check_work(directory: &Directory, work: &Path) -> Result<(), ApiError> {
+        let invalid = || DecisionKind::Capacity.invalid();
+        let admin = directory.path.canonicalize().map_err(|_| refused())?;
+        if !work.is_absolute()
+            || work.canonicalize().map_err(|_| invalid())? != work
+            || work.starts_with(admin)
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    pub(super) fn begin(directory: &Directory, op: &str) -> Result<Self, ApiError> {
+        let kind = DecisionKind::Trial;
+        if !DecisionKind::Measured.absent(directory, op)? {
+            return Err(kind.invalid());
+        }
+        let file = cloud_backup::create_private_file(&kind.path(directory, op)?)
+            .map_err(|_| kind.invalid())?;
+        file.sync_all()
+            .and_then(|_| directory.handle.sync_all())
+            .map_err(|_| kind.invalid())?;
+        Ok(Self(file))
+    }
+
+    pub(super) fn publish(
+        mut self,
+        directory: &Directory,
+        op: &str,
+        report: &Value,
+        confirm: impl Fn() -> Result<(), ApiError>,
+    ) -> Result<(), ApiError> {
+        let kind = DecisionKind::Measured;
+        let invalid = || kind.invalid();
+        let bytes = serde_json::to_vec(report).map_err(internal)?;
+        if bytes.len() as u64 > kind.limit() {
+            return Err(invalid());
+        }
+        let digest = sha256_hex(&bytes);
+        let mut temp = tempfile::NamedTempFile::new_in(&directory.path).map_err(|_| invalid())?;
+        temp.write_all(&bytes)
+            .and_then(|_| temp.as_file().sync_all())
+            .map_err(|_| invalid())?;
+        self.0
+            .write_all(json!(digest).to_string().as_bytes())
+            .and_then(|_| self.0.sync_all())
+            .map_err(|_| invalid())?;
+        let (trial, saved) = DecisionKind::Trial
+            .read(directory, op)?
+            .ok_or_else(invalid)?;
+        if saved != digest
+            || facts(&self.0).map_err(|_| invalid())?.id
+                != facts(&trial.file).map_err(|_| invalid())?.id
+        {
+            return Err(invalid());
+        }
+        confirm()?;
+        trial.confirm(directory, op)?;
+        temp.persist_noclobber(kind.path(directory, op)?)
+            .map_err(|_| invalid())?;
+        directory.handle.sync_all().map_err(|_| invalid())?;
+        let (file, _) = kind.read(directory, op)?.ok_or_else(invalid)?;
+        if file.digest != digest {
+            return Err(invalid());
+        }
+        Ok(())
     }
 }
 

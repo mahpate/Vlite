@@ -652,6 +652,204 @@ fn watched_pending_requires_current_decisions_and_never_recreates_admission() {
     assert!(reserved_create(&d.objects.read().unwrap().0, &intent));
 }
 
+fn live_capacity_request(
+    op: &str,
+    configuration: &str,
+    acknowledgement: &Value,
+    approval: &(Vec<u8>, String),
+    scratch: &Path,
+) -> Value {
+    let candidate = capacity_trial(
+        &json!({"step":{
+            "acknowledgement":acknowledgement,
+            "work_dir":scratch, "scratch_bytes":128u64 << 20
+        }}),
+        &json!({
+            "exercise":{"platform":{"binary_sha256":crate::server::writer_authority::image::capacity::fresh_binary_sha256().unwrap()}},
+            "requirements":{
+                "approval_sha256":sha256_hex(&approval.0),
+                "restore":{"restored_bytes":96, "segment_bytes":0},
+                "first_write":{"growth_bytes":1u64 << 20}
+            }
+        }),
+    );
+    json!({
+        "schema":"vlite.local-writer-capacity/1", "operation_id":op,
+        "configuration_sha256":sha256_hex(configuration.as_bytes()),
+        "approval_version":approval.1, "step":candidate["step"]
+    })
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn live_capacity_requires_separate_consent_before_deployment_review() {
+    use bootstrap_writer::PublicationWatch;
+    let dir = seed_tests::private_dir();
+    let mut rest = fixture_with(false, Some(TOKEN));
+    let (d, data, _) = pending_controller(&rest, dir.path());
+    let log = audit::Log::open(dir.path()).unwrap();
+    let mut watch = PublicationWatch::default();
+    let (intent, _) = prepare_pending(&mut rest, &d, &log, &mut watch, "live-capacity");
+    let op = &intent.operation_id;
+    let path = |kind: &str| dir.path().join(format!("tenant-{kind}-{op}.json"));
+    let read =
+        |kind: &str| -> Value { serde_json::from_slice(&fs::read(path(kind)).unwrap()).unwrap() };
+    let write = |kind: &str, value: &Value| install_decision(dir.path(), op, kind, value);
+    let approval = d
+        .ops
+        .get(&d.ops.name(op, "successor-approval.json"))
+        .unwrap()
+        .unwrap();
+    let deployment = d.ops.name(op, "successor-deployment-approval.json");
+    let control = d.objects.read().unwrap().1;
+    let journal = d.ops.read_journal(op).unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let mut config = read("configuration");
+    config["watch_capacity"] = json!(true);
+    let mut request = live_capacity_request(
+        op,
+        &config.to_string(),
+        &read("transfer")["acknowledgement"],
+        &approval,
+        scratch.path(),
+    );
+    let restart = || {
+        let mut watch = PublicationWatch::default();
+        for _ in 0..3 {
+            watch.poll(&d, Some(&log)).unwrap();
+        }
+        watch
+    };
+    write("capacity", &request);
+    watch.poll(&d, Some(&log)).unwrap();
+    assert!(!path("measured").exists(), "no opt-in");
+    write("configuration", &config);
+    let mut watch = restart();
+    let rearm = |watch: &mut PublicationWatch, kind: &str| {
+        fs::remove_file(path(kind)).unwrap();
+        watch.poll(&d, Some(&log)).unwrap();
+    };
+    for (field, value) in [
+        ("configuration_sha256", json!("0".repeat(64))),
+        ("approval_version", json!("stale")),
+        ("step", json!({"kind":"publish"})),
+    ] {
+        let mut wrong = request.clone();
+        wrong[field] = value;
+        write("capacity", &wrong);
+        assert!(watch.poll(&d, Some(&log)).is_err());
+        write("capacity", &request);
+        watch.poll(&d, Some(&log)).unwrap();
+        assert!(!path("measured").exists());
+        rearm(&mut watch, "capacity");
+    }
+    write("capacity", &request);
+    assert!(watch.poll(&d, None).is_err());
+    rearm(&mut watch, "capacity");
+    let mut invalid = request.clone();
+    invalid["step"]["binary_sha256"] = json!("0".repeat(64));
+    write("capacity", &invalid);
+    assert_eq!(
+        watch.poll(&d, Some(&log)).unwrap_err().code,
+        "seed_successor_measurement_failed"
+    );
+    assert!(!path("trial").exists(), "rejected before taking a pin");
+    rearm(&mut watch, "capacity");
+    let mut nested = request.clone();
+    let inside = tempfile::tempdir_in(dir.path()).unwrap();
+    nested["step"]["work_dir"] = json!(inside.path());
+    write("capacity", &nested);
+    assert_eq!(
+        watch.poll(&d, Some(&log)).unwrap_err().code,
+        "local_writer_capacity_invalid"
+    );
+    assert!(!path("trial").exists());
+    rearm(&mut watch, "capacity");
+    write("capacity", &request);
+    let name = d.ops.name(op, "successor-approval.json");
+    let (store, key, bytes) = (rest.memory.clone(), name.clone(), approval.0.clone());
+    data.hook(Op::Get, "", move || store.set_raw(&key, &bytes));
+    assert_eq!(
+        watch.poll(&d, Some(&log)).unwrap_err().code,
+        "successor_approval_mismatch"
+    );
+    assert!(!path("trial").exists());
+    rearm(&mut watch, "capacity");
+    request["approval_version"] = json!(d.ops.get(&name).unwrap().unwrap().1);
+    assert_ne!(request["approval_version"], approval.1);
+    write("capacity", &request);
+    watch.poll(&d, Some(&log)).unwrap();
+    let report = read("measured");
+    let measured = &report["bootstrap"];
+    assert_eq!(measured["stage"], "capacity_measured");
+    assert_eq!(measured["qualified"], false);
+    assert_eq!(measured["deployable"], false);
+    assert_eq!(measured["runtime_files"].as_array().unwrap().len(), 6);
+    regenerate_capacity(&request, measured);
+    assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 0);
+    assert!(d.ops.get(&deployment).unwrap().is_none());
+    let saved = fs::read(path("measured")).unwrap();
+    assert_eq!(read("trial"), sha256_hex(&saved));
+    fs::rename(path("measured"), path("retained")).unwrap();
+    assert_eq!(
+        restart().poll(&d, Some(&log)).unwrap_err().code,
+        "local_writer_measurement_unverified"
+    );
+    assert!(
+        !path("measured").exists(),
+        "no second trial after interruption"
+    );
+    write("measured", &json!({}));
+    assert_eq!(
+        restart().poll(&d, Some(&log)).unwrap_err().code,
+        "local_writer_measurement_unverified"
+    );
+    assert_eq!(read("measured"), json!({}));
+    fs::rename(path("retained"), path("measured")).unwrap();
+    let mut watch = restart();
+    watch.poll(&d, Some(&log)).unwrap();
+    assert_eq!(fs::read(path("measured")).unwrap(), saved);
+    let accept = json!({
+        "schema":"vlite.local-writer-deployment/1", "operation_id":op,
+        "capacity_sha256":sha256_hex(request.to_string().as_bytes()),
+        "measured_sha256":sha256_hex(&saved), "approval":measured["deployment_draft"]
+    });
+    let mut wrong = accept.clone();
+    wrong["approval"]["projection_sha256"] = json!("0".repeat(64));
+    write("deployment", &wrong);
+    assert!(watch.poll(&d, Some(&log)).is_err());
+    rearm(&mut watch, "deployment");
+    write("deployment", &accept);
+    let result = path("measured");
+    data.hook(Op::Get, "", move || {
+        let saved = result.with_extension("saved");
+        fs::rename(&result, &saved).unwrap();
+        fs::copy(saved, result).unwrap();
+    });
+    assert!(watch.poll(&d, Some(&log)).is_err());
+    assert!(d.ops.get(&deployment).unwrap().is_none());
+    rearm(&mut watch, "deployment");
+    write("deployment", &accept);
+    watch.poll(&d, Some(&log)).unwrap();
+    let saved = d.ops.get(&deployment).unwrap().unwrap();
+    let approved: Value = serde_json::from_slice(&saved.0).unwrap();
+    assert_eq!(approved["approval"], accept["approval"]);
+    let mut watch = restart();
+    watch.poll(&d, Some(&log)).unwrap();
+    watch.poll(&d, Some(&log)).unwrap();
+    assert_eq!(d.ops.get(&deployment).unwrap().unwrap(), saved);
+    assert_eq!(d.objects.read().unwrap().1, control);
+    assert_eq!(d.ops.read_journal(op).unwrap(), journal);
+    assert!(seed::custody::first_writer::initialization_unused(&d.ops, op).unwrap());
+    assert!(
+        d.ops
+            .get(&d.ops.name(op, "successor-delivery.json"))
+            .unwrap()
+            .is_none()
+    );
+    assert!(matches!(hold_admin_dir(dir.path(), ""), Err(e) if e.code == "admin_dir_busy"));
+}
+
 #[test]
 fn watched_configuration_requires_current_private_review_and_preserves_the_first_decision() {
     use bootstrap_writer::PublicationWatch;
@@ -2445,6 +2643,7 @@ fn encrypted_rest_create_hands_off_its_own_seed_without_releasing_the_slot() {
         policy: &policy,
         local_publication: None,
         local_pending: None,
+        local_capacity: None,
     };
     let meta = Arc::new(Memory::default());
     let data = Arc::new(Memory::default());
@@ -4300,6 +4499,8 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
     let writer_review;
     let capacity_review;
     let live_approval;
+    let live_measurement;
+    let live_deployment;
     let live_revision;
     let spent;
     {
@@ -4518,8 +4719,9 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
                 "successor_approval_missing"
             );
         }
-        let configuration =
-            configuration_decision(&intent, &grant, &decision, &writer_review).to_string();
+        let mut configuration = configuration_decision(&intent, &grant, &decision, &writer_review);
+        configuration["watch_capacity"] = json!(true);
+        let configuration = configuration.to_string();
         let temp = dir.path().join("configuration.tmp");
         fs::write(&temp, &configuration).unwrap();
         fs::set_permissions(&temp, fs::Permissions::from_mode(0o600)).unwrap();
@@ -4592,6 +4794,73 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
         );
         assert!(completed.recv_timeout(PENDING_INTERVAL * 2).is_err());
         assert!(seed::custody::first_writer::initialization_unused(&d.ops, op).unwrap());
+        let scratch = tempfile::tempdir().unwrap();
+        let request = live_capacity_request(
+            op,
+            &configuration,
+            &inspected["acknowledgement"],
+            &live_approval,
+            scratch.path(),
+        );
+        let install = |kind: &str, document: &Value| {
+            let temp = dir.path().join("decision.tmp");
+            fs::write(&temp, document.to_string()).unwrap();
+            fs::set_permissions(&temp, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::rename(temp, dir.path().join(format!("tenant-{kind}-{op}.json"))).unwrap();
+        };
+        let deployment = d.ops.name(op, "successor-deployment-approval.json");
+        let measured = dir.path().join(format!("tenant-measured-{op}.json"));
+        install("capacity", &request);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !measured.exists() {
+            assert!(std::time::Instant::now() < deadline, "no live measurement");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let bytes = fs::read(measured).unwrap();
+        live_measurement = serde_json::from_slice::<Value>(&bytes).unwrap();
+        let report = &live_measurement["bootstrap"];
+        assert_eq!(report["stage"], "capacity_measured");
+        assert_eq!(
+            report["requirements"]["approval_sha256"],
+            capacity_review["approval_sha256"]
+        );
+        regenerate_capacity(&request, report);
+        assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 0);
+        assert!(d.ops.get(&deployment).unwrap().is_none());
+        check_locked();
+        install(
+            "deployment",
+            &json!({
+                "schema":"vlite.local-writer-deployment/1", "operation_id":op,
+                "capacity_sha256":sha256_hex(request.to_string().as_bytes()),
+                "measured_sha256":sha256_hex(&bytes), "approval":report["deployment_draft"]
+            }),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        live_deployment = loop {
+            if let Some(record) = d.ops.get(&deployment).unwrap() {
+                break record;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no live deployment review"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        };
+        assert!(!live_deployment.1.trim().is_empty());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&live_deployment.0).unwrap()["approval"],
+            report["deployment_draft"]
+        );
+        check_locked();
+        assert!(seed::custody::first_writer::initialization_unused(&d.ops, op).unwrap());
+        assert_eq!(
+            connect(&target).unwrap().read_authority().unwrap(),
+            authority
+        );
+        assert_eq!(d.objects.read().unwrap().1, source_version);
+        assert_eq!(d.ops.read_journal(op).unwrap(), settled);
+        assert_eq!(rt.block_on(rest.status(op)), status);
         let pending = pending_decision(&intent, &configuration, &live_approval).to_string();
         let temp = dir.path().join("pending.tmp");
         fs::write(&temp, &pending).unwrap();
@@ -4924,8 +5193,7 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
     }
     let restore = &sized["bootstrap"]["restore"];
     let candidate = capacity_trial(&measure, result);
-    let trial = plan(&candidate).unwrap();
-    let trial = &trial["bootstrap"];
+    let trial = &live_measurement["bootstrap"];
     assert_eq!(trial["stage"], "capacity_measured");
     assert_eq!(trial["requirements"], sized["bootstrap"]);
     assert_eq!(trial["deployable"], false);
@@ -4938,6 +5206,13 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
     let capacity_bytes = regenerate_capacity(&candidate, trial);
     let decision = deployment_request(&candidate, trial);
     let reviewed = plan(&decision).unwrap();
+    assert_eq!(
+        d.ops
+            .get(&d.ops.name(op, "successor-deployment-approval.json"))
+            .unwrap()
+            .unwrap(),
+        live_deployment
+    );
     assert_eq!(reviewed["bootstrap"]["stage"], "deployment_reviewed");
     assert_eq!(reviewed["bootstrap"]["qualified"], false);
     assert_eq!(reviewed["bootstrap"]["deployable"], false);
@@ -5236,6 +5511,7 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
                 },
                 local_publication: None,
                 local_pending: None,
+                local_capacity: None,
             };
             assert!(
                 request
@@ -5481,7 +5757,7 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
                 &key,
                 copy.path(),
                 128 << 20,
-                now(),
+                || Ok(now()),
                 None,
             )
             .unwrap();

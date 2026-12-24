@@ -168,6 +168,14 @@ impl LocalPending {
     }
 }
 
+pub(in crate::server::tenant_provisioning) struct LocalCapacity {
+    pub configuration: PairedConfiguration,
+    pub capacity: DecisionFile,
+    pub approval_sha256: String,
+    pub approval_version: String,
+    pub review_files: Option<[DecisionFile; 3]>,
+}
+
 /// Explicit opt-in to the offline handoff, not approval to run the
 /// retained installer's Azure Files launch as a disposable writer.
 pub(in crate::server::tenant_provisioning) struct Request<'a> {
@@ -177,6 +185,7 @@ pub(in crate::server::tenant_provisioning) struct Request<'a> {
     pub policy: &'a Admitted,
     pub local_publication: Option<&'a DecisionFile>,
     pub local_pending: Option<&'a LocalPending>,
+    pub local_capacity: Option<&'a LocalCapacity>,
 }
 
 pub(in crate::server::tenant_provisioning) enum Platform<'a> {
@@ -778,7 +787,17 @@ impl Request<'_> {
         {
             return Err(mismatch());
         }
+        if let Some(local) = self.local_capacity
+            && (!matches!(
+                (step, &local.review_files),
+                (BootstrapStep::MeasureCapacity { .. }, None)
+                    | (BootstrapStep::ApproveDeployment { .. }, Some(_))
+            ) || ack != Some(&local.configuration.transfer.acknowledgement))
+        {
+            return Err(mismatch());
+        }
         let paired = self.local_pending.is_some()
+            || self.local_capacity.is_some()
             || matches!(
                 step,
                 BootstrapStep::PublishPaired
@@ -811,6 +830,27 @@ impl Request<'_> {
         };
         let confirm_decisions = || {
             self.confirm_pending(d)?;
+            if let Some(local) = self.local_capacity {
+                if ops
+                    .get(&ops.name(op, delivery::SUCCESSOR_INTENT))?
+                    .is_some()
+                    || (local.review_files.is_none()
+                        && ops.get(&ops.name(op, deployment::REVIEW))?.is_some())
+                {
+                    return Err(deployment::changed());
+                }
+                self.local_publication
+                    .ok_or_else(mismatch)?
+                    .confirm(&custody, op)?;
+                local.configuration.transfer.confirm(&custody, intent)?;
+                local.configuration.file.confirm(&custody, op)?;
+                local.capacity.confirm(&custody, op)?;
+                if let Some(files) = &local.review_files {
+                    for file in files {
+                        file.confirm(&custody, op)?;
+                    }
+                }
+            }
             match step {
                 BootstrapStep::TransferPaired(approval)
                 | BootstrapStep::ReviewWriterPaired(approval) => {
@@ -848,7 +888,14 @@ impl Request<'_> {
         };
         // Bracket even the first archive read with the approval version for a live review.
         let live_sizing = matches!(step, BootstrapStep::ReviewSizingPaired { .. });
-        let sizing_approval = live_sizing.then(read_approval).transpose()?;
+        let live_review = live_sizing || self.local_capacity.is_some();
+        let live_approval = live_review.then(read_approval).transpose()?;
+        if let Some(local) = self.local_capacity {
+            let (bytes, version) = live_approval.as_ref().ok_or_else(approval_mismatch)?;
+            if local.approval_version != *version || local.approval_sha256 != sha256_hex(bytes) {
+                return Err(approval_mismatch());
+            }
+        }
         let sets = connect(&bound.archive)?;
         let (store, prefix) = sets.coordination();
         if prefix != bound.archive.prefix {
@@ -1237,7 +1284,7 @@ impl Request<'_> {
                 confirm()?;
                 let (current, version) = ops.read_journal(op)?;
                 if current != journal
-                    || ((self.local_pending.is_some() || live_sizing)
+                    || ((self.local_pending.is_some() || live_review)
                         && (version != journal_version
                             || version.as_deref().is_none_or(|v| v.trim().is_empty())))
                     || custody.recorded_files(ops, &bound)? != files
@@ -1289,7 +1336,7 @@ impl Request<'_> {
                 })
             };
             let held = match step {
-                BootstrapStep::ReviewSizingPaired { .. } => sizing_approval,
+                _ if live_review => live_approval,
                 BootstrapStep::CapacityRequirements { .. }
                 | BootstrapStep::ApproveDeployment { .. }
                 | BootstrapStep::PreflightWriter(_)
@@ -1484,7 +1531,11 @@ impl Request<'_> {
                     }
                     if let Some(held) = &held {
                         let controller = check_mode(&draft, &held.0)?;
-                        if let BootstrapStep::ReviewSizingPaired { decision, .. } = step
+                        let local_configuration = match step {
+                            BootstrapStep::ReviewSizingPaired { decision, .. } => Some(decision),
+                            _ => self.local_capacity.map(|local| &local.configuration),
+                        };
+                        if let Some(decision) = local_configuration
                             && (decision.controller_pending != controller
                                 || decision.review != preview())
                         {
@@ -1740,15 +1791,20 @@ impl Request<'_> {
                             };
                             recheck()?;
                             check_approval()?;
+                            if self.local_capacity.is_some() {
+                                local_transfer::Trial::check_work(&custody, work_dir)?;
+                            }
+                            let mut attempt = None;
+                            let before_pin = || {
+                                if self.local_capacity.is_some() {
+                                    confirm()?;
+                                    attempt = Some(local_transfer::Trial::begin(&custody, op)?);
+                                }
+                                Ok::<_, ApiError>(unix_ms())
+                            };
                             let (exercise, candidate) =
                                 crate::server::writer_authority::measure_encrypted_image(
-                                    &sets,
-                                    &before,
-                                    &key,
-                                    work_dir,
-                                    budget,
-                                    unix_ms(),
-                                    trial,
+                                    &sets, &before, &key, work_dir, budget, before_pin, trial,
                                 )
                                 .map_err(measurement_failed)?;
                             let mut report = json!({
@@ -1779,6 +1835,15 @@ impl Request<'_> {
                                 report["expected_writer_projection"] = projection;
                                 report["deployment_draft"] =
                                     serde_json::to_value(review).map_err(internal)?;
+                            }
+                            if let (Some(attempt), Some(local)) = (attempt, self.local_capacity) {
+                                let result = json!({
+                                    "schema":"vlite.local-writer-measured/1",
+                                    "operation_id":op, "tenant_id":tenant,
+                                    "capacity_sha256":local.capacity.digest,
+                                    "bootstrap":report,
+                                });
+                                attempt.publish(&custody, op, &result, confirm)?;
                             }
                             report
                         } else {
