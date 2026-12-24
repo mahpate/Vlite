@@ -26,14 +26,20 @@ pub(super) fn compute_peak(
     Ok(json!({"apps":peak.apps,"cores_milli":peak.cores_milli,"memory_mib":peak.memory_mib}))
 }
 
-/// No production constructor until encrypted capacity and platform
-/// admission can be proven independently of the operator's request. Its
-/// writer key delivery binds only in its locked `environment`
-/// ([`worker::successor_delivery`]).
+pub(super) fn unqualified() -> ApiError {
+    conflict(
+        "encrypted_capacity_unqualified",
+        "operator review cannot replace independent encrypted capacity and platform admission",
+    )
+}
+
+/// Authorizes only a Pending launch. The bound transport checks live
+/// isolation; the writer independently checks its own volume before claim.
 pub(in crate::server::tenant_provisioning) struct Admission<'a> {
     digest: &'a str,
     version: &'a str,
     environment: worker::Environment<'a>,
+    pending: Option<(&'a Directory, &'a Path, &'a CapacityFile)>,
     /// Test-only: a recorder serving in place of the bound transport.
     #[cfg(all(test, target_os = "linux"))]
     recorded: Option<(&'a dyn delivery::Transport, &'a dyn Usages)>,
@@ -57,33 +63,31 @@ impl<'a> Admission<'a> {
                 controller: "",
                 simulated: None,
             },
+            pending: None,
             recorded: Some((transport, usages)),
-        }
-    }
-
-    /// The production binding of the locked `admin_dir` and `controller`,
-    /// with only `simulated`'s endpoints and isolation evidence.
-    pub(in crate::server::tenant_provisioning) fn simulated(
-        digest: &'a str,
-        version: &'a str,
-        admin_dir: &'a std::path::Path,
-        controller: &'a str,
-        simulated: &'a worker::Simulated,
-    ) -> Self {
-        Self {
-            digest,
-            version,
-            environment: worker::Environment {
-                admin_dir,
-                controller,
-                simulated: Some(simulated),
-            },
-            recorded: None,
         }
     }
 }
 
-impl Admission<'_> {
+impl<'a> Admission<'a> {
+    pub(super) fn pending(
+        environment: worker::Environment<'a>,
+        digest: &'a str,
+        version: &'a str,
+        custody: &'a Directory,
+        work_dir: &'a Path,
+        capacity: &'a CapacityFile,
+    ) -> Self {
+        Self {
+            digest,
+            version,
+            environment,
+            pending: Some((custody, work_dir, capacity)),
+            #[cfg(all(test, target_os = "linux"))]
+            recorded: None,
+        }
+    }
+
     /// Serves `writer`'s own sealed transport to `deliver`.
     fn deliver<T>(
         &self,
@@ -226,10 +230,7 @@ impl Reviewed {
         if expected != self.digest {
             return Err(changed());
         }
-        let admitted = admission.ok_or_else(|| conflict(
-            "encrypted_capacity_unqualified",
-            "operator review cannot replace independent encrypted capacity and platform admission",
-        ))?;
+        let admitted = admission.ok_or_else(unqualified)?;
         if admitted.digest != self.digest || admitted.version != self.version {
             return Err(changed());
         }
@@ -255,7 +256,17 @@ impl Reviewed {
         check()?;
         let record = self.intent(intent)?;
         let delivered = admitted.deliver(&writer, |arm, evidence, usages| {
-            writer.deliver(ops, arm, &record, evidence, usages, check)
+            let before_create = || {
+                #[cfg(all(test, target_os = "linux"))]
+                if admitted.recorded.is_some() {
+                    return Ok(());
+                }
+                let (custody, path, file) = admitted.pending.ok_or_else(unqualified)?;
+                evidence.check_pending_image(&self.approval.image, &self.approval.binary_sha256)?;
+                local_transfer::Trial::check_work(custody, path)?;
+                file.check_pending_storage(path).map_err(|_| unqualified())
+            };
+            writer.deliver(ops, arm, &record, (evidence, usages), before_create, check)
         })?;
         let stage = match delivered {
             delivery::Delivery::Dispatched => "writer_dispatched",

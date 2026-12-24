@@ -24,6 +24,42 @@ fn profile() -> CapacityFile {
     CapacityFile::parse(&serde_json::to_vec(&input()).unwrap()).unwrap()
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn pending_allocation_checks_the_opened_volume_and_leaves_no_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap();
+    let mut file = profile();
+    file.measurement_profile_id = PENDING_PROFILE.into();
+    file.budget_bytes = 128 << 20;
+    file.free_reserve_bytes = 8 << 20;
+    file.platform = observe_platform(&path).unwrap();
+    for change in 0..5 {
+        let mut wrong = file.clone();
+        match change {
+            0 => wrong.measurement_profile_id = "legacy".into(),
+            1 => wrong.budget_bytes -= 1,
+            2 => wrong.free_reserve_bytes -= 1,
+            3 => wrong.platform.binary_sha256 = "0".repeat(64),
+            _ => wrong.platform.filesystem = "tmpfs".into(),
+        }
+        assert!(wrong.check_pending_storage(&path).is_err());
+    }
+    if file.platform.filesystem == "ext4" {
+        file.check_pending_storage(&path).unwrap();
+        let alias = tempfile::tempdir().unwrap();
+        let link = alias.path().join("alias");
+        std::os::unix::fs::symlink(path.parent().unwrap(), &link).unwrap();
+        assert!(
+            file.check_pending_storage(&link.join(path.file_name().unwrap()))
+                .is_err()
+        );
+    } else {
+        assert!(file.check_pending_storage(&path).is_err());
+    }
+    assert_eq!(fs::read_dir(path).unwrap().count(), 0);
+}
+
 #[test]
 fn parser_requires_all_fields_and_integer_numbers_at_every_level() {
     let original = input();

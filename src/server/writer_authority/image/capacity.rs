@@ -21,6 +21,7 @@ use crate::server::{
 };
 
 pub(in crate::server) const CAPACITY_SCHEMA: &str = "vlite.writer-image-capacity/1";
+pub(in crate::server) const PENDING_PROFILE: &str = "aca-pending-v1";
 pub(in crate::server) const MAX_CAPACITY_FILE_BYTES: u64 = 16 * 1024;
 pub(in crate::server) const CAPACITY_DIR: &str = "capacity-v1";
 pub(in crate::server::writer_authority) const MAX_LEDGER_BYTES: u64 = 1024 * 1024;
@@ -150,6 +151,55 @@ impl CapacityFile {
 
     pub(in crate::server) fn check_platform(&self, root: &Root) -> Evidence<()> {
         self.check_platform_path(root.path())
+    }
+
+    /// One bounded allocation, never a search for the filesystem's limit.
+    /// This proves present fit only; the ledger still checks every reservation.
+    pub(in crate::server) fn check_pending_storage(&self, path: &Path) -> Evidence<()> {
+        if self.measurement_profile_id != PENDING_PROFILE
+            || self.platform.filesystem != "ext4"
+            || self.budget_bytes != 128 << 20
+            || self.free_reserve_bytes != 8 << 20
+            || fresh_binary_sha256().as_ref() != Some(&self.platform.binary_sha256)
+        {
+            return Err(Unknown::Invalid("unsupported Pending writer capacity"));
+        }
+        self.check_platform_path(path)?;
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        return Err(Unknown::Invalid("Linux amd64 is required"));
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
+            let bytes = self.budget_bytes + self.free_reserve_bytes;
+            let root = open_root(path)?;
+            let opened = format!("/proc/self/fd/{}", root.as_raw_fd());
+            if !fs::read_link(&opened).is_ok_and(|actual| actual == path) {
+                return Err(Unknown::Invalid("Pending storage path changed"));
+            }
+            let stat = opened_statfs(&root)?;
+            if stat.f_type != libc::EXT4_SUPER_MAGIC
+                || stat.f_bsize <= 0
+                || stat.f_bavail.saturating_mul(stat.f_bsize as u64) < 2 * bytes
+            {
+                return Err(Unknown::Capacity);
+            }
+            // An unnamed file on the opened volume cannot survive process death.
+            let file = tempfile::tempfile_in(opened)
+                .map_err(|_| Unknown::Unreadable("Pending allocation file"))?;
+            // SAFETY: the fd is live and the fixed length fits Linux off_t.
+            if unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, bytes as libc::off_t) } != 0 {
+                return Err(Unknown::Capacity);
+            }
+            file.sync_all().map_err(|_| Unknown::Persistence)?;
+            let metadata = file.metadata().map_err(|_| Unknown::Persistence)?;
+            if metadata.nlink() != 0
+                || metadata.len() != bytes
+                || metadata.blocks().saturating_mul(512) < bytes
+            {
+                return Err(Unknown::Capacity);
+            }
+            Ok(())
+        }
     }
 
     fn check_platform_path(&self, root: &Path) -> Evidence<()> {

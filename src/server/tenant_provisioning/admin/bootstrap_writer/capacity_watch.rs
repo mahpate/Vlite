@@ -1,5 +1,8 @@
-//! A measurement request is not consent to record a deployment review.
+//! Measurement and v1 review never authorize a launch. A v2 decision
+//! additionally requires the separate, live Pending grant.
 use super::*;
+use crate::server::writer_authority::image::capacity::PENDING_PROFILE;
+use seed::custody::first_writer::ReviewedWriter;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -11,23 +14,29 @@ struct Document {
     step: Step,
 }
 
-pub(super) struct Watch {
+pub(in crate::server::tenant_provisioning::admin) struct Watch {
     configuration_sha256: String,
     measured_sha256: Option<String>,
+    reviewed_v1: Option<String>,
+    launching: bool,
     refused: bool,
 }
 
 impl Watch {
-    pub(super) fn new(configuration_sha256: String) -> Self {
+    pub(in crate::server::tenant_provisioning::admin) fn new(configuration_sha256: String) -> Self {
         Self {
             configuration_sha256,
             measured_sha256: None,
+            reviewed_v1: None,
+            launching: false,
             refused: false,
         }
     }
 
     pub(super) fn failure_event(&self) -> &'static str {
-        if self.measured_sha256.is_some() {
+        if self.launching {
+            "tenant_writer_delivery_failed"
+        } else if self.measured_sha256.is_some() {
             "tenant_writer_deployment_review_failed"
         } else {
             "tenant_writer_capacity_failed"
@@ -40,6 +49,29 @@ impl Watch {
         grants: &WriterPublications,
         log: Option<&audit::Log>,
         op: &str,
+    ) -> Result<bool, ApiError> {
+        let (admin_dir, _) = d.locked_admin.as_ref().ok_or_else(state_invalid)?;
+        self.poll_over(
+            d,
+            log,
+            op,
+            worker::Environment {
+                admin_dir,
+                controller: &grants.controller,
+                #[cfg(test)]
+                simulated: None,
+            },
+            |t| controller_archive(d, t, &grants.controller),
+        )
+    }
+
+    pub(in crate::server::tenant_provisioning::admin) fn poll_over(
+        &mut self,
+        d: &Deployments,
+        log: Option<&audit::Log>,
+        op: &str,
+        environment: worker::Environment<'_>,
+        connect: impl Fn(&Target) -> Result<Sets, ApiError>,
     ) -> Result<bool, ApiError> {
         let kind = if self.measured_sha256.is_some() {
             DecisionKind::Deployment
@@ -69,7 +101,8 @@ impl Watch {
         if self.refused {
             return Ok(false);
         }
-        let result = self.advance(d, grants, log, op, &directory);
+        self.launching = false;
+        let result = self.advance(d, log, op, &directory, environment, connect);
         self.refused = result.is_err();
         result
     }
@@ -77,11 +110,26 @@ impl Watch {
     fn advance(
         &mut self,
         d: &Deployments,
-        grants: &WriterPublications,
         log: Option<&audit::Log>,
         op: &str,
         directory: &seed::custody::Directory,
+        environment: worker::Environment<'_>,
+        connect: impl Fn(&Target) -> Result<Sets, ApiError>,
     ) -> Result<bool, ApiError> {
+        let grants = d.writer_publications.as_ref().ok_or_else(state_invalid)?;
+        // A later v2 decision may opt in without restarting the controller.
+        // Don't re-audit or access Blob for an unchanged review-only decision.
+        let decision = if self.measured_sha256.is_some() {
+            let Some(decision) = DecisionKind::Deployment.read(directory, op)? else {
+                return Ok(false);
+            };
+            if self.reviewed_v1.as_ref() == Some(&decision.0.digest) {
+                return Ok(false);
+            }
+            Some(decision)
+        } else {
+            None
+        };
         let invalid = || DecisionKind::Capacity.invalid();
         let (capacity, value) = DecisionKind::Capacity
             .read(directory, op)?
@@ -93,11 +141,13 @@ impl Watch {
             record,
             record_sha256,
             binary_sha256,
+            work_dir,
             ..
         } = &doc.step
         else {
             return Err(invalid());
         };
+        let work_dir = work_dir.clone();
         let intent = load(d, op)?;
         let config = read_configuration(d, grants, &intent, None)?.ok_or_else(invalid)?;
         if !config.doc.watch_capacity
@@ -139,83 +189,117 @@ impl Watch {
         event["capacity_sha256"] = json!(local.capacity.digest);
         event["configuration_sha256"] = json!(local.configuration.file.digest);
         event["approval_sha256"] = json!(local.approval_sha256);
-        let step = if let Some((measured, report)) = DecisionKind::Measured.read(directory, op)? {
-            let unverified = || DecisionKind::Measured.invalid();
-            let (trial, digest) = DecisionKind::Trial
-                .read(directory, op)?
-                .ok_or_else(unverified)?;
-            let result = &report["bootstrap"];
-            let draft = &result["deployment_draft"];
-            if digest != measured.digest
-                || report["schema"] != "vlite.local-writer-measured/1"
-                || report["operation_id"] != op
-                || report["tenant_id"] != intent.tenant_id
-                || report["capacity_sha256"] != local.capacity.digest
-                || result["stage"] != "capacity_measured"
-                || result["qualified"] != false
-                || result["deployable"] != false
-                || draft["configuration_sha256"] != *approval_sha256
-                || draft["binary_sha256"] != *binary_sha256
-                || draft["record_sha256"] != *record_sha256
-            {
-                return Err(unverified());
-            }
-            let Some(expected) = &self.measured_sha256 else {
-                // On restart, never re-pin or replace an existing measurement.
-                self.measured_sha256 = Some(measured.digest);
-                return Ok(false);
+        let mut launch = false;
+        let mut step =
+            if let Some((measured, report)) = DecisionKind::Measured.read(directory, op)? {
+                let unverified = || DecisionKind::Measured.invalid();
+                let (trial, digest) = DecisionKind::Trial
+                    .read(directory, op)?
+                    .ok_or_else(unverified)?;
+                let result = &report["bootstrap"];
+                let draft = &result["deployment_draft"];
+                if digest != measured.digest
+                    || report["schema"] != "vlite.local-writer-measured/1"
+                    || report["operation_id"] != op
+                    || report["tenant_id"] != intent.tenant_id
+                    || report["capacity_sha256"] != local.capacity.digest
+                    || result["stage"] != "capacity_measured"
+                    || result["qualified"] != false
+                    || result["deployable"] != false
+                    || draft["configuration_sha256"] != *approval_sha256
+                    || draft["binary_sha256"] != *binary_sha256
+                    || draft["record_sha256"] != *record_sha256
+                {
+                    return Err(unverified());
+                }
+                let Some(expected) = &self.measured_sha256 else {
+                    // On restart, never re-pin or replace an existing measurement.
+                    self.measured_sha256 = Some(measured.digest);
+                    return Ok(false);
+                };
+                let refused = || DecisionKind::Deployment.invalid();
+                let (decision, value) = decision.ok_or_else(refused)?;
+                let mut required = json!({
+                    "schema":"vlite.local-writer-deployment/1", "operation_id":op,
+                    "capacity_sha256":local.capacity.digest, "measured_sha256":expected,
+                    "approval":draft,
+                });
+                launch = value["schema"] == "vlite.local-writer-deployment/2";
+                if launch {
+                    required["schema"] = json!("vlite.local-writer-deployment/2");
+                    required["launch"] = json!(PENDING_PROFILE);
+                    if !Renewal::watched(d, op) || !local.configuration.controller_pending {
+                        return Err(refused());
+                    }
+                }
+                if measured.digest != *expected || value != required {
+                    return Err(refused());
+                }
+                event["measured_sha256"] = json!(expected);
+                event["decision_sha256"] = json!(decision.digest);
+                local.review_files = Some([trial, measured, decision]);
+                Step::ApproveDeployment {
+                    acknowledgement: acknowledgement.clone(),
+                    record: record.clone(),
+                    measurement_line: result["exercise"]["capacity_trial"]["measurement_line"]
+                        .as_str()
+                        .ok_or_else(unverified)?
+                        .to_owned(),
+                    approval: serde_json::from_value(draft.clone()).map_err(|_| unverified())?,
+                }
+            } else {
+                if reviewing || !DecisionKind::Trial.absent(directory, op)? {
+                    return Err(DecisionKind::Measured.invalid());
+                }
+                doc.step
             };
-            let refused = || DecisionKind::Deployment.invalid();
-            let (decision, value) = DecisionKind::Deployment
-                .read(directory, op)?
-                .ok_or_else(refused)?;
-            if measured.digest != *expected
-                || value
-                    != json!({
-                        "schema":"vlite.local-writer-deployment/1", "operation_id":op,
-                        "capacity_sha256":local.capacity.digest, "measured_sha256":expected,
-                        "approval":draft,
-                    })
-            {
-                return Err(refused());
+        let renewal;
+        let version;
+        let mut platform = None;
+        if launch && let Some((input, etag)) = ReviewedWriter::pending(&d.ops, &intent, &step)? {
+            self.launching = true;
+            if seed::custody::first_writer::initialization_unused(&d.ops, op)? {
+                return Ok(false);
             }
-            event["measured_sha256"] = json!(expected);
-            event["decision_sha256"] = json!(decision.digest);
-            local.review_files = Some([trial, measured, decision]);
-            Step::ApproveDeployment {
-                acknowledgement: acknowledgement.clone(),
-                record: record.clone(),
-                measurement_line: result["exercise"]["capacity_trial"]["measurement_line"]
-                    .as_str()
-                    .ok_or_else(unverified)?
-                    .to_owned(),
-                approval: serde_json::from_value(draft.clone()).map_err(|_| unverified())?,
+            renewal = Renewal::local(d, op)?.ok_or_else(|| DecisionKind::Pending.invalid())?;
+            let pending = renewal.local.as_deref().ok_or_else(state_invalid)?;
+            if pending.configuration.digest != self.configuration_sha256 {
+                return Err(DecisionKind::Pending.invalid());
             }
-        } else {
-            if reviewing || !DecisionKind::Trial.absent(directory, op)? {
-                return Err(DecisionKind::Measured.invalid());
-            }
-            doc.step
-        };
+            request.local_pending = Some(pending);
+            version = etag;
+            platform = Some(Platform::Pending {
+                environment,
+                review_version: &version,
+                work_dir: &work_dir,
+            });
+            event["action"] = json!("bootstrap-writer-deliver");
+            event["pending_sha256"] = json!(pending.decision.digest);
+            step = Step::DeliverWriter(input);
+        }
         let failed = || internal("cannot audit the local writer capacity decision");
         log.ok_or_else(failed)?
             .append(event, true)
             .map_err(|_| failed())?;
         request.local_capacity = Some(&local);
-        let Outcome::Plan(plan) = request.execute(
-            d,
-            &step,
-            None,
-            |t| controller_archive(d, t, &grants.controller),
-            || Err(proof_refused()),
-            None,
-        )?
+        let Outcome::Plan(plan) =
+            request.execute(d, &step, None, connect, || Err(proof_refused()), platform)?
         else {
             return Err(state_invalid());
         };
-        let event = if reviewing {
+        let event = if matches!(step, Step::DeliverWriter(_)) {
+            match plan["stage"].as_str() {
+                Some("writer_dispatched") => "tenant_writer_dispatched",
+                Some("writer_names_present") => "tenant_writer_names_present",
+                _ => return Err(state_invalid()),
+            }
+        } else if reviewing {
             if plan["stage"] != "deployment_reviewed" {
                 return Err(state_invalid());
+            }
+            if !launch && local.configuration.controller_pending && Renewal::watched(d, op) {
+                let [_, _, decision] = local.review_files.as_ref().ok_or_else(state_invalid)?;
+                self.reviewed_v1 = Some(decision.digest.clone());
             }
             "tenant_writer_deployment_reviewed"
         } else {
@@ -236,6 +320,7 @@ impl Watch {
             })
             .to_string(),
         );
-        Ok(reviewing)
+        Ok(matches!(step, Step::DeliverWriter(_))
+            || (reviewing && !launch && self.reviewed_v1.is_none()))
     }
 }

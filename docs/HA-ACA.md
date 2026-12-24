@@ -3368,15 +3368,49 @@ removed three data and 28 coordination entries, verified both prefixes
 empty and retired the Job. This does not establish standing permission,
 effective disk quota, a serving writer or a tenant route.
 
-**Writer delivery is not enabled on Azure.** The separate `deliver_writer`
-step uses the same fields with only `kind` changed. Missing or changed
-review evidence is refused, not repaired. Even after a successful preflight,
-delivery returns `encrypted_capacity_unqualified` without writing a delivery
-intent or contacting ARM. There is no request flag to qualify capacity,
-choose an actuator or supply credentials.
+**Start only a Pending writer (controller only, not yet verified on ACA).**
+The CLI `deliver_writer` step still refuses `encrypted_capacity_unqualified`
+after a successful preflight. Neither a dashboard Create nor the v1 review
+authorizes dispatch. For a new sequence-zero seed, enable `watch_writer_pending`,
+`controller_pending` and `watch_capacity` as described above. Use a
+`measure_capacity` record with `measurement_profile_id` `aca-pending-v1`,
+`budget_bytes` 134217728 and `free_reserve_bytes` 8388608. The generated
+writer must have a nominal Consumption allowance of at least 2 GiB.
 
-The connected rehearsal supplies test admission, loopback ARM and identity
-endpoints, and simulated isolation evidence. The writer adapter binds the
+In `tenant-provisioning/preflight.json`, set `qualification.images` to
+exactly one digest-pinned writer image and `qualification.pending_writer_binary_sha256`
+to the SHA-256 of its `vlite-server` binary (64 lowercase hex digits).
+The controller must run the same binary. Keep the separate private Pending
+decision in place for initialization and renewal. After reviewing the
+measurement, install the following **instead of** v1, or atomically replace
+the v1 decision at the same path without restarting the controller:
+
+```json
+{
+  "schema":"vlite.local-writer-deployment/2", "operation_id":"<create-id>",
+  "capacity_sha256":"<SHA-256 of exact tenant-capacity file bytes>",
+  "measured_sha256":"<SHA-256 of exact tenant-measured file bytes>",
+  "approval":{}, "launch":"aca-pending-v1"
+}
+```
+
+Replace `approval` with the complete `bootstrap.deployment_draft` as for
+v1. If necessary, the controller records that review first. It waits for
+initialization, then requires the original review and ETag, current
+Pending decision and published witness. An unchanged v1 stays idle.
+Withdrawing a refused decision rearms the watch as described above; it
+does not undo a consumed delivery intent.
+
+Before a new dispatch the controller rechecks the canonical scratch path
+outside the admin directory. Both there and on the writer's own `EmptyDir`
+before attempt registration, Linux/amd64 must report ext4 and at least
+272 MiB available. Each process allocates, syncs and checks 136 MiB in
+an unnamed file, then drops the file. This checks space **at startup**,
+not a lifetime reservation or an enforced replica quota. Restore and
+write budgets and synchronous archive-before-ack still apply.
+
+The connected rehearsal uses this controller path with loopback ARM and
+identity endpoints and simulated isolation evidence. The writer adapter binds the
 original operation and reserved app to the reviewed launch and hashes of
 the six regenerated files. It requires a proven actuator and a resource
 group that contains the app. The controller's live isolation check uses
@@ -3403,7 +3437,7 @@ and Azure can still process a request after that window closes.
 
 The intent contains no secret values. Once it exists, even a late local
 refusal or lost response leaves retries limited to reading the original
-app. Readback does not require spare rollout quota or another usage read;
+app. Readback does not require scratch allocation, spare rollout quota or another usage read;
 the existing isolation and custody checks still apply.
 Treat `writer_key_delivery_unconfirmed` as unresolved. Never delete
 the intent to retry a create.

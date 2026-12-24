@@ -683,6 +683,7 @@ fn live_capacity_request(
 #[test]
 #[cfg(target_arch = "x86_64")]
 fn live_capacity_requires_separate_consent_before_deployment_review() {
+    use crate::server::writer_authority::image::capacity::PENDING_PROFILE;
     use bootstrap_writer::PublicationWatch;
     let dir = seed_tests::private_dir();
     let mut rest = fixture_with(false, Some(TOKEN));
@@ -829,11 +830,31 @@ fn live_capacity_requires_separate_consent_before_deployment_review() {
     assert!(watch.poll(&d, Some(&log)).is_err());
     assert!(d.ops.get(&deployment).unwrap().is_none());
     rearm(&mut watch, "deployment");
-    write("deployment", &accept);
+    let mut launch = accept.clone();
+    launch["schema"] = json!("vlite.local-writer-deployment/2");
+    launch["launch"] = json!(PENDING_PROFILE);
+    write("deployment", &launch);
     watch.poll(&d, Some(&log)).unwrap();
     let saved = d.ops.get(&deployment).unwrap().unwrap();
     let approved: Value = serde_json::from_slice(&saved.0).unwrap();
     assert_eq!(approved["approval"], accept["approval"]);
+    watch.poll(&d, None).unwrap();
+    write("deployment", &accept);
+    watch.poll(&d, Some(&log)).unwrap();
+    // Review-only must stay idle, but the same running watcher must still
+    // notice an explicit switch to Pending launch.
+    watch.poll(&d, None).unwrap();
+    launch["launch"] = json!("active");
+    write("deployment", &launch);
+    assert_eq!(
+        watch.poll(&d, Some(&log)).unwrap_err().code,
+        "local_writer_deployment_invalid"
+    );
+    rearm(&mut watch, "deployment");
+    launch["launch"] = json!(PENDING_PROFILE);
+    write("deployment", &launch);
+    watch.poll(&d, None).unwrap(); // Still waiting for separate initialization.
+    write("deployment", &accept);
     let mut watch = restart();
     watch.poll(&d, Some(&log)).unwrap();
     watch.poll(&d, Some(&log)).unwrap();
@@ -2446,7 +2467,7 @@ fn capacity_trial(measure: &Value, measured: &Value) -> Value {
     );
     let proposed = json!({
         "schema":"vlite.s8-capacity-record/1",
-        "measurement_profile_id":"unqualified-test-only.encrypted-trial.item-010",
+        "measurement_profile_id":crate::server::writer_authority::image::capacity::PENDING_PROFILE,
         "budget_bytes":128u64 << 20,
         "overhead_bytes":2u64 << 20,
         "free_reserve_bytes":8u64 << 20,
@@ -4532,6 +4553,7 @@ fn exercise_create(deployment: &str, ordinary: bool) {
     let live_deployment;
     let live_revision;
     let spent;
+    let live_scratch = tempfile::tempdir().unwrap();
     {
         let d = Arc::new(with_pending_watch(admin));
         assert!(
@@ -4823,13 +4845,12 @@ fn exercise_create(deployment: &str, ordinary: bool) {
         );
         assert!(completed.recv_timeout(PENDING_INTERVAL * 2).is_err());
         assert!(seed::custody::first_writer::initialization_unused(&d.ops, op).unwrap());
-        let scratch = tempfile::tempdir().unwrap();
         let request = live_capacity_request(
             op,
             &configuration,
             &inspected["acknowledgement"],
             &live_approval,
-            scratch.path(),
+            live_scratch.path(),
         );
         let install = |kind: &str, document: &Value| {
             let temp = dir.path().join("decision.tmp");
@@ -4854,7 +4875,7 @@ fn exercise_create(deployment: &str, ordinary: bool) {
             capacity_review["approval_sha256"]
         );
         regenerate_capacity(&request, report);
-        assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(live_scratch.path()).unwrap().count(), 0);
         assert!(d.ops.get(&deployment).unwrap().is_none());
         check_locked();
         install(
@@ -5400,62 +5421,139 @@ fn exercise_create(deployment: &str, ordinary: bool) {
     assert_eq!(d.ops.journal(op).unwrap(), journal);
     assert_eq!(d.objects.read().unwrap().1, control_version);
     let desired = &writer["bootstrap"]["plan"];
-    let review_name = d.ops.name(op, "successor-deployment-approval.json");
-    let (record, version) = d.ops.get(&review_name).unwrap().unwrap();
     let dispatch_name = d.ops.name(op, "successor-delivery.json");
     assert!(d.ops.get(&dispatch_name).unwrap().is_none());
-    let digest = sha256_hex(&record);
     let admin_dir = d.locked_admin.as_ref().unwrap().0.clone();
+    let decision = |kind: &str| admin_dir.join(format!("tenant-{kind}-{op}.json"));
+    let review_only: Value =
+        serde_json::from_slice(&fs::read(decision("deployment")).unwrap()).unwrap();
+    let mut launch = review_only.clone();
+    launch["schema"] = json!("vlite.local-writer-deployment/2");
+    launch["launch"] = json!(image::capacity::PENDING_PROFILE);
+    let config_digest = sha256_hex(&fs::read(decision("configuration")).unwrap());
     let execute = |simulated: &crate::server::tenant_provisioning::worker::Simulated,
-                   controller: &str| {
-        bootstrap_writer::execute_over(
-            &d,
-            None,
-            op,
-            deliver.to_string().as_bytes(),
-            connect,
-            Some(Admission::simulated(&digest, &version, &admin_dir, controller, simulated).into()),
-            || panic!("unexpected probe"),
-        )
+                   controller: &str,
+                   upgrade: bool| {
+        let mut watch = bootstrap_writer::capacity_watch::Watch::new(config_digest.clone());
+        let mut tick = || {
+            watch.poll_over(
+                &d,
+                Some(&log),
+                op,
+                worker::Environment {
+                    admin_dir: &admin_dir,
+                    controller,
+                    simulated: Some(simulated),
+                },
+                connect,
+            )
+        };
+        assert!(!tick()?);
+        if upgrade {
+            install_decision(&admin_dir, op, "deployment", &review_only);
+            assert!(!tick()?);
+            assert!(!tick()?);
+            assert!(d.ops.get(&dispatch_name).unwrap().is_none());
+            install_decision(&admin_dir, op, "deployment", &launch);
+        }
+        tick()
     };
+    // The same deployment review cannot dispatch until the exact v2 launch
+    // decision and a current private Pending grant are both present.
+    arm::refuse_successor_attempt(Some("rg-1"), |simulated, controller| {
+        assert!(!execute(simulated, controller, false).unwrap());
+        assert!(d.ops.get(&dispatch_name).unwrap().is_none());
+        let mut wrong = launch.clone();
+        wrong["launch"] = json!("active");
+        install_decision(&admin_dir, op, "deployment", &wrong);
+        assert_eq!(
+            execute(simulated, controller, false).unwrap_err().code,
+            "local_writer_deployment_invalid"
+        );
+        install_decision(&admin_dir, op, "deployment", &launch);
+        fs::rename(decision("pending"), decision("saved")).unwrap();
+        assert_eq!(
+            execute(simulated, controller, false).unwrap_err().code,
+            "local_writer_pending_invalid"
+        );
+        fs::rename(decision("saved"), decision("pending")).unwrap();
+    });
     // The production binding refuses before any writer request or
     // delivery intent: without isolation evidence nothing is bound, and
     // evidence of another resource group does not hold the writer.
     for (group, code) in [
         (None, "create_primitive_unproven"),
         (Some("rg-2"), "isolation_unproven"),
+        (Some("rg-1"), "qualification_missing"),
     ] {
+        renew_now().unwrap();
         crate::server::tenant_provisioning::arm::refuse_successor_attempt(
             group,
             |simulated, controller| {
-                assert_eq!(execute(simulated, controller).unwrap_err().code, code);
+                assert_eq!(
+                    execute(simulated, controller, false).unwrap_err().code,
+                    code
+                );
             },
         );
         assert!(d.ops.get(&dispatch_name).unwrap().is_none());
     }
-    let attempt = |found: Option<&Value>, expected: &str| {
+    let attempt = |found: Option<&Value>| {
+        renew_now().unwrap();
         crate::server::tenant_provisioning::arm::record_successor_attempt(
             &intent,
             desired,
             &archive.writer_identities[0],
             found,
             |simulated, controller| {
-                let result = execute(simulated, controller).unwrap();
-                let report = &result["bootstrap"];
-                assert_eq!(report["stage"], expected);
-                assert_eq!(report["activated"], false);
-                assert_eq!(report["deployable"], false);
+                assert!(execute(simulated, controller, found.is_none()).unwrap());
+                let event = log.tail(1).unwrap().pop().unwrap();
+                assert_eq!(event["action"], "bootstrap-writer-deliver");
+                assert_eq!(
+                    event["decision_sha256"],
+                    sha256_hex(&fs::read(decision("deployment")).unwrap())
+                );
             },
         )
     };
     let preflight = admin_dir.join(aca::preflight_evidence::RECORD);
     fs::create_dir_all(preflight.parent().unwrap()).unwrap();
-    fs::write(&preflight, compute_record(desired).to_string()).unwrap();
-    let sent = attempt(None, "writer_dispatched").unwrap();
+    let mut qualified = compute_record(desired);
+    qualified["qualification"]["pending_writer_binary_sha256"] = json!("0".repeat(64));
+    fs::write(&preflight, qualified.to_string()).unwrap();
+    renew_now().unwrap();
+    arm::refuse_successor_attempt(Some("rg-1"), |simulated, controller| {
+        assert_eq!(
+            execute(simulated, controller, false).unwrap_err().code,
+            "qualification_missing"
+        );
+    });
+    assert!(d.ops.get(&dispatch_name).unwrap().is_none());
+    qualified["qualification"]["pending_writer_binary_sha256"] =
+        json!(capacity.platform.binary_sha256);
+    fs::write(&preflight, qualified.to_string()).unwrap();
+    let scratch = live_scratch.path();
+    let saved_scratch = tempfile::tempdir().unwrap();
+    let original_scratch = saved_scratch.path().join("original");
+    fs::rename(scratch, &original_scratch).unwrap();
+    std::os::unix::fs::symlink(&admin_dir, scratch).unwrap();
+    renew_now().unwrap();
+    arm::refuse_successor_attempt(Some("rg-1"), |simulated, controller| {
+        assert_eq!(
+            execute(simulated, controller, false).unwrap_err().code,
+            "local_writer_capacity_invalid"
+        );
+    });
+    assert!(d.ops.get(&dispatch_name).unwrap().is_none());
+    fs::remove_file(scratch).unwrap();
+    fs::rename(original_scratch, scratch).unwrap();
+    let sent = attempt(None).unwrap();
+    assert_eq!(fs::read_dir(live_scratch.path()).unwrap().count(), 0);
+    live_scratch.close().unwrap();
     fs::remove_file(preflight).unwrap();
     let delivery_intent = d.ops.get(&dispatch_name).unwrap().unwrap();
     let found = successor_app(&intent, desired);
-    assert!(attempt(Some(&found), "writer_names_present").is_none());
+    assert!(attempt(Some(&found)).is_none());
     assert_eq!(d.ops.get(&dispatch_name).unwrap().unwrap(), delivery_intent);
     assert!(
         sent["properties"]["template"]

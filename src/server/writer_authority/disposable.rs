@@ -460,6 +460,13 @@ impl WriterAuthority {
                 .ok_or(NEEDS_BUDGET)?
                 .max_unarchived_bytes;
             ClaimedAttempt::admit_keyed_restore(&volume, plan, &peak, growth)?;
+            if capacity.measurement_profile_id == image::capacity::PENDING_PROFILE {
+                capacity
+                    .check_pending_storage(root.path())
+                    .map_err(|error| {
+                        image::capacity_refusal("allocate the Pending writer budget", &error, true)
+                    })?;
+            }
         }
         // Review G6: the nonce and the attempt's paths, with no filesystem
         // effect. The restore's injection registration (its staging path

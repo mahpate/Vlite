@@ -9,7 +9,7 @@ use seed::custody::first_writer::{
     Outcome, PairedConfiguration, Platform, Probe, Request,
 };
 
-mod capacity_watch;
+pub(super) mod capacity_watch;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

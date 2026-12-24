@@ -89,6 +89,8 @@ struct InheritedAttestation {
 #[serde(deny_unknown_fields)]
 struct QualificationRecord {
     images: Vec<String>,
+    #[serde(default, deserialize_with = "present")]
+    pending_writer_binary_sha256: Option<String>,
     evidence_sha256: String,
     qualified_by: String,
     expires_unix_ms: u64,
@@ -141,6 +143,9 @@ impl Record {
         let qualification_ok = record.qualification.as_ref().is_none_or(|q| {
             !q.images.is_empty()
                 && q.images.iter().all(|image| pinned(image))
+                && q.pending_writer_binary_sha256
+                    .as_ref()
+                    .is_none_or(|hash| q.images.len() == 1 && is_hex(hash, 64))
                 && is_hex(&q.evidence_sha256, 64)
                 && text(&q.qualified_by)
         });
@@ -438,6 +443,20 @@ impl Source {
 }
 
 impl SuccessorRecord<'_> {
+    pub(in super::super) fn check_pending_image(
+        &self,
+        image: &str,
+        binary: &str,
+    ) -> Result<(), ApiError> {
+        let record = self.current_record()?;
+        if !record.qualification.as_ref().is_some_and(|q| {
+            q.images == [image] && q.pending_writer_binary_sha256.as_deref() == Some(binary)
+        }) {
+            return Err(Self::missing());
+        }
+        Ok(())
+    }
+
     pub(in super::super) fn isolation(
         &self,
     ) -> Result<Option<super::isolation::Isolated>, ApiError> {
@@ -763,6 +782,51 @@ mod tests {
             outcome(Some(record()), Ok(cores(1.0, 3.0)), profile()),
             "ok"
         );
+    }
+
+    #[test]
+    fn pending_writer_needs_one_current_image_and_its_exact_binary() {
+        let binary = "a".repeat(64);
+        let other = IMAGE.replace("1111", "2222");
+        let mut input = record();
+        input["qualification"]["expires_unix_ms"] = json!(u64::MAX);
+        let w = world(Some(&bytes(&input)), Ok(cores(0.0, 3.0)));
+        let check =
+            |image: &str, sha: &str| w.source.successor_record()?.check_pending_image(image, sha);
+        assert_eq!(
+            check(IMAGE, &binary).unwrap_err().code,
+            "qualification_missing"
+        );
+        let write = |doc: &Value| std::fs::write(&w.source.record, bytes(doc)).unwrap();
+        for invalid in [Value::Null, json!("A".repeat(64)), json!("0".repeat(63))] {
+            input["qualification"]["pending_writer_binary_sha256"] = invalid;
+            write(&input);
+            assert_eq!(
+                check(IMAGE, &binary).unwrap_err().code,
+                "preflight_record_invalid"
+            );
+        }
+        input["qualification"]["pending_writer_binary_sha256"] = json!(binary);
+        input["qualification"]["images"] = json!([IMAGE, other]);
+        write(&input);
+        assert_eq!(
+            check(IMAGE, &binary).unwrap_err().code,
+            "preflight_record_invalid"
+        );
+        input["qualification"]["images"] = json!([IMAGE]);
+        write(&input);
+        let pinned = w.source.successor_record().unwrap();
+        pinned.check_pending_image(IMAGE, &binary).unwrap();
+        assert!(check(&other, &binary).is_err());
+        assert!(check(IMAGE, &"b".repeat(64)).is_err());
+        input["qualification"]["qualified_by"] = json!("another operator");
+        write(&input);
+        assert!(pinned.check_pending_image(IMAGE, &binary).is_err());
+        check(IMAGE, &binary).unwrap();
+        input["qualification"]["expires_unix_ms"] = json!(NOW);
+        write(&input);
+        assert!(check(IMAGE, &binary).is_err());
+        assert_eq!(w.reads.get(), 0);
     }
 
     #[test]

@@ -2228,7 +2228,10 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   both file digests and the complete draft before reproducing the capacity
   file and recording the deployment review. Recheck the original custody,
   journal, approval version and held files across blocking reads. Neither
-  decision initializes Pending, authorizes ARM dispatch or changes routing.
+  measurement nor v1 review initializes Pending, authorizes ARM dispatch
+  or changes routing. A controller watching Pending keeps a completed v1
+  review idle but can observe a replacement v2 without restart. A direct
+  v2 decision records the same review before it can request delivery.
 - **Managed ACA candidate observation (partial):** Consumption Job
   `7d626563c29f40ca9dbf7554655e3e5b` (2026-12-23, `bc386b02`) used
   the controller identity and Azure Blob storage for paired REST Create,
@@ -2340,7 +2343,16 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   verifies the locked REST path, not standing access or delivery.
 - **Successor delivery (partial):** `deliver_writer` reconstructs the reviewed
   file set and binds its create-only intent to the deployment review digest
-  and version. Only a separate test admission currently permits dispatch.
+  and version. Only the running controller with an explicit private
+  `vlite.local-writer-deployment/2` decision and `launch:"aca-pending-v1"`
+  can admit a new sequence-zero writer. Require separate current Pending
+  consent, consumed initialization and a single qualified image bound to
+  the measured executable's SHA-256. Require at least 2 GiB nominal ACA
+  storage. On Linux amd64 ext4, check a 128 MiB budget plus 8 MiB reserve
+  by allocating and syncing an unnamed file with twice that total free
+  beforehand. Check the original canonical scratch path outside the admin
+  directory before new dispatch and independently check the destination
+  before attempt registration. Neither allocation reserves future space.
   Require a current Pending witness, the unchanged transfer, original
   reservation and reviews, app absence and identity association. Pin the
   operator record used for isolation. Check the generated writer's peak
@@ -2364,8 +2376,9 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   loopback identity and ARM endpoints and simulated isolation evidence.
   Missing or wrong-group evidence prevents both the writer request and
   delivery intent. Matching evidence permits one eight-secret PUT and
-  read-only retry. Without independent admission, production still returns
-  `encrypted_capacity_unqualified` before contacting ARM.
+  read-only retry without another scratch allocation. Standalone CLI
+  delivery still returns `encrypted_capacity_unqualified`. This is not a
+  managed ACA deployment, activation or customer route.
 - **Successor mount preparation (partial):** derive the six runtime files
   from recorded custody, the reviewed disposable policy and the exact
   capacity file. Check paths, operation-bound references and reviewed

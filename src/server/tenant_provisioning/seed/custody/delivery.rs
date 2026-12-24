@@ -1,4 +1,4 @@
-//! DD-006 writer key delivery, offline only. The locked admin rereads the
+//! DD-006 writer key delivery. The locked admin rereads the
 //! linked accepted create, the private original and the retained launch,
 //! then creates the target writer app once: its exact retained body
 //! (digest-pinned image, explicit command and args, sole key input) plus
@@ -454,8 +454,11 @@ impl Successor<'_> {
         ops: &Operations,
         arm: &dyn Transport,
         record: &[u8],
-        evidence: &aca::preflight_evidence::SuccessorRecord<'_>,
-        usages: &dyn aca::preflight_evidence::Usages,
+        (evidence, usages): (
+            &aca::preflight_evidence::SuccessorRecord<'_>,
+            &dyn aca::preflight_evidence::Usages,
+        ),
+        before_create: impl FnOnce() -> Result<(), ApiError>,
         recheck: impl Fn() -> Result<projection::Projection, ApiError>,
     ) -> Result<Delivery, ApiError> {
         let intent = &self.loaded.intent;
@@ -500,6 +503,7 @@ impl Successor<'_> {
         if ops.get(&key)?.is_some() {
             return reconcile();
         }
+        before_create()?;
         let reference = aca::seed_key_reference(op)?;
         let (name, _) = reference.split_once('@').ok_or_else(launch)?;
         let token = aca::seed_token_name(op).ok_or_else(launch)?;

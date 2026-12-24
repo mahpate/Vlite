@@ -190,9 +190,16 @@ pub(in crate::server::tenant_provisioning) struct Request<'a> {
 
 pub(in crate::server::tenant_provisioning) enum Platform<'a> {
     Preflight(&'a aca::preflight_evidence::Source),
+    Pending {
+        environment: worker::Environment<'a>,
+        review_version: &'a str,
+        work_dir: &'a Path,
+    },
+    #[cfg(all(test, target_os = "linux"))]
     Delivery(Admission<'a>),
 }
 
+#[cfg(all(test, target_os = "linux"))]
 impl<'a> From<Admission<'a>> for Platform<'a> {
     fn from(admission: Admission<'a>) -> Self {
         Self::Delivery(admission)
@@ -206,6 +213,41 @@ pub(in crate::server::tenant_provisioning) struct ReviewedWriter {
     record: String,
     measurement_line: String,
     deployment_approval_sha256: String,
+}
+
+impl ReviewedWriter {
+    pub(in crate::server::tenant_provisioning) fn pending(
+        ops: &Operations,
+        intent: &Intent,
+        step: &BootstrapStep,
+    ) -> Result<Option<(Self, String)>, ApiError> {
+        let BootstrapStep::ApproveDeployment {
+            acknowledgement,
+            record,
+            measurement_line,
+            approval,
+        } = step
+        else {
+            return Err(mismatch());
+        };
+        let Some((bytes, version)) =
+            ops.get(&ops.name(&intent.operation_id, deployment::REVIEW))?
+        else {
+            return Ok(None);
+        };
+        if version.trim().is_empty() || bytes != approval.bytes(intent)? {
+            return Err(deployment::changed());
+        }
+        Ok(Some((
+            Self {
+                acknowledgement: acknowledgement.clone(),
+                record: record.clone(),
+                measurement_line: measurement_line.clone(),
+                deployment_approval_sha256: sha256_hex(&bytes),
+            },
+            version,
+        )))
+    }
 }
 
 pub(in crate::server::tenant_provisioning) struct PairedConfiguration {
@@ -779,7 +821,16 @@ impl Request<'_> {
         }
         let seed = &handoff.receipt;
         let custody = d.custody()?;
+        let launching = matches!(platform, Some(Platform::Pending { .. }));
+        if launching
+            && (!matches!(step, BootstrapStep::DeliverWriter(_))
+                || self.local_pending.is_none()
+                || self.local_capacity.is_none())
+        {
+            return Err(mismatch());
+        }
         if self.local_pending.is_some()
+            && !launching
             && !matches!(
                 step,
                 BootstrapStep::InitializePending { .. }
@@ -792,9 +843,10 @@ impl Request<'_> {
         }
         if let Some(local) = self.local_capacity
             && (!matches!(
-                (step, &local.review_files),
-                (BootstrapStep::MeasureCapacity { .. }, None)
-                    | (BootstrapStep::ApproveDeployment { .. }, Some(_))
+                (step, &local.review_files, launching),
+                (BootstrapStep::MeasureCapacity { .. }, None, false)
+                    | (BootstrapStep::ApproveDeployment { .. }, Some(_), false)
+                    | (BootstrapStep::DeliverWriter(_), Some(_), true)
             ) || ack != Some(&local.configuration.transfer.acknowledgement))
         {
             return Err(mismatch());
@@ -834,9 +886,12 @@ impl Request<'_> {
         let confirm_decisions = || {
             self.confirm_pending(d)?;
             if let Some(local) = self.local_capacity {
-                if ops
-                    .get(&ops.name(op, delivery::SUCCESSOR_INTENT))?
-                    .is_some()
+                // Only delivery can observe its own already-consumed intent.
+                // Successor::deliver verifies its exact bytes and ETag on that path.
+                if (!launching
+                    && ops
+                        .get(&ops.name(op, delivery::SUCCESSOR_INTENT))?
+                        .is_some())
                     || (local.review_files.is_none()
                         && ops.get(&ops.name(op, deployment::REVIEW))?.is_some())
                 {
@@ -1627,7 +1682,7 @@ impl Request<'_> {
                                 if review != *approval {
                                     return Err(deployment::changed());
                                 }
-                                Ok(mounted)
+                                Ok((mounted, capacity))
                             };
                         let confirm = || {
                             recheck()?;
@@ -1650,7 +1705,7 @@ impl Request<'_> {
                         | BootstrapStep::DeliverWriter(input) = step
                         {
                             let retained = deployment::Reviewed::load(ops, intent)?;
-                            let mounted = reproduce(
+                            let (mounted, capacity) = reproduce(
                                 &retained.approval,
                                 &input.record,
                                 &input.measurement_line,
@@ -1676,6 +1731,29 @@ impl Request<'_> {
                                     .map(Outcome::Plan);
                             }
                             let admission = match platform {
+                                Some(Platform::Pending {
+                                    environment,
+                                    review_version,
+                                    work_dir,
+                                }) => {
+                                    if receipt.head.sequence != 0
+                                        || !controller
+                                        || consumption_allowance(writer.body())? < 2 << 30
+                                        || capacity.measurement_profile_id
+                                            != image::capacity::PENDING_PROFILE
+                                    {
+                                        return Err(deployment::unqualified());
+                                    }
+                                    Some(Admission::pending(
+                                        environment,
+                                        expected,
+                                        review_version,
+                                        &custody,
+                                        work_dir,
+                                        &capacity,
+                                    ))
+                                }
+                                #[cfg(all(test, target_os = "linux"))]
                                 Some(Platform::Delivery(admission)) => Some(admission),
                                 _ => None,
                             };
