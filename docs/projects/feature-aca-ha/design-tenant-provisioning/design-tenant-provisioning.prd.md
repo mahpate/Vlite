@@ -2296,6 +2296,14 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   `encrypted_capacity_unqualified` without an intent or ARM mutation.
   Both prefixes were emptied, the grant and Job removed and the protected
   inventory verified. No serving or representative-load evidence.
+  In `e38e0669e4c04506b2c98a94429d677c` (2026-12-24, `2c23ac0d`),
+  the authenticated live compute GET returned the same peak without
+  stopping the controller. The managed identity saw four denials before
+  temporary environment Reader access took effect. Removing either the
+  operator record or local configuration refused review; restoring them
+  reproduced the original response. All 30 object versions were unchanged.
+  The grant and Job were removed and both prefixes confirmed empty. This
+  verifies the locked REST path, not standing access or delivery.
 - **Successor delivery (partial):** `deliver_writer` reconstructs the reviewed
   file set and binds its create-only intent to the deployment review digest
   and version. Only a separate test admission currently permits dispatch.

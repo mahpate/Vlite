@@ -2855,6 +2855,24 @@ deployment approval. It does **not** replace the `preflight_writer` CLI
 step below, which also reproduces the reviewed capacity file and deployment
 configuration. Neither check qualifies storage or authorizes deployment.
 
+**Managed live check (not qualification).** On 2026-12-24, West US 2
+Consumption Job `e38e0669e4c04506b2c98a94429d677c` ran the ordinary
+`2c23ac0d` server with a synthetic paired Create. Unlike the CLI trial,
+the controller kept its administrator lock throughout the HTTPS checks.
+Its identity received four usage denials before a temporary Reader grant
+on that environment took effect. The review then returned the example
+peak above, with the same epoch, revision and approval digest as the live
+storage review. Removing the operator record returned `qualification_missing`;
+removing the private configuration instead returned `compute_review_unbound`.
+Restoring both reproduced the successful result.
+
+The operation stayed Reserved and unrouted. All 30 Blob entries and their
+ETags stayed unchanged through review. There was no Pending initialization,
+credential dispatch or writer deployment. The single replica finished
+without a restart. Both synthetic prefixes were emptied, the grant and Job
+removed and the protected inventory verified. The controller still needs
+its own usage permission at runtime.
+
 For [live Pending admission](#successor-renewal-and-readiness), leave all
 three decisions in place. When switching to startup grants instead, preserve
 the decisions outside their watched names and remove conflicting startup
