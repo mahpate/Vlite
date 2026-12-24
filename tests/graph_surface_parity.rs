@@ -117,8 +117,20 @@ const APPROVED_OPENAPI_EDITS: &[(&str, &str)] = &[
 
 /// Short reviewed edits of already-approved additions: wording on the KV
 /// route additions, the DD-009 transfer operation kind and the `retired`
-/// operation phase.
+/// operation phase, and the live writer compute review.
 const APPROVED_OPENAPI_ADDITION_EDITS: &[(&str, &str)] = &[
+    (
+        r#"Does not measure, qualify or deploy."}"#,
+        r#"Does not measure, qualify or deploy."},{"name":"compute_review","in":"query","schema":{"type":"boolean","default":false},"description":"Original administrator only. Check the approved unclaimed writer against current ACA compute quota and operator budget before delivery. Does not reserve quota or deploy."}"#,
+    ),
+    (
+        r##""capacity_review":{"$ref":"#/components/schemas/TenantCapacityReview"}"##,
+        r##""capacity_review":{"$ref":"#/components/schemas/TenantCapacityReview"},"compute_review":{"$ref":"#/components/schemas/TenantComputeReview"}"##,
+    ),
+    (
+        "capacity_review_stale, successor_approval_missing",
+        "capacity_review_stale, compute_review_unbound, compute_review_stale, preflight_record_invalid, qualification_missing, quota_unproven, quota_exceeded, budget_unapproved, successor_deployment_mismatch, successor_approval_missing",
+    ),
     (
         "none is memory-only. Indeterminate outcomes must not be blindly retried.",
         "none is memory-only. Successful mutations are acknowledged after commit. Indeterminate outcomes must not be blindly retried.",
@@ -767,6 +779,8 @@ const APPROVED_OPENAPI_ADDITIONS: &[&str] = &[
         r##"      "TenantWriterReview":{"type":"object","additionalProperties":false,"required":["epoch","deployable","authority_revision","approval_draft","projection_sha256"],"properties":{"epoch":{"type":"integer","const":2},"deployable":{"type":"boolean","const":false},"authority_revision":{"type":"string","pattern":"^[0-9a-f]{32}$"},"approval_draft":{"type":"object","additionalProperties":false,"required":["app_resource_id","config_digest","receipt","binding_sha256"],"properties":{"app_resource_id":{"type":"string","description":"Original reserved Container App resource ID."},"config_digest":{"type":"string","pattern":"^[0-9a-f]{64}$"},"receipt":{"type":"string","pattern":"^[0-9a-f]{64}$"},"binding_sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"}}},"projection_sha256":{"type":"object","additionalProperties":false,"required":["trust.json","public-keys.json","control-target.json","archive-target.json","archive-policy.json"],"properties":{"trust.json":{"type":"string","pattern":"^[0-9a-f]{64}$"},"public-keys.json":{"type":"string","pattern":"^[0-9a-f]{64}$"},"control-target.json":{"type":"string","pattern":"^[0-9a-f]{64}$"},"archive-target.json":{"type":"string","pattern":"^[0-9a-f]{64}$"},"archive-policy.json":{"type":"string","pattern":"^[0-9a-f]{64}$"}}}}},"##,
         "\n",
         r##"      "TenantCapacityReview":{"type":"object","additionalProperties":false,"required":["epoch","qualified","deployable","authority_revision","approval_sha256","emptydir_allowance_bytes","restore_floor_bytes","writer_floor_bytes","minimum_budget_bytes","before_download","before_claim"],"properties":{"epoch":{"type":"integer","const":2},"qualified":{"type":"boolean","const":false},"deployable":{"type":"boolean","const":false},"authority_revision":{"type":"string","pattern":"^[0-9a-f]{32}$"},"approval_sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"},"emptydir_allowance_bytes":{"type":"integer","description":"Nominal Consumption allowance shared with the writable container layer, not measured free space.","minimum":1},"restore_floor_bytes":{"type":"integer","minimum":1},"writer_floor_bytes":{"type":"integer","minimum":1},"minimum_budget_bytes":{"type":"integer","minimum":1},"before_download":{"type":"object","additionalProperties":false,"required":["additional_bytes","additional_inodes"],"properties":{"additional_bytes":{"type":"integer","minimum":1},"additional_inodes":{"type":"integer","minimum":1}}},"before_claim":{"type":"object","additionalProperties":false,"required":["additional_bytes","additional_inodes"],"properties":{"additional_bytes":{"type":"integer","minimum":1},"additional_inodes":{"type":"integer","minimum":1}}}}},"##,
+        "\n",
+        r##"      "TenantComputeReview":{"type":"object","additionalProperties":false,"required":["epoch","qualified","deployable","authority_revision","approval_sha256","peak"],"properties":{"epoch":{"type":"integer","const":2},"qualified":{"type":"boolean","const":false},"deployable":{"type":"boolean","const":false},"authority_revision":{"type":"string","pattern":"^[0-9a-f]{32}$"},"approval_sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"},"peak":{"type":"object","description":"Demand including revision overlap, not available or reserved capacity.","additionalProperties":false,"required":["apps","cores_milli","memory_mib"],"properties":{"apps":{"type":"integer","const":1},"cores_milli":{"type":"integer","enum":[500,1000,2000,4000]},"memory_mib":{"type":"integer","enum":[1024,2048,4096,8192]}}}}},"##,
         "\n",
         r##"      "TenantReaderTrust":{"type":"object","additionalProperties":false,"required":["schema_version","delivery_generation","keys"],"properties":{"schema_version":{"type":"integer","const":1},"delivery_generation":{"type":"integer","minimum":1},"keys":{"type":"array","description":"Operator gateway first, validator-<tenant_id> second. Distinct Ed25519 public keys, unpadded base64url.","minItems":2,"maxItems":2,"items":{"type":"object","additionalProperties":false,"required":["kid","public_key"],"properties":{"kid":{"type":"string","pattern":"^[a-z0-9_-]{1,64}$"},"public_key":{"type":"string","pattern":"^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$"}}}}}},"##,
         "\n",

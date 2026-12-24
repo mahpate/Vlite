@@ -222,7 +222,10 @@ pub(in crate::server::tenant_provisioning) enum BootstrapStep {
     #[serde(skip)]
     ApproveWriterPaired(PairedConfiguration),
     #[serde(skip)]
-    ReviewCapacityPaired(PairedConfiguration),
+    ReviewSizingPaired {
+        decision: PairedConfiguration,
+        compute: bool,
+    },
     Transfer {
         acknowledgement: TransferAcknowledgement,
     },
@@ -676,7 +679,7 @@ impl Request<'_> {
             BootstrapStep::TransferPaired(approval)
             | BootstrapStep::ReviewWriterPaired(approval) => Some(&approval.acknowledgement),
             BootstrapStep::ApproveWriterPaired(decision)
-            | BootstrapStep::ReviewCapacityPaired(decision) => {
+            | BootstrapStep::ReviewSizingPaired { decision, .. } => {
                 Some(&decision.transfer.acknowledgement)
             }
             BootstrapStep::Transfer { acknowledgement }
@@ -783,7 +786,7 @@ impl Request<'_> {
                     | BootstrapStep::TransferPaired(_)
                     | BootstrapStep::ReviewWriterPaired(_)
                     | BootstrapStep::ApproveWriterPaired(_)
-                    | BootstrapStep::ReviewCapacityPaired(_)
+                    | BootstrapStep::ReviewSizingPaired { .. }
             );
         let check = || {
             let (current, state) = candidate_seed(ops, d.objects(), intent)?;
@@ -817,7 +820,7 @@ impl Request<'_> {
                     approval.confirm(&custody, intent)?;
                 }
                 BootstrapStep::ApproveWriterPaired(decision)
-                | BootstrapStep::ReviewCapacityPaired(decision) => {
+                | BootstrapStep::ReviewSizingPaired { decision, .. } => {
                     self.local_publication
                         .ok_or_else(mismatch)?
                         .confirm(&custody, op)?;
@@ -844,7 +847,7 @@ impl Request<'_> {
             Ok(approval)
         };
         // Bracket even the first archive read with the approval version for a live review.
-        let live_sizing = matches!(step, BootstrapStep::ReviewCapacityPaired(_));
+        let live_sizing = matches!(step, BootstrapStep::ReviewSizingPaired { .. });
         let sizing_approval = live_sizing.then(read_approval).transpose()?;
         let sets = connect(&bound.archive)?;
         let (store, prefix) = sets.coordination();
@@ -1286,7 +1289,7 @@ impl Request<'_> {
                 })
             };
             let held = match step {
-                BootstrapStep::ReviewCapacityPaired(_) => sizing_approval,
+                BootstrapStep::ReviewSizingPaired { .. } => sizing_approval,
                 BootstrapStep::CapacityRequirements { .. }
                 | BootstrapStep::ApproveDeployment { .. }
                 | BootstrapStep::PreflightWriter(_)
@@ -1437,7 +1440,7 @@ impl Request<'_> {
                 BootstrapStep::WriterPlan { .. }
                 | BootstrapStep::ReviewWriterPaired(_)
                 | BootstrapStep::ApproveWriterPaired(_)
-                | BootstrapStep::ReviewCapacityPaired(_)
+                | BootstrapStep::ReviewSizingPaired { .. }
                 | BootstrapStep::ApproveWriter { .. }
                 | BootstrapStep::ApproveDeployment { .. }
                 | BootstrapStep::PreflightWriter(_)
@@ -1481,7 +1484,7 @@ impl Request<'_> {
                     }
                     if let Some(held) = &held {
                         let controller = check_mode(&draft, &held.0)?;
-                        if let BootstrapStep::ReviewCapacityPaired(decision) = step
+                        if let BootstrapStep::ReviewSizingPaired { decision, .. } = step
                             && (decision.controller_pending != controller
                                 || decision.review != preview())
                         {
@@ -1650,6 +1653,26 @@ impl Request<'_> {
                             growth,
                             scratch.map(|(_, bytes)| bytes),
                         )?;
+                        if matches!(
+                            step,
+                            BootstrapStep::ReviewSizingPaired { compute: true, .. }
+                        ) {
+                            let Some(Platform::Preflight(source)) = platform else {
+                                return Err(mismatch());
+                            };
+                            let launch = delivery::Compute {
+                                operation: op,
+                                writer: &draft.app_resource_id,
+                                body: &plan["body"],
+                            };
+                            let peak = deployment::compute_peak(ops, source, &launch, confirm)?;
+                            return Ok(Outcome::Plan(json!({
+                                "epoch":live.epoch, "qualified":false, "deployable":false,
+                                "authority_revision":live.revision,
+                                "approval_sha256":sha256_hex(&held.0),
+                                "peak":peak,
+                            })));
+                        }
                         if live_sizing {
                             let peak = |phase: &str| {
                                 json!({

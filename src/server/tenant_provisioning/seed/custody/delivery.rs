@@ -387,6 +387,20 @@ fn common_origin(
             == Some(owner)
 }
 
+/// The same operation-bound launch can be checked before the capacity file
+/// and Pending witness exist. It cannot carry or deliver credentials.
+pub(in crate::server::tenant_provisioning) struct Compute<'a> {
+    pub(super) operation: &'a str,
+    pub(super) writer: &'a str,
+    pub(super) body: &'a Value,
+}
+
+impl Compute<'_> {
+    pub(in crate::server::tenant_provisioning) fn launch(&self) -> (&str, &str, &Value) {
+        (self.operation, self.writer, self.body)
+    }
+}
+
 /// Constructible only within custody, from the already-validated original
 /// operation; outside it, a read-only view of the one reviewed successor
 /// its writer key delivery binds to
@@ -401,6 +415,14 @@ pub(in crate::server::tenant_provisioning) struct Successor<'a> {
 }
 
 impl<'a> Successor<'a> {
+    pub(super) fn compute(&self) -> Compute<'_> {
+        Compute {
+            operation: self.operation_id(),
+            writer: self.writer(),
+            body: self.body(),
+        }
+    }
+
     pub(in crate::server::tenant_provisioning) fn operation_id(&self) -> &'a str {
         &self.loaded.intent.operation_id
     }
@@ -494,7 +516,7 @@ impl Successor<'_> {
         arm.associate(&url, &identity)?;
         // Quota is not reserved. Check it before consuming the one-shot
         // intent and again after token acquisition, never on reconciliation.
-        let compute = || evidence.check(self, |env| usages.quota_usage(env));
+        let compute = || evidence.check(&self.compute(), |env| usages.quota_usage(env));
         let current = |window: projection::Projection| {
             evidence.current()?;
             window.check_window(crate::server::serve_mode::unix_ms())

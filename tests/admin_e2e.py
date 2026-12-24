@@ -1000,7 +1000,7 @@ def exercise_tenant_deployments(browser):
         context, page, errors = mocked_page(browser, fake)
         control(page, "#admin-tenant-deployments")
         for selector in ("#tenant-deployment-refresh", "#tenant-deployment-next", "#tenant-deployment-check", "#tenant-deployment-seed-review",
-                         "#tenant-deployment-writer-review", "#tenant-deployment-capacity-review",
+                         "#tenant-deployment-writer-review", "#tenant-deployment-capacity-review", "#tenant-deployment-compute-review",
                          "#tenant-deployment-cancel", "#tenant-deployment-create", "#tenant-deployment-readers", "#tenant-deployment-reader-plan",
                          "#tenant-deployment-retire", "#tenant-deployment-name", "#tenant-deployment-writer-file",
                          "#tenant-deployment-issue", "#tenant-deployment-acknowledge", "#tenant-deployment-replace",
@@ -1018,7 +1018,7 @@ def exercise_tenant_deployments(browser):
     context, page, errors = mocked_page(browser, fake)
     control(page, "#admin-tenant-deployments")
     for selector in ("#tenant-deployment-refresh", "#tenant-deployment-next", "#tenant-deployment-check", "#tenant-deployment-seed-review",
-                     "#tenant-deployment-writer-review", "#tenant-deployment-capacity-review",
+                     "#tenant-deployment-writer-review", "#tenant-deployment-capacity-review", "#tenant-deployment-compute-review",
                      "#tenant-deployment-cancel", "#tenant-deployment-create", "#tenant-deployment-readers", "#tenant-deployment-reader-plan",
                      "#tenant-deployment-retire", "#tenant-deployment-name", "#tenant-deployment-writer-file",
                      "#tenant-deployment-issue", "#tenant-deployment-acknowledge", "#tenant-deployment-replace",
@@ -1201,6 +1201,11 @@ class TenantDeploymentWriteApi(TenantDeploymentApi):
                     "restore_floor_bytes": 67110891, "writer_floor_bytes": 90701824, "minimum_budget_bytes": 95940896,
                     "before_download": {"additional_bytes": 91701248, "additional_inodes": 37},
                     "before_claim": {"additional_bytes": 91467680, "additional_inodes": 24},
+                }
+            if method == "GET" and status == 200 and query == "compute_review=true":
+                result["compute_review"] = {
+                    "epoch": 2, "deployable": False, "qualified": False, "authority_revision": "d" * 32,
+                    "approval_sha256": sha("approval"), "peak": {"apps": 1, "cores_milli": 1000, "memory_mib": 2048},
                 }
             if method == "GET" and status == 200 and query == "writer_review=true":
                 result["writer_review"] = {
@@ -1522,6 +1527,12 @@ def exercise_tenant_deployment_requests(browser):
     expect(report).to_contain_text("Estimate only")
     expect(report).not_to_contain_text(writer_name)
     expect(page.locator("#inspector")).not_to_contain_text(sha("approval"))
+    control(page, "#tenant-deployment-compute-review").click()
+    expect(report).to_contain_text("1000 millicores and 2048 MiB")
+    expect(report).to_contain_text("No quota was reserved")
+    expect(report).not_to_contain_text("95940896 bytes")
+    expect(page.locator("#inspector")).not_to_contain_text(sha("approval"))
+    assert calls(fake, f"{DEPLOY_OPS}/{review['operation_id']}", "GET")[-1]["query"] == "compute_review=true"
     deployment_overflow(page)
     control(page, "#tenant-deployment-check").click()
     expect(report).to_have_text("")

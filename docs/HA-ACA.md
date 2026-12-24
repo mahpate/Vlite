@@ -2832,6 +2832,29 @@ this read cannot record it. If the operation changed during review,
 check status again. Do not substitute a different approval or reuse an
 estimate after a claim.
 
+**Check compute without stopping onboarding.** With the same approvals
+and unclaimed writer, select **Check writer compute quota** in **Tenants**
+(`GET /v1/admin/tenant-deployment-operations/{operation}?compute_review=true`).
+The controller checks the generated `EmptyDir` writer against the current
+image and environment evidence, app allowance and subscription budget in
+`tenant-provisioning/preflight.json` under its locked admin directory.
+It reads the environment's `/usages` as the controller identity, not the
+administrator's Azure account. The request takes no profile or quota values.
+
+The response gives the configuration approval digest, epoch, authority
+revision and peak demand including overlapping revisions. For example, a
+single 0.5 CPU/1 GiB writer needs a peak of one app, 1,000 millicores
+and 2,048 MiB. It does not expose raw usage or reserve that capacity.
+For `quota_unproven`, check `Microsoft.App/managedEnvironments/usages/read`
+and the Consumption meter. `quota_exceeded` (409) means the peak did not
+fit. `budget_unapproved` means the operator budget did not cover it.
+
+An existing delivery intent or a change to the approvals during the check
+prevents success. This early check requires neither Pending consent nor a
+deployment approval. It does **not** replace the `preflight_writer` CLI
+step below, which also reproduces the reviewed capacity file and deployment
+configuration. Neither check qualifies storage or authorizes deployment.
+
 For [live Pending admission](#successor-renewal-and-readiness), leave all
 three decisions in place. When switching to startup grants instead, preserve
 the decisions outside their watched names and remove conflicting startup

@@ -348,11 +348,11 @@ impl Source {
     /// Never expose a dispatchable profile for this credential-bearing launch.
     pub(in super::super) fn check_successor(
         &self,
-        writer: &seed::custody::delivery::Successor<'_>,
+        launch: &seed::custody::delivery::Compute<'_>,
         confirm: impl FnOnce() -> Result<(), ApiError>,
     ) -> Result<Demand, ApiError> {
         let record = self.successor_record()?;
-        let peak = record.check(writer, |environment| self.usage(environment))?;
+        let peak = record.check(launch, |env| self.usage(env))?;
         confirm()?;
         record.current()?;
         Ok(peak)
@@ -467,13 +467,14 @@ impl SuccessorRecord<'_> {
 
     pub(in super::super) fn check(
         &self,
-        writer: &seed::custody::delivery::Successor<'_>,
+        launch: &seed::custody::delivery::Compute<'_>,
         usage: impl FnOnce(&str) -> Result<Value, ApiError>,
     ) -> Result<Demand, ApiError> {
+        let (operation, writer, body) = launch.launch();
         let profile = Profile::build(serde_json::json!({"resources":[{
-            "id":writer.writer(), "ownership":"owned", "body":writer.body(),
+            "id":writer, "ownership":"owned", "body":body,
         }]}))?;
-        profile.require_bound_creates(writer.operation_id())?;
+        profile.require_bound_creates(operation)?;
         let peak = profile.peak;
         let record = self.current_record()?;
         let proofs = Source::resolve_record(

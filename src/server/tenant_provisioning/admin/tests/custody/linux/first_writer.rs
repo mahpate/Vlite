@@ -222,6 +222,7 @@ fn pending_controller(rest: &Fixture, dir: &Path) -> (Arc<Deployments>, Arc<Memo
                     }
                 }),
                 probe: Box::new(|| panic!("pending cannot contact ARM")),
+                usages: Box::new(|| panic!("unexpected quota check")),
             })
             .is_ok()
     );
@@ -529,6 +530,22 @@ fn watched_configuration_requires_current_private_review_and_preserves_the_first
     let meta = Arc::new(Memory::default());
     let data = Arc::new(Memory::default());
     let archive = data.clone();
+    type Read = Box<dyn FnOnce() -> Result<Value, String> + Send>;
+    struct Usage(Arc<std::sync::Mutex<std::sync::mpsc::Receiver<Read>>>);
+    impl aca::preflight_evidence::Usages for Usage {
+        fn environment_usages(&self, environment: &str) -> Result<Value, String> {
+            assert_eq!(environment, STORAGE.split_once("/storages/").unwrap().0);
+            let read = self
+                .0
+                .lock()
+                .unwrap()
+                .try_recv()
+                .expect("unexpected quota GET");
+            read()
+        }
+    }
+    let (send, reads) = std::sync::mpsc::channel::<Read>();
+    let reads = Arc::new(std::sync::Mutex::new(reads));
     assert!(
         d.loopback
             .set(bootstrap_writer::Loopback {
@@ -539,6 +556,7 @@ fn watched_configuration_requires_current_private_review_and_preserves_the_first
                     t.prefix.clone()
                 ))),
                 probe: Box::new(|| panic!("configuration cannot contact ARM")),
+                usages: Box::new(move || Box::new(Usage(reads.clone()))),
             })
             .is_ok()
     );
@@ -583,6 +601,9 @@ fn watched_configuration_requires_current_private_review_and_preserves_the_first
         .unwrap();
     let route = format!("/v1/admin/tenant-deployment-operations/{op}?capacity_review=true");
     let sizing = || rt.block_on(rest.call("GET", &route, None));
+    let compute_path = format!("/v1/admin/tenant-deployment-operations/{op}?compute_review=true");
+    let compute = || rt.block_on(rest.call("GET", &compute_path, None));
+    assert_eq!(compute().1["error"]["code"], "compute_review_unbound");
     assert_eq!(sizing().1["error"]["code"], "capacity_review_unbound");
     let journal = d.ops.read_journal(op).unwrap();
     let control = d.objects.read().unwrap().1;
@@ -642,6 +663,7 @@ fn watched_configuration_requires_current_private_review_and_preserves_the_first
     }
     write("configuration", &decision);
     assert_eq!(sizing().1["error"]["code"], "successor_approval_missing");
+    assert_eq!(compute().1["error"]["code"], "successor_approval_missing");
     watch.poll(&d, Some(&log)).unwrap();
     let recorded = d.ops.get(&approval).unwrap().unwrap();
     let stored: Value = serde_json::from_slice(&recorded.0).unwrap();
@@ -662,6 +684,105 @@ fn watched_configuration_requires_current_private_review_and_preserves_the_first
     assert_eq!(sized["qualified"], false);
     assert_eq!(sized["deployable"], false);
     assert_eq!(sizing().1, response);
+    assert_eq!(compute().1["error"]["code"], "qualification_missing");
+    assert_eq!(
+        bootstrap_writer::publication_review(&d, &intent, "another-admin", StatusReview::Compute)
+            .unwrap_err()
+            .code,
+        "compute_review_unbound"
+    );
+    let mut plan = request.clone();
+    plan["step"] = json!({"kind":"writer_plan","acknowledgement":transfer["acknowledgement"]});
+    let plan = bootstrap_writer::execute(&d, None, op, plan.to_string().as_bytes(), |target| {
+        (d.loopback.get().unwrap().connect)(target)
+    })
+    .unwrap();
+    let record = compute_record(&plan["bootstrap"]["plan"]);
+    let preflight = dir.path().join(aca::preflight_evidence::RECORD);
+    fs::create_dir_all(preflight.parent().unwrap()).unwrap();
+    let mut expired = record.clone();
+    expired["qualification"]["expires_unix_ms"] = json!(now() - 1);
+    fs::write(&preflight, expired.to_string()).unwrap();
+    assert_eq!(compute().1["error"]["code"], "qualification_missing");
+    let mut limited = record.clone();
+    limited["budget"]["max_cores_milli"] = json!(999);
+    fs::write(&preflight, limited.to_string()).unwrap();
+    send.send(Box::new(|| Ok(cores_usage(4.0)))).unwrap();
+    assert_eq!(compute().1["error"]["code"], "budget_unapproved");
+    fs::write(&preflight, record.to_string()).unwrap();
+    send.send(Box::new(|| Err("http_403".into()))).unwrap();
+    let (status, denied) = compute();
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(denied["error"]["code"], "quota_unproven");
+    assert!(
+        denied["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Microsoft.App/managedEnvironments/usages/read")
+    );
+    send.send(Box::new(|| {
+        let meter = cores_usage(0.0)["value"][0].clone();
+        Ok(json!({"value":[meter, meter]}))
+    }))
+    .unwrap();
+    assert_eq!(compute().1["error"]["code"], "quota_unproven");
+    send.send(Box::new(|| Ok(cores_usage(4.0)))).unwrap();
+    let (code, checked) = compute();
+    assert_eq!(code, StatusCode::OK, "{}", checked["error"]);
+    assert_eq!(
+        checked,
+        json!({
+            "operation":response["operation"],
+            "compute_review":{
+                "epoch":2, "authority_revision":review["authority_revision"],
+                "approval_sha256":sized["approval_sha256"],"qualified":false,"deployable":false,
+                "peak":{"apps":1,"cores_milli":1000,"memory_mib":2048},
+            }
+        })
+    );
+    send.send(Box::new(|| Ok(cores_usage(4.25)))).unwrap();
+    assert_eq!(compute().1["error"]["code"], "quota_exceeded");
+    let file = preflight.clone();
+    send.send(Box::new(move || {
+        fs::remove_file(file).unwrap();
+        Ok(cores_usage(0.0))
+    }))
+    .unwrap();
+    assert_eq!(compute().1["error"]["code"], "qualification_missing");
+    fs::write(&preflight, record.to_string()).unwrap();
+    let intent_name = d.ops.name(op, "successor-delivery.json");
+    assert!(rest.memory.raw(&intent_name).is_none());
+    assert!(
+        d.ops
+            .get(&d.ops.name(op, "successor-deployment-approval.json"))
+            .unwrap()
+            .is_none()
+    );
+    let memory = rest.memory.clone();
+    let name = intent_name.clone();
+    send.send(Box::new(move || {
+        memory.set_raw(&name, b"{}");
+        Ok(cores_usage(0.0))
+    }))
+    .unwrap();
+    assert_eq!(
+        compute().1["error"]["code"],
+        "successor_deployment_mismatch"
+    );
+    assert_eq!(
+        compute().1["error"]["code"],
+        "successor_deployment_mismatch"
+    );
+    rest.memory.remove(&intent_name);
+    let file = path("configuration");
+    send.send(Box::new(move || {
+        fs::remove_file(file).unwrap();
+        Ok(cores_usage(0.0))
+    }))
+    .unwrap();
+    assert_eq!(compute().0, StatusCode::CONFLICT);
+    assert_eq!(compute().1["error"]["code"], "compute_review_unbound");
+    write("configuration", &decision);
     assert_eq!(d.ops.get(&approval).unwrap().unwrap(), recorded);
     for (field, value) in [
         ("transfer_sha256", json!("f".repeat(64))),
@@ -706,6 +827,13 @@ fn watched_configuration_requires_current_private_review_and_preserves_the_first
     let (status, stale) = sizing();
     assert_eq!(status, StatusCode::CONFLICT);
     assert!(stale.get("capacity_review").is_none());
+    let memory = rest.memory.clone();
+    send.send(Box::new(move || {
+        memory.set_raw(&approval, &memory.raw(&approval).unwrap());
+        Ok(cores_usage(0.0))
+    }))
+    .unwrap();
+    assert_eq!(compute().1["error"]["code"], "successor_approval_mismatch");
 }
 
 #[test]
@@ -768,6 +896,7 @@ fn watched_creates_rotate_past_refusal_and_default_to_publication_only() {
                     t.prefix.clone()
                 ))),
                 probe: Box::new(|| panic!("no ARM")),
+                usages: Box::new(|| panic!("unexpected quota check")),
             })
             .is_ok()
     );
@@ -844,6 +973,7 @@ fn watched_publication_needs_private_current_consent_and_separate_transfer() {
             .set(bootstrap_writer::Loopback {
                 connect: Box::new(connect),
                 probe: Box::new(|| panic!("no ARM")),
+                usages: Box::new(|| panic!("unexpected quota check")),
             })
             .is_ok()
     );
@@ -1281,6 +1411,7 @@ fn local_transfer_requires_private_exact_consent_even_on_interrupted_replay() {
                     t.prefix.clone()
                 ))),
                 probe: Box::new(|| panic!("no probe during review")),
+                usages: Box::new(|| panic!("unexpected quota check")),
             })
             .is_ok()
     );
@@ -1400,6 +1531,10 @@ fn issue_running(rest: &mut Fixture, d: Arc<Deployments>, name: &str) -> (Intent
         ("step", json!({"kind":"review_paired"})),
         ("step", json!({"kind":"review_writer_paired"})),
         ("step", json!({"kind":"review_capacity_paired"})),
+        (
+            "step",
+            json!({"kind":"review_sizing_paired","compute":true}),
+        ),
         ("step", json!({"kind":"approve_writer_paired"})),
         ("step", json!({"kind":"transfer_paired"})),
         ("step", json!({"kind":"transfer"})),
@@ -1796,6 +1931,10 @@ fn check_successor_https(
                 d.loopback
                     .set(bootstrap_writer::Loopback {
                         connect: Box::new(local_sets),
+                        usages: Box::new(|| Box::new(Meter {
+                            environment: STORAGE.split_once("/storages/").unwrap().0.into(),
+                            current: Box::new(|| panic!("no quota GET after claim")),
+                        })),
                         probe: Box::new(move || {
                             let intended = intended.clone();
                             let live = live.clone();
@@ -1836,11 +1975,12 @@ fn check_successor_https(
                 .build()
                 .unwrap();
             let path = format!("/v1/admin/tenant-deployment-operations/{op}/ready");
-            let sizing =
-                format!("/v1/admin/tenant-deployment-operations/{op}?capacity_review=true");
-            let (status, refused) = rt.block_on(rest.call("GET", &sizing, None));
-            assert_eq!(status, StatusCode::CONFLICT, "no sizing after writer claim");
-            assert!(refused.get("capacity_review").is_none());
+            for field in ["capacity_review", "compute_review"] {
+                let sizing = format!("/v1/admin/tenant-deployment-operations/{op}?{field}=true");
+                let (status, refused) = rt.block_on(rest.call("GET", &sizing, None));
+                assert_eq!(status, StatusCode::CONFLICT, "no sizing after writer claim");
+                assert!(refused.get(field).is_none());
+            }
             let body =
                 json!({"writer_app":plan["app_resource_id"], "validator":input["validator"]});
             assert_eq!(
@@ -2007,13 +2147,15 @@ struct Meter<'a> {
     current: Box<dyn Fn() -> f64 + 'a>,
 }
 
+fn cores_usage(current: f64) -> Value {
+    json!({"value":[{"name":{"value":"ManagedEnvironmentConsumptionCores"},
+        "currentValue":current,"limit":5}]})
+}
+
 impl aca::preflight_evidence::Usages for Meter<'_> {
     fn environment_usages(&self, environment: &str) -> Result<Value, String> {
         assert_eq!(environment, self.environment);
-        Ok(
-            json!({"value":[{"name":{"value":"ManagedEnvironmentConsumptionCores"},
-            "currentValue":(self.current)(),"limit":5}]}),
-        )
+        Ok(cores_usage((self.current)()))
     }
 }
 
@@ -4025,6 +4167,10 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
                 .set(bootstrap_writer::Loopback {
                     connect: Box::new(local_sets),
                     probe: Box::new(|| panic!("no probe during review")),
+                    usages: Box::new(|| Box::new(Meter {
+                        environment: STORAGE.split_once("/storages/").unwrap().0.into(),
+                        current: Box::new(|| 4.0),
+                    })),
                 })
                 .is_ok()
         );
@@ -4063,6 +4209,13 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
         let review_path = format!("/v1/admin/tenant-deployment-operations/{op}?writer_review=true");
         let capacity_path =
             format!("/v1/admin/tenant-deployment-operations/{op}?capacity_review=true");
+        let compute_path =
+            format!("/v1/admin/tenant-deployment-operations/{op}?compute_review=true");
+        assert_eq!(
+            rt.block_on(rest.call_as(None, "GET", &compute_path, None))
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
         assert_eq!(
             rt.block_on(rest.call_as(None, "GET", &capacity_path, None))
                 .0,
@@ -4251,6 +4404,29 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
         assert_eq!(code, StatusCode::OK, "{}", response["error"]);
         assert_eq!(response["operation"], status);
         capacity_review = response["capacity_review"].clone();
+        let mut plan = input.clone();
+        plan["step"] = json!({"kind":"writer_plan","acknowledgement":published["bootstrap"]["acknowledgement"]});
+        let plan =
+            bootstrap_writer::execute(&d, None, op, plan.to_string().as_bytes(), connect).unwrap();
+        let preflight = dir.path().join(aca::preflight_evidence::RECORD);
+        fs::create_dir_all(preflight.parent().unwrap()).unwrap();
+        fs::write(
+            &preflight,
+            compute_record(&plan["bootstrap"]["plan"]).to_string(),
+        )
+        .unwrap();
+        let (code, checked) = rt.block_on(rest.call("GET", &compute_path, None));
+        fs::remove_file(preflight).unwrap();
+        assert_eq!(code, StatusCode::OK, "{}", checked["error"]);
+        assert_eq!(checked["operation"], status);
+        assert_eq!(
+            checked["compute_review"]["approval_sha256"],
+            capacity_review["approval_sha256"]
+        );
+        assert_eq!(
+            checked["compute_review"]["peak"],
+            json!({"apps":1,"cores_milli":1000,"memory_mib":2048})
+        );
         assert_eq!(d.ops.get(&name).unwrap().unwrap(), live_approval);
         assert_eq!(
             connect(&target).unwrap().read_authority().unwrap(),

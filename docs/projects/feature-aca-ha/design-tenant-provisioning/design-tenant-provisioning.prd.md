@@ -2048,6 +2048,16 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   incremental space estimates and false qualification/deployment flags.
   Use the CLI calculation under the running controller lock. No scratch
   paths, measurements, mutations, ARM calls or implicit approvals.
+- **Live compute review:** `?compute_review=true` on the same operation GET
+  requires the live sizing checks and no successor delivery intent. Use the
+  regenerated `EmptyDir` launch, not the original installer. Check current
+  operator evidence, budget and the controller identity's environment usage.
+  Recheck the exact authorization, journal, authority, guard, approval ETag,
+  preflight record and absence of intent across the usage read. Return only
+  epoch, revision, configuration approval digest, peak app/CPU/memory demand
+  including revision overlap and false qualification/deployment flags.
+  No quota reservation, credential delivery, ARM mutation or activation.
+  Keep the later, deployment-bound CLI preflight mandatory where required.
 - **Capacity requirements (partial):** `capacity_requirements` takes only
   the original acknowledgement. It rederives the review against the
   unclaimed E2 and requires the exact recorded approval with a version,

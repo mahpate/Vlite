@@ -5,6 +5,27 @@ use aca::preflight_evidence::{SuccessorRecord, Usages};
 
 const REVIEW: &str = "successor-deployment-approval.json";
 
+pub(super) fn compute_peak(
+    ops: &Operations,
+    source: &aca::preflight_evidence::Source,
+    launch: &delivery::Compute<'_>,
+    recheck: impl Fn() -> Result<(), ApiError>,
+) -> Result<Value, ApiError> {
+    let check = || {
+        recheck()?;
+        if ops
+            .get(&ops.name(launch.operation, delivery::SUCCESSOR_INTENT))?
+            .is_some()
+        {
+            return Err(changed());
+        }
+        Ok(())
+    };
+    check()?;
+    let peak = source.check_successor(launch, check)?;
+    Ok(json!({"apps":peak.apps,"cores_milli":peak.cores_milli,"memory_mib":peak.memory_mib}))
+}
+
 /// No production constructor until encrypted capacity and platform
 /// admission can be proven independently of the operator's request. Its
 /// writer key delivery binds only in its locked `environment`
@@ -178,26 +199,17 @@ impl Reviewed {
         recheck: impl Fn() -> Result<(), ApiError>,
     ) -> Result<Value, ApiError> {
         let intent = &writer.loaded.intent;
-        let check = || {
-            recheck()?;
-            self.check(ops, intent)?;
-            if ops
-                .get(&ops.name(writer.operation_id(), delivery::SUCCESSOR_INTENT))?
-                .is_some()
-            {
-                return Err(changed());
-            }
-            Ok(())
-        };
         if expected != self.digest || self.approval.app_resource_id != writer.writer() {
             return Err(changed());
         }
-        check()?;
-        let peak = source.check_successor(writer, check)?;
+        let peak = compute_peak(ops, source, &writer.compute(), || {
+            recheck()?;
+            self.check(ops, intent)
+        })?;
         Ok(json!({
             "stage":"writer_preflight_checked", "qualified":false, "deployable":false,
             "deployment_approval_sha256":self.digest,
-            "peak":{"apps":peak.apps,"cores_milli":peak.cores_milli,"memory_mib":peak.memory_mib},
+            "peak":peak,
             "next_step":"retain custody; environment quota and budget do not prove encrypted storage capacity or platform admission",
         }))
     }

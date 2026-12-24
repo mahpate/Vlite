@@ -37,7 +37,7 @@ const ids = ["tenant-list", "tenant-name", "tenant-max-vectors", "tenant-create"
   "cloud-backup-pin-id", "cloud-backup-force", "cloud-backup-unpin", "cloud-backup-sets-help", "cloud-backup-result",
   "auto-failover-status", "auto-failover-facts", "auto-failover-refresh", "auto-failover-toggle", "auto-failover-help", "auto-failover-result",
   "tenant-deployment-status", "tenant-deployment-list", "tenant-deployment-refresh", "tenant-deployment-next", "tenant-deployment-help", "tenant-deployment-result",
-  ...["operation", "operation-status", "operation-facts", "operation-help", "operation-message", "check", "seed-review", "writer-review", "capacity-review", "seed-report", "cancel",
+  ...["operation", "operation-status", "operation-facts", "operation-help", "operation-message", "check", "seed-review", "writer-review", "capacity-review", "compute-review", "seed-report", "cancel",
     "name", "max-vectors", "resources", "secrets", "archive-target", "archive-request-id", "reader-trust", "reader-trust-bundle", "create", "create-message",
     "readers-tenant", "readers-mode", "readers-present", "readers-request-id", "readers-origin", "readers-plan-help", "readers-min", "readers-max", "readers-routing", "readers", "readers-message",
     "reader-identity", "reader-client", "reader-domain", "reader-capacity", "reader-plan",
@@ -2135,6 +2135,7 @@ async function tenantDeploymentWriteTests() {
     assert.equal(el("seed-review").hidden, false);
     assert.ok(el("writer-review").hidden);
     assert.ok(el("capacity-review").hidden);
+    assert.ok(el("compute-review").hidden);
     assert.equal(el("seed-report").textContent, "");
     await el("seed-review").click();
     assert.deepEqual(plain(ctx.calls.at(-1)), { method: "GET", path: `/v1/admin/tenant-deployment-operations/${A}?seed_review=true`,
@@ -2236,9 +2237,42 @@ async function tenantDeploymentWriteTests() {
       assert.equal(el("seed-report").textContent, "");
       assert.match(el("operation-message").textContent, /did not return matching writer storage/);
     }
-    ctx.responses.push(() => { el("operation").value = B; el("operation").input(); return capacity; });
-    await el("capacity-review").click();
+    const peak = { apps: 1, cores_milli: 1000, memory_mib: 2048 };
+    const compute = { epoch: 2, authority_revision: B, qualified: false, deployable: false,
+      approval_sha256: sizing.approval_sha256, peak };
+    const checked = { operation, compute_review: compute };
+    assert.equal(el("compute-review").hidden, false);
+    ctx.responses.push(checked);
+    await el("compute-review").click();
+    assert.deepEqual(plain(ctx.calls.at(-1)), { method: "GET", path: `/v1/admin/tenant-deployment-operations/${A}?compute_review=true`,
+      options: { data: false, inspectorSummary: { action: "compute-review", operation: A } } });
+    for (const text of ["1000 millicores", "2048 MiB", "revision overlap", "No quota was reserved", sizing.approval_sha256]) {
+      assert.ok(el("seed-report").textContent.includes(text));
+    }
+    for (const [code, hint] of [["quota_unproven", "Microsoft.App/managedEnvironments/usages/read"],
+      ["quota_exceeded", "ACA headroom"], ["budget_unapproved", "approved budget"]]) {
+      ctx.responses.push(fail(409, code));
+      await el("compute-review").click();
+      assert.equal(el("seed-report").textContent, "");
+      assert.ok(el("operation-message").textContent.includes(hint));
+    }
+    for (const invalid of [
+      { ...checked, operation: { ...operation, tenant_id: B + B } },
+      { ...checked, capacity_review: sizing },
+      ...[{ qualified: true }, { deployable: true }, { approval_sha256: "bad" }, { authority_revision: "bad" },
+        { peak: { ...peak, apps: 2 } }, { peak: { ...peak, cores_milli: "1000" } },
+        { peak: { ...peak, memory_mib: 1 } }, { peak: { ...peak, environment: "unexpected" } },
+      ].map((override) => ({ operation, compute_review: { ...compute, ...override } })),
+    ]) {
+      ctx.responses.push(invalid);
+      await el("compute-review").click();
+      assert.equal(el("seed-report").textContent, "");
+      assert.match(el("operation-message").textContent, /did not return matching writer compute/);
+    }
+    ctx.responses.push(() => { el("operation").value = B; el("operation").input(); return checked; });
+    await el("compute-review").click();
     assert.ok(el("capacity-review").hidden);
+    assert.ok(el("compute-review").hidden);
     assert.equal(el("seed-report").textContent, "");
     el("operation").value = A; el("operation").input();
     ctx.responses.push(capacity);

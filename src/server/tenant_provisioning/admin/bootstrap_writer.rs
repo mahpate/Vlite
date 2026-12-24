@@ -858,6 +858,7 @@ type ArchiveConnector = dyn Fn(&Target) -> Result<Sets, ApiError> + Send + Sync;
 pub(super) struct Loopback {
     pub(super) connect: Box<ArchiveConnector>,
     pub(super) probe: Box<dyn Fn() -> Probe<'static> + Send + Sync>,
+    pub(super) usages: Box<dyn Fn() -> Box<dyn aca::preflight_evidence::Usages> + Send + Sync>,
 }
 
 pub(super) fn controller_archive(
@@ -891,13 +892,18 @@ pub(super) fn publication_review(
             "capacity_review_unbound",
             "sizing requires the original administrator and retained local writer configuration decisions",
         ),
+        StatusReview::Compute => conflict(
+            "compute_review_unbound",
+            "compute review requires the original administrator and retained local writer configuration decisions",
+        ),
     };
     let op = &intent.operation_id;
     let grants = d.writer_publications.as_ref().ok_or_else(unbound)?;
     if intent.principal != actor {
         return Err(unbound());
     }
-    let (local, configuration) = if matches!(review, StatusReview::Capacity) {
+    let (local, configuration) = if matches!(review, StatusReview::Capacity | StatusReview::Compute)
+    {
         let (grant, decision) = read_configuration(d, grants, intent, None)
             .map_err(|_| unbound())?
             .ok_or_else(unbound)?
@@ -918,7 +924,10 @@ pub(super) fn publication_review(
     let request = grant.request(intent).map_err(|_| unbound())?;
     let step = match review {
         StatusReview::Seed => Step::ReviewPaired,
-        StatusReview::Capacity => Step::ReviewCapacityPaired(configuration.ok_or_else(unbound)?),
+        StatusReview::Capacity | StatusReview::Compute => Step::ReviewSizingPaired {
+            decision: configuration.ok_or_else(unbound)?,
+            compute: matches!(review, StatusReview::Compute),
+        },
         StatusReview::Writer => {
             if !grants.local_transfers.contains(op)
                 && !grant.local.as_ref().is_some_and(|g| g.watch_transfer)
@@ -932,6 +941,12 @@ pub(super) fn publication_review(
             Step::ReviewWriterPaired(decision)
         }
     };
+    let source = if matches!(review, StatusReview::Compute) {
+        let (dir, _) = d.locked_admin.as_ref().ok_or_else(unbound)?;
+        Some(compute_source(d, dir, &grants.controller))
+    } else {
+        None
+    };
     let result = request
         .execute(
             d,
@@ -939,9 +954,14 @@ pub(super) fn publication_review(
             None,
             |target| controller_archive(d, target, &grants.controller),
             || Err(proof_refused()),
-            None,
+            source.as_ref().map(Platform::Preflight),
         )
         .map_err(|error| {
+            // Only fixed quota messages (including the required ARM action)
+            // can pass through; do not expose custody or provider details.
+            if matches!(review, StatusReview::Compute) && error.code == "quota_unproven" {
+                return error;
+            }
             ApiError::new(
                 error.status,
                 error.code,
@@ -951,6 +971,7 @@ pub(super) fn publication_review(
                     StatusReview::Capacity => {
                         "could not verify the approved writer storage requirements"
                     }
+                    StatusReview::Compute => "could not verify the approved writer compute budget",
                 },
             )
         })?;
@@ -958,6 +979,19 @@ pub(super) fn publication_review(
         Outcome::Plan(review) => Ok(review),
         _ => Err(state_invalid()),
     }
+}
+
+fn compute_source(
+    _d: &Deployments,
+    dir: &std::path::Path,
+    controller: &str,
+) -> aca::preflight_evidence::Source {
+    use aca::preflight_evidence::Source;
+    #[cfg(all(test, target_os = "linux"))]
+    if let Some(local) = _d.loopback.get() {
+        return Source::for_test(dir.join(aca::preflight_evidence::RECORD), (local.usages)());
+    }
+    Source::production(dir, Some(controller.to_owned()))
 }
 
 pub(super) fn reader_plan(
@@ -1171,7 +1205,7 @@ pub(super) fn execute_over<'a>(
         | Step::ReviewPaired
         | Step::ReviewWriterPaired(_)
         | Step::ApproveWriterPaired(_)
-        | Step::ReviewCapacityPaired(_)
+        | Step::ReviewSizingPaired { .. }
         | Step::TransferPaired(_)
         | Step::InitializePending { .. } => {
             return Err(state_invalid());

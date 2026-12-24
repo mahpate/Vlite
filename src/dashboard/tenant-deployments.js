@@ -84,6 +84,13 @@
     writer_review_stale: "The operation changed during review. Check status again before reviewing the writer.",
     capacity_review_unbound: "Use the administrator account that created this tenant. The controller needs the retained publication, transfer and configuration decisions.",
     capacity_review_stale: "The operation changed while calculating storage. Check status before reviewing it again.",
+    compute_review_unbound: "Use the original Create administrator. The controller needs the retained publication, transfer and configuration decisions.",
+    compute_review_stale: "The operation changed during the quota check. Check status before reviewing it again.",
+    preflight_record_invalid: "Ask the operator to check the controller's preflight record.",
+    qualification_missing: "Ask the operator to check that the current preflight record covers this environment and writer image.",
+    quota_unproven: "Check the app allowance and whether the controller identity has Microsoft.App/managedEnvironments/usages/read on this environment. The controller needs one unambiguous Consumption core meter.",
+    budget_unapproved: "The operator's approved budget must cover this subscription and the writer's peak including revision overlap.",
+    successor_deployment_mismatch: "The deployment may already have started or the review has changed. Check the operation with the operator before proceeding.",
     successor_approval_missing: "The writer configuration has no recorded approval. Ask the server operator to review the original handoff.",
     successor_approval_mismatch: "The writer no longer matches its approved configuration. Ask the server operator to check the approval and claim.",
     seed_successor_capacity_unsupported: "The writer size has no supported storage allowance. Ask the server operator to review the writer configuration.",
@@ -327,7 +334,8 @@
   function deploymentExplain(error, hints = DEPLOY_HINTS) {
     const message = String(error?.message ?? error);
     const code = typeof error?.code === "string" ? error.code : "";
-    const hint = code && code !== "not_found" && Object.hasOwn(hints, code) ? hints[code]
+    const hint = code === "quota_exceeded" && error?.status === 409 ? "The writer's peak including revision overlap exceeds the current ACA headroom. Check the environment quota and app allowance."
+      : code && code !== "not_found" && Object.hasOwn(hints, code) ? hints[code]
       : error?.status === 404 ? DEPLOY_BLOCKED.not_found
       : code ? "The dashboard has no explanation for this code. Select Load operations to see what is recorded; if it keeps failing, check the server log for this code."
       : "";
@@ -598,18 +606,36 @@
       "Preview only. Compare these values with the operator's writer plan. This does not approve, deploy or route the writer.",
     ].join("\n");
   }
+  function matchingSizing(value, selected, field, fields) {
+    const op = value?.operation, review = value?.[field];
+    return exact(value, ["operation", field]) && reviewCandidate(op, 3)
+      && op.operation_id === selected.operation_id && op.tenant_id === selected.tenant_id && op.request_digest === selected.request_digest
+      && exact(review, ["epoch", "qualified", "deployable", "authority_revision", "approval_sha256", ...fields])
+      && review.epoch === 2 && review.qualified === false && review.deployable === false
+      && typeof review.authority_revision === "string" && OPERATION_ID.test(review.authority_revision)
+      && typeof review.approval_sha256 === "string" && HEX64.test(review.approval_sha256);
+  }
+  function computeReviewText(value, selected) {
+    const review = value?.compute_review, peak = review?.peak;
+    if (!matchingSizing(value, selected, "compute_review", ["peak"])
+      || !exact(peak, ["apps", "cores_milli", "memory_mib"]) || peak.apps !== 1
+      || ![500, 1000, 2000, 4000].includes(peak.cores_milli) || peak.memory_mib !== peak.cores_milli * 2048 / 1000) {
+      throw new Error("The server did not return matching writer compute requirements. Check status before reviewing again.");
+    }
+    return [
+      `Tenant ${selected.tenant_id} · Epoch 2 · Unclaimed writer · Revision ${review.authority_revision}`,
+      `Peak including revision overlap: 1 app, ${peak.cores_milli} millicores and ${peak.memory_mib} MiB`,
+      `Configuration approval SHA-256: ${review.approval_sha256}`,
+      "The peak fit the environment quota and operator budget at the time of the check. No quota was reserved. Storage is not qualified and no writer was deployed.",
+    ].join("\n");
+  }
   function capacityReviewText(value, selected) {
     const op = value?.operation, review = value?.capacity_review;
     const positive = (n) => Number.isSafeInteger(n) && n > 0;
     const peak = (item) => exact(item, ["additional_bytes", "additional_inodes"])
       && positive(item.additional_bytes) && positive(item.additional_inodes);
-    if (!exact(value, ["operation", "capacity_review"]) || !reviewCandidate(op, 3)
-      || op.operation_id !== selected.operation_id || op.tenant_id !== selected.tenant_id || op.request_digest !== selected.request_digest
-      || !exact(review, ["epoch", "qualified", "deployable", "authority_revision", "approval_sha256", "emptydir_allowance_bytes",
-        "restore_floor_bytes", "writer_floor_bytes", "minimum_budget_bytes", "before_download", "before_claim"])
-      || review.epoch !== 2 || review.qualified !== false || review.deployable !== false
-      || typeof review.authority_revision !== "string" || !OPERATION_ID.test(review.authority_revision)
-      || typeof review.approval_sha256 !== "string" || !HEX64.test(review.approval_sha256)
+    if (!matchingSizing(value, selected, "capacity_review", ["emptydir_allowance_bytes", "restore_floor_bytes",
+        "writer_floor_bytes", "minimum_budget_bytes", "before_download", "before_claim"])
       || ![review.restore_floor_bytes, review.writer_floor_bytes, review.minimum_budget_bytes, review.emptydir_allowance_bytes].every(positive)
       || review.restore_floor_bytes > review.writer_floor_bytes || review.writer_floor_bytes > review.minimum_budget_bytes
       || review.minimum_budget_bytes > review.emptydir_allowance_bytes
@@ -1072,7 +1098,7 @@
   const TD_FIELDS = ["operation", "name", "max-vectors", "resources", "secrets", "archive-target", "archive-request-id", "reader-trust", "readers-tenant", "readers-mode", "readers-min", "readers-max",
     "readers-routing", "readers-request-id", "readers-origin", "retire-tenant", "retire-receipt", "retire-reason", "ready-app", "ready-validator",
     ...TD_PREVIEW, ...TD_PROFILES.flatMap((p) => [`${p}-file`, `${p}-text`])].map(TD);
-  const TD_BUTTONS = ["check", "seed-review", "writer-review", "capacity-review", "cancel", "create", "reader-plan", "readers", "retire", "ready"].map(TD);
+  const TD_BUTTONS = ["check", "seed-review", "writer-review", "capacity-review", "compute-review", "cancel", "create", "reader-plan", "readers", "retire", "ready"].map(TD);
   // Delivery (DD-002): grant fields, consent boxes, action buttons and the one-time token box.
   const TD_GRANT_FIELDS = ["grant-name", "grant-days", "grant-graphs", ...DELIVERY_OPS.map((op) => `grant-op-${op}`)].map(TD);
   const TD_DELIVERY = ["issue", "ack-confirm", "acknowledge", "replace-confirm", "replace", "token-copy", "token-dismiss",
@@ -1278,6 +1304,7 @@
       const transferred = allowed && shown && reviewCandidate(tdOp, 3);
       $(TD("writer-review")).disabled = $(TD("writer-review")).hidden = !transferred;
       $(TD("capacity-review")).disabled = $(TD("capacity-review")).hidden = !transferred;
+      $(TD("compute-review")).disabled = $(TD("compute-review")).hidden = !transferred;
       const releasing = shown && deploymentReleasePending(tdOp);
       const resend = releasing && tdCancelSavedFor(tdOp.operation_id) !== null;
       const refused = releasing && !resend && tdCancelRefused === tdOp.operation_id;
@@ -1287,7 +1314,7 @@
         : releasing ? (resend ? tdResendHelp(tdCancelSavedFor(tdOp.operation_id), " ") : refused ? RELEASE_REFUSED : RELEASE_LOST)
         : ended ? "This operation has ended, so it cannot be cancelled. Enter another operation ID to cancel a different one."
         : reviewable ? "Review seed loss report checks the encrypted archive with the original administrator's publication approval. It does not accept loss or transfer the writer."
-        : transferred ? "The original administrator can review the reserved app and file hashes before the writer claims the transfer. After local configuration approval, review the writer's storage requirements here."
+        : transferred ? "The original administrator can review the reserved app and file hashes before the writer claims the transfer. After local configuration approval, review storage or check current ACA compute quota. Neither action deploys the writer."
         : "Check status reads the operation's current state. Cancel reads it again, shows what will be cancelled and asks you to confirm.";
       gateDelivery(allowed, shown);
     }
@@ -1588,6 +1615,7 @@
     reviewOperation("seed-review", "seed_review", 2, seedReviewText);
     reviewOperation("writer-review", "writer_review", 3, writerReviewText);
     reviewOperation("capacity-review", "capacity_review", 3, capacityReviewText);
+    reviewOperation("compute-review", "compute_review", 3, computeReviewText);
     // A successor check only observes the existing admission.
     on(TD("ready"), "tdReady", async (mark) => {
       need("tenantDeployments");
