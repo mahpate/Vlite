@@ -26,7 +26,7 @@ vlite-server failover report|execute --target-file <json> [options] (run without
 vlite-server authority init|show|seed-publish --target-file <json> [options] (run without a verb for usage)\n\
 vlite-server writer-image-probe --writer-image-root <dir> (read-only; a database named writer-image-probe needs a ./ prefix)\n\
 vlite-server gateway-measure bootstrap --config <json> | mint --gateway-config <json> --token-file <path> --output <new-private-file> (disposable proposal evidence only; a database named gateway-measure needs a ./ prefix)\n\
-Writer authority: --authority-target-file <json> [--authority-shared-key-file <path>] [--authority-recheck-ms <500..60000>] (default 5000; explicit files only; requires --serve-mode writer, persistent durability and REST without --grpc-bind); [--authority-binding <32 lowercase hex>] (opt-in template binding, legacy writer profile only: the authority's binding must equal it exactly, and an unbound authority needs none); [--archive-policy-file <json>] (enabled backup and archive policy; writer authority only, without VLITE_ADMIN_DIR; private state beside the database); [--archive-before-ack] (encrypted legacy writer with --durability full, --archive-policy-file and no automatic index maintenance; only supported database writes, acknowledged after archive publication); [--writer-profile legacy|disposable-v1 | VLITE_WRITER_PROFILE] [--writer-image-root <dir>] [--writer-image-capacity-file <json>] (disposable-v1 only; it requires both: the capacity file is its measured capacity profile, vlite.writer-image-capacity/1, with no environment variable)";
+Writer authority: --authority-target-file <json> [--authority-shared-key-file <path>] [--authority-recheck-ms <500..60000>] (default 5000; explicit files only; requires --serve-mode writer, persistent durability and REST without --grpc-bind); [--authority-binding <32 lowercase hex>] (opt-in template binding, legacy writer profile only: the authority's binding must equal it exactly, and an unbound authority needs none); [--archive-policy-file <json>] (enabled backup and archive policy; writer authority only, without VLITE_ADMIN_DIR; private state beside the database); [--archive-before-ack] (encrypted legacy or managed pending disposable-v1 writer with --durability full, --archive-policy-file and no automatic index maintenance; only supported database writes, acknowledged after archive publication); [--writer-profile legacy|disposable-v1 | VLITE_WRITER_PROFILE] [--writer-image-root <dir>] [--writer-image-capacity-file <json>] (disposable-v1 only; it requires both: the capacity file is its measured capacity profile, vlite.writer-image-capacity/1, with no environment variable)";
 
 /// Every option the server launch parser `config()` accepts, in parser order.
 /// `vlite-server --help` lists exactly these; `tests/server_cli.rs` checks
@@ -569,12 +569,22 @@ fn config() -> Result<Config, Box<dyn Error>> {
             ServeMode::Standalone => "standalone",
         })?;
     }
-    if archive_before_ack
-        && (writer_profile != WriterProfile::Legacy
-            || archive_policy_file.is_none()
-            || mode != Some("full"))
+    if archive_before_ack && (archive_policy_file.is_none() || mode != Some("full")) {
+        return Err("invalid_arguments: --archive-before-ack requires --archive-policy-file and --durability full".into());
+    }
+    let pending_writer = archive_before_ack && writer_profile == WriterProfile::DisposableV1;
+    if pending_writer
+        && (secret_projection.is_none()
+            || writer_image_root.as_deref() != Some(Path::new("/data/writer-images"))
+            || gateway_trust_file.as_deref() != Some(Path::new("/run/vlite/trust.json"))
+            || token_file.as_deref() != Some(OsStr::new("/run/vlite-token/backend.token"))
+            || authority_target_file.as_deref()
+                != Some(Path::new("/run/vlite/archive-target.json"))
+            || archive_policy_file.as_deref() != Some(Path::new("/run/vlite/archive-policy.json"))
+            || writer_image_capacity_file.as_deref()
+                != Some(Path::new("/run/vlite/writer-image-capacity.json")))
     {
-        return Err("invalid_arguments: --archive-before-ack requires a legacy writer with --archive-policy-file and --durability full".into());
+        return Err("invalid_arguments: --archive-before-ack with disposable-v1 requires the managed writer projection and startup token".into());
     }
     if authority_target_file.is_some()
         || authority_shared_key_file.is_some()
@@ -890,7 +900,11 @@ fn config() -> Result<Config, Box<dyn Error>> {
                     return Err(format!("--gateway-trust-file cannot be used with {option}").into());
                 }
             }
-            Some(GatewayTrustConfig::read(file)?)
+            let trust = GatewayTrustConfig::read(file)?;
+            if pending_writer {
+                trust.require_writer_projection()?;
+            }
+            Some(trust)
         }
     };
     let tenant_deployments = match &tenant_deployments_file {
@@ -1315,6 +1329,7 @@ async fn run() -> Result<i32, Box<dyn Error>> {
         // DD-009 S2: a disposable-v1 writer restores its base into a fresh
         // attempt under its image root instead of a configured path.
         let image = config.writer_image_root.clone();
+        let writer_trust = trust.clone();
         let restored_event = if image.is_some() {
             "writer_image_restored"
         } else {
@@ -1325,6 +1340,16 @@ async fn run() -> Result<i32, Box<dyn Error>> {
         let mut opening = config;
         let prepared = tokio::task::spawn_blocking(move || {
             let report = match &image {
+                Some(root) if opening.archive_before_ack => Some(
+                    startup.prepare_pending_image(
+                        root,
+                        writer_trust.ok_or("missing managed writer trust")?,
+                        opening
+                            .secret_projection
+                            .clone()
+                            .ok_or("missing managed writer projection")?,
+                    )?,
+                ),
                 Some(root) => Some(startup.prepare_image(root)?),
                 None => startup.prepare_database(&path)?,
             };

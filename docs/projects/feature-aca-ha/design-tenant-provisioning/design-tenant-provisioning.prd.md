@@ -2648,8 +2648,11 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   writer-only throughout.
 - **Boundary:** transfer stops with the original reservation held and the
   unclaimed E2 base. Neither the generated Azure Files launch nor its
-  approval authorizes a disposable successor. No public encrypted startup,
-  automatic failover, qualification, activation or reader dispatch is implied.
+  approval authorizes a disposable successor. The ordinary server can start
+  the generated encrypted E2 writer only with the matching Pending Create,
+  synchronous archive, measured image and projected configuration. The
+  connected test uses Docker and Azurite with simulated ARM, not Azure
+  qualification, automatic failover, activation or reader dispatch.
 
 ### ITEM-010 candidate credential publication (offline)
 

@@ -1708,6 +1708,66 @@ pub(in crate::server) mod tests {
     }
 
     #[tokio::test]
+    async fn strict_follow_retries_concurrent_checkpoints_without_refreshing_a_stale_position() {
+        use crate::server::cloud_recovery::tests::checkpoint_ha;
+
+        for (after_swap, rollback) in [(false, false), (true, false), (false, true)] {
+            let (env, authority, claim) = setup_strict_ha();
+            let apply = strict_attempt(&env, strict_config(&env)).unwrap();
+            let service = reader(&slot(&env, "reader-a")).with_reader_apply(&apply);
+            let progress = apply.progress();
+            let before = progress.observation().unwrap();
+            checkpoint_ha(&env, &authority, &claim, 5..=6);
+            let name = "vlite/prod/authority.json";
+            let selected = env.meta.raw(name).unwrap();
+            checkpoint_ha(&env, &authority, &claim, 7..=8);
+            let advanced = env.meta.raw(name).unwrap();
+            env.meta.set_raw(name, &selected);
+            // Publish the next checkpoint at the pre- or post-swap authority read.
+            let meta = env.meta.clone();
+            env.meta.hook(Op::Get, name, move || {
+                let store = meta.clone();
+                let publish = move || store.set_raw(name, &advanced);
+                if after_swap {
+                    let later = meta.clone();
+                    meta.hook(Op::Get, name, move || later.hook(Op::Get, name, publish));
+                } else {
+                    meta.hook(Op::Get, name, publish);
+                }
+            });
+            progress.set_clock_ms(2_000);
+            assert_eq!(
+                apply.step(&service, 2_000),
+                Step::Retry,
+                "{:?}",
+                progress.failure()
+            );
+            let pending = progress.observation().unwrap();
+            assert_eq!(pending.pinned, before.pinned);
+            assert_eq!(pending.anchor, before.anchor);
+            if after_swap {
+                assert_eq!(pending.sequence, 6);
+                assert_eq!(
+                    status(&service, "/ready").await,
+                    StatusCode::SERVICE_UNAVAILABLE
+                );
+            } else {
+                assert_eq!(pending, before);
+            }
+            progress.set_clock_ms(3_000);
+            if rollback {
+                env.meta.set_raw(name, &selected);
+                assert_eq!(apply.step(&service, 3_000), Step::Failed);
+                assert_eq!(progress.observation(), Some(before));
+                continue;
+            }
+            assert_eq!(apply.step(&service, 3_000), Step::Swapped);
+            assert_eq!(progress.applied(), (8, 3_000));
+            assert_eq!(status(&service, "/v1/vectors/8").await, StatusCode::OK);
+        }
+    }
+
+    #[tokio::test]
     async fn strict_advance_is_unconfirmed_until_the_post_swap_authority_check() {
         use crate::server::cloud_recovery::tests::checkpoint_ha;
 

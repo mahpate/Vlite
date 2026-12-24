@@ -314,4 +314,20 @@ impl EnrollmentTarget {
         }
         Ok(())
     }
+
+    /// Only a verified extension of this selection can be retried in place.
+    /// It is a floor for the next poll, not a freshness confirmation.
+    pub(super) fn concurrent_checkpoint(
+        &self,
+        sets: &Sets,
+        selected: &HeadRef,
+    ) -> Result<Option<HeadRef>, ApiError> {
+        let observed = sets.read_authority()?;
+        let current = self.serving(observed.as_ref())?;
+        if current == selected {
+            return Ok(None);
+        }
+        Self::check_extension(sets, current, selected)?;
+        Ok(Some(current.clone()))
+    }
 }

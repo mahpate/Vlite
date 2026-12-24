@@ -1326,8 +1326,12 @@ impl Follower {
                     "the archive head moved backwards",
                 ));
             }
-            if let Some(target) = &self.config.enrollment_target {
-                target.recheck(&self.sets, head.expect("strict head validated"))?;
+            if let Some(target) = &self.config.enrollment_target
+                && let Some(advanced) = target
+                    .concurrent_checkpoint(&self.sets, head.expect("strict head validated"))?
+            {
+                state.strict_head = Some(advanced);
+                return Ok(Step::Retry);
             }
             if sequence == served {
                 if !record(served) {
@@ -1360,7 +1364,12 @@ impl Follower {
             if let Some(target) = &self.config.enrollment_target {
                 // A retry must extend the installed head, not its predecessor.
                 state.strict_head = head.cloned();
-                target.recheck(&self.sets, head.expect("strict head validated"))?;
+                if let Some(advanced) = target
+                    .concurrent_checkpoint(&self.sets, head.expect("strict head validated"))?
+                {
+                    state.strict_head = Some(advanced);
+                    return Ok(Step::Retry);
+                }
             }
             if !record(sequence) {
                 log_clock_invalid();

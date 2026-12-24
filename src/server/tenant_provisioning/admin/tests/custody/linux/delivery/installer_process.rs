@@ -56,13 +56,17 @@ impl Container {
         base.to_owned()
     }
 
-    fn expect_unproven(&self) {
+    #[track_caller]
+    fn expect_refusal(&self, code: &str) {
         let output = Command::new("timeout")
             .args(["45", "docker", "start", "-a", &self.id])
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(1));
-        assert!(String::from_utf8_lossy(&output.stderr).contains("projection_freshness_unproven"));
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(code),
+            "expected {code}"
+        );
         assert!(!String::from_utf8_lossy(&output.stdout).contains("LISTENING"));
     }
 }
@@ -148,6 +152,215 @@ fn writer_ingress(base: &str, host: &str) -> Site {
         }
     });
     Site::start(host, router)
+}
+
+struct Runtime {
+    _bin: tempfile::TempDir,
+    server: std::path::PathBuf,
+    image: String,
+    uid: u32,
+    gid: u32,
+}
+
+impl Runtime {
+    fn new(data: &Path) -> Self {
+        // The build may have a private umask. Change only a disposable copy.
+        let bin = seed_tests::private_dir();
+        let server = bin.path().join("vlite-server");
+        fs::copy(std::env::var_os("VLITE_INSTALLER_SERVER").unwrap(), &server).unwrap();
+        fs::set_permissions(&server, fs::Permissions::from_mode(0o555)).unwrap();
+        let image = std::env::var("VLITE_INSTALLER_RUNTIME").unwrap();
+        assert!(
+            image
+                .strip_prefix("sha256:")
+                .is_some_and(|id| is_hex(id, 64))
+        );
+        let owner = data.metadata().unwrap();
+        let (uid, gid) = if owner.uid() == 0 {
+            (10001, 10001)
+        } else {
+            (owner.uid(), owner.gid())
+        };
+        Self {
+            _bin: bin,
+            server,
+            image,
+            uid,
+            gid,
+        }
+    }
+
+    fn prepare_mount(&self, path: &Path) {
+        if path.metadata().unwrap().uid() == 0 {
+            for entry in fs::read_dir(path).unwrap() {
+                let entry = entry.unwrap();
+                assert!(entry.file_type().unwrap().is_file());
+                std::os::unix::fs::chown(entry.path(), Some(self.uid), Some(self.gid)).unwrap();
+            }
+            std::os::unix::fs::chown(path, Some(self.uid), Some(self.gid)).unwrap();
+        }
+    }
+
+    fn command(
+        &self,
+        action: &str,
+        role: &Value,
+        mounts: &[(&str, &Path)],
+        database_key: &str,
+    ) -> Command {
+        let mut cmd = Command::new("docker");
+        let executable = "/usr/local/bin/vlite-server";
+        cmd.args([
+            action,
+            "--pull=never",
+            "--read-only",
+            "--cap-drop=ALL",
+            "--user",
+        ])
+        .arg(format!("{}:{}", self.uid, self.gid))
+        .args(["--tmpfs", "/tmp"]);
+        if let Some(command) = role.get("command") {
+            assert_eq!(command, &json!([executable]));
+        }
+        cmd.args(["--entrypoint", executable]);
+        cmd.arg("--mount")
+            .arg(format!(
+                "type=bind,src={},dst={executable},readonly",
+                self.server.display()
+            ))
+            .args(["--env", "VLITE_ENCRYPTION_KEY_HEX"])
+            .env("VLITE_ENCRYPTION_KEY_HEX", database_key);
+        for mount in role["volumeMounts"].as_array().unwrap() {
+            let volume = mount["volumeName"].as_str().unwrap();
+            let (_, source) = mounts.iter().find(|(name, _)| *name == volume).unwrap();
+            let mode = if matches!(volume, "vlite-data" | "data") {
+                ""
+            } else {
+                ",readonly"
+            };
+            let dest = mount["mountPath"].as_str().unwrap();
+            cmd.arg("--mount").arg(format!(
+                "type=bind,src={},dst={dest}{mode}",
+                source.display()
+            ));
+        }
+        cmd
+    }
+}
+
+// Use the dispatched argv and secrets. Only the loopback Blob transport,
+// listen address and measured platform differ from the managed template.
+pub(in super::super) fn with_successor(sent: &Value, check: impl FnOnce(&str)) {
+    let template = &sent["properties"]["template"];
+    let role = &template["containers"][0];
+    let secrets = sent["properties"]["configuration"]["secrets"]
+        .as_array()
+        .unwrap();
+    let secret = |name: &Value| {
+        secrets.iter().find(|s| s["name"] == *name).unwrap()["value"]
+            .as_str()
+            .unwrap()
+    };
+    let data = seed_tests::private_dir();
+    let token = seed_tests::private_dir();
+    let runtime = seed_tests::private_dir();
+    let docker = Runtime::new(data.path());
+    docker.prepare_mount(data.path());
+    let mounts = [
+        ("data", data.path()),
+        ("vlite-token", token.path()),
+        ("vlite-runtime", runtime.path()),
+    ];
+    let key = secret(&role["env"][4]["secretRef"]);
+    let probe = docker
+        .command("run", role, &mounts, key)
+        .args([
+            "--rm",
+            "--network=none",
+            &docker.image,
+            "writer-image-probe",
+            "--writer-image-root",
+            "/data/writer-images",
+        ])
+        .output()
+        .unwrap();
+    assert!(probe.status.success());
+    let measurement: Value = serde_json::from_slice(&probe.stdout).unwrap();
+    let emulator = "/run/vlite-token/emulator.key";
+    write_private(
+        token.path(),
+        "emulator.key",
+        std::env::var("VLITE_AZURITE_ACCOUNT_KEY")
+            .unwrap()
+            .as_bytes(),
+    )
+    .unwrap();
+    let bearer = &template["volumes"][1]["secrets"][0];
+    write_private(
+        token.path(),
+        bearer["path"].as_str().unwrap(),
+        secret(&bearer["secretRef"]).as_bytes(),
+    )
+    .unwrap();
+    for file in template["volumes"][2]["secrets"].as_array().unwrap() {
+        let path = file["path"].as_str().unwrap();
+        let mut doc: Value = serde_json::from_str(secret(&file["secretRef"])).unwrap();
+        match path {
+            "control-target.json" | "archive-target.json" => {
+                doc = json!(local(serde_json::from_value(doc).unwrap()))
+            }
+            "archive-policy.json" => {
+                doc["target"] = json!(local(serde_json::from_value(doc["target"].take()).unwrap()))
+            }
+            "trust.json" => doc["control_projection"]["store"]["shared_key_file"] = json!(emulator),
+            "writer-image-capacity.json" => {
+                doc["platform"] = measurement["platform"].clone();
+                doc["measurement_sha256"] = json!(sha256_hex(&probe.stdout));
+            }
+            "public-keys.json" => {}
+            _ => unreachable!(),
+        }
+        write_private(runtime.path(), path, &serde_json::to_vec(&doc).unwrap()).unwrap();
+    }
+    docker.prepare_mount(runtime.path());
+    docker.prepare_mount(token.path());
+    let launch = |override_env: Option<(&str, &str)>, synchronous: bool| {
+        let mut cmd = docker.command("create", role, &mounts, key);
+        for var in role["env"].as_array().unwrap() {
+            if let Some(text) = var["value"].as_str() {
+                let name = var["name"].as_str().unwrap();
+                assert!(name.starts_with("VLITE_HA_PROJECTION_"));
+                let value = override_env
+                    .filter(|(key, _)| name == *key)
+                    .map_or(text, |(_, value)| value);
+                cmd.args(["--env", name]).env(name, value);
+            }
+        }
+        cmd.args([
+            "--network=host",
+            "--env",
+            "CONTAINER_APP_REPLICA_NAME=writer-local",
+            &docker.image,
+        ]);
+        for arg in role["args"].as_array().unwrap() {
+            match arg.as_str().unwrap() {
+                "0.0.0.0:8080" => cmd.arg("127.0.0.1:0"),
+                "--archive-before-ack" if !synchronous => continue,
+                other => cmd.arg(other),
+            };
+        }
+        Container::create(cmd.args(["--authority-shared-key-file", emulator]))
+    };
+    launch(None, false).expect_refusal("writer_authority_base_unverified");
+    launch(Some(("VLITE_HA_PROJECTION_APP_NAME", "foreign")), true)
+        .expect_refusal("writer_authority_base_mismatch");
+    launch(Some(("VLITE_HA_PROJECTION_DEPLOYMENT_ID", "other")), true)
+        .expect_refusal("writer_authority_base_mismatch");
+    launch(Some(("VLITE_HA_PROJECTION_GENERATION", "2")), true)
+        .expect_refusal("writer_authority_base_mismatch");
+    let mut writer = launch(None, true);
+    check(&writer.start());
+    launch(None, true).expect_refusal("writer_authority_claimed");
 }
 
 #[test]
@@ -361,75 +574,12 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
     write_private(root, "public-keys.json", value(4).as_bytes()).unwrap();
     // The report compares the live descriptor with /data/vectors.vlite.
     // Keep that path, the projected mounts and both generated commands intact.
-    // The build may have a private umask. Change only a disposable copy.
-    let bin = seed_tests::private_dir();
-    let server = bin.path().join("vlite-server");
-    fs::copy(std::env::var_os("VLITE_INSTALLER_SERVER").unwrap(), &server).unwrap();
-    fs::set_permissions(&server, fs::Permissions::from_mode(0o555)).unwrap();
-    let image = std::env::var("VLITE_INSTALLER_RUNTIME").unwrap();
-    assert!(
-        image
-            .strip_prefix("sha256:")
-            .is_some_and(|id| is_hex(id, 64))
-    );
-    let owner = data.path().metadata().unwrap();
-    let (uid, gid) = if owner.uid() == 0 {
-        (10001, 10001)
-    } else {
-        (owner.uid(), owner.gid())
-    };
-    let prepare_mount = |path: &Path| {
-        if owner.uid() == 0 {
-            for entry in fs::read_dir(path).unwrap() {
-                let entry = entry.unwrap();
-                assert!(entry.file_type().unwrap().is_file());
-                std::os::unix::fs::chown(entry.path(), Some(uid), Some(gid)).unwrap();
-            }
-            std::os::unix::fs::chown(path, Some(uid), Some(gid)).unwrap();
-        }
-    };
+    let docker = Runtime::new(data.path());
+    let uid = docker.uid;
+    let image = docker.image.clone();
+    let prepare_mount = |path: &Path| docker.prepare_mount(path);
     prepare_mount(data.path());
     prepare_mount(bundle.path());
-    let container = |action: &str, role: &Value, mounts: &[(&str, &Path)], database_key: &str| {
-        let mut cmd = Command::new("docker");
-        let executable = "/usr/local/bin/vlite-server";
-        cmd.args([
-            action,
-            "--pull=never",
-            "--read-only",
-            "--cap-drop=ALL",
-            "--user",
-        ])
-        .arg(format!("{uid}:{gid}"))
-        .args(["--tmpfs", "/tmp"]);
-        if let Some(command) = role.get("command") {
-            assert_eq!(command, &json!([executable]));
-        }
-        // The test mounts the native binary into a bare, ABI-matched runtime.
-        cmd.args(["--entrypoint", executable]);
-        cmd.arg("--mount")
-            .arg(format!(
-                "type=bind,src={},dst={executable},readonly",
-                server.display()
-            ))
-            .args(["--env", "VLITE_ENCRYPTION_KEY_HEX"])
-            .env("VLITE_ENCRYPTION_KEY_HEX", database_key);
-        for mount in role["volumeMounts"].as_array().unwrap() {
-            let volume = mount["volumeName"].as_str().unwrap();
-            let (_, source) = mounts.iter().find(|(name, _)| *name == volume).unwrap();
-            let mode = if volume == "vlite-data" {
-                ""
-            } else {
-                ",readonly"
-            };
-            let dest = mount["mountPath"].as_str().unwrap();
-            cmd.arg("--mount").arg(format!(
-                "type=bind,src={},dst={dest}{mode}",
-                source.display()
-            ));
-        }
-        cmd
-    };
     let writer_mounts = [
         ("vlite-data", data.path()),
         ("seed-install", bundle.path()),
@@ -439,7 +589,8 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
     let template = &sent["properties"]["template"];
     assert_eq!(template["volumes"][0]["storageType"], "NfsAzureFile");
     let init = &template["initContainers"][0];
-    let output = container("run", init, &writer_mounts, value(0))
+    let output = docker
+        .command("run", init, &writer_mounts, value(0))
         .args(["--rm", "--network=none", &image])
         .args(
             init["args"]
@@ -497,7 +648,7 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
         main["args"].as_array().unwrap().last().unwrap(),
         "--archive-before-ack"
     );
-    let mut command = container("create", main, &writer_mounts, value(0));
+    let mut command = docker.command("create", main, &writer_mounts, value(0));
     command.args([
         "--network=host",
         "--env",
@@ -1397,7 +1548,7 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
             ("vlite-token", startup.path()),
             ("vlite-data", data),
         ];
-        let mut cmd = container("create", role, &mounts, secret(6));
+        let mut cmd = docker.command("create", role, &mounts, secret(6));
         for var in role["env"].as_array().unwrap() {
             if let Some(text) = var["value"].as_str() {
                 let name = var["name"].as_str().unwrap();
@@ -1425,7 +1576,7 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
     let second_data = seed_tests::private_dir();
     let mut second = Container::create(&mut reader_command("reader-second", second_data.path()));
     let mut server = Container::create(&mut cmd);
-    server.expect_unproven();
+    server.expect_refusal("projection_freshness_unproven");
     assert!(!replica.path().join("reader-a").exists());
     assert_eq!(ready().status(), 503);
 
@@ -1659,7 +1810,7 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
     .unwrap()
     .publish(tenant, None, wall_ms)
     .unwrap();
-    Container::create(&mut cmd).expect_unproven();
+    Container::create(&mut cmd).expect_refusal("projection_freshness_unproven");
 }
 
 fn assert_succeeded(d: &Deployments, intent: &Intent, route: &Route) {

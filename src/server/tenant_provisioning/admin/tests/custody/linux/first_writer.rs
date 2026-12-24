@@ -4469,6 +4469,16 @@ fn writer_capacity_is_bounded_to_supported_consumption_sizes() {
 #[test]
 #[ignore = "tests/ha_tenant_installer.py supplies isolated loopback Blob containers"]
 fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
+    exercise_create("bootstrap", false);
+}
+
+#[test]
+#[ignore = "tests/ha_tenant_installer.py supplies the ordinary binary, Docker and loopback Blob containers"]
+fn generated_successor_starts_an_encrypted_pending_writer() {
+    exercise_create("ordinary", true);
+}
+
+fn exercise_create(deployment: &str, ordinary: bool) {
     use crate::server::{
         cloud_backup::Cond,
         secret_projection::SecretProjection,
@@ -4478,7 +4488,7 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
     let connect = local_sets;
     let control: Target = serde_json::from_value(json!({
         "account":"controlaccount","container":"control-projection",
-        "coordination_container":"control-coordination","prefix":"bootstrap/"
+        "coordination_container":"control-coordination","prefix":format!("{deployment}/")
     }))
     .unwrap();
     let dir = seed_tests::private_dir();
@@ -4536,7 +4546,7 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
             move || model_overlay(&admin),
         )
         .unwrap();
-        (intent, input, validator_token) = issue_with_validator(&mut rest, d.clone(), "bootstrap");
+        (intent, input, validator_token) = issue_with_validator(&mut rest, d.clone(), deployment);
         op = &intent.operation_id;
         tenant = &intent.tenant_id;
         rest.app = crate::server::configured_routes(
@@ -5447,6 +5457,78 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
     assert_eq!(d.ops.journal(op).unwrap(), journal);
     assert_eq!(d.objects.read().unwrap().1, control_version);
     renew_now().unwrap();
+    if ordinary {
+        use crate::server::{principal_envelope::HEADER, tenant_provisioning::validator_bound};
+        delivery::installer_process::with_successor(&sent, |base| {
+            let serving = reopened.read_authority().unwrap().unwrap().record;
+            assert!(serving.writer_id.is_some());
+            let head = serving.head.as_ref().unwrap();
+            assert_eq!((serving.epoch, head.epoch, head.sequence), (2, 2, 0));
+            assert_eq!(serving.base, before.base);
+            let client = reqwest::blocking::Client::builder()
+                .no_proxy()
+                .timeout(std::time::Duration::from_secs(5))
+                .build()
+                .unwrap();
+            let ready = client
+                .get(format!("{base}/ready"))
+                .send()
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            let body: Value = serde_json::from_slice(&ready.bytes().unwrap()).unwrap();
+            assert_eq!(body["admission"], "pending");
+            assert_eq!(body["operation_id"], *op);
+            assert_eq!(
+                body["secret_projection"]["files"].as_array().unwrap().len(),
+                6
+            );
+            let validator = d.ops.delivered(op).unwrap().credential_id;
+            let lineage = u64::from_str_radix(&serving.lineage, 16).unwrap();
+            let grant =
+                validator_bound(&d.ops, &state, &intent, &validator, lineage, now()).unwrap();
+            let signer = custody.recorded_validator(&d.ops, tenant).unwrap().signer;
+            let sign = || {
+                signer
+                    .signer
+                    .sign(&signer.claims(
+                        &grant,
+                        &runtime::audience(tenant),
+                        state.generation(),
+                        now(),
+                    ))
+                    .unwrap()
+            };
+            let url = format!("{base}/v1/collections");
+            assert_eq!(
+                client.get(&url).bearer_auth(token).send().unwrap().status(),
+                StatusCode::UNAUTHORIZED
+            );
+            assert_eq!(
+                client
+                    .get(&url)
+                    .header(HEADER, sign())
+                    .send()
+                    .unwrap()
+                    .status(),
+                StatusCode::OK
+            );
+            assert_eq!(
+                client
+                    .post(&url)
+                    .header(HEADER, sign())
+                    .header("content-type", "application/json")
+                    .body(r#"{"name":"forbidden","dimensions":3}"#)
+                    .send()
+                    .unwrap()
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(reopened.read_authority().unwrap().unwrap().record, serving);
+            assert!(reserved_create(&d.objects.read().unwrap().0, &intent));
+        });
+        return;
+    }
     let mut advanced = None;
     // The REST reader submission, its approval and both strict followers
     // run while the transferred writer, its archive runtime and router live.
@@ -5470,7 +5552,7 @@ fn encrypted_create_reopens_its_original_slot_and_archive_on_azurite() {
                 fs::write(mount.join(file.filename), bytes).unwrap();
             }
             let projection = SecretProjection::for_test(
-                "bootstrap",
+                deployment,
                 &aca::bound_app_name(op, "writer").unwrap(),
                 "writer",
                 "1",

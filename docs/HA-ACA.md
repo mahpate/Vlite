@@ -194,7 +194,7 @@ installation/scope, lineage, epoch, index/chain or sequence) returns HTTP 409
 Unsupported recovery configurations return HTTP 409
 `writer_authority_base_unverified` before downloading: nonpersistent
 durability, a managed-compaction selected candidate, recovery mode, or a
-configured database key on a `disposable-v1` writer image.
+configured database key on an unmanaged `disposable-v1` writer image.
 If a keyless `disposable-v1` start instead finds an encrypted base, it
 returns 409 `writer_authority_base_mismatch` at metadata planning, before
 registering an attempt, reserving capacity, pinning or downloading payloads.
@@ -228,8 +228,18 @@ and individual writes wait for the confirmed checkpoint and an empty
 unarchived backlog. A failed upload or loss of local confirmation stops
 the writer and returns `write_outcome_unknown`. A manual transfer after
 an upload refusal recovered every acknowledged write in this rehearsal.
-This does not enable encrypted `disposable-v1` startup. The capacity profile,
-`authority seed-publish` CLI and no-readers approval path remain keyless.
+
+The ordinary server accepts an encrypted `disposable-v1` launch only for
+the [first managed writer](#rehearse-the-first-encrypted-writer). It requires
+the generated paths, startup token, six projected files, Full durability
+and `--archive-before-ack`. Before restore and again before claim it checks
+the E1 base and E2 authority, archive owner, write-enabled Create guard,
+operation-bound app, deployment namespace and Pending projection for the
+tenant, audience and lineage. It rechecks the Pending witness before the
+claim CAS. Only the acknowledged read-only validator can access data while
+Pending. This does not authorize ARM delivery, later-epoch recovery or a
+customer route. `authority seed-publish` and the no-readers approval path
+remain keyless.
 
 An encrypted `legacy` writer restores with its own database key (`--encryption-key-file`,
 `VLITE_ENCRYPTION_KEY` or `VLITE_ENCRYPTION_KEY_HEX`): the archived base must carry
@@ -327,7 +337,8 @@ The exact gateway-trust startup order is:
 `--archive-before-ack` to a legacy authority writer with the policy file,
 an encryption key and explicit `--durability full`. The option is off by
 default. It requires REST, no admin directory and no automatic index
-maintenance. It is not a `disposable-v1` option. Instead of step 4, each
+maintenance. The managed encrypted `disposable-v1` launch requires the
+same option; a standalone disposable launch cannot use it. Instead of step 4, each
 start must publish a fresh encrypted snapshot for the current epoch and
 policy before binding the data listener, even with retained backup state.
 A failure after claiming authority may leave a claimed writer. Inspect `authority show`
@@ -1194,7 +1205,12 @@ cannot extend it. A request that needs a second database access after the
 sequence or epoch changes returns 503 `reader_stale` instead of combining
 positions. During strict incremental follow, the new position is unconfirmed
 until the post-swap authority check succeeds. Reads and readiness refuse
-with `reader_stale` in that interval.
+with `reader_stale` in that interval. If the same writer publishes another
+checkpoint during either check, the reader verifies that it extends the
+selected history, keeps its pin and retries from that newer checkpoint
+without refreshing the old confirmation. A concurrent write is not a
+reason to re-enroll. A changed claim or divergent history cannot use
+this retry path.
 A permanently failed follower fails
 readiness with 503 `reader_apply_failed`; inspect private logs for the
 reason. Without an authority, a newer published baseline requires
@@ -2272,7 +2288,14 @@ with a test clock. The running processes serve signed Pending requests;
 Azure management responses, identity permissions and fleet inventory are
 modeled. A pass does **not** qualify storage or enable customer routing.
 
-The same runner also checks a standalone encrypted `DisposableV1` writer
+The runner also starts the ordinary `vlite-server` with the generated
+encrypted disposable launch from a simulated ARM request. It substitutes
+loopback Blob access, the local bind address and the measured Docker
+platform. It checks the E2 baseline before service, signed validator reads,
+denied writes, rejection of the startup bearer for data access and refusal
+of a second writer in that epoch. The Create stays reserved.
+
+Separately, the runner checks a standalone encrypted `DisposableV1` writer
 in a separate Linux test process. The parent receives HTTP 204 over a
 private Unix socket and immediately kills the writer with `SIGKILL`.
 Restarting at the claimed epoch must leave membership and authority
@@ -2281,8 +2304,7 @@ restores the acknowledged checkpoint byte for byte with the original
 capacity file and key. The replacement publishes a new baseline and
 acknowledges another write, which the test recovers independently from
 Azurite. This is not a transfer of a dashboard reservation, an ACA
-storage qualification or permission to start encrypted disposable writers
-through the public CLI.
+storage qualification or a general encrypted disposable recovery command.
 
 **Exercise encrypted restore under disk pressure (local only).** On Linux
 x64 with Python 3.11+, Cargo and local Docker with cgroup v2, run

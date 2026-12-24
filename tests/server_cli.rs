@@ -542,6 +542,69 @@ fn archive_before_ack_refuses_incompatible_launches_before_opening_the_target() 
 }
 
 #[test]
+fn encrypted_disposable_writer_requires_the_managed_launch_before_opening_files() {
+    for replaced in [
+        None,
+        Some("/run/vlite/trust.json"),
+        Some("/run/vlite-token/backend.token"),
+        Some("/run/vlite/archive-target.json"),
+        Some("/run/vlite/archive-policy.json"),
+        Some("/run/vlite/writer-image-capacity.json"),
+        Some("/data/writer-images"),
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_vlite-server"));
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("VLITE_") {
+                command.env_remove(name);
+            }
+        }
+        if replaced.is_some() {
+            command
+                .env("VLITE_HA_PROJECTION_ROLE", "writer")
+                .env("VLITE_HA_PROJECTION_APP_NAME", "writer-test")
+                .env("VLITE_HA_PROJECTION_GENERATION", "1")
+                .env("VLITE_HA_PROJECTION_DEPLOYMENT_ID", "test");
+        }
+        command
+            .env("VLITE_ENCRYPTION_KEY_HEX", "ab".repeat(32))
+            .args([
+                "--writer-profile",
+                "disposable-v1",
+                "--serve-mode",
+                "writer",
+                "--durability",
+                "full",
+                "--archive-before-ack",
+            ]);
+        for (flag, path) in [
+            ("--writer-image-root", "/data/writer-images"),
+            ("--gateway-trust-file", "/run/vlite/trust.json"),
+            ("--token-file", "/run/vlite-token/backend.token"),
+            ("--authority-target-file", "/run/vlite/archive-target.json"),
+            ("--archive-policy-file", "/run/vlite/archive-policy.json"),
+            (
+                "--writer-image-capacity-file",
+                "/run/vlite/writer-image-capacity.json",
+            ),
+        ] {
+            command.args([
+                flag,
+                if replaced == Some(path) {
+                    "other"
+                } else {
+                    path
+                },
+            ]);
+        }
+        let output = command.output().unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(
+            "invalid_arguments: --archive-before-ack with disposable-v1 requires the managed writer projection"
+        ), "{replaced:?}");
+    }
+}
+
+#[test]
 fn authentication_configuration_fails_closed_before_creating_a_database() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("no-create.vlite");

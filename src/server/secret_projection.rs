@@ -211,6 +211,25 @@ impl SecretProjection {
         Ok(Self { files, ..self })
     }
 
+    pub(super) fn matches_writer(
+        &self,
+        operation: &str,
+        archive: &super::cloud_backup::Target,
+    ) -> Result<bool, String> {
+        let namespace = format!("tenants/{}/", self.deployment_id);
+        let control = super::cloud_recovery::read_target(&self.dir.join("control-target.json"))
+            .map_err(|error| format!("control projection store: {error}"))?;
+        Ok(self.role == "writer"
+            && self.generation == 1
+            && Some(self.files) == role_files("writer", true)
+            && archive.prefix.starts_with(&namespace)
+            && control.prefix.starts_with(&namespace)
+            && control.auth == archive.auth
+            && control.client_id == archive.client_id
+            && !control.shares_container(archive)
+            && super::tenant_provisioning::writer_app(operation).as_deref() == Some(&self.app_name))
+    }
+
     /// The binding a declared environment states (`get` returns the value of
     /// a binding variable it sets), checked exactly as [`Self::from_env`]
     /// checks the process's: reader profile admission

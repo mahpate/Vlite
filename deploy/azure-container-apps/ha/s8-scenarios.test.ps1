@@ -233,9 +233,14 @@ try {
     # from phase 2's probe of this binary on the writers' volume spec, so on a fresh EmptyDir the
     # platform matches and the ledger initializes:
     # w0's first refusal is still the read's once that wiring lands, and no live row runs before it.
-    $prepare = Get-RustFunction 'src/server/writer_authority/disposable.rs' '    pub fn prepare_image('
+    $plain = Get-RustFunction 'src/server/writer_authority/disposable.rs' '    pub fn prepare_image('
+    Assert (($plain[1..($plain.Count - 2)] -join ' ') -ceq 'self.prepare_image_with(root, None)') 'The plaintext writer now passes a managed context: re-derive S8-03''s refusals'
+    $prepare = Get-RustFunction 'src/server/writer_authority/disposable.rs' '    fn prepare_image_with('
     $restore = Get-RustFunction 'src/server/writer_authority/disposable.rs' '    fn restore_attempt('
-    $handoff = 'let (image, report) = self.restore_attempt(root, volume, observed)?;'
+    $pendingCheck = 'writer.check(&self.store, &observed, &self.target)?;'
+    $handoff = 'let (mut image, report) = self.restore_attempt(root, volume, observed)?;'
+    $checkAt = (Get-SourceLines $prepare @($pendingCheck))[0]
+    Assert ($checkAt -gt 0 -and $prepare[$checkAt - 1] -ceq 'if let Some(writer) = &pending {' -and $prepare[$checkAt + 1] -ceq '}') 'The managed writer check is no longer conditional on pending startup'
     Assert (Test-SourceOrder $prepare @('let observed = self.store.read()', 'error => describe(error),', $handoff,
         'self.image = Some(image);')) 'prepare_image no longer passes the authority read to restore_attempt: re-derive S8-03''s refusals'
     Assert (Test-SourceOrder $restore @('let record = &observed.record;', 'check_profile(record, Some(WriterProfile::DisposableV1))?;',
@@ -247,17 +252,17 @@ try {
     Assert (($prepareExits -join "`n") -ceq (@('return Err(base_refusal(', 'None => return Err(NEEDS_POLICY.into()),',
         'Some(policy) if policy.disposable_writer.is_none() => return Err(NEEDS_BUDGET.into()),', 'return Err(memory_bindings_unsupported());',
         'return Err(base_refusal(', 'return Err(base_refusal(', 'None => return Err(NEEDS_CAPACITY.into()),', 'Some(path) => CapacityFile::load(path)?,',
-        'let root = image::validate_root(root)?;', '})?;', '})?;', '})?;', $handoff, 'check_profile(record, Some(WriterProfile::DisposableV1))?;', 'return Err(',
+        'let root = image::validate_root(root)?;', '})?;', '})?;', '})?;', $pendingCheck, $handoff, 'check_profile(record, Some(WriterProfile::DisposableV1))?;', 'return Err(',
         'return Err(image::base_missing());') -join "`n")) "prepare_image's gates up to the base check changed: re-derive S8-03's refusals:`n$($prepareExits -join "`n")"
-    # The disposable profile rejects an authority binding and a database key before loading
+    # The plain disposable path rejects an authority binding and a database key before loading
     # capacity. The exact w0 command checked below supplies neither.
     $gateAt = Get-SourceLines $prepare @('if self.memory_bindings {', 'let capacity = match &self.capacity_file {')
     $gate = @(if ($gateAt[0] -ge 0 -and $gateAt[1] -gt $gateAt[0]) { $prepare[$gateAt[0]..($gateAt[1] - 1)] | Where-Object { -not $_.StartsWith('//') } })
     Assert (($gate -join "`n") -ceq (@('if self.memory_bindings {', 'return Err(memory_bindings_unsupported());', '}',
         'if self.binding.is_some() {', 'return Err(base_refusal(', '"writer_authority_binding_mismatch",',
         '"a disposable writer does not support --authority-binding",', '));', '}',
-        'if self.encryption_key.is_some() {', 'return Err(base_refusal(', '"writer_authority_base_unverified",',
-        '"a disposable writer image cannot hold an encrypted database",', '));', '}') -join "`n")) "prepare_image's authority-binding or database-key gate changed: re-derive S8-03's refusals:`n$($gate -join "`n")"
+        'if self.encryption_key.is_some() != pending.is_some() {', 'return Err(base_refusal(', '"writer_authority_base_unverified",',
+        '"an encrypted disposable writer requires managed pending startup with --archive-before-ack",', '));', '}') -join "`n")) "prepare_image's authority-binding or database-key gate changed: re-derive S8-03's refusals:`n$($gate -join "`n")"
     $readAt = (Get-SourceLines $prepare @('let observed = self.store.read()'))[0]
     Assert ($readAt -gt 0 -and ((Get-SourceCodes ($prepare[0..($readAt - 1)])) -join ',') -ceq 'writer_authority_base_unverified,writer_authority_binding_mismatch,writer_authority_conflict') "prepare_image's codes before the authority read changed: re-derive S8-03's refusals"
     Assert ((Get-RustFunction 'src/server/writer_authority.rs' 'fn base_refusal(') -ccontains 'format!("{}: {}", error.code, error.message)') 'A base refusal no longer starts with its code'
@@ -266,6 +271,7 @@ try {
     # assignment of the authority's key, and config holds one only from --encryption-key-file,
     # VLITE_ENCRYPTION_KEY or VLITE_ENCRYPTION_KEY_HEX (the production image sets neither variable).
     Assert (Test-SourceOrder (Get-RustFunction 'src/bin/vlite-server.rs' 'async fn run() -> Result<i32, Box<dyn Error>> {') @('startup.set_encryption_key(config.encryption_key.clone());',
+        'Some(root) if opening.archive_before_ack => Some(', 'startup.prepare_pending_image(',
         'Some(root) => Some(startup.prepare_image(root)?),')) 'Writer startup no longer hands prepare_image only the configured database key: re-derive S8-03''s plaintext w0'
     Assert (((Get-RustFunction 'src/server/writer_authority.rs' '    pub fn set_encryption_key(') -join ' ') -ceq
         'pub fn set_encryption_key(&mut self, key: Option<crate::EncryptionKey>) { self.encryption_key = key; }') 'set_encryption_key no longer only records the configured key'

@@ -657,10 +657,9 @@ fn configuration_and_root_refusals_precede_the_authority_read() {
     assert_eq!((fixture.gets(), fixture.puts()), (0, 0));
 }
 
-/// The measured startup profile is keyless even though the internal restore
-/// permit can authenticate an encrypted database.
+/// A key alone is not authorization for a managed Pending writer.
 #[test]
-fn a_disposable_image_refuses_an_encrypted_database_at_the_precheck() {
+fn an_unmanaged_disposable_image_refuses_an_encrypted_database_at_the_precheck() {
     let fixture = Fixture::transferred(DISPOSABLE, false);
     let mut authority = fixture.authority(BUDGET);
     authority.set_encryption_key(Some(crate::EncryptionKey::from_bytes([7; 32])));

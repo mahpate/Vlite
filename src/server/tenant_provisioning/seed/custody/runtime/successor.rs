@@ -137,8 +137,7 @@ pub(in super::super) fn plan(
     });
     Ok(json!({
         "schema":SCHEMA, "deployable":false,
-        "blockers":["encrypted_capacity_unqualified","encrypted_disposable_startup_unsupported",
-            "successor_secrets_undelivered","platform_admission_unproven"],
+        "blockers":["encrypted_capacity_unqualified","successor_secrets_undelivered","platform_admission_unproven"],
         "app_resource_id":app.resource, "config_digest":digest::config_digest(&body),
         "projection_sha256":hashes, "body":body
     }))

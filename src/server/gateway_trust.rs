@@ -182,6 +182,20 @@ impl GatewayTrustConfig {
         })
     }
 
+    #[doc(hidden)]
+    pub fn require_writer_projection(&self) -> Result<(), String> {
+        if let Some((audience, source, tenant, s_ctl_ms)) = self.projection()
+            && tenant_provisioning::writer_projection(tenant, audience, &source.object, s_ctl_ms)
+            && source.target_file == Path::new("/run/vlite/control-target.json")
+            && self.file.public_key_bundle_file == Path::new("/run/vlite/public-keys.json")
+        {
+            return Ok(());
+        }
+        Err(invalid(
+            "expected the managed writer control projection and public key bundle",
+        ))
+    }
+
     /// Of a `control_projection` trust file: its audience, projection
     /// store, tenant and `s_ctl_ms`, for the provisioning publisher of
     /// exactly the projection this backend decides from.
@@ -221,6 +235,29 @@ enum View {
 }
 
 impl GatewayTrust {
+    pub(super) fn pending_writer(
+        &self,
+        tenant: &str,
+        lineage: u64,
+        operation: &str,
+    ) -> Result<Option<Witness>, ApiError> {
+        let View::Projection(reader) = &self.0.view else {
+            return Ok(None);
+        };
+        // A withdrawn or missing projection must stop the claim, even if a
+        // previously accepted Pending view has not expired locally yet.
+        self.0.verifier.raise_minimum(reader.poll()?);
+        let (projection, witness) = reader.witnessed()?;
+        if self.0.draining.load(Ordering::Acquire)
+            || projection.pending_operation() != Some(operation)
+            || !projection.serves(Some(tenant), &self.0.audience, Some(lineage))
+        {
+            return Ok(None);
+        }
+        projection.admit(tenant)?;
+        Ok(witness)
+    }
+
     /// Blocking (run off the async runtime): connects to the control-state
     /// (or projection) store, requires one confirmed read, then starts the
     /// poll thread that also raises the minimum accepted `A`.

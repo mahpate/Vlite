@@ -297,6 +297,15 @@ pub(super) fn is_loopback(url: &reqwest::Url) -> bool {
 }
 
 impl Target {
+    pub(super) fn shares_container(&self, other: &Self) -> bool {
+        self.account == other.account
+            && std::iter::once(&self.container)
+                .chain(&self.coordination_container)
+                .any(|name| {
+                    name == &other.container || Some(name) == other.coordination_container.as_ref()
+                })
+    }
+
     pub(super) fn validate(&self) -> Result<(), String> {
         if !(3..=24).contains(&self.account.len())
             || !self

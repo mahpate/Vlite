@@ -19,18 +19,22 @@ use std::{
 use serde_json::{Value, json};
 
 use super::super::{
-    ApiError, Service,
+    ApiError, GatewayTrust, Service,
     authority::{AuthorityError, AuthorityStore, HeadRef, Observed, Phase, WriterProfile},
     backup_policy::Policy,
     cloud_backup::{
-        Cond, ObjectStore, StoreError, Target,
+        Cond, ObjectStore, Sets, StoreError, Target,
         archive::RestorePlan,
         create_private_subdir, hash_file, sha_hex,
         work::{AttemptWork, RestorePermit},
     },
     cloud_recovery::{rename_no_replace, sync_directory},
     image_quarantine::{CapacitySample, Context, Evidence, Peak, Reservation, Unknown},
-    tenant_provisioning::guard::Guards,
+    secret_projection::SecretProjection,
+    tenant_provisioning::{
+        guard::{self, Guards},
+        projection::Witness,
+    },
     writer_fence::{
         State, WriterFence, admission,
         attempt::{AttemptIdentity, AttemptNonce, ClaimLinkage},
@@ -224,6 +228,7 @@ pub(super) struct PreparedImage {
     lineage: u64,
     sequence: u64,
     keyed_policy: Option<Policy>,
+    pending: Option<PendingWriter>,
     /// Slice C2c: the attempt's published registration, which its claim
     /// request extends.
     history: history::History,
@@ -240,6 +245,56 @@ impl Drop for PreparedImage {
                 now(),
             );
         }
+    }
+}
+
+struct PendingWriter {
+    trust: GatewayTrust,
+    projection: SecretProjection,
+    mount: Value,
+}
+
+impl PendingWriter {
+    fn check(
+        &self,
+        store: &AuthorityStore,
+        observed: &Observed,
+        target: &Target,
+    ) -> Result<Witness, String> {
+        let record = &observed.record;
+        let refused = || {
+            mismatch(
+                "the encrypted writer needs its original pending Create and write-enabled guard",
+            )
+        };
+        let (guard, version) = Guards::of(store)
+            .version()
+            .map_err(restore_error)?
+            .ok_or_else(refused)?;
+        // This launch is for the first transfer only, never a later manual failover.
+        if version.trim().is_empty()
+            || observed.etag.trim().is_empty()
+            || record.epoch != 2
+            || record.base.as_ref().is_none_or(|base| base.epoch != 1)
+            || guard.state != guard::State::WriteEnabled
+            || guard.tenant != record.scope_id
+            || !self
+                .projection
+                .matches_writer(&guard.operation_id, target)?
+            || self.projection.report().map_err(restore_error)? != self.mount
+            || Sets::read_owner(&*store.objects(), store.prefix())
+                .map_err(restore_error)?
+                .is_none_or(|(owner, etag)| {
+                    owner != record.installation_id || etag.trim().is_empty()
+                })
+        {
+            return Err(refused());
+        }
+        let lineage = u64::from_str_radix(&record.lineage, 16).map_err(|_| refused())?;
+        self.trust
+            .pending_writer(&guard.tenant, lineage, &guard.operation_id)
+            .map_err(restore_error)?
+            .ok_or_else(refused)
     }
 }
 
@@ -270,6 +325,32 @@ impl WriterAuthority {
     /// refused.
     #[doc(hidden)]
     pub fn prepare_image(&mut self, root: &Path) -> Result<Value, String> {
+        self.prepare_image_with(root, None)
+    }
+
+    #[doc(hidden)]
+    pub fn prepare_pending_image(
+        &mut self,
+        root: &Path,
+        trust: GatewayTrust,
+        projection: SecretProjection,
+    ) -> Result<Value, String> {
+        let mount = projection.report().map_err(restore_error)?;
+        self.prepare_image_with(
+            root,
+            Some(PendingWriter {
+                trust,
+                projection,
+                mount,
+            }),
+        )
+    }
+
+    fn prepare_image_with(
+        &mut self,
+        root: &Path,
+        pending: Option<PendingWriter>,
+    ) -> Result<Value, String> {
         if self.prepared.is_some() || self.image.is_some() {
             return Err(base_refusal(
                 "writer_authority_conflict",
@@ -290,11 +371,10 @@ impl WriterAuthority {
                 "a disposable writer does not support --authority-binding",
             ));
         }
-        // The measured disposable-v1 profile does not qualify encrypted images.
-        if self.encryption_key.is_some() {
+        if self.encryption_key.is_some() != pending.is_some() {
             return Err(base_refusal(
                 "writer_authority_base_unverified",
-                "a disposable writer image cannot hold an encrypted database",
+                "an encrypted disposable writer requires managed pending startup with --archive-before-ack",
             ));
         }
         // Decision 24(d), slice C: the measured capacity profile, loaded at
@@ -319,7 +399,11 @@ impl WriterAuthority {
             AuthorityError::Invalid => mismatch("the archived base authority record is invalid"),
             error => describe(error),
         })?;
-        let (image, report) = self.restore_attempt(root, volume, observed)?;
+        if let Some(writer) = &pending {
+            writer.check(&self.store, &observed, &self.target)?;
+        }
+        let (mut image, report) = self.restore_attempt(root, volume, observed)?;
+        image.pending = pending;
         self.image = Some(image);
         Ok(report)
     }
@@ -355,9 +439,6 @@ impl WriterAuthority {
         // exact base's metadata (no pin, no payload) and the same
         // observation. Slice C: the plan must lie inside the capacity file's
         // measured restore envelope, whose constant peak is reserved below.
-        // Public precheck admits only keyless starts. Even in a private
-        // keyed rehearsal, require the matching archive encryption profile
-        // from metadata before the nonce, membership or payload.
         let plan = self
             .sets
             .restore_plan_with_key(&base, self.encryption_key.as_ref())
@@ -495,6 +576,7 @@ impl WriterAuthority {
                     lineage,
                     sequence: base.sequence,
                     keyed_policy: self.encryption_key.as_ref().and(self.policy.clone()),
+                    pending: None,
                     history,
                     work: Some(WorkParts {
                         context,
@@ -1033,6 +1115,11 @@ pub(super) fn claim(
     let Some(policy) = policy else {
         return Err(image.attempt.quarantine(NEEDS_POLICY.into(), now()));
     };
+    if image.pending.is_some() && !service.archive_before_ack {
+        let error =
+            mismatch("the managed encrypted writer requires synchronous archive publication");
+        return Err(image.attempt.quarantine(error, now()));
+    }
     if service.archive_before_ack
         && let Err(error) =
             image.check_synchronous(&service, encryption_key.as_ref(), &policy, &target)
@@ -1041,6 +1128,12 @@ pub(super) fn claim(
     }
     let claimed = claim_steps(&service, store, &target, &policy, &mut image, sequence).and_then(
         |(fence, work)| {
+            let service = match image.pending.take() {
+                Some(writer) => service
+                    .with_gateway_trust(&writer.trust)
+                    .with_secret_projection(Some(writer.projection)),
+                None => service,
+            };
             service
                 .with_writer_fence(fence)
                 .map(|service| {
@@ -1081,9 +1174,15 @@ fn claim_steps(
     barrier::reach(Barrier::AfterRestoreBeforeClaim, &image.site);
     // ITEM-007: a target a managed lifecycle operation holds stays
     // unwritable until that operation enables writes.
-    Guards::of(&store)
-        .check_write_enable()
-        .map_err(|refusal| format!("{}: {}", refusal.code(), refusal.message()))?;
+    let pending = match &image.pending {
+        Some(writer) => Some(writer.check(&store, &image.observed, target)?),
+        None => {
+            Guards::of(&store)
+                .check_write_enable()
+                .map_err(|refusal| format!("{}: {}", refusal.code(), refusal.message()))?;
+            None
+        }
+    };
     let objects = store.objects();
     let membership = Membership::open(
         objects.as_ref(),
@@ -1118,6 +1217,9 @@ fn claim_steps(
         )?;
     }
     membership.publish_capacity(&capacity)?;
+    if let Some(witness) = &pending {
+        witness.confirm().map_err(restore_error)?;
+    }
     // Slice C2c: the claim request is published in the history before the
     // one claim CAS. It is write-ahead: the CAS may have been sent, and a
     // request without a receipt is unresolved, neither sent nor unsent (pool
@@ -1129,6 +1231,9 @@ fn claim_steps(
     // unsettled is 503; either sends no CAS, and the caller quarantines the
     // attempt at `restored`, as for the local request.
     membership.request_claim(&request)?;
+    if let Some(witness) = pending {
+        witness.confirm().map_err(restore_error)?;
+    }
     // The one claim: an unknown outcome is resolved by readback inside
     // `claim`, and any refusal is final for this attempt.
     let (claim, _) = store.claim(&image.observed, now()).map_err(describe)?;

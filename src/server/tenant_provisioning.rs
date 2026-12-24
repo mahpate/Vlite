@@ -3824,6 +3824,17 @@ pub(super) fn activate_create(
     ops.release(objects, intent, previous)
 }
 
+pub(super) fn writer_app(operation: &str) -> Option<String> {
+    aca::bound_app_name(operation, "writer")
+}
+
+pub(super) fn writer_projection(tenant: &str, audience: &str, object: &str, s_ctl_ms: u64) -> bool {
+    use seed::custody::runtime;
+    audience == runtime::audience(tenant)
+        && object == runtime::CONTROL_OBJECT
+        && s_ctl_ms == runtime::S_CTL_MS
+}
+
 // ---------------------------------------------------------------- routes
 
 // DD-009 E7 lane I (item 8): K's ABSENT plan inputs over a claimed invocation.

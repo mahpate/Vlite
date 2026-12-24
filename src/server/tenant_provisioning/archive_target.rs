@@ -132,16 +132,7 @@ impl ArchiveTarget {
             prefix: projection.prefix.clone(),
             ..archive.clone()
         };
-        let containers = |t: &Target| {
-            let mut names = vec![t.container.clone()];
-            names.extend(t.coordination_container.clone());
-            names
-        };
-        let shared = target.account == archive.account
-            && containers(&target)
-                .iter()
-                .any(|name| containers(archive).contains(name));
-        target.validate().is_ok() && !shared
+        target.validate().is_ok() && !target.shares_container(archive)
     }
 
     /// A container's Blob namespace is independent of its declared role.
