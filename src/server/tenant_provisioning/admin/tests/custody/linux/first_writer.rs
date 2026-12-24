@@ -328,6 +328,138 @@ fn waiting_creates_do_not_consume_the_watched_writers_renewal_batch() {
 }
 
 #[test]
+fn a_slow_archive_does_not_stop_another_pending_writers_renewals() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = seed_tests::private_dir();
+    let mut rest = fixture_with(false, Some(TOKEN));
+    let (d, _, projection) = pending_controller(&rest, dir.path());
+    let log = audit::Log::open(dir.path()).unwrap();
+    let mut watch = bootstrap_writer::PublicationWatch::default();
+    let mut ops = ["slow-one", "slow-two"].map(|name| {
+        let (intent, decision) = prepare_pending(&mut rest, &d, &log, &mut watch, name);
+        install_decision(dir.path(), &intent.operation_id, "pending", &decision);
+        intent.operation_id
+    });
+    ops.sort();
+    let [slow, fast] = ops;
+    let admin = dir.path().to_owned();
+    let (entered, waiting) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    let blocked = Mutex::new(Some(blocked));
+    let (send, completed) = mpsc::channel();
+    let held = slow.clone();
+    d.start_pending_over(
+        |_, _| panic!("no legacy installer"),
+        move |d, op, renewal| {
+            if op == held {
+                entered.send(()).unwrap();
+            }
+            bootstrap_writer::refresh(d, Some(&log), op, renewal, |target| {
+                if op == held {
+                    let gate = blocked.lock().unwrap().take();
+                    if let Some(gate) = gate {
+                        gate.recv_timeout(Duration::from_secs(20)).unwrap();
+                    }
+                }
+                bootstrap_writer::controller_archive(d, target, renewal.controller(d)?)
+            })?;
+            send.send(op.to_owned()).unwrap();
+            Ok(())
+        },
+        move || model_overlay(&admin),
+    )
+    .unwrap();
+    let timeout = Duration::from_secs(7);
+    waiting.recv_timeout(timeout).unwrap();
+    let first = completed.recv_timeout(timeout);
+    let second = first.as_ref().ok().map(|_| completed.recv_timeout(timeout));
+    let overlapped = waiting.try_recv().is_ok();
+    let witnessed = projection
+        .names()
+        .iter()
+        .filter(|name| name.ends_with("projection.json"))
+        .count();
+    // Withdraw the blocked operation before its last authorization check.
+    fs::remove_file(dir.path().join(format!("tenant-pending-{slow}.json"))).unwrap();
+    release.send(()).unwrap();
+    d.stop_pending();
+    assert_eq!(first.unwrap(), fast);
+    assert_eq!(second.unwrap().unwrap(), fast);
+    assert!(!overlapped);
+    assert_eq!(witnessed, 1);
+    assert!(
+        d.ops
+            .get(&d.ops.name(&slow, "successor-pending-initialization.json"))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn pending_workers_share_a_bound_across_ticks_and_drain_on_stop() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = seed_tests::private_dir();
+    let mut rest = fixture_with(false, Some(TOKEN));
+    let (d, _, _) = pending_controller(&rest, dir.path());
+    let log = audit::Log::open(dir.path()).unwrap();
+    let mut watch = bootstrap_writer::PublicationWatch::default();
+    let mut ops = BTreeSet::new();
+    for i in 0..=PENDING_BATCH {
+        let name = format!("pending-{i}");
+        let (intent, decision) = prepare_pending(&mut rest, &d, &log, &mut watch, &name);
+        install_decision(dir.path(), &intent.operation_id, "pending", &decision);
+        ops.insert(intent.operation_id);
+    }
+    let last = ops.pop_last().unwrap();
+    let admin = dir.path().to_owned();
+    let (send, entered) = mpsc::channel();
+    d.start_pending_over(
+        |_, _| panic!("no legacy installer"),
+        move |_, op, _| {
+            let (release, blocked) = mpsc::channel();
+            send.send((op.to_owned(), release)).unwrap();
+            blocked.recv_timeout(Duration::from_secs(20)).unwrap();
+            Ok(())
+        },
+        move || model_overlay(&admin),
+    )
+    .unwrap();
+    let mut held = Vec::new();
+    for _ in 0..PENDING_BATCH {
+        let (op, release) = entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(ops.remove(&op));
+        held.push(release);
+    }
+    assert!(matches!(
+        entered.recv_timeout(PENDING_INTERVAL * 2),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    held.pop().unwrap().send(()).unwrap();
+    let (op, release) = entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(op, last, "the cursor must resume at the waiting tenant");
+    held.push(release);
+    let (done, stopped) = mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            d.stop_pending();
+            done.send(()).unwrap();
+        });
+        assert_eq!(
+            stopped.recv_timeout(Duration::from_millis(150)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        for release in held {
+            release.send(()).unwrap();
+        }
+        stopped.recv_timeout(Duration::from_secs(5)).unwrap();
+    });
+}
+
+#[test]
 fn busy_writer_does_not_stall_another_tenants_pending_admission() {
     let dir = seed_tests::private_dir();
     let mut rest = fixture_with(false, Some(TOKEN));

@@ -686,10 +686,21 @@ impl Renewal {
         Ok(())
     }
 
-    pub(super) fn poll(d: &Deployments, op: &str) -> Result<Option<Self>, ApiError> {
+    // Only a scheduling check. Never load or retain a grant on the poller.
+    pub(super) fn waiting(d: &Deployments, op: &str) -> Result<bool, ApiError> {
         let refused = d.pending_refusals.as_ref().ok_or_else(state_invalid)?;
         if DecisionKind::Pending.absent(&d.custody()?, op)? {
             refused.lock().map_err(crate::server::internal)?.remove(op);
+            return Ok(true);
+        }
+        Ok(refused
+            .lock()
+            .map_err(crate::server::internal)?
+            .contains(op))
+    }
+
+    pub(super) fn poll(d: &Deployments, op: &str) -> Result<Option<Self>, ApiError> {
+        if Self::waiting(d, op)? {
             return Ok(None);
         }
         let result = Self::local(d, op);

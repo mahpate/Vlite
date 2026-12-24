@@ -2424,8 +2424,15 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   without consuming the one-shot grant or blocking other tenants in the
   batch. With legacy installer refresh disabled, watched Creates waiting
   for consent must advance the cursor without consuming renewal slots;
-  the one-second limit still covers the scan. A concurrent control
-  update, projection conflict or claim
+  the one-second limit still covers the scan. In that mode isolate slow
+  archive calls by running at most eight operations across polls, at most
+  one per Create. Keep the rotating cursor at saturation. Reopen the
+  decisions on the renewal thread, join all outstanding work on shutdown
+  and leave the ten-second deadline unchanged. Keep mixed and legacy
+  installer batches serial: they can dispatch ARM mutations. The Linux
+  regressions hold one archive while another tenant renews twice, then
+  separately saturate all eight slots and verify the ninth tenant is next
+  when a slot opens. A concurrent control update, projection conflict or claim
   awaiting its first head must fail that pass without disabling subsequent
   fully revalidated renewals. Successor observation and reader planning may use the same
   current grant and spent record; neither may publish or renew a witness.

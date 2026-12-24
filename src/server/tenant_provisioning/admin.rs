@@ -32,6 +32,27 @@ type SeedLocks = Mutex<BTreeMap<String, Weak<Mutex<()>>>>;
 const PENDING_BATCH: usize = 8;
 const PENDING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
+// Owned by the poll loop, not by Deployments. Joining the poller on
+// shutdown also waits for every renewal still using the admin directory.
+#[derive(Default)]
+struct PendingTasks(Vec<(String, std::thread::JoinHandle<()>)>);
+
+impl PendingTasks {
+    fn join(&mut self, all: bool) {
+        for (_, task) in self.0.extract_if(.., |(_, task)| all || task.is_finished()) {
+            if task.join().is_err() {
+                Deployments::log_refresh_failure(&crate::server::internal("renewal thread failed"));
+            }
+        }
+    }
+}
+
+impl Drop for PendingTasks {
+    fn drop(&mut self) {
+        self.join(true);
+    }
+}
+
 pub(super) struct ApprovedInstaller {
     pub(super) fence: Fence,
     pub(super) validator: projection::Pending,
@@ -421,22 +442,68 @@ impl Deployments {
     fn start_pending_over(
         self: &Arc<Self>,
         refresh: impl Fn(&Self, &Intent) -> Result<(), ApiError> + Send + 'static,
-        renew: impl Fn(&Self, &str, &bootstrap_writer::Renewal) -> Result<(), ApiError> + Send + 'static,
-        prepare_thread: impl FnOnce() + Send + 'static,
+        renew: impl Fn(&Self, &str, &bootstrap_writer::Renewal) -> Result<(), ApiError>
+        + Send
+        + Sync
+        + 'static,
+        prepare_thread: impl Fn() + Send + Sync + 'static,
     ) -> std::io::Result<()> {
         let Some(worker) = &self.pending_refresh else {
             return Ok(());
         };
         let deployments = Arc::downgrade(self);
         let mut after = String::new();
-        let mut prepare = Some(prepare_thread);
+        let renew = Arc::new(renew);
+        let prepare_thread = Arc::new(prepare_thread);
+        let mut prepare = Some(prepare_thread.clone());
+        let mut running = PendingTasks::default();
         worker.start("tenant-pending-refresh", PENDING_INTERVAL, move || {
             if let Some(prepare) = prepare.take() {
                 prepare();
             }
-            if let Some(d) = deployments.upgrade()
-                && let Err(error) = d.refresh_next_with(&mut after, &refresh, &renew)
-            {
+            running.join(false);
+            let Some(d) = deployments.upgrade() else {
+                return;
+            };
+            // Never overlap legacy installer work: it may dispatch to ARM.
+            let result = if d.legacy_refresh {
+                d.refresh_next_with(&mut after, &refresh, &*renew)
+            } else {
+                d.pending_batch(
+                    &mut after,
+                    PENDING_BATCH - running.0.len(),
+                    |snapshot, op| {
+                        if running.0.iter().any(|(id, _)| id == op)
+                            || (bootstrap_writer::Renewal::watched(&d, op)
+                                && bootstrap_writer::Renewal::waiting(&d, op)?)
+                        {
+                            return Ok(false);
+                        }
+                        let d = d.clone();
+                        let snapshot = snapshot.clone();
+                        let renew = renew.clone();
+                        let prepare = prepare_thread.clone();
+                        let id = op.to_owned();
+                        let task = std::thread::Builder::new()
+                            .name("tenant-writer-renewal".into())
+                            .spawn(move || {
+                                prepare();
+                                if let Err(error) = d.refresh_candidate(
+                                    &snapshot,
+                                    &id,
+                                    |_, _| Err(state_invalid()),
+                                    &*renew,
+                                ) {
+                                    Self::log_refresh_failure(&error);
+                                }
+                            })
+                            .map_err(crate::server::internal)?;
+                        running.0.push((op.to_owned(), task));
+                        Ok(true)
+                    },
+                )
+            };
+            if let Err(error) = result {
                 Self::log_refresh_failure(&error);
             }
         })
@@ -459,15 +526,28 @@ impl Deployments {
         self.refresh_next_with(after, refresh, |_, _, _| Err(state_invalid()))
     }
 
-    /// The snapshot is a scheduling hint, never dispatch or renewal authority.
-    /// Bound serial work between shutdown checks without racing ARM requests.
     fn refresh_next_with(
         &self,
         after: &mut String,
         mut refresh: impl FnMut(&Self, &Intent) -> Result<(), ApiError>,
         mut renew: impl FnMut(&Self, &str, &bootstrap_writer::Renewal) -> Result<(), ApiError>,
     ) -> Result<(), ApiError> {
-        let (snapshot, _) = self.objects.read()?;
+        self.pending_batch(after, PENDING_BATCH, |snapshot, op| {
+            self.refresh_candidate(snapshot, op, &mut refresh, &mut renew)
+        })
+    }
+
+    /// The snapshot is a scheduling hint, never dispatch or renewal authority.
+    fn pending_batch(
+        &self,
+        after: &mut String,
+        mut remaining: usize,
+        mut process: impl FnMut(&Arc<Snapshot>, &str) -> Result<bool, ApiError>,
+    ) -> Result<(), ApiError> {
+        if remaining == 0 {
+            return Ok(());
+        }
+        let snapshot = Arc::new(self.objects.read()?.0);
         let mut candidates: Vec<_> = snapshot
             .pending_candidates()
             .filter(|op| {
@@ -495,10 +575,9 @@ impl Deployments {
             candidates.split_at(candidates.partition_point(|op| *op <= after.as_str()));
         let started = std::time::Instant::now();
         let mut failure = None;
-        let mut remaining = PENDING_BATCH;
         for &op in next.iter().chain(wrapped) {
             op.clone_into(after);
-            match self.refresh_candidate(&snapshot, op, &mut refresh, &mut renew) {
+            match process(&snapshot, op) {
                 Ok(false) => {}
                 Ok(true) => remaining -= 1,
                 Err(error) => {

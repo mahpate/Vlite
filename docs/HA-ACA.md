@@ -3501,21 +3501,28 @@ is missing, different or withdrawn, stop and reconcile the operation;
 **do not delete the attempt or change the approval**. This step cannot
 accept loss, transfer authority, deploy the writer or activate a route.
 
-The worker processes up to eight operations per batch, stops starting
-new work after one second and waits one second between batches. With
-legacy installer refresh off, a watched Create waiting for a Pending
-decision advances the cursor without using one of those eight slots.
-The local check still counts against the time limit. Failures and legacy
-installer checks still use a slot. The worker checks
-the original reservation, seed, validator and approval on each renewal.
+With legacy installer refresh off, the controller runs up to eight Pending
+operations concurrently, at most one per Create. A slow archive request
+occupies one slot across polls. Other tenants can initialize and renew
+without waiting for it. A watched Create waiting for consent advances the
+cursor without taking a slot. Shutdown waits for outstanding renewals.
+If `refresh_pending_installers` is on, the whole batch remains serial
+because installer work can send an ARM request.
+
+The worker starts at most eight operations per batch, stops starting
+new work after one second and waits one second between batches. Local
+checks count against the time limit. Failures and legacy installer checks
+still use a slot. Each renewal rechecks the original reservation, seed,
+validator and approval.
 After claim it also needs the verified first head, installed policy and
 claim-time capacity record. Watch for `tenant_pending_refresh_failed`.
 If a readiness check or another operation holds the same writer's lock,
 `pending_writer_busy` defers that writer without spending its initialization
 attempt or waiting on the lock. The worker can continue with other tenants
 and rechecks the deferred writer's current approvals on its next turn.
-Slow store reads or a long readiness check can outlast the ten-second
-witness. The worker does not extend that deadline or restore a withdrawal.
+Slow store reads, a long readiness check or a full set of busy slots can
+still outlast the ten-second witness. The worker does not extend that
+deadline or restore a withdrawal.
 
 With a static renewal or the live Pending watch, set `"ready":"successor"` to check
 the writer from the same controller after its first head. Use the dashboard
