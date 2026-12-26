@@ -3368,7 +3368,7 @@ removed three data and 28 coordination entries, verified both prefixes
 empty and retired the Job. This does not establish standing permission,
 effective disk quota, a serving writer or a tenant route.
 
-**Start only a Pending writer (controller only, not yet verified on ACA).**
+**Start only a Pending writer (controller only).**
 The CLI `deliver_writer` step still refuses `encrypted_capacity_unqualified`
 after a successful preflight. Neither a dashboard Create nor the v1 review
 authorizes dispatch. For a new sequence-zero seed, enable `watch_writer_pending`,
@@ -3428,6 +3428,14 @@ nondelegated built-in grant on the identity itself qualifies. Each app
 must request exactly one of the proven identities. This does not grant
 storage access or replace the inherited-administrator review.
 
+For a reviewed set of inherited administrators, use
+`isolation.inherited_attestation` with a named `attested_by` and a
+`principals` array of the approved object IDs. Do not populate it from
+discovery on each run. It applies only at the tenant root, management
+groups and the provisioning subscription, never at a resource group or
+below. A new privileged principal requires review, not an automatic
+addition. The controller cannot be one of the attested principals.
+
 The controller reads Azure permissions before taking the operation's seed
 lock, so Pending renewal can continue during the read. It checks the pinned
 record again, takes the lock, rechecks the private decisions and uses the
@@ -3462,6 +3470,27 @@ means the expected launch and secret names were observed, not their
 values. Neither means the app has claimed, is ready or serves traffic.
 After claim, renewal, probing and reader planning require the linked
 intent, original reviews and the exact capacity file from the claim.
+
+**Managed Pending trial (2026-12-26 UTC, `615cf374`).** A controller
+Container App without ingress used the Tenants REST API on loopback TLS
+for a synthetic paired Create and duplicate. With separate managed
+identities, private Blob containers and the reviewed local decisions,
+the controller deployed one internal writer in West US 2 Consumption.
+Pending advanced from revision 2 to 8 during authorization and dispatch.
+The writer restored the encrypted seed on `EmptyDir`, claimed epoch 2
+and confirmed its first archive baseline. The controller recorded and
+approved the 1-3 replica reader plan, including duplicate submissions.
+
+The first readiness check refused `projection_stale`. After renewal the
+same read-only check verified revision 18, the six projected files, the
+claim and HTTP 200 from both `/ready` and the signed `GET /v1/collections`.
+It did not repeat delivery. This tested the API, not browser automation.
+No reader app, activation, customer route or application key resulted.
+The trial used disposable administrator storage for synthetic data only;
+it does not qualify controller recovery or production storage. Both apps
+were stopped and checked for zero replicas before removal. Cleanup removed
+the temporary grants, identities, containers and images and verified the
+original resource inventory.
 
 **ACA mount observation.** In a West US 2 Consumption test on 2026-12-22
 (`745521caf66c4f38b0244a90dd7b63d3`), an isolated app without ingress or

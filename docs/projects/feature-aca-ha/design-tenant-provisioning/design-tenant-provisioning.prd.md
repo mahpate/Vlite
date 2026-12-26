@@ -2381,8 +2381,15 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   Missing, wrong-group or wrong-identity evidence prevents both the writer request and
   delivery intent. Matching evidence permits one eight-secret PUT and
   read-only retry without another scratch allocation. Standalone CLI
-  delivery still returns `encrypted_capacity_unqualified`. This is not a
-  managed ACA deployment, activation or customer route.
+  delivery still returns `encrypted_capacity_unqualified`.
+  Separately, the [managed Pending trial](../../../HA-ACA.md) at `615cf374`
+  used the running controller and live ARM authorization. One internal
+  writer restored the encrypted seed, claimed E2 and passed signed
+  Pending validation. The first reader plan was approved, not deployed.
+  Private observation SHA-256:
+  `4418dcbb446d684f492e1d365cc09106f6c78a74fd51d0eda86e1b0575ff2b36`.
+  This does not establish an actuator takeover fence, continuous Active
+  freshness, writer activation or a customer route.
 - **Successor mount preparation (partial):** derive the six runtime files
   from recorded custody, the reviewed disposable policy and the exact
   capacity file. Check paths, operation-bound references and reviewed
