@@ -269,4 +269,85 @@ foreach ($edit in @(
 $script:replyEdit = { throw 'recorded CLI failure' }
 Refuses { New-VLiteHaTenantInstallerProfile @params } 'recorded CLI failure'
 
+$script:replyEdit = $null
+$slotWriter = [ordered]@{ ArchiveBeforeAck = [switch]$true }
+foreach ($entry in $params.GetEnumerator()) { $slotWriter.Add($entry.Key, $entry.Value) }
+$slotWriter.TenantName = 'West US slot A'
+$slot = @{
+    Writer = $slotWriter
+    ReaderRequestId = $otherKey
+    ReaderIdentityId = "$scope/Microsoft.ManagedIdentity/userAssignedIdentities/reader-a"
+    ReaderClientId = 'bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee'
+    EnvironmentDefaultDomain = 'blue-1.westus2.azurecontainerapps.io'
+    MinReplicas = '1'; MaxReplicas = 16; CapacityBytes = '9007199254740991'
+}
+$writerBefore = Json $slotWriter
+$expectedWriter = New-VLiteHaTenantInstallerProfile @slotWriter
+$count = $script:calls.Count
+$dedicated = @(New-VLiteHaDedicatedTenantProfile @slot)
+Assert ($dedicated.Count -eq 1 -and $script:calls.Count -eq ($count + 1)) 'Expected one slot and one offline writer app-names call.'
+$slotJson = ConvertTo-Json -InputObject $dedicated[0] -Depth 32 -Compress
+$decoded = $slotJson | ConvertFrom-Json -AsHashtable
+Assert ($decoded.Count -eq 3 -and $decoded.principal -ceq $user -and
+    (Json $decoded.writer) -ceq (Json $expectedWriter.Submission) -and
+    $decoded.writer.request.name -ceq 'West US slot A' -and $decoded.writer.request.max_vectors -eq 1000) 'The slot must retain precisely the bound writer submission, slot label and ceiling.'
+Assert ((Json $decoded.reader) -ceq (Json ([ordered]@{
+    request_id = $otherKey
+    identity = [ordered]@{ resource_id = $slot.ReaderIdentityId; client_id = $slot.ReaderClientId }
+    environment_default_domain = $slot.EnvironmentDefaultDomain
+    min_replicas = 1; max_replicas = 16; capacity_bytes = 9007199254740991
+}))) 'Expected only the reader settings, with integer JSON numbers.'
+Assert ((Json $slotWriter) -ceq $writerBefore) 'The writer dictionary must remain unchanged.'
+
+$count = $script:calls.Count
+foreach ($case in @(
+    @('ReaderRequestId', $key, 'distinct'),
+    @('ReaderRequestId', $otherKey.ToUpperInvariant(), 'ReaderRequestId'),
+    @('ReaderRequestId', $otherKey.Replace('-4234-', '-5234-'), 'ReaderRequestId'),
+    @('ReaderClientId', $slotWriter.WriterClientId, 'distinct'),
+    @('ReaderClientId', [guid]::Empty.ToString(), 'ReaderClientId'),
+    @('ReaderClientId', $slot.ReaderClientId.ToUpperInvariant(), 'ReaderClientId'),
+    @('ReaderIdentityId', $slotWriter.WriterIdentityId.ToUpperInvariant(), 'distinct'),
+    @('ReaderIdentityId', $slot.ReaderIdentityId.Replace('/rg-1/', '/rg-other/'), 'resource group'),
+    @('ReaderIdentityId', $slot.ReaderIdentityId.Replace('/userAssignedIdentities/', '/containerApps/'), 'ReaderIdentityId'),
+    @('EnvironmentDefaultDomain', 'blue-1.westus3.azurecontainerapps.io', 'EnvironmentDefaultDomain'),
+    @('EnvironmentDefaultDomain', 'blue-1.internal.westus2.azurecontainerapps.io', 'EnvironmentDefaultDomain'),
+    @('EnvironmentDefaultDomain', '-blue.westus2.azurecontainerapps.io', 'EnvironmentDefaultDomain'),
+    @('MinReplicas', '01', 'MinReplicas'),
+    @('MinReplicas', 0, 'MinReplicas'),
+    @('MinReplicas', 1.0, 'MinReplicas'),
+    @('MaxReplicas', 17, 'MaxReplicas'),
+    @('CapacityBytes', '9e3', 'CapacityBytes'),
+    @('CapacityBytes', 9007199254740992, 'CapacityBytes'),
+    @('CapacityBytes', 0, 'CapacityBytes')
+)) {
+    $changed = $slot.Clone()
+    $changed[$case[0]] = $case[1]
+    Refuses { New-VLiteHaDedicatedTenantProfile @changed } $case[2]
+}
+$changed = $slot.Clone()
+$changed.MinReplicas = 2
+$changed.MaxReplicas = 1
+Refuses { New-VLiteHaDedicatedTenantProfile @changed } 'MinReplicas must not exceed MaxReplicas'
+
+foreach ($case in @(
+    @{ Edit = { param($w) $w.Remove('ArchiveBeforeAck') }; Pattern = 'ArchiveBeforeAck' },
+    @{ Edit = { param($w) $w.ArchiveBeforeAck = $false }; Pattern = 'ArchiveBeforeAck' },
+    @{ Edit = { param($w) $w.ArchiveBeforeAck = 'true' }; Pattern = 'ArchiveBeforeAck' },
+    @{ Edit = { param($w) $w.ArchivePrefix = 'tenants/tenant-ab/' }; Pattern = 'prefix' },
+    @{ Edit = { param($w) $w.ControlPrefix = 'tenants/tenant-b/control/' }; Pattern = 'prefix' },
+    @{ Edit = { param($w) $w.ControlPrefix = 'tenants/tenant-a/../control/' }; Pattern = 'prefix' },
+    @{ Edit = { param($w) $w.ControlContainer = $w.ArchiveContainer }; Pattern = 'isolated from the archive' },
+    @{ Edit = { param($w) $w.WriterIdentityId = $w.WriterIdentityId.Replace('/rg-1/', '/rg-other/') }; Pattern = 'resource group' }
+)) {
+    $changed = $slot.Clone()
+    $changed.Writer = @{} + $slotWriter
+    & $case.Edit $changed.Writer
+    Refuses { New-VLiteHaDedicatedTenantProfile @changed } $case.Pattern
+}
+Assert ($script:calls.Count -eq $count) 'Invalid dedicated slot inputs must be refused before invoking the CLI.'
+$script:replyEdit = { param($r) $r.apps.writer = 'writer-unbound' }
+Refuses { New-VLiteHaDedicatedTenantProfile @slot } 'app-names returned a mismatched'
+$script:replyEdit = { throw 'recorded CLI failure' }
+
 Write-Host 'tenant-installer-profile tests passed'

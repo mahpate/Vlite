@@ -258,3 +258,106 @@ function New-VLiteHaTenantInstallerProfile {
         Submission = [ordered]@{ idempotency_key = $CreateKey; request = $request; contents = @($profileText, $initialization) }
     }
 }
+
+function New-VLiteHaDedicatedTenantProfile {
+    <#
+    .SYNOPSIS
+    Builds one nonsecret preallocated slot for the controller's dedicated_aca_profiles.
+    .DESCRIPTION
+    Writer contains the installer profile parameters, with ArchiveBeforeAck explicitly
+    enabled. TenantName is the slot display label; the administrator enters the
+    actual tenant name later. Optional MaxVectors is an operator ceiling.
+    This declares bindings only; it does not contact Azure or authorize ARM actions.
+    #>
+    [CmdletBinding(PositionalBinding = $false)]
+    param(
+        [Parameter(Mandatory)][Collections.IDictionary]$Writer,
+        [Parameter(Mandatory)][ValidatePattern('(?-i)\A[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z')][string]$ReaderRequestId,
+        [Parameter(Mandatory)][string]$ReaderIdentityId,
+        [Parameter(Mandatory)][ValidatePattern('(?-i)\A[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\z')][string]$ReaderClientId,
+        [Parameter(Mandatory)][string]$EnvironmentDefaultDomain,
+        [Parameter(Mandatory)][object]$MinReplicas,
+        [Parameter(Mandatory)][object]$MaxReplicas,
+        [Parameter(Mandatory)][object]$CapacityBytes
+    )
+
+    $writerParams = [hashtable]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($parameterName in $Writer.psbase.Keys) {
+        if ($parameterName -isnot [string] -or $writerParams.ContainsKey($parameterName)) {
+            throw 'Writer requires unique parameter names as string keys.'
+        }
+        $writerParams.Add($parameterName, $Writer[$parameterName])
+    }
+    Assert-VLiteHaFlag $writerParams 'ArchiveBeforeAck' -Required
+
+    if ([string]::Equals($ReaderRequestId, [string]$writerParams['CreateKey'], [StringComparison]::Ordinal)) {
+        throw 'ReaderRequestId and Writer.CreateKey must be distinct.'
+    }
+    if ([guid]$ReaderClientId -eq [guid]::Empty) {
+        throw 'ReaderClientId must not be the all-zero GUID.'
+    }
+    if ([string]::Equals($ReaderClientId, [string]$writerParams['WriterClientId'], [StringComparison]::Ordinal)) {
+        throw 'ReaderClientId and Writer.WriterClientId must be distinct.'
+    }
+
+    $guid = '[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}'
+    $scope = "/subscriptions/$guid/resourcegroups/[a-z0-9_.()-]{1,90}(?<!\.)/providers"
+    $identityPattern = "\A(?<scope>$scope)/microsoft\.managedidentity/userassignedidentities/[a-z0-9][a-z0-9_-]{2,127}\z"
+    $readerScope = [regex]::Match($ReaderIdentityId.ToLowerInvariant(), $identityPattern)
+    if ($ReaderIdentityId -cnotmatch '\A[\x21-\x7e]+\z' -or -not $readerScope.Success) {
+        throw 'ReaderIdentityId must be a user-assigned managed identity resource ID.'
+    }
+    $environment = [regex]::Match(([string]$writerParams['EnvironmentId']).ToLowerInvariant(), "\A(?<scope>$scope)/")
+    $writerIdentityId = [string]$writerParams['WriterIdentityId']
+    $writerScope = [regex]::Match($writerIdentityId.ToLowerInvariant(), $identityPattern)
+    if (-not $environment.Success -or -not $writerScope.Success -or
+        -not [string]::Equals($environment.Groups['scope'].Value, $readerScope.Groups['scope'].Value, [StringComparison]::Ordinal) -or
+        -not [string]::Equals($environment.Groups['scope'].Value, $writerScope.Groups['scope'].Value, [StringComparison]::Ordinal)) {
+        throw 'ReaderIdentityId and Writer.WriterIdentityId must be in the dedicated environment resource group.'
+    }
+    if ([string]::Equals($ReaderIdentityId, $writerIdentityId, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'ReaderIdentityId and Writer.WriterIdentityId must be distinct.'
+    }
+
+    $label = '[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?'
+    $domain = [regex]::Match($EnvironmentDefaultDomain, "\A$label\.(?<region>[a-z][a-z0-9]{0,62})\.azurecontainerapps\.io\z")
+    if (-not $domain.Success -or
+        -not [string]::Equals($domain.Groups['region'].Value, [string]$writerParams['Location'], [StringComparison]::Ordinal)) {
+        throw 'EnvironmentDefaultDomain must be an ACA environment default domain in the writer region.'
+    }
+
+    $limits = @{ MinReplicas = 16; MaxReplicas = 16; CapacityBytes = 9007199254740991 }
+    $numbers = @{ MinReplicas = $MinReplicas; MaxReplicas = $MaxReplicas; CapacityBytes = $CapacityBytes }
+    foreach ($field in 'MinReplicas', 'MaxReplicas', 'CapacityBytes') {
+        $value = $numbers[$field]
+        if (($value -isnot [string] -and ($value -is [Enum] -or [Type]::GetTypeCode($value.GetType()) -notin
+            @('Byte', 'SByte', 'Int16', 'UInt16', 'Int32', 'UInt32', 'Int64', 'UInt64'))) -or
+            [string]$value -cnotmatch '\A[1-9][0-9]{0,15}\z') {
+            throw "$field must be a canonical positive integer."
+        }
+        Assert-VLiteHaInteger $numbers $field 1 $limits[$field]
+    }
+    if ([int]$MinReplicas -gt [int]$MaxReplicas) {
+        throw 'MinReplicas must not exceed MaxReplicas.'
+    }
+
+    $namespace = "tenants/$($writerParams['DeploymentId'])/"
+    foreach ($field in 'ArchivePrefix', 'ControlPrefix') {
+        if (-not ([string]$writerParams[$field]).StartsWith($namespace, [StringComparison]::Ordinal)) {
+            throw "Writer.$field must use the preallocated tenants/<DeploymentId>/ prefix."
+        }
+    }
+    $built = New-VLiteHaTenantInstallerProfile @writerParams
+    [ordered]@{
+        principal = $built.Principal
+        writer = $built.Submission
+        reader = [ordered]@{
+            request_id = $ReaderRequestId
+            identity = [ordered]@{ resource_id = $ReaderIdentityId; client_id = $ReaderClientId }
+            environment_default_domain = $EnvironmentDefaultDomain
+            min_replicas = [int]$MinReplicas
+            max_replicas = [int]$MaxReplicas
+            capacity_bytes = [long]$CapacityBytes
+        }
+    }
+}
