@@ -13,7 +13,7 @@ use serde_json::json;
 
 use super::{ApiError, Clock, Database, PinnedSet, Progress, Service, log_stderr};
 use crate::server::{
-    authority::{MaintenanceState, Observed, Phase, SealedCut},
+    authority::{HeadRef, MaintenanceState, Observed, Phase, SealedCut},
     cloud_backup::{
         self as cloud, HaIdentity, Manifest, PinKind, Record, SetState, Sets, archive::Follow,
     },
@@ -762,6 +762,51 @@ fn release(sets: &Sets, isolated: bool, set: &str, pin: &str, now: u64) -> bool 
 }
 
 impl Follower {
+    fn check_strict_pin(
+        &self,
+        baseline: &Record,
+        head: &HeadRef,
+        pin: &str,
+    ) -> Result<(), ApiError> {
+        if self.config.enrollment_target.is_none() || !self.config.isolated_pins {
+            return Ok(());
+        }
+        let refused = || {
+            error(
+                "reader_apply_reseed_required",
+                "the strict followed baseline or isolated reader pin is no longer retained",
+            )
+        };
+        let retained = self.sets.pinned_record(&head.set_id, pin)?;
+        if retained.set_id != baseline.set_id
+            || retained.installation_id != baseline.installation_id
+            || retained.manifest_sha256 != baseline.manifest_sha256
+            || retained.manifest_sha256 != head.manifest_sha256
+        {
+            return Err(refused());
+        }
+        // pinned_record accepts legacy record pins too. An equal ID must
+        // not stand in for this follower's live isolated pin object.
+        if retained.pins.iter().any(|legacy| legacy.id == pin) {
+            let (store, prefix) = self.sets.coordination();
+            let blob = store
+                .get(
+                    &format!("{prefix}reader-pins/{}/{pin}.json", head.set_id),
+                    1024 * 1024,
+                )
+                .map_err(ApiError::from)?;
+            let isolated: cloud::Pin =
+                serde_json::from_slice(&blob.bytes).map_err(|_| refused())?;
+            if isolated.id != pin
+                || isolated.kind != PinKind::Operation
+                || isolated.reason != self.pin_reason
+            {
+                return Err(refused());
+            }
+        }
+        Ok(())
+    }
+
     /// A seal confirms one immutable selection, not just an equal sequence.
     /// The first poll exchanges a freshly restored generation even if a
     /// previous set happened to contain the very same ciphertext.
@@ -1006,6 +1051,7 @@ impl Follower {
                     "authority moved during rollover preparation",
                 ));
             }
+            self.check_strict_pin(&fetched.record, head, &pin.id)?;
             let pinned = Some(PinnedSet::new(&head.set_id, &pin.id));
             service
                 .swap_reader_generation_with(next, || {
@@ -1333,6 +1379,9 @@ impl Follower {
                 state.strict_head = Some(advanced);
                 return Ok(Step::Retry);
             }
+            if let Some(head) = head {
+                self.check_strict_pin(&state.record, head, &state.pin)?;
+            }
             if sequence == served {
                 if !record(served) {
                     log_clock_invalid();
@@ -1370,6 +1419,9 @@ impl Follower {
                     state.strict_head = Some(advanced);
                     return Ok(Step::Retry);
                 }
+            }
+            if let Some(head) = head {
+                self.check_strict_pin(&state.record, head, &state.pin)?;
             }
             if !record(sequence) {
                 log_clock_invalid();

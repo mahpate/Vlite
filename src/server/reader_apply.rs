@@ -542,6 +542,250 @@ pub(in crate::server) mod tests {
     }
 
     #[test]
+    fn strict_poll_requires_live_isolated_pin_before_confirmation_or_swap() {
+        use crate::server::cloud_recovery::tests::checkpoint_ha;
+
+        for advanced in [false, true] {
+            for missing in [false, true] {
+                for legacy_alias in [false, true] {
+                    let (env, authority, claim) = setup_strict_ha();
+                    let apply = strict_attempt(&env, strict_config(&env)).unwrap();
+                    let service = reader(&slot(&env, "reader-a")).with_reader_apply(&apply);
+                    let progress = apply.progress();
+                    let before = progress.observation().unwrap();
+                    let (set, pin) = env.sets.reader_pins().unwrap().pop().unwrap();
+                    if legacy_alias {
+                        let name = format!("vlite/prod/sets/{set}/record.json");
+                        let mut record: Record =
+                            serde_json::from_slice(&env.meta.raw(&name).unwrap()).unwrap();
+                        record.pins.push(pin.clone());
+                        env.meta
+                            .set_raw(&name, &serde_json::to_vec(&record).unwrap());
+                    }
+                    if advanced {
+                        checkpoint_ha(&env, &authority, &claim, 5..=6);
+                    }
+                    if missing {
+                        env.sets.release_reader(&set, &pin.id).unwrap();
+                    }
+                    progress.set_clock_ms(2_000);
+                    assert_eq!(
+                        apply.step(&service, 2_000),
+                        if missing {
+                            Step::Failed
+                        } else if advanced {
+                            Step::Swapped
+                        } else {
+                            Step::Confirmed
+                        },
+                        "advanced={advanced}, missing={missing}, legacy_alias={legacy_alias}"
+                    );
+                    if missing {
+                        assert_eq!(progress.observation(), Some(before));
+                        let owner = service.database.read().unwrap();
+                        assert!(owner.as_ref().unwrap().get(6).unwrap().is_none());
+                    } else {
+                        let after = progress.observation().unwrap();
+                        assert_eq!(after.pinned, before.pinned);
+                        assert_eq!(after.sequence, if advanced { 6 } else { 4 });
+                        assert_eq!(after.anchor, Some(std::time::Duration::from_millis(2_000)));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn strict_poll_rechecks_isolated_pin_after_checkpoint_io() {
+        use crate::server::cloud_recovery::tests::checkpoint_ha;
+
+        let (env, authority, claim) = setup_strict_ha();
+        let apply = strict_attempt(&env, strict_config(&env)).unwrap();
+        let service = reader(&slot(&env, "reader-a")).with_reader_apply(&apply);
+        let before = apply.progress().observation();
+        let (set, pin) = env.sets.reader_pins().unwrap().pop().unwrap();
+        checkpoint_ha(&env, &authority, &claim, 5..=6);
+        let archive = env
+            .sets
+            .open_archive_ha_at(authority.read().unwrap().record.head.as_ref().unwrap())
+            .unwrap();
+        let segment = archive
+            .checkpoints()
+            .last()
+            .unwrap()
+            .checkpoint
+            .segment_sha256
+            .clone();
+        let sets = env.sets.clone();
+        env.data.hook(Op::Get, &segment, move || {
+            sets.release_reader(&set, &pin.id).unwrap();
+        });
+        apply.progress().set_clock_ms(2_000);
+        assert_eq!(apply.step(&service, 2_000), Step::Failed);
+        assert_eq!(apply.progress().observation(), before);
+        let owner = service.database.read().unwrap();
+        assert!(owner.as_ref().unwrap().get(6).unwrap().is_none());
+    }
+
+    #[test]
+    fn strict_poll_pin_io_retries_without_renewing_and_consumes_sampled_budget() {
+        let (env, _, _) = setup_strict_ha();
+        let apply = strict_attempt(&env, strict_config(&env)).unwrap();
+        let service = reader(&slot(&env, "reader-a")).with_reader_apply(&apply);
+        let progress = apply.progress();
+        let before = progress.observation();
+        let (set, pin) = env.sets.reader_pins().unwrap().pop().unwrap();
+        let name = format!("vlite/prod/reader-pins/{set}/{}.json", pin.id);
+        env.meta.fault(Op::Get, &name, Fault::Before, 0, 1);
+        progress.set_clock_ms(2_000);
+        assert_eq!(apply.step(&service, 2_000), Step::Retry);
+        assert!(progress.failure().is_none());
+        assert_eq!(progress.observation(), before);
+
+        let clock = progress.clock.clone();
+        env.meta.hook(Op::Get, &name, move || {
+            clock.set(std::time::Duration::from_millis(33_001));
+        });
+        progress.set_clock_ms(3_000);
+        assert_eq!(apply.step(&service, 33_001), Step::Confirmed);
+        assert_eq!(
+            progress.observation().unwrap().anchor,
+            Some(std::time::Duration::from_millis(3_000))
+        );
+        let freshness = progress.freshness(progress.observation());
+        assert_eq!(freshness.age_ms, Some(30_001));
+        assert!(freshness.stale);
+    }
+
+    #[test]
+    fn strict_poll_rechecks_retained_published_record_after_checkpoint_io() {
+        use crate::server::cloud_recovery::tests::checkpoint_ha;
+
+        for material in ["missing", "unpublished", "manifest", "installation"] {
+            let (env, authority, claim) = setup_strict_ha();
+            let apply = strict_attempt(&env, strict_config(&env)).unwrap();
+            let service = reader(&slot(&env, "reader-a")).with_reader_apply(&apply);
+            let before = apply.progress().observation();
+            checkpoint_ha(&env, &authority, &claim, 5..=6);
+            let archive = env
+                .sets
+                .open_archive_ha_at(authority.read().unwrap().record.head.as_ref().unwrap())
+                .unwrap();
+            let segment = archive
+                .checkpoints()
+                .last()
+                .unwrap()
+                .checkpoint
+                .segment_sha256
+                .clone();
+            let name = format!("vlite/prod/sets/{}/record.json", env.set_id);
+            let mut record: Record = serde_json::from_slice(&env.meta.raw(&name).unwrap()).unwrap();
+            match material {
+                "unpublished" => record.state = SetState::Staging,
+                "manifest" => record.manifest_sha256 = "f".repeat(64),
+                "installation" => record.installation_id = "other".into(),
+                _ => {}
+            }
+            let meta = env.meta.clone();
+            env.data.hook(Op::Get, &segment, move || {
+                if material == "missing" {
+                    meta.remove(&name);
+                } else {
+                    meta.set_raw(&name, &serde_json::to_vec(&record).unwrap());
+                }
+            });
+            apply.progress().set_clock_ms(2_000);
+            assert_eq!(apply.step(&service, 2_000), Step::Failed, "{material}");
+            assert_eq!(apply.progress().observation(), before, "{material}");
+            let owner = service.database.read().unwrap();
+            assert!(
+                owner.as_ref().unwrap().get(6).unwrap().is_none(),
+                "{material}"
+            );
+        }
+    }
+
+    #[test]
+    fn strict_poll_rechecks_isolated_pin_before_post_swap_confirmation() {
+        use crate::server::cloud_recovery::tests::checkpoint_ha;
+
+        let (env, authority, claim) = setup_strict_ha();
+        let apply = strict_attempt(&env, strict_config(&env)).unwrap();
+        let service = reader(&slot(&env, "reader-a")).with_reader_apply(&apply);
+        let before = apply.progress().observation().unwrap();
+        checkpoint_ha(&env, &authority, &claim, 5..=6);
+        let (set, pin) = env.sets.reader_pins().unwrap().pop().unwrap();
+        let meta = env.meta.clone();
+        let sets = env.sets.clone();
+        let name = "vlite/prod/authority.json";
+        env.meta.hook(Op::Get, name, move || {
+            let later = meta.clone();
+            meta.hook(Op::Get, name, move || {
+                later.hook(Op::Get, name, move || {
+                    sets.release_reader(&set, &pin.id).unwrap();
+                });
+            });
+        });
+        apply.progress().set_clock_ms(2_000);
+        assert_eq!(apply.step(&service, 2_000), Step::Failed);
+        let observed = apply.progress().observation().unwrap();
+        assert_eq!(observed.sequence, 6);
+        assert_eq!(observed.anchor, before.anchor);
+        let freshness = apply.progress().freshness(Some(observed));
+        assert_eq!(freshness.age_ms, None);
+        assert!(freshness.stale);
+    }
+
+    #[test]
+    fn strict_rollover_requires_live_new_isolated_pin_after_fetch() {
+        for missing in [false, true] {
+            let (env, authority, claim) = setup_strict_ha();
+            let apply = strict_attempt(&env, strict_config(&env)).unwrap();
+            let service = reader(&slot(&env, "reader-a")).with_reader_apply(&apply);
+            let before = apply.progress().observation();
+            let manifest = publish_rollover(&env, &authority, &claim);
+            let payload = manifest
+                .manifest
+                .objects
+                .iter()
+                .find(|entry| entry.role == cloud::ROLE_DATABASE)
+                .unwrap()
+                .sha256
+                .clone();
+            let sets = env.sets.clone();
+            let selected = manifest.manifest.set_id.clone();
+            env.data.hook(Op::Get, &payload, move || {
+                let (_, pin) = sets
+                    .reader_pins()
+                    .unwrap()
+                    .into_iter()
+                    .find(|(set, _)| set == &selected)
+                    .unwrap();
+                if missing {
+                    sets.release_reader(&selected, &pin.id).unwrap();
+                }
+            });
+            apply.progress().set_clock_ms(3_000);
+            assert_eq!(
+                apply.step(&service, 3_000),
+                if missing { Step::Retry } else { Step::Swapped }
+            );
+            assert!(apply.progress().failure().is_none());
+            if missing {
+                assert_eq!(apply.progress().observation(), before);
+                assert_eq!(env.sets.reader_pins().unwrap().len(), 1);
+            } else {
+                let (set, pin) = env.sets.reader_pins().unwrap().pop().unwrap();
+                assert_eq!(set, manifest.manifest.set_id);
+                assert_eq!(
+                    apply.progress().observation().unwrap().pinned,
+                    Some(PinnedSet::new(&set, &pin.id))
+                );
+            }
+        }
+    }
+
+    #[test]
     fn strict_enroll_authenticates_both_objects_before_pins_or_slots() {
         for field in [
             "receipt_sha256",
