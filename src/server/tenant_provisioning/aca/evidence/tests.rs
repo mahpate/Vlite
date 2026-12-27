@@ -925,6 +925,141 @@ fn fleet_reads_reject_partial_stale_unavailable_and_replay_then_recover() {
     assert!(observe(&scope).is_ok());
 }
 
+fn collect_rechecked(
+    scope: &PinScope,
+    first_lease: Duration,
+    serving_lease: Duration,
+    recheck: impl Fn(&Request, &mut Read<PlatformFleet>),
+) -> Result<FleetObservation, ApiError> {
+    let first = std::cell::RefCell::new(None::<Request>);
+    let phase = Cell::new(0);
+    let result = collect_fleet(
+        scope,
+        APP,
+        &FleetReads(|r: &Request| {
+            let mut value = platform();
+            value.revisions.push(Revision {
+                name: "rev-6".into(),
+                active: false,
+                config_digest: "4".repeat(64),
+            });
+            value.replicas.push(("replica-1".into(), "rev-7".into()));
+            let mut read = recorded(r, value);
+            match phase.get() {
+                0 => {
+                    phase.set(1);
+                    first.replace(Some(r.clone()));
+                    read.remaining_lease = first_lease;
+                }
+                2 => {
+                    phase.set(3);
+                    let first = first.borrow();
+                    let first = first.as_ref().unwrap();
+                    assert_ne!(r.nonce(), first.nonce());
+                    assert_eq!(r.binding, first.binding);
+                    recheck(first, &mut read);
+                }
+                _ => panic!("unexpected platform read"),
+            }
+            Ok(read)
+        }),
+        &ServingReads(|r: &Request, _: &PlatformFleet| {
+            assert_eq!(phase.replace(2), 1);
+            let mut value = serving(APP, "rev-7");
+            let mut replica = value.replicas[0].clone();
+            replica.replica = "replica-1".into();
+            value.replicas.push(replica);
+            let mut read = recorded(r, value);
+            read.remaining_lease = serving_lease;
+            Ok(read)
+        }),
+    );
+    assert_eq!(phase.get(), 3, "must re-read after the serving sweep");
+    result
+}
+
+#[test]
+fn platform_recheck_allows_reordering_but_rejects_drift_and_invalid_receipts() {
+    let scope = scope();
+    let lease = Duration::from_secs(60);
+    let current = collect_rechecked(&scope, lease, lease, |_, read| {
+        read.value.revisions.reverse();
+        read.value.replicas.reverse();
+    })
+    .unwrap();
+    current.current().unwrap();
+
+    type Edit = fn(&Request, &mut Read<PlatformFleet>);
+    let edits: &[(&str, Edit)] = &[
+        ("replica replacement", |_, r| {
+            r.value.replicas[0].0 = "replica-2".into()
+        }),
+        ("revision reassignment", |_, r| {
+            r.value.replicas[0].1 = "rev-6".into()
+        }),
+        ("duplicate replica", |_, r| {
+            r.value.replicas[1] = r.value.replicas[0].clone()
+        }),
+        ("inactive revision drift", |_, r| {
+            r.value.revisions[1].config_digest = "5".repeat(64)
+        }),
+        ("duplicate revision", |_, r| {
+            r.value.revisions[1] = r.value.revisions[0].clone()
+        }),
+        ("version drift", |_, r| r.version.push_str("-new")),
+        ("blank version", |_, r| r.version = " ".into()),
+        ("replay", |first, r| r.request = first.clone()),
+        ("partial", |_, r| r.completeness = Completeness::Partial),
+        ("subject drift", |_, r| {
+            r.value.subject.principal = "eeeeeeee-1111-2222-3333-ffffffffffff".into()
+        }),
+        ("app drift", |_, r| r.value.app.push_str("-other")),
+        ("config drift", |_, r| {
+            r.value.config_digest = "5".repeat(64)
+        }),
+        ("delivery drift", |_, r| r.value.delivery_generation += 1),
+        ("target drift", |_, r| r.value.target_generation += 1),
+    ];
+    for &(case, edit) in edits {
+        let result = collect_rechecked(&scope, lease, lease, edit);
+        assert_eq!(
+            result.err().map(|e| e.code),
+            Some("reader_evidence_unproven"),
+            "{case}",
+        );
+    }
+}
+
+#[test]
+fn platform_recheck_charges_elapsed_time_to_every_lease_and_original_budget() {
+    let long = Duration::from_secs(60);
+    let short = Duration::from_millis(10);
+    for expired in ["scope", "first", "serving", "recheck", "staleness"] {
+        set_clock_for_test(Some(0));
+        let mut scope = scope();
+        if expired == "scope" {
+            scope.collected.as_mut().unwrap().lease.duration = short;
+        }
+        let result = collect_rechecked(
+            &scope,
+            if expired == "first" { short } else { long },
+            if expired == "serving" { short } else { long },
+            |_, read| {
+                if expired == "recheck" {
+                    read.remaining_lease = short;
+                }
+                advance_clock_for_test(if expired == "staleness" { 901 } else { 10 });
+            },
+        );
+        let code = if expired == "staleness" {
+            "replica_ineligible"
+        } else {
+            "reader_evidence_unproven"
+        };
+        assert_eq!(result.err().map(|e| e.code), Some(code), "{expired}");
+    }
+}
+
 #[test]
 fn proofs_are_bound_not_substitutable_and_observations_are_single_use() {
     let scope = scope();
@@ -1022,25 +1157,33 @@ fn permission_lease_charges_the_read_and_refuses_an_unusable_clock() {
 
 #[test]
 fn platform_and_serving_leases_expire_at_the_exact_boundary() {
-    for platform_first in [true, false] {
+    for expires in ["first", "serving", "recheck"] {
         set_clock_for_test(Some(0));
         let scope = scope();
+        let sweep_finished = Cell::new(false);
         let collect = || {
             collect_fleet(
                 &scope,
                 APP,
                 &FleetReads(|r: &Request| {
-                    advance_clock_for_test(7);
                     let mut read = recorded(r, platform());
-                    if platform_first {
-                        read.remaining_lease = Duration::from_millis(10);
+                    if sweep_finished.get() {
+                        if expires == "recheck" {
+                            read.remaining_lease = Duration::from_millis(1);
+                        }
+                    } else {
+                        advance_clock_for_test(7);
+                        if expires == "first" {
+                            read.remaining_lease = Duration::from_millis(10);
+                        }
                     }
                     Ok(read)
                 }),
                 &ServingReads(|r: &Request, _: &PlatformFleet| {
+                    sweep_finished.set(true);
                     advance_clock_for_test(2);
                     let mut read = recorded(r, serving(APP, "rev-7"));
-                    if !platform_first {
+                    if expires == "serving" {
                         read.remaining_lease = Duration::from_millis(3);
                     }
                     Ok(read)
