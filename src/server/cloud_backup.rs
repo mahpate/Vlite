@@ -191,6 +191,25 @@ pub(super) struct ObjectPage {
 
 const OBJECT_PAGE_MAX: usize = 5000;
 
+/// Accepts one strong, non-wildcard Azure/Azurite ETag, quoted or unquoted.
+fn validate_delete_etag(etag: &str) -> Result<(), StoreError> {
+    let opaque = etag
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+        .unwrap_or(etag);
+    if opaque.is_empty()
+        || etag.starts_with("W/")
+        || !opaque
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b',' | b'*' | b'\\'))
+    {
+        return Err(StoreError::Failed(
+            "conditional deletion requires one valid strong ETag".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Blocking object store. Implementations never follow redirects, never log
 /// credentials and keep ETags verbatim.
 pub(super) trait ObjectStore: Send + Sync {
@@ -202,6 +221,13 @@ pub(super) trait ObjectStore: Send + Sync {
     fn put_file(&self, name: &str, path: &FilePath, cond: Cond<'_>) -> Result<String, StoreError>;
     /// Deleting a missing object succeeds.
     fn delete(&self, name: &str) -> Result<(), StoreError>;
+    /// Deletes only the exact strong ETag revision; missing objects succeed.
+    /// Unsupported stores must fail without attempting an unconditional delete.
+    fn delete_if_match(&self, _name: &str, _etag: &str) -> Result<(), StoreError> {
+        Err(StoreError::Failed(
+            "conditional deletion is not supported by this store".into(),
+        ))
+    }
     fn list(&self, prefix: &str) -> Result<Vec<String>, StoreError>;
 
     /// One ascending page under `prefix`; markers are opaque and exclusive.
@@ -3135,6 +3161,27 @@ pub(super) mod fake {
             Ok(())
         }
 
+        fn delete_if_match(&self, name: &str, etag: &str) -> Result<(), StoreError> {
+            validate_delete_etag(etag)?;
+            let fault = self.check(Op::Delete, name);
+            match fault {
+                Some(Fault::Before) => return Err(StoreError::Unknown("injected".into())),
+                Some(Fault::Refuse) => return Err(StoreError::Failed("injected refusal".into())),
+                _ => {}
+            }
+            let mut objects = self.objects.lock().unwrap();
+            if let Some((_, tag)) = objects.get(name) {
+                if Self::etag(*tag) != etag {
+                    return Err(StoreError::Conflict);
+                }
+                objects.remove(name);
+            }
+            if fault == Some(Fault::After) {
+                return Err(StoreError::Unknown("injected".into()));
+            }
+            Ok(())
+        }
+
         fn list(&self, prefix: &str) -> Result<Vec<String>, StoreError> {
             Self::read_fault(self.check(Op::List, prefix))?;
             Ok(self
@@ -3193,6 +3240,11 @@ pub(super) mod fake {
         fn delete(&self, name: &str) -> Result<(), StoreError> {
             self.write(name)?;
             self.inner.delete(name)
+        }
+
+        fn delete_if_match(&self, name: &str, etag: &str) -> Result<(), StoreError> {
+            self.write(name)?;
+            self.inner.delete_if_match(name, etag)
         }
 
         fn list(&self, prefix: &str) -> Result<Vec<String>, StoreError> {

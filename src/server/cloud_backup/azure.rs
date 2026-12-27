@@ -703,6 +703,23 @@ impl Container {
             Err(failure(&response))
         }
     }
+
+    fn delete_with(&self, name: &str, etag: Option<&str>) -> Result<(), StoreError> {
+        retry(|| {
+            let mut headers = Vec::new();
+            if let Some(etag) = etag {
+                headers.push(("if-match", etag.to_owned()));
+            }
+            let response = self.send(Verb::DELETE, self.url(name, &[])?, headers, None)?;
+            if response.status().is_success() {
+                return Ok(());
+            }
+            match failure(&response) {
+                StoreError::NotFound => Ok(()),
+                error => Err(error),
+            }
+        })
+    }
 }
 
 fn condition(headers: &mut Vec<(&'static str, String)>, cond: &Cond<'_>) {
@@ -825,16 +842,12 @@ impl ObjectStore for Container {
     }
 
     fn delete(&self, name: &str) -> Result<(), StoreError> {
-        retry(|| {
-            let response = self.send(Verb::DELETE, self.url(name, &[])?, Vec::new(), None)?;
-            if response.status().is_success() {
-                return Ok(());
-            }
-            match failure(&response) {
-                StoreError::NotFound => Ok(()),
-                error => Err(error),
-            }
-        })
+        self.delete_with(name, None)
+    }
+
+    fn delete_if_match(&self, name: &str, etag: &str) -> Result<(), StoreError> {
+        validate_delete_etag(etag)?;
+        self.delete_with(name, Some(etag))
     }
 
     fn list_page(
@@ -1164,6 +1177,268 @@ mod tests {
     fn created(etag: Option<&str>) -> String {
         let etag = etag.map_or(String::new(), |e| format!("etag: {e}\r\n"));
         format!("HTTP/1.1 201 Created\r\n{etag}content-length: 0\r\nconnection: close\r\n\r\n")
+    }
+
+    fn delete_response(status: &str, code: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\nx-ms-error-code: {code}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        )
+    }
+
+    #[test]
+    fn unsupported_conditional_delete_never_calls_other_store_operations() {
+        struct Unsupported;
+        impl ObjectStore for Unsupported {
+            fn get(&self, _: &str, _: u64) -> Result<Blob, StoreError> {
+                panic!("unexpected get")
+            }
+            fn download(&self, _: &str, _: &mut dyn Write, _: u64) -> Result<u64, StoreError> {
+                panic!("unexpected download")
+            }
+            fn put(&self, _: &str, _: &[u8], _: Cond<'_>) -> Result<String, StoreError> {
+                panic!("unexpected put")
+            }
+            fn put_file(&self, _: &str, _: &FilePath, _: Cond<'_>) -> Result<String, StoreError> {
+                panic!("unexpected put_file")
+            }
+            fn delete(&self, _: &str) -> Result<(), StoreError> {
+                panic!("unexpected unconditional delete")
+            }
+            fn list(&self, _: &str) -> Result<Vec<String>, StoreError> {
+                panic!("unexpected list")
+            }
+        }
+        for etag in ["\"0x1\"", "*", ""] {
+            assert_eq!(
+                Unsupported.delete_if_match("pin", etag),
+                Err(StoreError::Failed(
+                    "conditional deletion is not supported by this store".into()
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn conditional_delete_sends_one_verbatim_signed_match() {
+        for etag in ["\"0x8D123ABC\"", "0x8D123ABC", "\"uuid-revision\""] {
+            let (address, handle) = serve(vec![delete_response("202 Accepted", "")]);
+            let c = container(&format!("{address}/devstoreaccount1/data"));
+            c.delete_if_match("p/reader-pins/a b%?.json", etag).unwrap();
+            let head = handle.join().unwrap().remove(0);
+            assert!(head.starts_with(
+                "DELETE /devstoreaccount1/data/p/reader-pins/a%20b%25%3F.json HTTP/1.1\r\n"
+            ));
+            let headers: Vec<(&str, String)> = head
+                .lines()
+                .skip(1)
+                .map(|line| {
+                    let (name, value) = line.split_once(':').unwrap();
+                    (name, value.trim().to_owned())
+                })
+                .collect();
+            let matches: Vec<_> = headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("if-match"))
+                .collect();
+            assert_eq!(matches.len(), 1);
+            assert_eq!(matches[0].1, etag);
+            assert!(!headers.iter().any(|(name, _)| {
+                name.eq_ignore_ascii_case("if-none-match")
+                    || name.eq_ignore_ascii_case("content-length")
+            }));
+            let url = c.url("p/reader-pins/a b%?.json", &[]).unwrap();
+            let expected = c
+                .credential
+                .authorization("DELETE", &url, &headers, 0)
+                .unwrap();
+            assert_eq!(
+                headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+                    .unwrap()
+                    .1,
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn conditional_delete_refuses_invalid_etags_before_transport() {
+        let c = container("http://127.0.0.1:9/devstoreaccount1/data");
+        let memory = fake::Memory::default();
+        memory.set_raw("pin", b"original");
+        for etag in [
+            "",
+            " ",
+            "*",
+            "\"*\"",
+            "\"\"",
+            "W/\"0x1\"",
+            "W/0x1",
+            "\"0x1\", \"0x2\"",
+            "0x1,0x2",
+            "\"0x1",
+            "0x1\"",
+            " 0x1",
+            "0x1 ",
+            "\"has space\"",
+            "0x1\r\nif-match: *",
+            "\"back\\slash\"",
+            "\"non-ascii-\u{e9}\"",
+        ] {
+            assert!(
+                matches!(c.delete_if_match("pin", etag), Err(StoreError::Failed(_))),
+                "{etag:?}"
+            );
+            assert!(
+                matches!(
+                    memory.delete_if_match("pin", etag),
+                    Err(StoreError::Failed(_))
+                ),
+                "{etag:?}"
+            );
+            assert_eq!(memory.raw("pin").as_deref(), Some(b"original".as_slice()));
+        }
+    }
+
+    #[test]
+    fn conditional_delete_maps_stale_missing_and_container_failures() {
+        for (status, code, expected) in [
+            (
+                "412 Precondition Failed",
+                "ConditionNotMet",
+                Err(StoreError::Conflict),
+            ),
+            ("404 Not Found", "BlobNotFound", Ok(())),
+            (
+                "404 Not Found",
+                "ContainerNotFound",
+                Err(StoreError::Failed(
+                    "HTTP 404 ContainerNotFound: the container does not exist".into(),
+                )),
+            ),
+        ] {
+            let (address, handle) = serve(vec![delete_response(status, code)]);
+            let c = container(&format!("{address}/devstoreaccount1/data"));
+            assert_eq!(c.delete_if_match("pin", "\"old\""), expected);
+            assert_eq!(handle.join().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn conditional_delete_retries_only_with_the_original_match() {
+        let (address, handle) = serve(vec![
+            delete_response("503 Service Unavailable", "ServerBusy"),
+            delete_response("412 Precondition Failed", "ConditionNotMet"),
+        ]);
+        let c = container(&format!("{address}/devstoreaccount1/data"));
+        assert_eq!(
+            c.delete_if_match("pin", "\"old\""),
+            Err(StoreError::Conflict)
+        );
+        let heads = handle.join().unwrap();
+        assert_eq!(heads.len(), 2);
+        for head in heads {
+            assert_eq!(
+                head.lines()
+                    .filter(|line| *line == "if-match: \"old\"")
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn conditional_delete_keeps_unconfirmed_outcomes_explicit() {
+        let (address, handle) = serve(vec![
+            delete_response("503 Service Unavailable", "ServerBusy");
+            ATTEMPTS as usize
+        ]);
+        let c = container(&format!("{address}/devstoreaccount1/data"));
+        assert_eq!(
+            c.delete_if_match("pin", "\"old\""),
+            Err(StoreError::Unknown("HTTP 503 ServerBusy".into()))
+        );
+        assert_eq!(handle.join().unwrap().len(), ATTEMPTS as usize);
+        let c = container("http://127.0.0.1:9/devstoreaccount1/data");
+        assert!(matches!(
+            c.delete_if_match("pin", "\"old\""),
+            Err(StoreError::Unknown(_))
+        ));
+    }
+
+    #[test]
+    fn unconditional_delete_still_sends_no_match_and_accepts_missing() {
+        let (address, handle) = serve(vec![
+            delete_response("202 Accepted", ""),
+            delete_response("404 Not Found", "BlobNotFound"),
+        ]);
+        let c = container(&format!("{address}/devstoreaccount1/data"));
+        c.delete("pin").unwrap();
+        c.delete("pin").unwrap();
+        for head in handle.join().unwrap() {
+            assert!(head.starts_with("DELETE "));
+            assert!(!head.to_ascii_lowercase().contains("if-match"));
+        }
+    }
+
+    #[test]
+    fn memory_conditional_delete_retains_a_replacement_from_the_delete_hook() {
+        let memory = Arc::new(fake::Memory::default());
+        let old = memory.put("pin", b"original", Cond::Create).unwrap();
+        let replacement = memory.clone();
+        memory.hook(fake::Op::Delete, "pin", move || {
+            replacement.set_raw("pin", b"replacement");
+        });
+        assert_eq!(
+            memory.delete_if_match("pin", &old),
+            Err(StoreError::Conflict)
+        );
+        let current = memory.get("pin", 100).unwrap();
+        assert_eq!(current.bytes, b"replacement");
+        assert_ne!(current.etag, old);
+        memory.delete_if_match("pin", &current.etag).unwrap();
+        assert!(memory.raw("pin").is_none());
+        memory.delete_if_match("pin", &current.etag).unwrap();
+    }
+
+    #[test]
+    fn memory_conditional_delete_honors_delete_faults() {
+        for fault in [fake::Fault::Before, fake::Fault::Refuse, fake::Fault::After] {
+            let memory = fake::Memory::default();
+            let etag = memory.put("pin", b"original", Cond::Create).unwrap();
+            memory.fault(fake::Op::Delete, "pin", fault, 0, 1);
+            let result = memory.delete_if_match("pin", &etag);
+            if fault == fake::Fault::Refuse {
+                assert!(matches!(result, Err(StoreError::Failed(_))));
+            } else {
+                assert!(matches!(result, Err(StoreError::Unknown(_))));
+            }
+            assert_eq!(memory.raw("pin").is_none(), fault == fake::Fault::After);
+        }
+    }
+
+    #[test]
+    fn scoped_conditional_delete_checks_write_permission_before_forwarding() {
+        let memory = Arc::new(fake::Memory::default());
+        let etag = memory.put("pin", b"original", Cond::Create).unwrap();
+        let mut scoped = fake::Scoped {
+            inner: memory.clone(),
+            writable: None,
+        };
+        memory.fault(fake::Op::Delete, "pin", fake::Fault::Refuse, 0, 1);
+        assert!(matches!(
+            scoped.delete_if_match("pin", &etag),
+            Err(StoreError::Failed(detail)) if detail == "write denied: pin"
+        ));
+        scoped.writable = Some("pin".into());
+        assert!(matches!(
+            scoped.delete_if_match("pin", &etag),
+            Err(StoreError::Failed(detail)) if detail == "injected refusal"
+        ));
+        assert!(memory.raw("pin").is_some());
+        scoped.delete_if_match("pin", &etag).unwrap();
+        assert!(memory.raw("pin").is_none());
     }
 
     #[test]
