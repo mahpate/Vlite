@@ -1858,14 +1858,19 @@ request gives 409 `operation_request_conflict`. There is no fallback to
 `POST /v1/admin/tenants`.
 
 Create and individual status responses include `operation.dedicated_aca`
-with `writer_app`, `reader_app`, `reader_operation_id`, `min_replicas`,
-`max_replicas`, `capacity_bytes` and `reader_recorded`. The controller
+with `profile_id`, `writer_app`, `reader_app`, `reader_operation_id`,
+`min_replicas`, `max_replicas`, `capacity_bytes` and `reader_recorded`.
+Use only the retained `profile_id` to fill in reader settings; a new
+profile can reuse app names without matching the original identity. The controller
 records a separate writer-only reader request after verifying the approved
 writer over signed HTTPS and checking its live Pending admission. Both
 profile UUIDs are exclusive across administrators, including after catalog
-removal. An interrupted Create must retry with the original parameters.
+removal. A later catalog entry cannot take over an existing ordinary
+request; its original caller can still replay it with the same inputs.
+An interrupted Create must retry with the original parameters.
 `reader_recorded` requires the exact retained reader profile and scaling
-rule bound to this Create and writer delivery. It does not mean
+rule bound to this Create and writer delivery and a confirmed acceptance
+audit. An interrupted audit is retried against the same intent. It does not mean
 approved, deployed or routed. The normal reader-plan and approval steps
 still require the original administrator and exact reader settings.
 

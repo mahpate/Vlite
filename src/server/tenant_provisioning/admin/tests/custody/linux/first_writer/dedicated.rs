@@ -94,13 +94,31 @@ pub(super) fn verify_reader(
     assert!(d.ops.read_intent(&reader).unwrap().is_none());
     let log = rest.service.admin.audit_log.as_deref();
     let before = d.objects.read().unwrap().1;
-    for mut watch in [pending_watch, bootstrap_writer::PublicationWatch::default()] {
-        // First the watcher that lost the PUT response, then a fresh process.
+    // Fail the durable audit after the reader intent lands. A new controller
+    // must finish the audit, not repeat the writer request or accept a new plan.
+    let blocked = tempfile::tempdir().unwrap();
+    std::fs::File::create(blocked.path().join("audit.jsonl"))
+        .unwrap()
+        .set_len(16 * 1024 * 1024)
+        .unwrap();
+    std::fs::create_dir(blocked.path().join("audit.1.jsonl")).unwrap();
+    let failed_log = audit::Log::open(blocked.path()).unwrap();
+    let mut watch = pending_watch;
+    assert!(watch.poll(d, Some(&failed_log)).is_err());
+    let retained = d.ops.load(&reader).unwrap().intent;
+    assert_eq!(
+        rt.block_on(rest.status(op))["dedicated_aca"]["reader_recorded"],
+        false
+    );
+    assert_eq!(submit().0, StatusCode::CONFLICT);
+    for _ in 0..2 {
+        let mut watch = bootstrap_writer::PublicationWatch::default();
         watch.poll(d, log).unwrap();
         let status = rt.block_on(rest.status(op));
         assert_eq!(status["dedicated_aca"]["reader_recorded"], true);
         assert_eq!(status["observed"]["routed"], false);
         let loaded = d.ops.load(&reader).unwrap();
+        assert_eq!(loaded.intent, retained);
         assert_eq!(loaded.intent.tenant_id, intent.tenant_id);
         assert_eq!(json!(loaded.intent.payload), submission["request"]);
         assert!(d.ops.journal(&reader).unwrap().steps.is_empty());
@@ -111,6 +129,16 @@ pub(super) fn verify_reader(
                 .is_none()
         );
     }
+    let events = log.unwrap().tail(100).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["event"] == "tenant_deployment_accepted"
+                && event["operation_id"] == reader
+                && event["create_operation_id"] == *op)
+            .count(),
+        1
+    );
     let (code, replay) = submit();
     assert_eq!(code, StatusCode::ACCEPTED);
     assert_eq!(replay["duplicate"], true);
@@ -298,7 +326,9 @@ fn dedicated_reader_key_stays_reserved_after_removing_or_replacing_the_slot() {
     configure(&mut first);
     let (create, _) = issue_running(&mut rest, Arc::new(first), DEPLOYMENT);
     rest.app = Router::new();
+    let admin = dir.path().to_owned();
     let rt = tokio::runtime::Builder::new_current_thread()
+        .on_thread_start(move || model_overlay(&admin))
         .enable_all()
         .build()
         .unwrap();
@@ -404,6 +434,38 @@ fn a_dedicated_pair_reserves_both_uuids_across_principals_but_not_ordinary_keys(
                 ordinary(&other_controller, ACTOR, key).unwrap();
             }
         }
+    }
+}
+
+#[test]
+fn ordinary_replay_survives_a_later_catalog_claim_on_either_uuid() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    for key in [CREATE, READER] {
+        let mut rest = fixture();
+        let request = create_request(key, "ordinary");
+        let (code, first) = rt.block_on(rest.call("POST", PATH, Some(request.clone())));
+        assert_eq!(code, StatusCode::ACCEPTED);
+        let mut d = rest.deployments();
+        let dir = seed_tests::private_dir();
+        let other = slot(&format!("user:{}", "b".repeat(32)));
+        d.dedicated_aca_profiles = dedicated_config(dir.path(), json!([other]), json!({}))
+            .unwrap()
+            .dedicated_aca_profiles;
+        rest.app = crate::server::configured_routes(
+            rest.service.clone().with_tenant_deployments(Arc::new(d)),
+        );
+        let (code, replay) = rt.block_on(rest.call("POST", PATH, Some(request)));
+        assert_eq!(code, StatusCode::ACCEPTED, "{replay}");
+        assert_eq!(replay["duplicate"], true);
+        assert_eq!(replay["operation"], first["operation"]);
+        assert_eq!(
+            rt.block_on(rest.call("POST", PATH, Some(create_request(key, "different"))))
+                .0,
+            StatusCode::CONFLICT
+        );
     }
 }
 
@@ -635,6 +697,7 @@ fn dedicated_create_is_scoped_replayable_and_reserves_one_unrouted_tenant() {
     assert_eq!(
         status["dedicated_aca"],
         json!({
+            "profile_id":id,
             "writer_app":offered["writer_app"], "reader_app":offered["reader_app"],
             "reader_operation_id":reader, "min_replicas":1,"max_replicas":3,
             "capacity_bytes":1073741824,"reader_recorded":false

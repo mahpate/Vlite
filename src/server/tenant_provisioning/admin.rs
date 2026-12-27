@@ -2320,13 +2320,13 @@ fn audit_event(log: Option<&audit::Log>, event: Value) -> bool {
     log.is_none_or(|log| log.append(event, false).is_ok())
 }
 
-fn accepted_event(actor: &str, accepted: &Accepted) -> Value {
+fn accepted_event(actor: &str, intent: &Intent) -> Value {
     json!({
         "event": "tenant_deployment_accepted",
         "actor": actor,
-        "operation_id": accepted.intent.operation_id,
-        "kind": accepted.intent.kind(),
-        "tenant_id": accepted.intent.tenant_id,
+        "operation_id": intent.operation_id,
+        "kind": intent.kind(),
+        "tenant_id": intent.tenant_id,
     })
 }
 
@@ -2479,7 +2479,7 @@ async fn submit(
         blocking(move || reserve_for(&deployments, &intent, tenant.as_ref(), now)).await?;
     }
     if !accepted.duplicate {
-        record(&service, accepted_event(&actor, &accepted));
+        record(&service, accepted_event(&actor, &intent));
     }
     let log = service.admin.audit_log.clone();
     let response = blocking(move || {
@@ -4175,7 +4175,7 @@ pub(super) fn run_to(
                 reserve_for(deployments, intent, tenant.as_ref(), now)?;
             }
             if !accepted.duplicate {
-                audit_event(log, accepted_event(CLI_ACTOR, &accepted));
+                audit_event(log, accepted_event(CLI_ACTOR, &accepted.intent));
             }
             Ok(json!({"duplicate": accepted.duplicate, "operation": view(deployments, intent)?}))
         }
@@ -4284,7 +4284,7 @@ pub(super) fn run_to(
                 now,
             )?;
             if !accepted.duplicate {
-                audit_event(log, accepted_event(CLI_ACTOR, &accepted));
+                audit_event(log, accepted_event(CLI_ACTOR, &accepted.intent));
             }
             let intent = &accepted.intent;
             transfer::reserve(&deployments.ops, &deployments.objects, intent, &marked, now)

@@ -378,7 +378,7 @@ pub(crate) fn cpu_phase_report(
     clock_ticks_per_second: Option<u64>,
 ) -> Value {
     let elapsed_seconds = elapsed.as_secs_f64();
-    let per_wall_second = |amount: f64| (elapsed_seconds > 0.0).then(|| amount / elapsed_seconds);
+    let per_wall_second = |amount: f64| (elapsed_seconds > 0.0).then_some(amount / elapsed_seconds);
     let process_ticks = before
         .process_ticks
         .zip(after.process_ticks)

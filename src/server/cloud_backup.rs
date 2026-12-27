@@ -2201,28 +2201,21 @@ impl Sets {
         // Retained cleanup debt is logged; the caller keeps the original
         // failure. Recovery or a later release can still find the object.
         let withdraw = |cause: ApiError, etag: Option<&str>| {
-            let cleanup = || {
-                if let Some(etag) = etag {
-                    return self
-                        .meta
-                        .delete_if_match(&key, etag)
-                        .map_err(ApiError::from);
-                }
-                // An ambiguous PUT supplied no version. Never delete a collision.
-                if let Some(held) = self.reader_pin_evidence(id, &pin.id)? {
-                    if held.pin != pin {
-                        return Err(corrupt("the unconfirmed reader pin differs"));
-                    }
-                    self.release_reader_version(&held)?;
-                }
-                Ok(())
+            let failure = match etag {
+                Some(etag) => self
+                    .meta
+                    .delete_if_match(&key, etag)
+                    .err()
+                    .map(|error| ApiError::from(error).code),
+                // After an ambiguous PUT, even identical bytes may be a replacement.
+                None => Some("reader_pin_version_unknown"),
             };
-            if let Err(e) = cleanup() {
+            if let Some(code) = failure {
                 super::logs::stderr(
                     "error",
                     "cloud_backup",
                     serde_json::json!({"event": "cloud_reader_pin_withdraw_failed",
-                        "set": id, "pin": pin.id, "cause": cause.code, "code": e.code})
+                        "set": id, "pin": pin.id, "cause": cause.code, "code": code})
                     .to_string(),
                 );
             }
@@ -5704,11 +5697,9 @@ mod tests {
         let id = publish(&env, BASE);
         let reader = fake::reader_view(&env.meta, &env.data, "vlite/prod/");
         let (_, _, _, since) = super::super::logs::buffer().snapshot();
-        // The create is applied but unconfirmed, and the withdrawal fails:
-        // the caller gets the original failure and the pin is reported.
+        // The create is applied but unconfirmed. Even with delete access,
+        // a subsequent GET cannot tell us which version the PUT created.
         env.meta.fault(Op::Put, "reader-pins/", Fault::After, 0, 1);
-        env.meta
-            .fault(Op::Delete, "reader-pins/", Fault::Refuse, 0, 1);
         assert_eq!(
             reader.pin_reader(&id, "r1", BASE).unwrap_err().code,
             "cloud_store_unavailable"
@@ -5718,7 +5709,7 @@ mod tests {
         let debt = logged("cloud_reader_pin_withdraw_failed", since, &id);
         assert_eq!(debt.len(), 1, "{debt:?}");
         assert_eq!(debt[0]["cause"], "cloud_store_unavailable");
-        assert_eq!(debt[0]["code"], "cloud_store_failed");
+        assert_eq!(debt[0]["code"], "reader_pin_version_unknown");
         let pin = debt[0]["pin"].as_str().unwrap();
         assert!(names[0].ends_with(&format!("/{pin}.json")), "{names:?}");
 
@@ -5743,6 +5734,7 @@ mod tests {
         let debt = logged("cloud_reader_pin_withdraw_failed", since, &id);
         assert_eq!(debt.len(), 2, "{debt:?}");
         assert_eq!(debt[1]["cause"], "cloud_set_unavailable");
+        assert_eq!(debt[1]["code"], "cloud_store_failed");
     }
 
     #[test]

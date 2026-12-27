@@ -449,7 +449,7 @@ impl From<u64> for Json {
 }
 
 fn ratio(bytes: usize, items: u64) -> Json {
-    Json::Ratio((items > 0).then(|| bytes as f64 / items as f64))
+    Json::Ratio((items > 0).then_some(bytes as f64 / items as f64))
 }
 
 fn usage(value: Usage) -> Json {

@@ -3966,7 +3966,7 @@ async function dedicatedCreateTests() {
   assert.throws(() => deploymentDedicatedSubmission(S2, { name: "Acme", maxVectors: "9007199254740993" }), /at most 9007199254740991/);
 
   // ---- The receipt must name this slot's Create, both apps, the reader request, the name and the effective limit ----
-  const acaOf = (s, recorded = false) => ({ writer_app: s.writer_app, reader_app: s.reader_app, reader_operation_id: s.reader_operation_id,
+  const acaOf = (s, recorded = false) => ({ profile_id: s.profile_id, writer_app: s.writer_app, reader_app: s.reader_app, reader_operation_id: s.reader_operation_id,
     min_replicas: s.reader.min_replicas, max_replicas: s.reader.max_replicas, capacity_bytes: s.reader.capacity_bytes, reader_recorded: recorded });
   const created = (s, desired, extra = {}) => ({ operation_id: s.operation_id, kind: "create", tenant_id: T, phase: "reserved",
     next_step: "wait for the controller to verify the writer", operation_generation: 1, lifecycle_generation: 1, receipt_digest: null, created_unix_ms: 0,
@@ -3988,6 +3988,7 @@ async function dedicatedCreateTests() {
     answer(created(S1, named, { tenant_id: "C".repeat(32) })), answer(created(S1, { name: "Acme", max_vectors: 1000000 })),
     answer(created(S1, { name: "Acme é", max_vectors: 999999 })), answer(created(S1, { name: "Acme é" })),
     answer(created(S1, named, { desired: undefined })), answer(created(S1, named, { dedicated_aca: undefined })),
+    answer(created(S1, named, aca({ profile_id: S2.profile_id }))),
     answer(created(S1, named, aca({ writer_app: S2.writer_app }))), answer(created(S1, named, aca({ reader_app: S2.reader_app }))),
     answer(created(S1, named, aca({ reader_operation_id: S2.reader_operation_id }))), answer(created(S1, named, aca({ min_replicas: 2 }))),
     answer(created(S1, named, aca({ max_replicas: 4 }))), answer(created(S1, named, aca({ capacity_bytes: 1 }))),
@@ -4133,7 +4134,7 @@ async function dedicatedCreateTests() {
   for (const part of ["Recorded. The server added the tenant now, without a route.", `Tenant ID ${T}`, `Operation ID ${S1.operation_id}`,
     `Writer app ${S1.writer_app}; reader app ${S1.reader_app} (a separate app) with 1 to 3 replicas.`, "Vector limit: 1000000.",
     `Reader request ${S1.reader_operation_id} is not recorded yet; the controller records it after the writer's readiness is verified.`,
-    "Nothing was launched or routed.", "selected under Dedicated ACA provisioning",
+    "This request did not launch either app or route traffic.", "selected under Dedicated ACA provisioning",
     "Next step: wait for the controller to verify the writer"]) assert.ok(done.includes(part), part);
   assert.doesNotMatch(done, /\b(running|serving|ready)\b/i);
   assert.deepEqual([d("profile").value, d("name").value, d("max-vectors").value], ["", "", ""]);
@@ -4146,6 +4147,7 @@ async function dedicatedCreateTests() {
   ctx.responses.push(answer(recorded, true));
   await d("submit").click();
   assert.match(d("message").textContent, /^Already recorded earlier with this slot, name and limit: the server returned the same operation and created no second tenant\./);
+  assert.doesNotMatch(d("message").textContent, /Nothing was launched or routed/);
   assert.ok(d("message").textContent.includes(`Reader request ${S1.reader_operation_id} is recorded. Recorded or approved does not mean the reader app runs or serves.`));
   assert.deepEqual([el("dedicated-reader").hidden, el("dedicated-reader").disabled], [false, false]);
   // Another name for a used slot is refused.
@@ -4246,6 +4248,7 @@ async function dedicatedCreateTests() {
   // Not offered for a Create whose reader request is not recorded, whose apps differ from its slot, that ended or is being
   // cancelled, or whose slot is no longer listed.
   for (const op of [good, { ...recorded, dedicated_aca: acaOf(S2, true) }, { ...recorded, dedicated_aca: undefined },
+    { ...recorded, dedicated_aca: { ...recorded.dedicated_aca, profile_id: S2.profile_id } },
     { ...recorded, phase: "cancelled", observed: { ...recorded.observed, terminal: true } }, { ...recorded, phase: "cancelling" },
     { ...recorded, observed: { ...recorded.observed, cancellation_requested: true } }, { ...recorded, tenant_id: null }]) {
     el("operation").value = S1.operation_id; el("operation").input();

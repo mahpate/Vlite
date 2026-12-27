@@ -858,7 +858,7 @@
   // the writer's readiness is verified. The create body is only the slot, the tenant name and an optional lower vector limit.
   const DEDICATED_KEYS = ["profile_id", "label", "operation_id", "writer_app", "reader_app", "reader_operation_id", "max_vectors", "reader"];
   const DEDICATED_READER_KEYS = ["request_id", "identity", "environment_default_domain", "min_replicas", "max_replicas", "capacity_bytes"];
-  const DEDICATED_ACA_KEYS = ["writer_app", "reader_app", "reader_operation_id", "min_replicas", "max_replicas", "capacity_bytes", "reader_recorded"];
+  const DEDICATED_ACA_KEYS = ["profile_id", "writer_app", "reader_app", "reader_operation_id", "min_replicas", "max_replicas", "capacity_bytes", "reader_recorded"];
   // A reader copy holds one database, so its capacity is at most the engine's MAX_DATABASE_BYTES.
   const READER_CAPACITY_MAX = 1073741824;
   const READER_DOMAIN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.[a-z][a-z0-9]{0,62}\.azurecontainerapps\.io$/;
@@ -947,7 +947,8 @@
       ].join("\n"),
     };
   }
-  const dedicatedAcaMatches = (d, slot) => exact(d, DEDICATED_ACA_KEYS) && d.writer_app === slot.writer_app && d.reader_app === slot.reader_app
+  const dedicatedAcaMatches = (d, slot) => exact(d, DEDICATED_ACA_KEYS) && d.profile_id === slot.profile_id
+    && d.writer_app === slot.writer_app && d.reader_app === slot.reader_app
     && d.reader_operation_id === slot.reader_operation_id && d.min_replicas === slot.reader.min_replicas
     && d.max_replicas === slot.reader.max_replicas && d.capacity_bytes === slot.reader.capacity_bytes && typeof d.reader_recorded === "boolean";
   // The answer's Create must be this slot's, with both apps, the reader request and settings, the name and the effective limit.
@@ -960,7 +961,8 @@
     return (limit === null ? desired.max_vectors === undefined || desired.max_vectors === null : desired.max_vectors === limit) ? op : null;
   }
   function dedicatedAcaShape(d) {
-    return exact(d, DEDICATED_ACA_KEYS) && typeof d.writer_app === "string" && /^writer-[0-9a-f]{16}$/.test(d.writer_app)
+    return exact(d, DEDICATED_ACA_KEYS) && typeof d.profile_id === "string" && HEX64.test(d.profile_id)
+      && typeof d.writer_app === "string" && /^writer-[0-9a-f]{16}$/.test(d.writer_app)
       && typeof d.reader_app === "string" && /^reader-[0-9a-f]{16}$/.test(d.reader_app)
       && typeof d.reader_operation_id === "string" && OPERATION_ID.test(d.reader_operation_id)
       && replicaCount(d.min_replicas, 1) && replicaCount(d.max_replicas, d.min_replicas) && readerCapacity(d.capacity_bytes)
@@ -990,7 +992,7 @@
       d.reader_recorded
         ? `Reader request ${d.reader_operation_id} is recorded. Recorded or approved does not mean the reader app runs or serves.`
         : `Reader request ${d.reader_operation_id} is not recorded yet; the controller records it after the writer's readiness is verified.`,
-      "Nothing was launched or routed. Starting each app and routing customers depend on separate checks.",
+      "This request did not launch either app or route traffic. Starting each app and routing customers depend on separate checks.",
       "This create is now selected under Dedicated ACA provisioning (Check or cancel an operation) for the first key, writer readiness and the reader review.",
       `Next step: ${typeof op.next_step === "string" ? op.next_step : "--"}`,
     ].join("\n");

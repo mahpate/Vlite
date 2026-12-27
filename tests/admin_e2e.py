@@ -1278,7 +1278,7 @@ def exercise_dedicated_create(browser):
             assert body == {"dedicated_profile": slot["profile_id"], "name": "Fabrikam", "max_vectors": 42}
             operation = deployment(1, operation_id=create, tenant_id=TENANT, request_digest=sha("bound"),
                                    desired={"kind": "create", "name": "Fabrikam", "max_vectors": 42},
-                                   dedicated_aca={**apps, **size, "reader_recorded": False})
+                                   dedicated_aca={"profile_id": slot["profile_id"], **apps, **size, "reader_recorded": False})
             self.operations.append(operation)
             return 202, {"operation": operation, "duplicate": False}, {}
 

@@ -319,39 +319,6 @@ pub(super) async fn create_core(
     Ok(info)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn hidden_create_uses_the_ordinary_occupied_validation_order() {
-        let spec = |dimensions| CollectionSpec {
-            dimensions,
-            settings: CollectionSettings::default(),
-        };
-        let mut db = Database::create_in_memory(2, crate::CreateOptions::default()).unwrap();
-        db.create_collection("ordinary", spec(2)).unwrap();
-        for (version, poisoned, dimensions) in [
-            (5, false, 2),
-            (5, false, 0),
-            (3, false, 2),
-            (3, false, 0),
-            (5, true, 2),
-            (3, true, 0),
-        ] {
-            db.version = version;
-            db.poisoned = poisoned;
-            let ordinary = db
-                .create_collection("ordinary", spec(dimensions))
-                .unwrap_err();
-            let hidden = db
-                .create_collection_occupied("hidden", spec(dimensions), true)
-                .unwrap_err();
-            assert_eq!(format!("{hidden:?}"), format!("{ordinary:?}"));
-        }
-    }
-}
-
 async fn fetch(
     State(service): State<Service>,
     Extension(role): Extension<admin::Role>,
@@ -867,4 +834,37 @@ pub(super) async fn close_core(
             }
         })
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hidden_create_uses_the_ordinary_occupied_validation_order() {
+        let spec = |dimensions| CollectionSpec {
+            dimensions,
+            settings: CollectionSettings::default(),
+        };
+        let mut db = Database::create_in_memory(2, crate::CreateOptions::default()).unwrap();
+        db.create_collection("ordinary", spec(2)).unwrap();
+        for (version, poisoned, dimensions) in [
+            (5, false, 2),
+            (5, false, 0),
+            (3, false, 2),
+            (3, false, 0),
+            (5, true, 2),
+            (3, true, 0),
+        ] {
+            db.version = version;
+            db.poisoned = poisoned;
+            let ordinary = db
+                .create_collection("ordinary", spec(dimensions))
+                .unwrap_err();
+            let hidden = db
+                .create_collection_occupied("hidden", spec(dimensions), true)
+                .unwrap_err();
+            assert_eq!(format!("{hidden:?}"), format!("{ordinary:?}"));
+        }
+    }
 }

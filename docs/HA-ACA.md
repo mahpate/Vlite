@@ -1099,8 +1099,11 @@ creates a temporary operation pin, reads it back, deletes it and checks
 that it is gone **before replacing either follower slot**. Each strict
 release uses `If-Match` with the pin's original ETag (the observed ETag
 for abandoned pins on restart). Cleanup never retries with a replacement
-version or falls back to an unconditional delete. A refused delete stops
-enrollment even on a clean replica. After permissions take
+version or falls back to an unconditional delete. When a pin write has an
+unknown outcome, `cloud_reader_pin_withdraw_failed` with
+`reader_pin_version_unknown` reports possible cleanup debt. An identical
+readback cannot prove which version the reader created. A refused delete
+stops enrollment even on a clean replica. After permissions take
 effect, restart with the same replica identity to release its stranded pin.
 For a retired replica use the stopped-replica recovery procedure. This
 check exercises the required operations, not the limits of the grant.
@@ -2209,7 +2212,9 @@ environment default domain, not an app URL.
 3. After authenticated Pending readiness, the controller checks the original
    writer projection and enrollment and records the separate reader request
    with `writer_only` routing. Under **Dedicated ACA provisioning**, select
-   **Check status** on the Create. Once `reader_recorded` is true, choose
+   **Check status** on the Create. The controller retries an interrupted
+   acceptance audit against the existing intent before reporting
+   `reader_recorded`. Once it is true, choose
    **Use its recorded reader settings**, then **Prepare reader profile**.
    Review the documents. **Record reader request** replays that same
    request; **Approve first reader plan** is a separate decision. Keep the

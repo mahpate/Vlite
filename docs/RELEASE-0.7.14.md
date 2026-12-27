@@ -24,6 +24,7 @@ tenant creation remains available. See [Dedicated tenant profiles](https://githu
 - The controller reserves both request IDs. Retry the original request
   with the same profile, name and quota after a lost response. Changing
   the catalog cannot replace a pair that has already been reserved.
+  Keep the original profile configured through reader review.
 - After separate operator approvals, the controller can start the private
   encrypted writer. If the ARM response is lost it observes the same
   deployment instead of resending the writer request.
@@ -35,10 +36,12 @@ tenant creation remains available. See [Dedicated tenant profiles](https://githu
 
 ### Archive readers and permissions
 
-Strict readers with isolated pins check that they can create, confirm
-and release a pin before replacing local files. They retain the Blob
-version they acquired and use conditional deletion, so releasing that
-version cannot delete a replacement. A failed follower stops confirming freshness.
+At enrollment, strict readers with isolated pins check that they can
+create, confirm and release a pin before replacing local files. They
+retain the Blob version they acquired and use conditional deletion, so
+releasing that version cannot delete a replacement. If the write response
+is lost, the reader leaves the unconfirmed pin for recovery rather than
+deleting a version it cannot identify. A failed follower stops confirming freshness.
 Readiness fails immediately on that failure; direct reads expire at the
 configured bound. On Linux, kernel-reported suspend counts toward that
 bound. This is not a guarantee across host pauses or migration.

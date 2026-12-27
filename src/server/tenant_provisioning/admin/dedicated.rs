@@ -181,7 +181,8 @@ impl DedicatedReader {
     }
 
     fn check_owner(&self, ops: &Operations, create: &Intent) -> Result<(), ApiError> {
-        if !is_hex(&self.operation_id, 32)
+        if !is_hex(&self.profile_id, 64)
+            || !is_hex(&self.operation_id, 32)
             || self.operation_id == create.operation_id
             || self.idempotency_key_digest == create.idempotency_key_digest
             || sha256_hex(&serde_json::to_vec(&create.payload).map_err(internal)?)
@@ -223,6 +224,15 @@ impl DedicatedReader {
     }
 
     pub(super) fn recorded(&self, ops: &Operations, create: &Intent) -> Result<bool, ApiError> {
+        self.check_recording(ops, create, None)
+    }
+
+    fn check_recording(
+        &self,
+        ops: &Operations,
+        create: &Intent,
+        audit_if_missing: Option<&audit::Log>,
+    ) -> Result<bool, ApiError> {
         self.check_owner(ops, create)?;
         let Some(intent) = ops.read_intent(&self.operation_id)? else {
             return Ok(false);
@@ -273,6 +283,24 @@ impl DedicatedReader {
         {
             return Err(state_invalid());
         }
+        // A crash after acceptance can leave only the intent. Only the
+        // controller repairs the audit; status and approval are read-only.
+        let name = ops.name(&self.operation_id, "dedicated-reader-audit.json");
+        let mut event = accepted_event("worker:dedicated-reader", &intent);
+        event["create_operation_id"] = json!(create.operation_id);
+        let receipt = serde_json::to_vec(&event).map_err(internal)?;
+        if let Some((stored, _)) = ops.get(&name)? {
+            if stored != receipt {
+                return Err(state_invalid());
+            }
+            return Ok(true);
+        }
+        let Some(log) = audit_if_missing else {
+            return Ok(false);
+        };
+        log.append(event, true)
+            .map_err(|_| internal("cannot audit the dedicated reader request"))?;
+        retain(ops, &name, &receipt)?;
         Ok(true)
     }
 
@@ -282,7 +310,8 @@ impl DedicatedReader {
         let reader = aca::bound_app_name(&self.operation_id, "reader").ok_or_else(state_invalid)?;
         let recorded = self.recorded(ops, create)?;
         Ok(json!({
-            "writer_app":writer, "reader_app":reader, "reader_operation_id":self.operation_id,
+            "profile_id":self.profile_id, "writer_app":writer, "reader_app":reader,
+            "reader_operation_id":self.operation_id,
             "min_replicas":self.min_replicas, "max_replicas":self.max_replicas,
             "capacity_bytes":self.capacity_bytes, "reader_recorded":recorded,
         }))
@@ -496,11 +525,29 @@ pub(super) fn check_submission(
     actor: &str,
     input: &Submission,
 ) -> Result<(), ApiError> {
-    if d.dedicated_aca_profiles.is_empty() {
-        return Ok(());
-    }
+    let key = &input.idempotency_key;
     for (op, slot) in &d.dedicated_aca_profiles {
-        if input.idempotency_key == slot.profile.writer.idempotency_key {
+        let writer = key == &slot.profile.writer.idempotency_key;
+        if !writer && key != &slot.profile.reader.request_id {
+            continue;
+        }
+        // A later catalog cannot revoke an ordinary caller's retry. The
+        // normal acceptance path still checks the exact payload and contents.
+        if binding(&input.request).is_none() {
+            let id = Operations::operation_id(actor, key);
+            let owner = owner_name(&d.ops, &sha256_hex(key.as_bytes()));
+            if let Some(intent) = d.ops.read_intent(&id)?
+                && intent.payload == input.request
+                && match d.ops.get(&owner)? {
+                    Some((marker, _)) => marker == ORDINARY,
+                    // Older ordinary operations predate owner markers.
+                    None => d.ops.get(&d.ops.name(&id, PLAN))?.is_none(),
+                }
+            {
+                return Ok(());
+            }
+        }
+        if writer {
             if actor != slot.profile.principal
                 || binding(&input.request) != Some(&slot.binding)
                 || (d.ops.read_intent(op)?.is_none()
@@ -508,7 +555,7 @@ pub(super) fn check_submission(
             {
                 return Err(reserved());
             }
-        } else if input.idempotency_key == slot.profile.reader.request_id {
+        } else {
             // The reader form may replay an already recorded plan, never take the key first.
             if actor != slot.profile.principal {
                 return Err(reserved());
@@ -544,7 +591,8 @@ pub(super) fn record_reader(
         return Err(unbound());
     }
     let reader = &slot.binding;
-    if reader.recorded(&d.ops, &create)? {
+    let log = log.ok_or_else(|| internal("cannot audit the dedicated reader request"))?;
+    if reader.check_recording(&d.ops, &create, Some(log))? {
         return Ok(());
     }
     let writer = bootstrap_writer::ready(
@@ -578,8 +626,7 @@ pub(super) fn record_reader(
         return Err(unbound());
     }
     let submission = serde_json::from_value(plan["submission"].take()).map_err(internal)?;
-    let log = log.ok_or_else(|| internal("cannot audit the dedicated reader request"))?;
-    let accepted = accept_bound(
+    accept_bound(
         d,
         &create.principal,
         Kind::SetReaders,
@@ -588,13 +635,7 @@ pub(super) fn record_reader(
         now(),
         Some(&create),
     )?;
-    if !accepted.duplicate {
-        let mut event = accepted_event("worker:dedicated-reader", &accepted);
-        event["create_operation_id"] = json!(op);
-        log.append(event, true)
-            .map_err(|_| internal("cannot audit the dedicated reader request"))?;
-    }
-    if !reader.recorded(&d.ops, &create)? {
+    if !reader.check_recording(&d.ops, &create, Some(log))? {
         return Err(indeterminate());
     }
     Ok(())
