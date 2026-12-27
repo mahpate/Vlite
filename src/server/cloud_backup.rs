@@ -3148,35 +3148,58 @@ pub(super) mod fake {
         }
     }
 
-    /// design-tenant-provisioning ITEM-008: a view of `inner` that reads
-    /// everything but writes only names under `writable` (none when `None`),
-    /// modelling a path-scoped grant. It proves which writes the code needs,
-    /// not how Azure enforces a grant.
+    /// Test-only tenant grant model, not proof of Azure enforcement.
     pub struct Scoped {
         pub inner: Arc<Memory>,
         pub writable: Option<String>,
+        readable: String,
+        calls: Mutex<Vec<(&'static str, String, bool)>>,
     }
 
     impl Scoped {
-        fn write(&self, name: &str) -> Result<(), StoreError> {
-            match &self.writable {
-                Some(prefix) if name.starts_with(prefix.as_str()) => Ok(()),
-                _ => Err(StoreError::Failed(format!("write denied: {name}"))),
+        pub fn new(inner: Arc<Memory>, writable: Option<String>, readable: &str) -> Self {
+            assert!(!readable.is_empty() && readable != "/" && readable.ends_with('/'));
+            Self {
+                inner,
+                writable,
+                readable: readable.into(),
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        pub fn take_calls(&self) -> Vec<(&'static str, String, bool)> {
+            std::mem::take(&mut *self.calls.lock().unwrap())
+        }
+
+        fn check(&self, op: &'static str, name: &str, write: bool) -> Result<(), StoreError> {
+            let allowed = name.starts_with(&self.readable)
+                && (!write
+                    || self
+                        .writable
+                        .as_ref()
+                        .is_some_and(|prefix| name.starts_with(prefix)));
+            self.calls.lock().unwrap().push((op, name.into(), allowed));
+            if allowed {
+                Ok(())
+            } else {
+                Err(StoreError::Failed(format!("{op} denied: {name}")))
             }
         }
     }
 
     impl ObjectStore for Scoped {
         fn get(&self, name: &str, max: u64) -> Result<Blob, StoreError> {
+            self.check("get", name, false)?;
             self.inner.get(name, max)
         }
 
         fn download(&self, name: &str, out: &mut dyn Write, max: u64) -> Result<u64, StoreError> {
+            self.check("download", name, false)?;
             self.inner.download(name, out, max)
         }
 
         fn put(&self, name: &str, bytes: &[u8], cond: Cond<'_>) -> Result<String, StoreError> {
-            self.write(name)?;
+            self.check("put", name, true)?;
             self.inner.put(name, bytes, cond)
         }
 
@@ -3186,16 +3209,17 @@ pub(super) mod fake {
             path: &FilePath,
             cond: Cond<'_>,
         ) -> Result<String, StoreError> {
-            self.write(name)?;
+            self.check("put_file", name, true)?;
             self.inner.put_file(name, path, cond)
         }
 
         fn delete(&self, name: &str) -> Result<(), StoreError> {
-            self.write(name)?;
+            self.check("delete", name, true)?;
             self.inner.delete(name)
         }
 
         fn list(&self, prefix: &str) -> Result<Vec<String>, StoreError> {
+            self.check("list", prefix, false)?;
             self.inner.list(prefix)
         }
     }
@@ -3203,14 +3227,8 @@ pub(super) mod fake {
     /// `sets` as a reader sees it: coordination writes only under the
     /// reader-pin path and no data writes.
     pub fn reader_view(meta: &Arc<Memory>, data: &Arc<Memory>, prefix: &str) -> Sets {
-        let meta = Scoped {
-            inner: meta.clone(),
-            writable: Some(format!("{prefix}reader-pins/")),
-        };
-        let data = Scoped {
-            inner: data.clone(),
-            writable: None,
-        };
+        let meta = Scoped::new(meta.clone(), Some(format!("{prefix}reader-pins/")), prefix);
+        let data = Scoped::new(data.clone(), None, prefix);
         Sets::new(Arc::new(meta), Arc::new(data), false, prefix.into())
     }
 }

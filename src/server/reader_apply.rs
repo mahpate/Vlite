@@ -2441,6 +2441,115 @@ pub(in crate::server) mod tests {
     }
 
     #[test]
+    fn reader_scoped_blob_operations_reject_outside_tenant() {
+        use cloud::{Cond, ObjectStore, StoreError};
+        let meta = Arc::new(cloud::fake::Memory::default());
+        let data = Arc::new(cloud::fake::Memory::default());
+        let file = tempfile::NamedTempFile::new().unwrap();
+        for (inner, writable) in [
+            (&meta, Some("vlite/prod/reader-pins/".into())),
+            (&data, None),
+        ] {
+            inner.set_raw("vlite/prod/canary", b"tenant");
+            inner.set_raw("vlite/sibling/canary", b"sibling");
+            inner.set_raw("vlite/production/canary", b"lookalike");
+            let scoped = cloud::fake::Scoped::new(inner.clone(), writable, "vlite/prod/");
+            assert_eq!(
+                scoped.get("vlite/prod/canary", 100).unwrap().bytes,
+                b"tenant"
+            );
+            assert!(matches!(
+                scoped.get("vlite/prod/missing", 100),
+                Err(StoreError::NotFound)
+            ));
+            let mut out = Vec::new();
+            assert_eq!(
+                scoped.download("vlite/prod/canary", &mut out, 100).unwrap(),
+                6
+            );
+            assert_eq!(out, b"tenant");
+            assert_eq!(scoped.list("vlite/prod/").unwrap(), ["vlite/prod/canary"]);
+            assert_eq!(
+                scoped.list_page("vlite/prod/", None, 1).unwrap().names,
+                ["vlite/prod/canary"]
+            );
+            assert!(scoped.list("vlite/prod/absent/").unwrap().is_empty());
+            assert!(scoped.take_calls().iter().all(|(_, _, allowed)| *allowed));
+            for name in [
+                "vlite/sibling/canary",
+                "vlite/sibling/missing",
+                "vlite/production/canary",
+                "canary",
+            ] {
+                // Existence checks use get: outside missing objects must be
+                // denied, not reported as NotFound.
+                assert!(matches!(scoped.get(name, 100), Err(StoreError::Failed(_))));
+                let mut out = b"unchanged".to_vec();
+                assert!(matches!(
+                    scoped.download(name, &mut out, 100),
+                    Err(StoreError::Failed(_))
+                ));
+                assert_eq!(out, b"unchanged");
+            }
+            for prefix in [
+                "",
+                "/",
+                "vlite/",
+                "vlite/prod",
+                "vlite/sibling/",
+                "vlite/production/",
+            ] {
+                assert!(matches!(scoped.list(prefix), Err(StoreError::Failed(_))));
+                assert!(matches!(
+                    scoped.list_page(prefix, None, 1),
+                    Err(StoreError::Failed(_))
+                ));
+            }
+            for name in [
+                "vlite/prod/authority.json",
+                "vlite/prod/sets/control/record.json",
+                "vlite/sibling/reader-pins/canary",
+            ] {
+                assert!(matches!(
+                    scoped.put(name, b"bad", Cond::Create),
+                    Err(StoreError::Failed(_))
+                ));
+                assert!(matches!(
+                    scoped.put_file(name, file.path(), Cond::Create),
+                    Err(StoreError::Failed(_))
+                ));
+                assert!(matches!(scoped.delete(name), Err(StoreError::Failed(_))));
+            }
+            let denied = scoped.take_calls();
+            assert_eq!(denied.len(), 29);
+            assert!(denied.iter().all(|(_, _, allowed)| !allowed), "{denied:?}");
+            let pin = "vlite/prod/reader-pins/control";
+            if scoped.writable.is_some() {
+                scoped.put(pin, b"pin", Cond::Create).unwrap();
+                scoped.delete(pin).unwrap();
+                assert!(scoped.take_calls().iter().all(|(_, _, allowed)| *allowed));
+            } else {
+                assert!(matches!(
+                    scoped.put(pin, b"pin", Cond::Create),
+                    Err(StoreError::Failed(_))
+                ));
+                assert!(matches!(scoped.delete(pin), Err(StoreError::Failed(_))));
+                assert!(scoped.take_calls().iter().all(|(_, _, allowed)| !allowed));
+            }
+            assert_eq!(
+                inner.names(),
+                [
+                    "vlite/prod/canary",
+                    "vlite/production/canary",
+                    "vlite/sibling/canary",
+                ]
+            );
+            assert_eq!(inner.raw("vlite/sibling/canary").unwrap(), b"sibling");
+            assert_eq!(inner.raw("vlite/production/canary").unwrap(), b"lookalike");
+        }
+    }
+
+    #[test]
     fn ha_reader_with_isolated_pins_writes_only_its_reader_pin_objects() {
         // design-tenant-provisioning ITEM-008: a reader whose coordination
         // writes are limited to `reader-pins/` (and with no data writes)
@@ -2449,7 +2558,32 @@ pub(in crate::server) mod tests {
         use crate::server::cloud_recovery::tests::{checkpoint_ha, setup_ha};
         let (env, authority, claim) = setup_ha();
         checkpoint_ha(&env, &authority, &claim, 5..=6);
-        let reader_sets = || cloud::fake::reader_view(&env.meta, &env.data, "vlite/prod/");
+        let meta = Arc::new(cloud::fake::Scoped::new(
+            env.meta.clone(),
+            Some("vlite/prod/reader-pins/".into()),
+            "vlite/prod/",
+        ));
+        let data = Arc::new(cloud::fake::Scoped::new(
+            env.data.clone(),
+            None,
+            "vlite/prod/",
+        ));
+        let reader_sets =
+            || cloud::Sets::new(meta.clone(), data.clone(), false, "vlite/prod/".into());
+        for store in [&env.meta, &env.data] {
+            store.set_raw("vlite/sibling/canary", b"sibling");
+            store.set_raw("vlite/production/canary", b"lookalike");
+        }
+        let data_objects = || -> Vec<_> {
+            env.data
+                .names()
+                .into_iter()
+                .map(|name| {
+                    let bytes = env.data.raw(&name).unwrap();
+                    (name, bytes)
+                })
+                .collect()
+        };
         let control = || -> Vec<(String, Vec<u8>)> {
             env.meta
                 .names()
@@ -2477,6 +2611,20 @@ pub(in crate::server) mod tests {
             .err()
             .unwrap();
         assert_eq!(error.code, "cloud_store_failed");
+        let legacy = meta.take_calls();
+        assert!(
+            legacy.iter().any(|(op, name, allowed)| *op == "put"
+                && name.ends_with("/record.json")
+                && !allowed)
+        );
+        assert!(
+            legacy
+                .iter()
+                .all(|(op, name, allowed)| *allowed
+                    || (*op == "put" && name.ends_with("/record.json"))),
+            "{legacy:?}"
+        );
+        assert!(data.take_calls().iter().all(|(_, _, allowed)| *allowed));
         // A stale pin of this replica is replaced; another replica's stays.
         let stale = env
             .sets
@@ -2493,6 +2641,7 @@ pub(in crate::server) mod tests {
         );
         let mut config = config(&env);
         config.isolated_pins = true;
+        let data_before = data_objects();
         let apply = ReaderApply::enroll_with(reader_sets(), config, "replica", 1_000)
             .unwrap_or_else(|e| panic!("{}: {}", e.code, e.message));
         assert_eq!(apply.progress().applied(), (6, 1_000));
@@ -2509,16 +2658,62 @@ pub(in crate::server) mod tests {
                 .all(|(_, pin)| pin.id != stale.id)
         );
         assert_eq!(control(), before);
+        assert_eq!(data_objects(), data_before);
         let service = reader(&slot(&env, "reader-a")).with_reader_apply(&apply);
         checkpoint_ha(&env, &authority, &claim, 7..=8);
         let before = control();
+        let data_before = data_objects();
         assert_eq!(apply.step(&service, 2_000), Step::Swapped);
         assert_eq!(apply.progress().applied(), (8, 2_000));
         assert_eq!(apply.step(&service, 3_000), Step::Confirmed);
         apply.stop();
+        drop(service);
         assert_eq!(control(), before);
+        assert_eq!(data_objects(), data_before);
         assert_eq!(env.pins(), 0);
         assert_eq!(reader_pins(), ["reader-apply:other"]);
+        for (store, calls) in [
+            ("coordination", meta.take_calls()),
+            ("data", data.take_calls()),
+        ] {
+            assert!(!calls.is_empty(), "{store}: no operations exercised");
+            assert!(
+                calls
+                    .iter()
+                    .all(|(_, name, allowed)| *allowed && name.starts_with("vlite/prod/")),
+                "{store}: {calls:?}"
+            );
+            for required in ["get", "list"] {
+                assert!(
+                    calls.iter().any(|(op, _, _)| *op == required),
+                    "{store}: {calls:?}"
+                );
+            }
+            if store == "coordination" {
+                for required in ["put", "delete"] {
+                    assert!(calls.iter().any(|(op, _, _)| *op == required), "{calls:?}");
+                }
+            } else {
+                assert!(
+                    calls.iter().any(|(op, _, _)| *op == "download"),
+                    "{calls:?}"
+                );
+            }
+            for (op, name, _) in &calls {
+                if matches!(*op, "put" | "put_file" | "delete") {
+                    assert_eq!(store, "coordination");
+                    assert!(name.starts_with("vlite/prod/reader-pins/"), "{op}: {name}");
+                }
+            }
+            let counts: std::collections::BTreeMap<_, _> = calls.iter().fold(
+                std::collections::BTreeMap::new(),
+                |mut counts, (op, _, _)| {
+                    *counts.entry(*op).or_insert(0usize) += 1;
+                    counts
+                },
+            );
+            println!("{store} isolated reader operations: {counts:?}");
+        }
     }
 
     #[test]
@@ -2582,14 +2777,16 @@ pub(in crate::server) mod tests {
         };
         let denied = |writable: Option<&str>| {
             cloud::Sets::new(
-                Arc::new(cloud::fake::Scoped {
-                    inner: env.meta.clone(),
-                    writable: writable.map(Into::into),
-                }),
-                Arc::new(cloud::fake::Scoped {
-                    inner: env.data.clone(),
-                    writable: None,
-                }),
+                Arc::new(cloud::fake::Scoped::new(
+                    env.meta.clone(),
+                    writable.map(Into::into),
+                    "vlite/prod/",
+                )),
+                Arc::new(cloud::fake::Scoped::new(
+                    env.data.clone(),
+                    None,
+                    "vlite/prod/",
+                )),
                 false,
                 "vlite/prod/".into(),
             )
