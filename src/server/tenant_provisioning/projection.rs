@@ -167,12 +167,29 @@ pub(super) fn active_challenge(
     sha256_hex(&serde_json::to_vec(&fields).expect("probe fields always serialize"))
 }
 
+/// Bind the *answer* to what this replica mounted. The signed request
+/// carries no expected file digest for the replica to echo.
+pub(super) fn mounted_challenge(challenge: &str, report: &Value) -> Result<String, ApiError> {
+    let digest = report["projection_sha256"]
+        .as_str()
+        .filter(|digest| report["role"] == "reader" && is_hex(digest, 64))
+        .ok_or_else(invalid)?;
+    Ok(sha256_hex(
+        format!("vlite.reader-mount/1\0{challenge}\0{digest}").as_bytes(),
+    ))
+}
+
 impl Projection {
     pub(super) fn check_window(&self, now: u64) -> Result<(), ApiError> {
         if !(self.read_start_unix_ms..self.deadline_unix_ms).contains(&now) {
             return Err(stale());
         }
         Ok(())
+    }
+
+    pub(super) fn remaining_window(&self, now: u64) -> Result<Duration, ApiError> {
+        self.check_window(now)?;
+        Ok(Duration::from_millis(self.deadline_unix_ms - now))
     }
 
     fn valid(&self, tenant: &str, s_ctl_ms: u64) -> bool {
@@ -1119,6 +1136,27 @@ impl Witness {
         }
     }
 
+    pub(in crate::server) async fn bind_reader_mount(
+        &self,
+        challenge: &mut String,
+        mount: Option<Arc<crate::server::secret_projection::SecretProjection>>,
+    ) -> Result<(), ApiError> {
+        if self.projection.pending_operation().is_some() {
+            return Ok(());
+        }
+        let mount = mount.ok_or_else(|| {
+            unavailable(
+                "secret_projection_unavailable",
+                "missing reader projection binding",
+            )
+        })?;
+        let report = tokio::task::spawn_blocking(move || mount.report())
+            .await
+            .map_err(internal)??;
+        *challenge = mounted_challenge(challenge, &report)?;
+        Ok(())
+    }
+
     /// Whether the response decided with this witness may still be sent.
     pub(in crate::server) fn confirm(&self) -> Result<(), ApiError> {
         self.reader
@@ -1595,9 +1633,14 @@ pub(in crate::server) mod tests {
             let (seen, etag) = observe(now).unwrap();
             assert_eq!(etag, original.etag);
             assert_eq!(seen.witness_revision(), witness.witness_revision());
+            assert_eq!(
+                seen.remaining_window(now).unwrap(),
+                Duration::from_millis(1_000 + S_CTL - now)
+            );
         }
         for now in [999, 1_000 + S_CTL] {
             assert_eq!(code(observe(now)), "projection_stale");
+            assert_eq!(code(witness.remaining_window(now)), "projection_stale");
         }
         assert_eq!(
             code(p.observe_pending(T, &pending("other", 0x1234), &source, || 1_000)),

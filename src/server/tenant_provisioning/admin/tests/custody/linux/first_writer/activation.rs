@@ -696,8 +696,19 @@ impl Dispatched {
             Some(projection::ClockProof::for_test(50)),
         )
         .unwrap();
-        let routers =
-            services.map(|service| crate::server::router(service.with_gateway_trust(&trust)));
+        let mounts = [seed_tests::private_dir(), seed_tests::private_dir()];
+        let mut folders = mounts.iter();
+        let routers = services.map(|service| {
+            let projection = delivery::installer_process::reader_projection(
+                &self.sent,
+                folders.next().unwrap().path(),
+            );
+            crate::server::router(
+                service
+                    .with_secret_projection(Some(projection))
+                    .with_gateway_trust(&trust),
+            )
+        });
         let calls = Arc::new(AtomicUsize::new(0));
         let observed = calls.clone();
         let ingress = axum::Router::new().fallback(move |request: axum::extract::Request| {

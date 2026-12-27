@@ -191,6 +191,25 @@ pub(super) struct ObjectPage {
 
 const OBJECT_PAGE_MAX: usize = 5000;
 
+/// One strong Azure/Azurite version, never a wildcard or list.
+fn validate_delete_etag(etag: &str) -> Result<(), StoreError> {
+    let opaque = etag
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+        .unwrap_or(etag);
+    if opaque.is_empty()
+        || etag.starts_with("W/")
+        || !opaque
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b',' | b'*' | b'\\'))
+    {
+        return Err(StoreError::Failed(
+            "conditional deletion requires one valid strong ETag".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Blocking object store. Implementations never follow redirects, never log
 /// credentials and keep ETags verbatim.
 pub(super) trait ObjectStore: Send + Sync {
@@ -202,6 +221,12 @@ pub(super) trait ObjectStore: Send + Sync {
     fn put_file(&self, name: &str, path: &FilePath, cond: Cond<'_>) -> Result<String, StoreError>;
     /// Deleting a missing object succeeds.
     fn delete(&self, name: &str) -> Result<(), StoreError>;
+    /// Missing is success. Never emulate this with a read and an unconditional delete.
+    fn delete_if_match(&self, _name: &str, _etag: &str) -> Result<(), StoreError> {
+        Err(StoreError::Failed(
+            "conditional deletion is not supported by this store".into(),
+        ))
+    }
     fn list(&self, prefix: &str) -> Result<Vec<String>, StoreError>;
 
     /// One ascending page under `prefix`; markers are opaque and exclusive.
@@ -2152,6 +2177,15 @@ impl Sets {
     /// published afterwards: a deletion that listed pins before this object
     /// existed had already left `published`, so the pin is withdrawn.
     pub(super) fn pin_reader(&self, id: &str, reason: &str, now: u64) -> Result<Pin, ApiError> {
+        self.pin_reader_versioned(id, reason, now).map(|p| p.pin)
+    }
+
+    pub(super) fn pin_reader_versioned(
+        &self,
+        id: &str,
+        reason: &str,
+        now: u64,
+    ) -> Result<ReaderPin, ApiError> {
         check_reason(reason)?;
         let record = self.published_record(id)?;
         if record.pins.len() + self.reader_pin_names(id)?.len() >= MAX_PINS {
@@ -2166,11 +2200,24 @@ impl Sets {
         let key = self.reader_pin_key(id, &pin.id);
         // Retained cleanup debt is logged; the caller keeps the original
         // failure. Recovery or a later release can still find the object.
-        let withdraw = |cause: ApiError| {
-            if let Err(e) = self.meta.delete(&key)
-                && e != StoreError::NotFound
-            {
-                let e = ApiError::from(e);
+        let withdraw = |cause: ApiError, etag: Option<&str>| {
+            let cleanup = || {
+                if let Some(etag) = etag {
+                    return self
+                        .meta
+                        .delete_if_match(&key, etag)
+                        .map_err(ApiError::from);
+                }
+                // An ambiguous PUT supplied no version. Never delete a collision.
+                if let Some(held) = self.reader_pin_evidence(id, &pin.id)? {
+                    if held.pin != pin {
+                        return Err(corrupt("the unconfirmed reader pin differs"));
+                    }
+                    self.release_reader_version(&held)?;
+                }
+                Ok(())
+            };
+            if let Err(e) = cleanup() {
                 super::logs::stderr(
                     "error",
                     "cloud_backup",
@@ -2181,22 +2228,28 @@ impl Sets {
             }
             Err(cause)
         };
-        if let Err(error) = self.meta.put(&key, &encode(&pin)?, Cond::Create) {
-            return withdraw(error.into());
-        }
+        let etag = match self.meta.put(&key, &encode(&pin)?, Cond::Create) {
+            Ok(etag) => etag,
+            Err(error @ StoreError::Unknown(_)) => return withdraw(error.into(), None),
+            Err(error) => return Err(error.into()),
+        };
         // Count after the object exists: of two overlapping pins (reader or
         // record, see `pin`) at least one sees the other and withdraws.
         let total = match self.published_record(id) {
             Ok(record) => match self.reader_pin_names(id) {
                 Ok(names) => record.pins.len() + names.len(),
-                Err(error) => return withdraw(error),
+                Err(error) => return withdraw(error, Some(&etag)),
             },
-            Err(error) => return withdraw(error),
+            Err(error) => return withdraw(error, Some(&etag)),
         };
         if total > MAX_PINS {
-            return withdraw(pins_full());
+            return withdraw(pins_full(), Some(&etag));
         }
-        Ok(pin)
+        Ok(ReaderPin {
+            set_id: id.to_owned(),
+            pin,
+            etag,
+        })
     }
 
     fn published_record(&self, id: &str) -> Result<Record, ApiError> {
@@ -2237,6 +2290,62 @@ impl Sets {
         }
     }
 
+    /// A newly created pin can be writable before its delete grant takes
+    /// effect. Exercise both operations before replacing either follower slot.
+    /// A refused release leaves one discoverable pin for this replica's retry.
+    pub(super) fn check_reader_release(
+        &self,
+        id: &str,
+        reason: &str,
+        now: u64,
+    ) -> Result<(), ApiError> {
+        let trial = self.pin_reader_versioned(id, reason, now)?;
+        if self.reader_pin_evidence(id, &trial.pin.id)?.as_ref() != Some(&trial) {
+            return Err(corrupt("the new reader pin was not confirmed"));
+        }
+        self.release_reader_version(&trial)?;
+        if self.reader_pin_evidence(id, &trial.pin.id)?.is_some() {
+            return Err(unresolved("the reader pin release was not confirmed"));
+        }
+        Ok(())
+    }
+
+    /// Unlike `pinned_record`, a record-embedded pin cannot stand in for
+    /// the operation pin of a strict isolated follower.
+    pub(super) fn confirm_reader_pin(
+        &self,
+        baseline: &Record,
+        held: &ReaderPin,
+    ) -> Result<(), ApiError> {
+        let current = self.published_record(&baseline.set_id)?;
+        if current.installation_id != baseline.installation_id
+            || current.manifest_sha256 != baseline.manifest_sha256
+            || self
+                .reader_pin_evidence(&baseline.set_id, &held.pin.id)?
+                .as_ref()
+                != Some(held)
+        {
+            return Err(conflict(
+                "reader_apply_reseed_required",
+                "the followed baseline or isolated reader pin is no longer retained",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn release_reader_version(&self, held: &ReaderPin) -> Result<(), ApiError> {
+        if !valid_set_id(&held.set_id)
+            || !valid_pin_id(&held.pin.id)
+            || held.pin.kind != PinKind::Operation
+        {
+            return Err(corrupt("invalid reader pin evidence"));
+        }
+        let key = self.reader_pin_key(&held.set_id, &held.pin.id);
+        self.meta
+            .delete_if_match(&key, &held.etag)
+            .map_err(ApiError::from)
+    }
+
     /// Object names of a set's reader pins. Every object counts, readable or
     /// not, so an undecodable pin still blocks deletion.
     fn reader_pin_names(&self, id: &str) -> Result<Vec<String>, ApiError> {
@@ -2260,6 +2369,16 @@ impl Sets {
     /// All readable reader pins as `(set ID, pin)`; unreadable or concurrently
     /// released objects are skipped (they still block deletion).
     pub(super) fn reader_pins(&self) -> Result<Vec<(String, Pin)>, ApiError> {
+        Ok(self
+            .listed_reader_pins()?
+            .into_iter()
+            .map(|held| (held.set_id, held.pin))
+            .collect())
+    }
+
+    /// Preserve the version observed with the owner, including on restart.
+    /// Re-reading just before release could adopt a replacement at this path.
+    pub(super) fn listed_reader_pins(&self) -> Result<Vec<ReaderPin>, ApiError> {
         let root = self.reader_pin_root();
         let mut pins = Vec::new();
         for name in self.meta.list(&root)? {
@@ -2271,13 +2390,45 @@ impl Sets {
                 Err(StoreError::NotFound) => continue,
                 Err(e) => return Err(e.into()),
             };
-            if let Ok(pin) = decode::<Pin>(&name, &blob.bytes)
+            if blob.bytes.trim_ascii_start().starts_with(b"{")
+                && let Ok(pin) = decode::<Pin>(&name, &blob.bytes)
                 && name == self.reader_pin_key(id, &pin.id)
             {
-                pins.push((id.to_owned(), pin));
+                pins.push(ReaderPin {
+                    set_id: id.to_owned(),
+                    pin,
+                    etag: blob.etag,
+                });
             }
         }
         Ok(pins)
+    }
+
+    fn reader_pin_evidence(&self, id: &str, pin_id: &str) -> Result<Option<ReaderPin>, ApiError> {
+        if !valid_set_id(id) || !valid_pin_id(pin_id) {
+            return Err(corrupt("unexpected reader pin path"));
+        }
+        let name = self.reader_pin_key(id, pin_id);
+        let blob = match self.meta.get(&name, META_MAX) {
+            Err(StoreError::NotFound) => return Ok(None),
+            other => other?,
+        };
+        // Serde also accepts a positional sequence for a struct.
+        if !blob.bytes.trim_ascii_start().starts_with(b"{") {
+            return Err(corrupt("invalid reader pin object"));
+        }
+        let pin: Pin = decode(&name, &blob.bytes)?;
+        if pin.id != pin_id
+            || pin.kind != PinKind::Operation
+            || validate_delete_etag(&blob.etag).is_err()
+        {
+            return Err(corrupt("invalid reader pin evidence"));
+        }
+        Ok(Some(ReaderPin {
+            set_id: id.into(),
+            pin,
+            etag: blob.etag,
+        }))
     }
 
     /// Unlike the maintenance listing, evidence must refuse unreadable,
@@ -2298,21 +2449,9 @@ impl Sets {
                 let expected = name
                     .strip_prefix(&prefix)
                     .and_then(|tail| tail.strip_suffix(".json"))
-                    .filter(|pin| valid_pin_id(pin))
                     .ok_or_else(|| corrupt("unexpected reader pin path"))?;
-                let blob = self.meta.get(&name, META_MAX)?;
-                let pin: Pin = decode(&name, &blob.bytes)?;
-                if pin.id != expected
-                    || pin.kind != PinKind::Operation
-                    || blob.etag.trim().is_empty()
-                {
-                    return Err(corrupt("invalid reader pin evidence"));
-                }
-                Ok(ReaderPin {
-                    set_id: id.into(),
-                    pin,
-                    etag: blob.etag,
-                })
+                self.reader_pin_evidence(id, expected)?
+                    .ok_or_else(|| corrupt("reader pin disappeared during observation"))
             })
             .collect()
     }
@@ -3135,6 +3274,22 @@ pub(super) mod fake {
             Ok(())
         }
 
+        fn delete_if_match(&self, name: &str, etag: &str) -> Result<(), StoreError> {
+            validate_delete_etag(etag)?;
+            let fault = self.check(Op::Delete, name);
+            if fault != Some(Fault::After) {
+                Self::read_fault(fault)?;
+            }
+            let mut objects = self.objects.lock().unwrap();
+            if let Some((_, tag)) = objects.get(name) {
+                if Self::etag(*tag) != etag {
+                    return Err(StoreError::Conflict);
+                }
+                objects.remove(name);
+            }
+            Self::read_fault(fault)
+        }
+
         fn list(&self, prefix: &str) -> Result<Vec<String>, StoreError> {
             Self::read_fault(self.check(Op::List, prefix))?;
             Ok(self
@@ -3148,35 +3303,59 @@ pub(super) mod fake {
         }
     }
 
-    /// design-tenant-provisioning ITEM-008: a view of `inner` that reads
-    /// everything but writes only names under `writable` (none when `None`),
-    /// modelling a path-scoped grant. It proves which writes the code needs,
-    /// not how Azure enforces a grant.
+    /// Test-only tenant grant model, not proof of Azure enforcement.
     pub struct Scoped {
-        pub inner: Arc<Memory>,
-        pub writable: Option<String>,
+        inner: Arc<Memory>,
+        writable: Option<String>,
+        readable: String,
+        denied: Mutex<Vec<String>>,
     }
 
     impl Scoped {
-        fn write(&self, name: &str) -> Result<(), StoreError> {
-            match &self.writable {
-                Some(prefix) if name.starts_with(prefix.as_str()) => Ok(()),
-                _ => Err(StoreError::Failed(format!("write denied: {name}"))),
+        pub fn new(inner: Arc<Memory>, writable: Option<String>, readable: &str) -> Self {
+            assert!(!readable.is_empty() && readable != "/" && readable.ends_with('/'));
+            Self {
+                inner,
+                writable,
+                readable: readable.into(),
+                denied: Mutex::new(Vec::new()),
+            }
+        }
+
+        pub fn take_denials(&self) -> Vec<String> {
+            std::mem::take(&mut *self.denied.lock().unwrap())
+        }
+
+        fn check(&self, op: &'static str, name: &str, write: bool) -> Result<(), StoreError> {
+            let allowed = name.starts_with(&self.readable)
+                && (!write
+                    || self
+                        .writable
+                        .as_ref()
+                        .is_some_and(|prefix| name.starts_with(prefix)));
+            if allowed {
+                Ok(())
+            } else {
+                let reason = format!("{op} denied: {name}");
+                self.denied.lock().unwrap().push(reason.clone());
+                Err(StoreError::Failed(reason))
             }
         }
     }
 
     impl ObjectStore for Scoped {
         fn get(&self, name: &str, max: u64) -> Result<Blob, StoreError> {
+            self.check("get", name, false)?;
             self.inner.get(name, max)
         }
 
         fn download(&self, name: &str, out: &mut dyn Write, max: u64) -> Result<u64, StoreError> {
+            self.check("download", name, false)?;
             self.inner.download(name, out, max)
         }
 
         fn put(&self, name: &str, bytes: &[u8], cond: Cond<'_>) -> Result<String, StoreError> {
-            self.write(name)?;
+            self.check("put", name, true)?;
             self.inner.put(name, bytes, cond)
         }
 
@@ -3186,16 +3365,22 @@ pub(super) mod fake {
             path: &FilePath,
             cond: Cond<'_>,
         ) -> Result<String, StoreError> {
-            self.write(name)?;
+            self.check("put_file", name, true)?;
             self.inner.put_file(name, path, cond)
         }
 
         fn delete(&self, name: &str) -> Result<(), StoreError> {
-            self.write(name)?;
+            self.check("delete", name, true)?;
             self.inner.delete(name)
         }
 
+        fn delete_if_match(&self, name: &str, etag: &str) -> Result<(), StoreError> {
+            self.check("delete", name, true)?;
+            self.inner.delete_if_match(name, etag)
+        }
+
         fn list(&self, prefix: &str) -> Result<Vec<String>, StoreError> {
+            self.check("list", prefix, false)?;
             self.inner.list(prefix)
         }
     }
@@ -3203,14 +3388,8 @@ pub(super) mod fake {
     /// `sets` as a reader sees it: coordination writes only under the
     /// reader-pin path and no data writes.
     pub fn reader_view(meta: &Arc<Memory>, data: &Arc<Memory>, prefix: &str) -> Sets {
-        let meta = Scoped {
-            inner: meta.clone(),
-            writable: Some(format!("{prefix}reader-pins/")),
-        };
-        let data = Scoped {
-            inner: data.clone(),
-            writable: None,
-        };
+        let meta = Scoped::new(meta.clone(), Some(format!("{prefix}reader-pins/")), prefix);
+        let data = Scoped::new(data.clone(), None, prefix);
         Sets::new(Arc::new(meta), Arc::new(data), false, prefix.into())
     }
 }

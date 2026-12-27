@@ -1,13 +1,15 @@
 //! Read-only observation of an already claimed successor. No projection
 //! publication, installer receipt, route change or activation proof.
 use super::*;
-use aca::evidence::https;
+use aca::evidence::{https, providers::RunningReplica};
 
-type ReadOrigin<'a> = dyn Fn(&str, &str, &Value) -> Option<(Value, aca::Observed)> + 'a;
+type ReadOrigin<'a> =
+    dyn Fn(&str, &str, &Value) -> Option<(Value, aca::Observed, RunningReplica)> + 'a;
 
 pub(in crate::server::tenant_provisioning) struct Probe<'a> {
     pub(in crate::server::tenant_provisioning) http: reqwest::blocking::Client,
     pub(in crate::server::tenant_provisioning) origin: Box<ReadOrigin<'a>>,
+    pub(in crate::server::tenant_provisioning) clock: arm::Clock,
     #[cfg(all(test, target_os = "linux"))]
     pub(in crate::server::tenant_provisioning) capture:
         Option<&'a std::cell::OnceCell<(Proof, Route)>>,
@@ -19,6 +21,7 @@ pub(super) struct Expected<'a> {
     pub enrollment: reader_inputs::CredentialEnrollment<'a>,
     pub manifest: &'a str,
     pub app: &'a str,
+    pub replica: &'a str,
     pub body: &'a Value,
     pub epoch: u64,
     pub claim: &'a str,
@@ -39,12 +42,14 @@ impl Probe<'_> {
         .with_bound_creates(operation)?;
         Ok(Self {
             http: https::builder().build().map_err(|_| proof_refused())?,
+            clock: arm::Clock::default(),
             #[cfg(all(test, target_os = "linux"))]
             capture: None,
             origin: Box::new(move |id, owner, body| {
                 let app = arm.installed_writer(id, owner, body)?;
                 let inventory = arm.successor_inventory(id, body, &app)?;
-                Some((app, inventory))
+                let replica = arm.successor_replica(id, body, &inventory)?;
+                Some((app, inventory, replica))
             }),
         })
     }
@@ -63,6 +68,10 @@ impl Probe<'_> {
         let tenant = &intent.tenant_id;
         let pending = request.pending(expected.seed);
         let source = publisher.source();
+        // Charge the complete readback to the original Pending window even if
+        // the wall clock stalls. This is not a cross-host serving clock.
+        let now = || self.clock.now().ok_or_else(proof_refused);
+        now()?;
         let (state, version) = source.read()?;
         let grant = request.check_slot(ops, &state, expected.seed)?;
         if version.trim().is_empty() {
@@ -70,11 +79,15 @@ impl Probe<'_> {
         }
         let inspect = || publisher.observe_pending(tenant, &pending, &state, unix_ms);
         let (witness, etag) = inspect()?;
+        let remaining = || witness.remaining_window(now()?);
         let owner = format!("{}:{tenant}", aca::OWNER_TAG);
         let origin =
             || (self.origin)(expected.app, &owner, expected.body).ok_or_else(proof_refused);
         let observed = origin()?;
-        let (app, writer) = &observed;
+        let (app, writer, replica) = &observed;
+        if replica.name != expected.replica {
+            return Err(proof_refused());
+        }
         let host = Served::fqdn_of(expected.app, app).ok_or_else(proof_refused)?;
         let revision = aca::at(app, &["properties", "latestReadyRevisionName"])
             .ok()
@@ -101,7 +114,9 @@ impl Probe<'_> {
         }
         let url =
             reqwest::Url::parse(&format!("https://{host}/ready")).map_err(|_| proof_refused())?;
-        let ready = Served::ready_get_with(&self.http, &url).map_err(|_| proof_refused())?;
+        let ready = Served::ready_get_within(&self.http, &url, remaining()?);
+        remaining()?;
+        let ready = ready.map_err(|_| proof_refused())?;
         let served = Served::observe(expected.app, app, &ready).ok_or_else(proof_refused)?;
         if served.epoch != expected.epoch
             || served.pending_operation.as_ref() != Some(&intent.operation_id)
@@ -128,17 +143,20 @@ impl Probe<'_> {
             {
                 return Err(proof_refused());
             }
-            request.confirm_pending(d)
+            request.confirm_pending(d)?;
+            witness.check_window(now()?)
         };
         confirm()?;
-        served.authenticate(
+        let signed = served.authenticate(
             signer,
             &grant,
             &pending.audience,
             served.generation,
             unix_ms(),
             |url, token| {
-                let (status, listing) = https::writer_listing(&self.http, url, token)?;
+                let timeout = remaining().map_err(|e| e.code)?;
+                let (status, listing) =
+                    https::writer_listing_within(&self.http, url, token, timeout)?;
                 if listing["claim_receipt_sha256"].as_str() != Some(expected.claim)
                     || listing.get("seed_install").is_some()
                 {
@@ -146,7 +164,9 @@ impl Probe<'_> {
                 }
                 Ok(status)
             },
-        )?;
+        );
+        remaining()?;
+        signed?;
         let readiness = Readiness {
             archive_manifest_sha256: expected.manifest.to_owned(),
             writer: writer.clone(),

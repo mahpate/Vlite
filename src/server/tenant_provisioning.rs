@@ -868,17 +868,24 @@ impl Operations {
         contents: &[Vec<u8>],
         now: u64,
     ) -> Result<Accepted, ApiError> {
-        self.accept_with_custody(principal, key, payload, contents, now, |_| Ok(()))
+        self.accept_with_custody(
+            (principal, key),
+            payload,
+            contents,
+            now,
+            |_| Ok(()),
+            |_, _| Ok(()),
+        )
     }
 
     fn accept_with_custody(
         &self,
-        principal: &str,
-        key: &str,
+        (principal, key): (&str, &str),
         payload: &Payload,
         contents: &[Vec<u8>],
         now: u64,
         require_custody: impl FnOnce(Option<&aca::Profile>) -> Result<(), ApiError>,
+        reserve_keys: impl FnOnce(&str, &str) -> Result<(), ApiError>,
     ) -> Result<Accepted, ApiError> {
         if !text(principal) || !text(key) || key.len() > 256 {
             return Err(invalid("principal and idempotency key are required"));
@@ -909,14 +916,23 @@ impl Operations {
         let request_digest = sha256_hex(&serde_json::to_vec(payload).map_err(|_| state_invalid())?);
         let name = self.name(&operation_id, "intent.json");
         let check = |stored: Intent| {
-            if stored.principal == principal && stored.request_digest == request_digest {
-                Ok(stored)
-            } else {
-                Err(conflict(
+            if stored.principal != principal || stored.request_digest != request_digest {
+                return Err(conflict(
                     "operation_request_conflict",
                     "the idempotency key was already used for a different request",
-                ))
+                ));
             }
+            if stored.schema != SCHEMA
+                || stored.operation_id != operation_id
+                || stored.idempotency_key_digest != sha256_hex(key.as_bytes())
+                || stored.payload != *payload
+                || !is_hex(&stored.tenant_id, 32)
+                || payload.tenant_id().is_some_and(|id| id != stored.tenant_id)
+                || stored.contents.iter().ne(supplied.keys())
+            {
+                return Err(state_invalid());
+            }
+            Ok(stored)
         };
         if let Some((bytes, _)) = self.get(&name)? {
             let intent = check(Self::parse(&bytes)?)?;
@@ -962,6 +978,8 @@ impl Operations {
                 require_custody(Some(&profile))?;
             }
         }
+        // Only a fully validated new submission can claim request keys.
+        reserve_keys(&operation_id, &request_digest)?;
         for (digest, content) in &supplied {
             let content_name = self.content_name(digest);
             if !self.create(&content_name, content)? {
@@ -985,7 +1003,7 @@ impl Operations {
         };
         let intent = Intent {
             schema: SCHEMA.to_owned(),
-            operation_id,
+            operation_id: operation_id.clone(),
             principal: principal.to_owned(),
             idempotency_key_digest: sha256_hex(key.as_bytes()),
             request_digest: request_digest.clone(),
@@ -2560,9 +2578,20 @@ impl Served {
         http: &reqwest::blocking::Client,
         url: &reqwest::Url,
     ) -> Result<Value, String> {
+        Self::ready_get_within(http, url, aca::evidence::https::TIMEOUT)
+    }
+
+    fn ready_get_within(
+        http: &reqwest::blocking::Client,
+        url: &reqwest::Url,
+        timeout: std::time::Duration,
+    ) -> Result<Value, String> {
+        if timeout.is_zero() {
+            return Err("unavailable".into());
+        }
         let response = http
             .get(url.clone())
-            .timeout(std::time::Duration::from_secs(10))
+            .timeout(timeout.min(aca::evidence::https::TIMEOUT))
             .send()
             .map_err(|_| "unavailable")?;
         let status = response.status().as_u16();

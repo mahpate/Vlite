@@ -330,6 +330,9 @@
     $("next-page").disabled = true;
   }
   const show = (id, value) => { $(id).textContent = JSON.stringify(value, null, 2); };
+  // The reader identity and replay UUID belong in the administrator's Tenants flow, not diagnostics.
+  const capabilitySummary = (caps) => caps?.dedicated_aca_profiles === undefined ? caps
+    : { ...caps, dedicated_aca_profiles: "[see Tenants]" };
   const status = (message, error = false, override = undefined) => {
     $("status").textContent = message;
     $("status").dataset.error = String(error);
@@ -611,7 +614,7 @@
     show("inspector", {
       request, status: response.status, request_id: response.headers.get("x-request-id"),
       latency_ms: performance.now() - started,
-      response: options.inspectorSummary ? "[response withheld for this submission]" : options.sensitive ? "[response withheld: contains a one-time credential secret]" : options.text && response.ok ? `[${value.length} characters of text]` : redact(value),
+      response: options.inspectorSummary ? "[response withheld for this submission]" : options.sensitive ? "[response withheld: contains a one-time credential secret]" : options.text && response.ok ? `[${value.length} characters of text]` : redact(path === "/v1/capabilities" ? capabilitySummary(value) : value),
     });
     if (!response.ok) {
       if (response.status >= 500 && changesData) mutationChanged();
@@ -972,7 +975,7 @@
       : "Snapshot from when you signed in or last refreshed. Select Refresh to see newer changes.";
     if (info) applySettings(info);
     if (can("read") && !vectorless) await refreshIndex(true);
-    show("compatibility", capabilities);
+    show("compatibility", capabilitySummary(capabilities));
     tools.connected(capabilities);
     adminTools?.capabilities(capabilities);
     $("mode").querySelector('option[value="approximate"]').disabled = !can("search_build");

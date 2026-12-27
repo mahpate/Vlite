@@ -1823,7 +1823,7 @@ async fn observe(
         },
     };
     let role = authentication.as_ref().ok().cloned().flatten();
-    let reader_challenge = match (challenge, &witness, &role) {
+    let mut reader_challenge = match (challenge, &witness, &role) {
         (Some(raw), Some(admission), Some(admin::Role::Scoped(grant))) => {
             admission.probe_challenge(raw, grant)
         }
@@ -1978,6 +1978,16 @@ async fn observe(
     } else {
         witness.filter(|_| !public && !mutation)
     };
+    // Charge the answering replica's file reads to the original witness
+    // and freshness budget, not a subsequent renewal.
+    if response.status() == StatusCode::OK
+        && let (Some(challenge), Some(admission)) = (&mut reader_challenge, &witness)
+        && let Err(error) = admission
+            .bind_reader_mount(challenge, service.secret_projection.clone())
+            .await
+    {
+        response = error.into_response();
+    }
     if let Some(witness) = witness
         && (response.status().is_success()
             || matches!(

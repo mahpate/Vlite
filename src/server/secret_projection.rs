@@ -107,6 +107,10 @@ fn grammar(value: &str, max: usize) -> bool {
 }
 
 impl SecretProjection {
+    pub(super) fn valid_deployment_id(id: &str) -> bool {
+        grammar(id, 63)
+    }
+
     /// `None` when no binding variable is set; an error when only some are,
     /// or any is malformed.
     pub fn from_env() -> Result<Option<Self>, String> {
@@ -152,7 +156,7 @@ impl SecretProjection {
         generation: &str,
         dir: PathBuf,
     ) -> Result<Self, String> {
-        if !grammar(&deployment_id, 63) {
+        if !Self::valid_deployment_id(&deployment_id) {
             return Err(invalid(
                 "deployment ID must match ^[a-z0-9][a-z0-9-]{0,62}$",
             ));
@@ -362,23 +366,44 @@ impl SecretProjection {
         generation: u32,
         digests: &serde_json::Map<String, Value>,
     ) -> Result<Value, String> {
-        let writer = Self::bind(
+        Self::bind(
             deployment_id.to_owned(),
             app_name.to_owned(),
             "writer",
             &generation.to_string(),
             PathBuf::from(MOUNT),
         )?
-        .plan_writer_image_capacity(true)?;
-        if digests.len() != writer.files.len()
-            || writer.files.iter().any(|name| !digests.contains_key(*name))
+        .plan_writer_image_capacity(true)?
+        .expected(digests)
+    }
+
+    pub(super) fn expected_reader(
+        deployment_id: &str,
+        app_name: &str,
+        generation: u64,
+        digests: &serde_json::Map<String, Value>,
+    ) -> Result<Value, String> {
+        Self::bind(
+            deployment_id.to_owned(),
+            app_name.to_owned(),
+            "reader",
+            &generation.to_string(),
+            PathBuf::from(MOUNT),
+        )?
+        .expected(digests)
+    }
+
+    fn expected(&self, digests: &serde_json::Map<String, Value>) -> Result<Value, String> {
+        if digests.len() != self.files.len()
+            || self.files.iter().any(|name| !digests.contains_key(*name))
         {
             return Err(format!(
-                "secret_projection_digests_invalid: name exactly the writer's files [{}]",
-                writer.files.join(",")
+                "secret_projection_digests_invalid: name exactly the {}'s files [{}]",
+                self.role,
+                self.files.join(",")
             ));
         }
-        let digests = writer
+        let digests = self
             .files
             .iter()
             .map(|name| {
@@ -393,7 +418,7 @@ impl SecretProjection {
                     })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(writer.witness(&digests))
+        Ok(self.witness(&digests))
     }
 }
 

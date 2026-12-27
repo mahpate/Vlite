@@ -3,14 +3,14 @@ use super::*;
 use crate::server::authority::Record;
 use seed::custody::runtime;
 
-#[derive(Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::server::tenant_provisioning) struct FirstReader {
-    request_id: String,
+    pub(in crate::server::tenant_provisioning) request_id: String,
     pub(in crate::server::tenant_provisioning) identity: Identity,
-    environment_default_domain: String,
-    min_replicas: u32,
-    max_replicas: u32,
+    pub(in crate::server::tenant_provisioning) environment_default_domain: String,
+    pub(in crate::server::tenant_provisioning) min_replicas: u32,
+    pub(in crate::server::tenant_provisioning) max_replicas: u32,
     pub(in crate::server::tenant_provisioning) capacity_bytes: u64,
 }
 
@@ -183,9 +183,13 @@ impl FirstReader {
             }
             let retained = ops.load(op)?;
             if retained.intent != prior
+                || prior.contents.iter().ne(retained.contents.keys())
                 || retained.contents.len() != 2
                 || retained.contents.get(&approval.reader_profile) != Some(&pair.profile)
                 || retained.contents.get(&approval.scaling_rule) != Some(&pair.scaling)
+                || archive_target::for_reader(ops, &prior)?
+                    .approval
+                    .is_some_and(|stored| stored != approval)
             {
                 return Err(state_invalid());
             }

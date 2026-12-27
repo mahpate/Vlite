@@ -28,6 +28,7 @@ use std::sync::{Mutex, Weak};
 
 mod application_key;
 mod bootstrap_writer;
+mod dedicated;
 
 type SeedLocks = Mutex<BTreeMap<String, Weak<Mutex<()>>>>;
 const PENDING_BATCH: usize = 8;
@@ -79,6 +80,7 @@ pub(in crate::server) struct Deployments {
     // using the same admin-seed claim. Never expose a partially staged file.
     seed_locks: SeedLocks,
     auto_seed_installer: bool,
+    dedicated_aca_profiles: BTreeMap<String, dedicated::Slot>,
     pending_refresh: Option<control_state::PollThread>,
     installer_delivery_approvals: BTreeMap<String, String>,
     /// Whether the pending worker runs the legacy installer refresh at all.
@@ -118,6 +120,7 @@ impl Deployments {
             locked_admin: None,
             seed_locks: SeedLocks::default(),
             auto_seed_installer: false,
+            dedicated_aca_profiles: BTreeMap::new(),
             pending_refresh: None,
             installer_delivery_approvals: BTreeMap::new(),
             legacy_refresh: false,
@@ -743,6 +746,7 @@ impl Service {
 pub struct TenantDeploymentsConfig {
     source: control_state::Source,
     auto_seed_installer: bool,
+    dedicated_aca_profiles: BTreeMap<String, dedicated::Slot>,
     refresh_pending_installers: bool,
     installer_delivery_approvals: BTreeMap<String, String>,
     writer_publication_approvals: BTreeMap<String, bootstrap_writer::Publication>,
@@ -786,6 +790,8 @@ struct ConfigFile {
     object: String,
     #[serde(default)]
     auto_seed_installer: bool,
+    #[serde(default)]
+    dedicated_aca_profiles: Vec<dedicated::Profile>,
     #[serde(default)]
     refresh_pending_installers: bool,
     #[serde(default)]
@@ -896,9 +902,25 @@ impl TenantDeploymentsConfig {
                 "successor readiness requires pending_writer_renewals or watch_writer_pending",
             ));
         }
+        let profiles = dedicated::catalog(file.dedicated_aca_profiles)?;
+        if !profiles.is_empty()
+            && (!file.auto_seed_installer
+                || !file.watch_writer_pending
+                || !matches!(file.ready, Some(super::ready::Config::Successor))
+                || profiles.keys().any(|op| {
+                    approvals.contains_key(op)
+                        || publications.contains_key(op)
+                        || renewals.contains_key(op)
+                }))
+        {
+            return Err(runtime_invalid(
+                "dedicated ACA profiles need automatic seeding, watched writer publication and Pending, successor readiness and no other grants for the same Create",
+            ));
+        }
         Ok(Self {
             source,
             auto_seed_installer: file.auto_seed_installer,
+            dedicated_aca_profiles: profiles,
             refresh_pending_installers: file.refresh_pending_installers,
             installer_delivery_approvals: approvals,
             writer_publication_approvals: publications,
@@ -945,6 +967,15 @@ impl TenantDeploymentsConfig {
             } else {
                 let (deployments, controller) = bootstrap_writer::connect(&self.source)?;
                 if self
+                    .dedicated_aca_profiles
+                    .values()
+                    .any(|slot| slot.uses(&controller))
+                {
+                    return Err(runtime_invalid(
+                        "the controller must be distinct from both dedicated workload identities",
+                    ));
+                }
+                if self
                     .pending_writer_renewals
                     .values()
                     .map(|r| &r.review)
@@ -983,6 +1014,7 @@ impl TenantDeploymentsConfig {
         let deployments = Deployments {
             locked_admin: Some((directory, lock)),
             auto_seed_installer: self.auto_seed_installer,
+            dedicated_aca_profiles: self.dedicated_aca_profiles,
             installer_delivery_approvals: self.installer_delivery_approvals,
             pending_refresh: (self.refresh_pending_installers
                 || writer_renewals.is_some()
@@ -1011,10 +1043,11 @@ pub struct TenantDeployments(Arc<Deployments>);
 
 /// An intent submission: the typed request plus the exact UTF-8 content of
 /// every profile, rule or policy it references by digest.
-#[derive(Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Submission {
     idempotency_key: String,
+    #[serde(deserialize_with = "dedicated::unbound_request")]
     request: Payload,
     #[serde(default)]
     contents: Vec<String>,
@@ -1208,6 +1241,18 @@ fn accept(
     submission: Submission,
     now: u64,
 ) -> Result<Accepted, ApiError> {
+    accept_bound(deployments, actor, kind, tenant, submission, now, None)
+}
+
+fn accept_bound(
+    deployments: &Deployments,
+    actor: &str,
+    kind: Kind,
+    tenant: Option<&str>,
+    submission: Submission,
+    now: u64,
+    paired_create: Option<&Intent>,
+) -> Result<Accepted, ApiError> {
     let payload = submission.request;
     if payload.kind() != kind || payload.tenant_id() != tenant {
         return Err(invalid(
@@ -1243,8 +1288,7 @@ fn accept(
         .transpose()?;
     let mut custody = None;
     let accepted = deployments.ops.accept_with_custody(
-        actor,
-        &submission.idempotency_key,
+        (actor, &submission.idempotency_key),
         &payload,
         &contents,
         now,
@@ -1263,6 +1307,17 @@ fn accept(
                 seed::storage::available(&deployments.ops, profile, &op)?;
             }
             Ok(())
+        },
+        |op, digest| {
+            dedicated::reserve_keys(
+                &deployments.ops,
+                actor,
+                &submission.idempotency_key,
+                &payload,
+                op,
+                digest,
+                paired_create,
+            )
         },
     )?;
     if let Some(directory) = custody {
@@ -1377,6 +1432,12 @@ fn desired(payload: &Payload) -> Value {
     } = payload
     {
         value["secret_versions"] = json!(secret_versions.len());
+        if let Some(target) = value
+            .get_mut("archive_target")
+            .and_then(Value::as_object_mut)
+        {
+            target.remove("dedicated_reader");
+        }
     }
     value
 }
@@ -1745,14 +1806,18 @@ fn view(deployments: &Deployments, intent: &Intent) -> Result<Value, ApiError> {
     let delivery = deployments.ops.delivery(&intent.operation_id)?;
     let transfer = TransferStanding::of(&deployments.ops, intent, &journal);
     let (snapshot, _) = deployments.objects.read()?;
-    Ok(render(
+    let mut status = render(
         intent,
         &snapshot,
         &journal,
         terminal.as_ref(),
         delivery.as_ref(),
         transfer,
-    ))
+    );
+    if let Some(binding) = dedicated::binding(&intent.payload) {
+        status["dedicated_aca"] = binding.status(&deployments.ops, intent)?;
+    }
+    Ok(status)
 }
 
 fn status(deployments: &Deployments, operation_id: &str) -> Result<Value, ApiError> {
@@ -2364,10 +2429,9 @@ async fn submit(
     actor: String,
     kind: Kind,
     tenant: Option<String>,
-    input: Result<Json<Submission>, JsonRejection>,
+    input: Submission,
     reader_trust: bool,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let input = body(input)?;
     let deployments = configured(&service)?;
     let store = match kind {
         Kind::Create => Some(service.admin.tenants.clone().ok_or_else(|| {
@@ -2383,6 +2447,7 @@ async fn submit(
     let accepted = {
         let (deployments, actor) = (deployments.clone(), actor.clone());
         blocking(move || {
+            dedicated::check_submission(&deployments, &actor, &input)?;
             if reader_trust {
                 check_reader_trust(&deployments, &actor, &input)?;
             }
@@ -2461,10 +2526,21 @@ pub(super) async fn create(
     role: Option<Extension<Role>>,
     principal: Option<Extension<users::Principal>>,
     query: Result<Query<CreateQuery>, QueryRejection>,
-    input: Result<Json<Submission>, JsonRejection>,
+    input: Result<Json<dedicated::CreateRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let actor = rest_actor(&service, role, principal)?;
     let Query(query) = query.map_err(|_| invalid_query("invalid reader_trust option"))?;
+    let input = match body(input)? {
+        dedicated::CreateRequest::Explicit(submission) => *submission,
+        dedicated::CreateRequest::Dedicated(request) => {
+            if query.reader_trust {
+                return Err(invalid(
+                    "a dedicated profile already binds its first reader",
+                ));
+            }
+            configured(&service)?.dedicated_submission(&actor, request)?
+        }
+    };
     submit(
         service,
         actor,
@@ -2484,7 +2560,15 @@ pub(super) async fn readers(
     input: Result<Json<Submission>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let actor = rest_actor(&service, role, principal)?;
-    submit(service, actor, Kind::SetReaders, Some(tenant), input, false).await
+    submit(
+        service,
+        actor,
+        Kind::SetReaders,
+        Some(tenant),
+        body(input)?,
+        false,
+    )
+    .await
 }
 
 pub(super) async fn migrate(
@@ -2495,7 +2579,15 @@ pub(super) async fn migrate(
     input: Result<Json<Submission>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let actor = rest_actor(&service, role, principal)?;
-    submit(service, actor, Kind::Migrate, Some(tenant), input, false).await
+    submit(
+        service,
+        actor,
+        Kind::Migrate,
+        Some(tenant),
+        body(input)?,
+        false,
+    )
+    .await
 }
 
 pub(super) async fn retire(
@@ -2506,7 +2598,15 @@ pub(super) async fn retire(
     input: Result<Json<Submission>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let actor = rest_actor(&service, role, principal)?;
-    submit(service, actor, Kind::Retire, Some(tenant), input, false).await
+    submit(
+        service,
+        actor,
+        Kind::Retire,
+        Some(tenant),
+        body(input)?,
+        false,
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -3868,6 +3968,11 @@ fn seed_reserved_installer(
         return Ok(());
     }
     seed_writer(deployments, log, actor, deployment, Some(op))?;
+    if dedicated::binding(&intent.payload).is_some() {
+        // Establish the same locked validator and public bundle as a paired
+        // advanced Create, without sending the bundle to the dashboard.
+        installer_reader_trust(deployments, intent)?;
+    }
     Ok(())
 }
 

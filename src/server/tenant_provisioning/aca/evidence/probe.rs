@@ -260,6 +260,7 @@ impl Request {
             route,
             &grant.id,
         );
+        let mounted = projection::mounted_challenge(&expected, &resolved.expected_projection()?)?;
         let claims = signer.claims(&grant, &route.audience, generation, now);
         let expires = grant.expires.min(claims.exp);
         let current = || {
@@ -284,7 +285,7 @@ impl Request {
             .signer
             .sign_reader_probe(&claims, &expected)
             .map_err(|_| unproven())?;
-        let result = self.sweep(fleet, sets, &expected, Some(&before.0), || {
+        let result = self.sweep(fleet, sets, &mounted, Some(&before.0), || {
             current()?;
             transport.get(b, &raw, &token, current)
         })?;

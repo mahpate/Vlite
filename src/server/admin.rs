@@ -837,6 +837,17 @@ async fn capabilities(
     if let Role::Scoped(grant) = &role {
         value["scope"] = grant.json();
     }
+    if !open
+        && matches!(role, Role::Admin)
+        && s.admin.tenants.is_some()
+        && let Some(deployments) = &s.tenant_deployments
+    {
+        let actor = super::audit::actor(&role, principal.as_ref().map(|p| &p.0));
+        let profiles = deployments.dedicated_profiles(&actor);
+        if !profiles.is_empty() {
+            value["dedicated_aca_profiles"] = Value::Array(profiles);
+        }
+    }
     value["identity"] = identity(&s, &role, open, principal.as_ref().map(|p| &p.0));
     Ok(Json(value))
 }

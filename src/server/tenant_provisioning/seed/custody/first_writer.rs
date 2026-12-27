@@ -37,6 +37,23 @@ pub(in crate::server::tenant_provisioning) fn initialization_unused(
     Ok(ops.get(&ops.name(op, INITIALIZATION))?.is_none())
 }
 
+pub(in crate::server::tenant_provisioning) fn delivery_started(
+    ops: &Operations,
+    op: &str,
+) -> Result<bool, ApiError> {
+    Ok(ops
+        .get(&ops.name(op, delivery::SUCCESSOR_INTENT))?
+        .is_some())
+}
+
+pub(in crate::server::tenant_provisioning) fn confirmed_delivery(
+    ops: &Operations,
+    create: &Intent,
+) -> Result<(String, String), ApiError> {
+    let reviewed = deployment::Reviewed::load(ops, create)?;
+    reviewed.delivery_binding(ops, create)
+}
+
 /// The total ephemeral storage ACA documents for a Consumption replica,
 /// which its EmptyDir volumes share with the container, for each exact
 /// supported writer or reader size. Any other size fails closed.
@@ -440,7 +457,7 @@ fn claimed_capacity(
     restore: &RestorePlan,
     growth: u64,
     allowance: u64,
-) -> Result<CapacityFile, ApiError> {
+) -> Result<(CapacityFile, Option<String>), ApiError> {
     let unproven = || {
         conflict(
             "seed_successor_capacity_unproven",
@@ -501,7 +518,7 @@ fn claimed_capacity(
     ClaimedAttempt::replacement_fit(&file, restore.database, growth).map_err(|_| unproven())?;
     ClaimedAttempt::admit_startup(&record.sample, restore.database, growth)
         .map_err(|_| unproven())?;
-    Ok(file)
+    Ok((file, member.replica))
 }
 
 fn consumption_tier(body: &Value) -> Option<u64> {
@@ -2025,7 +2042,7 @@ impl Request<'_> {
                             allowance,
                         )
                     };
-                    let claimed = capacity()?;
+                    let (claimed, replica) = capacity()?;
                     prepare(&claimed)?;
                     let expected = runtime::successor::expected_projection(
                         &plan,
@@ -2077,7 +2094,9 @@ impl Request<'_> {
                             check_approval()?;
                             confirm_delivery()?;
                             verified.reverify(&sets)?;
-                            if capacity()?.bytes() != claimed.bytes()
+                            let (current, seen_replica) = capacity()?;
+                            if seen_replica != replica
+                                || current.bytes() != claimed.bytes()
                                 || sets.installed_manifest(live)? != installed.head.manifest_sha256
                             {
                                 return Err(proof_refused());
@@ -2111,6 +2130,7 @@ impl Request<'_> {
                             },
                             manifest: &installed.head.manifest_sha256,
                             app: &draft.app_resource_id,
+                            replica: replica.as_deref().ok_or_else(proof_refused)?,
                             body: &plan["body"],
                             epoch: live.epoch,
                             claim: &verified.target().receipt_sha256,

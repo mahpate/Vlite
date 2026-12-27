@@ -37,7 +37,9 @@ const ids = ["tenant-list", "tenant-name", "tenant-max-vectors", "tenant-create"
   "cloud-backup-pin-id", "cloud-backup-force", "cloud-backup-unpin", "cloud-backup-sets-help", "cloud-backup-result",
   "auto-failover-status", "auto-failover-facts", "auto-failover-refresh", "auto-failover-toggle", "auto-failover-help", "auto-failover-result",
   "tenant-deployment-status", "tenant-deployment-list", "tenant-deployment-refresh", "tenant-deployment-next", "tenant-deployment-help", "tenant-deployment-result",
+  ...["create", "status", "profile", "facts", "name", "max-vectors", "submit", "message"].map((id) => `tenant-dedicated-${id}`),
   ...["operation", "operation-status", "operation-facts", "operation-help", "operation-message", "check", "seed-review", "writer-review", "capacity-review", "compute-review", "seed-report", "cancel",
+    "dedicated-reader", "readers-form", "reader-plan-form",
     "name", "max-vectors", "resources", "secrets", "archive-target", "archive-request-id", "reader-trust", "reader-trust-bundle", "create", "create-message",
     "readers-tenant", "readers-mode", "readers-present", "readers-request-id", "readers-origin", "readers-plan-help", "readers-min", "readers-max", "readers-routing", "readers", "readers-message",
     "reader-identity", "reader-client", "reader-domain", "reader-capacity", "reader-plan", "approve-readers",
@@ -612,6 +614,7 @@ const reset = () => { for (const e of Object.values(elements)) { e.listeners.len
   await tenantDeploymentTests();
   await tenantDeploymentWriteTests();
   await deliveryTests();
+  await dedicatedCreateTests();
   console.log("admin tools tests passed");
 })().catch((error) => { console.error(error); process.exit(1); });
 
@@ -3882,4 +3885,381 @@ async function deliveryTests() {
     ctx.errors.map((e) => String(e?.message ?? e)), ctx.calls.map((c) => [c.path, c.body, c.options])]);
   assert.equal(seen.includes(SECRET), false);
   assert.equal(ctx.errors.filter((e) => /Clipboard unavailable|did not confirm|HTTP/.test(String(e?.message))).length > 0, true);
+}
+
+// Dedicated ACA create on the main Tenants panel (ITEM-024/010): the signed-in administrator's capabilities list single-use
+// writer+reader slots; the admin picks one, names the tenant and may lower its limit. The reader settings are reused, not retyped.
+async function dedicatedCreateTests() {
+  const { deploymentDedicatedProfiles, deploymentDedicatedSubmission, deploymentDedicatedReceipt, deploymentDedicatedExplain, deploymentView } = utils;
+  const nodeSha = (data) => require("node:crypto").createHash("sha256").update(data).digest("hex");
+  const plain = (value) => JSON.parse(JSON.stringify(value));
+  const fail = (status, code) => Object.assign(new Error(`HTTP ${status}: ${code}: x`), { status, code });
+  const ALICE = "a1".repeat(16), BOB = "b2".repeat(16), T = "c".repeat(32), RC = "d".repeat(64), ACTOR = `user:${ALICE}`;
+  const capsFor = (profiles, id = ALICE, extra = {}) => ({ role: "admin", identity: { kind: "user", user_id: id, account_role: "super_admin", label: "x" },
+    features: { tenant_deployments: true }, routes: [], ...(profiles === undefined ? {} : { dedicated_aca_profiles: profiles }), ...extra });
+  const operationOf = (actor, key) => nodeSha(`vlite.tenant-operation/1\0${actor}\0${key}`).slice(0, 32);
+  const appOf = (operation, label) => `${label}-${nodeSha(`vlite.app-name/1\0${operation}\0${label}`).slice(0, 16)}`;
+  const identity = {
+    resource_id: "/subscriptions/12345678-1234-1234-1234-123456789abc/resourceGroups/rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/reader-a",
+    client_id: "11111111-2222-4333-8444-55555555abcd",
+  };
+  const domain = "blue-1.westus2.azurecontainerapps.io";
+  const K1 = "abcdef12-3456-4789-abcd-ef1234567890", K2 = "12345678-9abc-4def-8123-456789abcdef", K3 = "0fedcba9-8765-4321-8fed-cba987654321";
+  const slot = (n, key, extra = {}, actor = ACTOR) => {
+    const operation_id = n.repeat(32), reader_operation_id = operationOf(actor, key);
+    return { profile_id: n.repeat(64), label: `Team ${n} slot`, operation_id, writer_app: appOf(operation_id, "writer"),
+      reader_app: appOf(reader_operation_id, "reader"), reader_operation_id, max_vectors: 1000000,
+      reader: { request_id: key, identity: { ...identity }, environment_default_domain: domain, min_replicas: 1, max_replicas: 3, capacity_bytes: 1073741824 }, ...extra };
+  };
+  const S1 = slot("1", K1), S2 = slot("2", K2, { max_vectors: null });
+
+  // ---- Slots: only exact, consistent entries pinned to the signed-in administrator are offered ----
+  assert.deepEqual(plain(deploymentDedicatedProfiles(capsFor(undefined), ACTOR)), { configured: false, slots: [], invalid: 0 });
+  assert.deepEqual(plain(deploymentDedicatedProfiles(capsFor([]), ACTOR)), { configured: true, slots: [], invalid: 0 });
+  assert.deepEqual(plain(deploymentDedicatedProfiles(capsFor([S1, S2]), ACTOR)), { configured: true, slots: [S1, S2], invalid: 0 });
+  // Without a verified account nothing can be checked against it; a list that is not an array is unreadable.
+  assert.deepEqual(plain(deploymentDedicatedProfiles(capsFor([S1]), null)), { configured: true, slots: [], invalid: 1 });
+  assert.deepEqual(plain(deploymentDedicatedProfiles(capsFor({ 0: S1 }), ACTOR)), { configured: true, slots: [], invalid: 1 });
+  const without = (key) => { const copy = plain(S1); delete copy[key]; return copy; };
+  const changed = (path, value) => { const copy = plain(S1); let at = copy; for (const key of path.slice(0, -1)) at = at[key]; at[path.at(-1)] = value; return copy; };
+  for (const bad of [
+    null, "slot", [], without("label"), without("reader"), without("max_vectors"), { ...S1, extra: 1 },
+    changed(["profile_id"], "1".repeat(63)), changed(["profile_id"], "A".repeat(64)),
+    changed(["label"], ""), changed(["label"], "  "), changed(["label"], "a\nb"), changed(["label"], 5),
+    changed(["operation_id"], "1".repeat(31)), changed(["operation_id"], "G".repeat(32)),
+    changed(["writer_app"], appOf("3".repeat(32), "writer")), changed(["writer_app"], S1.writer_app.toUpperCase()),
+    changed(["reader_app"], appOf(S1.operation_id, "reader")), changed(["reader_operation_id"], S1.operation_id),
+    slot("4", K1, {}, `user:${BOB}`),
+    changed(["max_vectors"], 0), changed(["max_vectors"], -1), changed(["max_vectors"], 1.5), changed(["max_vectors"], "5"), changed(["max_vectors"], 2 ** 53),
+    changed(["reader", "request_id"], K1.toUpperCase()), changed(["reader", "request_id"], "abcdef12-3456-1789-abcd-ef1234567890"),
+    changed(["reader", "identity", "resource_id"], "/subscriptions/x"), changed(["reader", "identity", "client_id"], "00000000-0000-0000-0000-000000000000"),
+    changed(["reader", "identity", "client_id"], identity.client_id.toUpperCase()), changed(["reader", "identity", "extra"], 1),
+    changed(["reader", "environment_default_domain"], `https://${domain}`), changed(["reader", "min_replicas"], 0), changed(["reader", "min_replicas"], 4),
+    changed(["reader", "max_replicas"], 0), changed(["reader", "max_replicas"], 17), changed(["reader", "environment_default_domain"], "a-.westus2.azurecontainerapps.io"),
+    changed(["reader", "capacity_bytes"], 0), changed(["reader", "capacity_bytes"], 1073741825),
+    changed(["reader", "capacity_bytes"], 2 ** 53), changed(["reader", "capacity_bytes"], 1.5), changed(["reader", "extra"], 1),
+  ]) {
+    assert.deepEqual(plain(deploymentDedicatedProfiles(capsFor([bad, S2]), ACTOR)), { configured: true, slots: [S2], invalid: 1 }, JSON.stringify(bad));
+  }
+  // Ambiguous slots (a repeated slot, operation, app or reader request) are never offered.
+  assert.deepEqual(plain(deploymentDedicatedProfiles(capsFor([S1, { ...slot("5", K3), profile_id: S1.profile_id }, S2]), ACTOR)), { configured: true, slots: [S2], invalid: 2 });
+  assert.deepEqual(plain(deploymentDedicatedProfiles(capsFor([S1, slot("5", K2), S2]), ACTOR)), { configured: true, slots: [S1], invalid: 2 });
+
+  // ---- The request: exactly the slot, the name and an optional limit no higher than the slot's ceiling ----
+  const first = deploymentDedicatedSubmission(S1, { name: "Acme é", maxVectors: "" });
+  assert.equal(first.path, "/v1/admin/tenant-deployments");
+  assert.deepEqual(Object.keys(first.body), ["dedicated_profile", "name"]);
+  assert.deepEqual(plain(first.body), { dedicated_profile: S1.profile_id, name: "Acme é" });
+  for (const part of ['"Acme é"', `"${S1.label}"`, S1.writer_app, S1.reader_app, "1 to 3 replicas", "1073741824 bytes per copy", S1.operation_id, S1.reader_operation_id,
+    "Vector limit: 1000000 (the slot's ceiling).", "used once", "same slot, name and limit", "no second tenant", "separate checks",
+    "records the separate reader request after the writer's readiness is verified"]) assert.ok(first.confirm.includes(part), part);
+  assert.deepEqual(plain(deploymentDedicatedSubmission(S1, { name: "Acme", maxVectors: " 1000000 " }).body), { dedicated_profile: S1.profile_id, name: "Acme", max_vectors: 1000000 });
+  assert.deepEqual(Object.keys(deploymentDedicatedSubmission(S1, { name: "Acme", maxVectors: "5" }).body), ["dedicated_profile", "name", "max_vectors"]);
+  assert.match(deploymentDedicatedSubmission(S1, { name: "Acme", maxVectors: "5" }).confirm, /\nVector limit: 5\.\n/);
+  assert.match(deploymentDedicatedSubmission(S2, { name: "Acme", maxVectors: "" }).confirm, /\nVector limit: none \(the slot sets no ceiling\)\.\n/);
+  assert.equal(deploymentDedicatedSubmission(S2, { name: "Acme", maxVectors: "9007199254740991" }).body.max_vectors, 9007199254740991);
+  for (const [name, limit, pattern] of [["", "", /Tenant name is required/], ["   ", "", /Tenant name is required/], ["a\nb", "", /control characters/], ["x".repeat(65), "", /at most 64/],
+    ["Acme", "0", /whole number above 0/], ["Acme", "-1", /whole number above 0/], ["Acme", "1.5", /whole number above 0/], ["Acme", "01", /whole number above 0/],
+    ["Acme", "abc", /whole number above 0/], ["Acme", "1000001", /above this slot's ceiling of 1000000/]]) {
+    assert.throws(() => deploymentDedicatedSubmission(S1, { name, maxVectors: limit }), pattern, `${name}/${limit}`);
+  }
+  assert.throws(() => deploymentDedicatedSubmission(S2, { name: "Acme", maxVectors: "9007199254740993" }), /at most 9007199254740991/);
+
+  // ---- The receipt must name this slot's Create, both apps, the reader request, the name and the effective limit ----
+  const acaOf = (s, recorded = false) => ({ writer_app: s.writer_app, reader_app: s.reader_app, reader_operation_id: s.reader_operation_id,
+    min_replicas: s.reader.min_replicas, max_replicas: s.reader.max_replicas, capacity_bytes: s.reader.capacity_bytes, reader_recorded: recorded });
+  const created = (s, desired, extra = {}) => ({ operation_id: s.operation_id, kind: "create", tenant_id: T, phase: "reserved",
+    next_step: "wait for the controller to verify the writer", operation_generation: 1, lifecycle_generation: 1, receipt_digest: null, created_unix_ms: 0,
+    request_digest: RC, desired: { kind: "create", ...desired }, observed: { reserved: true, routed: false, terminal: false, cancellation_requested: false,
+      release_pending: false, journal_steps: 0, uncertain_steps: 0 }, dedicated_aca: acaOf(s), ...extra });
+  const answer = (op, duplicate = false) => ({ duplicate, operation: op });
+  const good = created(S1, { name: "Acme é", max_vectors: 1000000 });
+  assert.equal(deploymentDedicatedReceipt(answer(good), S1, first.body), good);
+  assert.equal(deploymentDedicatedReceipt(answer(good, true), S1, first.body), good);
+  const limited = { dedicated_profile: S1.profile_id, name: "Acme é", max_vectors: 5 };
+  assert.equal(deploymentDedicatedReceipt(answer(created(S1, { name: "Acme é", max_vectors: 5 })), S1, limited)?.operation_id, S1.operation_id);
+  const open = { dedicated_profile: S2.profile_id, name: "Open" };
+  for (const desired of [{ name: "Open" }, { name: "Open", max_vectors: null }]) assert.ok(deploymentDedicatedReceipt(answer(created(S2, desired)), S2, open), JSON.stringify(desired));
+  assert.equal(deploymentDedicatedReceipt(answer(created(S2, { name: "Open", max_vectors: 5 })), S2, open), null);
+  const aca = (patch) => ({ dedicated_aca: { ...acaOf(S1), ...patch } });
+  const named = { name: "Acme é", max_vectors: 1000000 };
+  for (const bad of [
+    answer(created(S1, named, { operation_id: S2.operation_id })), answer(created(S1, named, { kind: "set_readers" })),
+    answer(created(S1, named, { tenant_id: "C".repeat(32) })), answer(created(S1, { name: "Acme", max_vectors: 1000000 })),
+    answer(created(S1, { name: "Acme é", max_vectors: 999999 })), answer(created(S1, { name: "Acme é" })),
+    answer(created(S1, named, { desired: undefined })), answer(created(S1, named, { dedicated_aca: undefined })),
+    answer(created(S1, named, aca({ writer_app: S2.writer_app }))), answer(created(S1, named, aca({ reader_app: S2.reader_app }))),
+    answer(created(S1, named, aca({ reader_operation_id: S2.reader_operation_id }))), answer(created(S1, named, aca({ min_replicas: 2 }))),
+    answer(created(S1, named, aca({ max_replicas: 4 }))), answer(created(S1, named, aca({ capacity_bytes: 1 }))),
+    answer(created(S1, named, aca({ reader_recorded: "yes" }))), answer(created(S1, named, aca({ extra: 1 }))),
+    { duplicate: "no", operation: good }, { operation: good }, null, "x",
+  ]) assert.equal(deploymentDedicatedReceipt(bad, S1, first.body), null, JSON.stringify(bad));
+
+  // ---- Check status shows both apps; a recorded reader request is not a running reader ----
+  const factsOf = (op) => Object.fromEntries(deploymentView(op).facts);
+  assert.equal(factsOf(good)["Dedicated apps"], `Writer ${S1.writer_app}; reader ${S1.reader_app} (a separate app)`);
+  assert.equal(factsOf(good)["Planned reader replicas"], "1 to 3; 1073741824 bytes per copy");
+  assert.equal(factsOf(good)["Reader request"], `Not recorded yet (operation ${S1.reader_operation_id}). The controller records it after the writer's readiness is verified.`);
+  const recorded = created(S1, named, { dedicated_aca: acaOf(S1, true) });
+  assert.equal(factsOf(recorded)["Reader request"], `Recorded (operation ${S1.reader_operation_id}). Recorded or approved does not mean the reader app runs or serves.`);
+  assert.equal(factsOf({ ...good, dedicated_aca: { writer_app: 1 } })["Dedicated apps"], "Unrecognized (the server sent unexpected details)");
+  assert.equal(factsOf({ ...good, dedicated_aca: { ...acaOf(S1), capacity_bytes: 1073741825 } })["Dedicated apps"], "Unrecognized (the server sent unexpected details)");
+  assert.equal("Dedicated apps" in factsOf(created(S1, named, { dedicated_aca: undefined })), false);
+
+  // ---- Explanations: an unknown outcome repeats the same slot; a used slot is refused, not resent ----
+  const sent = (error) => Object.assign(error, { dedicatedSent: true });
+  for (const error of [sent(new Error("Failed to fetch")), sent(fail(503, "operation_indeterminate")), sent(fail(500, "internal_error")), sent(fail(429, "rate_limited"))]) {
+    const text = deploymentDedicatedExplain(error);
+    assert.match(text, /Select Create dedicated tenant again without changing the slot, name or limit[\s\S]*no second tenant/, error.message);
+    assert.doesNotMatch(text, /request key|UUID/, error.message);
+  }
+  const conflict = deploymentDedicatedExplain(sent(fail(409, "operation_request_conflict")));
+  assert.match(conflict, /already used with a different tenant name or vector limit[\s\S]*nothing new was recorded/);
+  assert.doesNotMatch(conflict, /without changing/);
+  assert.match(deploymentDedicatedExplain(sent(fail(422, "invalid_input"))), /fails the same way until the cause is fixed/);
+  assert.doesNotMatch(deploymentDedicatedExplain(sent(fail(422, "invalid_input"))), /request key|UUID/);
+  assert.equal(deploymentDedicatedExplain(new Error("Tenant name is required (1..64 UTF-8 bytes); no request sent")), "Tenant name is required (1..64 UTF-8 bytes); no request sent");
+
+  // ---- Wiring against synthetic capabilities and the fake API ----
+  reset(); timers.length = 0;
+  const ctx = fakeCtx();
+  ctx.caps = capsFor(undefined);
+  const tools = init(ctx);
+  tools.capabilities(ctx.caps);
+  const signIn = (next) => { ctx.caps = next; tools.capabilities(next); };
+  const d = (id) => elements[`tenant-dedicated-${id}`];
+  const el = (id) => elements[`tenant-deployment-${id}`];
+  const choose = (s) => { d("profile").value = s ? s.profile_id : ""; d("profile").change(); };
+  const type = (id, value) => { d(id).value = value; d(id).input(); };
+  const shownFacts = () => Object.fromEntries(d("facts").children.map((row) => [row.children[0].textContent, row.children[1].textContent]));
+
+  // Not configured (an older server or another administrator): nothing new appears and nothing is requested.
+  assert.equal(d("create").hidden, true);
+  assert.equal(d("submit").disabled, true);
+  assert.equal(el("dedicated-reader").hidden, true);
+  assert.equal(ctx.calls.length, 0);
+
+  // Configured for this administrator: both slots are offered and none is chosen for you.
+  signIn(capsFor([S1, S2]));
+  assert.equal(d("create").hidden, false);
+  assert.deepEqual(d("profile").children.map((o) => [o.value, o.textContent]), [["", "Choose a prepared slot"],
+    [S1.profile_id, `${S1.label} (${S1.writer_app} + ${S1.reader_app})`], [S2.profile_id, `${S2.label} (${S2.writer_app} + ${S2.reader_app})`]]);
+  assert.equal(d("profile").value, "");
+  assert.equal(d("facts").hidden, true);
+  assert.deepEqual([d("profile").disabled, d("name").disabled, d("max-vectors").disabled, d("submit").disabled], [false, false, false, true]);
+  assert.equal(d("status").textContent, "2 prepared slots are available for your account.");
+  choose(S1);
+  assert.equal(d("submit").disabled, false);
+  assert.deepEqual(shownFacts(), {
+    "Writer app": S1.writer_app, "Reader app (separate)": S1.reader_app, "Reader replicas": "1 to 3", "Capacity per reader copy": "1073741824 bytes",
+    "Vector limit ceiling": "1000000 (used when the limit is blank)", "Create operation ID": S1.operation_id, "Reader request operation ID": S1.reader_operation_id,
+  });
+  choose(S2);
+  assert.equal(shownFacts()["Vector limit ceiling"], "None: a blank limit means no limit");
+  // An entry that cannot be verified is counted, not offered.
+  signIn(capsFor([S1, changed(["reader_app"], S2.reader_app)]));
+  assert.deepEqual(d("profile").children.map((o) => o.value), ["", S1.profile_id]);
+  assert.equal(d("status").textContent, "1 prepared slot is available for your account. 1 more slot could not be verified and is not offered; ask the server operator to check it.");
+  signIn(capsFor([]));
+  assert.equal(d("create").hidden, false);
+  assert.deepEqual([d("profile").disabled, d("submit").disabled], [true, true]);
+  assert.equal(d("status").textContent, "No prepared slot is available for your account. Ask the server operator to prepare one.");
+
+  // Other sign-ins keep it hidden and locked: a reader, open access, or a server without tenant deployments.
+  for (const next of [{ ...capsFor([S1]), role: "read_only" }, capsFor([S1], ALICE, { identity: { kind: "open", label: "Open access" } }),
+    capsFor([S1], ALICE, { features: { tenants: true } })]) {
+    signIn(next);
+    assert.deepEqual([d("create").hidden, d("submit").disabled], [true, true], JSON.stringify(next));
+  }
+  assert.equal(ctx.calls.length, 0);
+
+  // Signing out clears the slots, the form and the message.
+  signIn(capsFor([S1, S2]));
+  choose(S1); type("name", "Typed"); type("max-vectors", "7");
+  tools.disconnect();
+  assert.deepEqual([d("create").hidden, d("profile").children.length, d("profile").value, d("name").value, d("max-vectors").value, d("message").textContent],
+    [true, 0, "", "", "", ""]);
+
+  // A new sign-in shows the new slots and asks again; another administrator also starts with an empty form.
+  signIn(capsFor([S1, S2]));
+  choose(S2); type("name", "Kept");
+  signIn(capsFor([S2]));
+  assert.deepEqual([d("profile").children.map((o) => o.value), d("profile").value, d("name").value], [["", S2.profile_id], "", "Kept"]);
+  const S3 = slot("3", K3, {}, `user:${BOB}`);
+  signIn(capsFor([S3], BOB));
+  assert.deepEqual([d("profile").children.map((o) => o.value), d("name").value], [["", S3.profile_id], ""]);
+
+  // Refusals before anything is sent.
+  signIn(capsFor([S1, S2]));
+  await d("submit").click();
+  assert.match(d("message").textContent, /^Choose a prepared slot first; nothing was sent\./);
+  choose(S1); type("name", "Acme é"); type("max-vectors", "1000001");
+  await d("submit").click();
+  assert.match(d("message").textContent, /above this slot's ceiling of 1000000/);
+  type("max-vectors", "");
+  ctx.answer = false;
+  await d("submit").click();
+  assert.equal(d("message").textContent, "Nothing was sent.");
+  ctx.answer = () => { type("name", "Other"); return true; };
+  await d("submit").click();
+  assert.match(d("message").textContent, /^The slot, name or limit changed while you were confirming; nothing was sent\./);
+  ctx.answer = true;
+  type("name", "Acme é");
+  assert.equal(ctx.calls.length, 0);
+  assert.equal(ctx.confirms.at(-1).split("\n")[0], 'Create dedicated tenant "Acme é" from slot "Team 1 slot"?');
+
+  // An unknown outcome keeps the form so the same slot, name and limit can be sent again.
+  const request = { method: "POST", path: "/v1/admin/tenant-deployments", body: { dedicated_profile: S1.profile_id, name: "Acme é" },
+    options: { data: false, inspectorSummary: { action: "dedicated-create", dedicated_profile: S1.profile_id } } };
+  ctx.responses.push(new Error("Failed to fetch"));
+  await d("submit").click();
+  assert.deepEqual(plain(ctx.calls.at(-1)), request);
+  assert.match(d("message").textContent, /^Failed to fetch\n[\s\S]*without changing the slot, name or limit/);
+  assert.deepEqual([d("profile").value, d("name").value, d("max-vectors").value, el("operation").value], [S1.profile_id, "Acme é", "", ""]);
+  // An answer for another slot's apps is not accepted, and nothing is selected.
+  ctx.responses.push(answer({ ...good, dedicated_aca: acaOf(S2) }));
+  await d("submit").click();
+  assert.deepEqual(plain(ctx.calls.at(-1)), request);
+  assert.match(d("message").textContent, /did not confirm this dedicated create[\s\S]*same slot, name and limit/);
+  assert.equal(el("operation").value, "");
+  // The matching receipt selects the Create for the existing first key, readiness and reader steps.
+  ctx.responses.push(answer(good));
+  await d("submit").click();
+  assert.deepEqual(plain(ctx.calls.at(-1)), request);
+  assert.equal(ctx.calls.length, 3);
+  assert.equal(el("operation").value, S1.operation_id);
+  assert.equal(el("operation-status").textContent, "Create tenant: Reserved, waiting for cloud execution");
+  const done = d("message").textContent;
+  for (const part of ["Recorded. The server added the tenant now, without a route.", `Tenant ID ${T}`, `Operation ID ${S1.operation_id}`,
+    `Writer app ${S1.writer_app}; reader app ${S1.reader_app} (a separate app) with 1 to 3 replicas.`, "Vector limit: 1000000.",
+    `Reader request ${S1.reader_operation_id} is not recorded yet; the controller records it after the writer's readiness is verified.`,
+    "Nothing was launched or routed.", "selected under Dedicated ACA provisioning",
+    "Next step: wait for the controller to verify the writer"]) assert.ok(done.includes(part), part);
+  assert.doesNotMatch(done, /\b(running|serving|ready)\b/i);
+  assert.deepEqual([d("profile").value, d("name").value, d("max-vectors").value], ["", "", ""]);
+  assert.ok(el("operation-facts").children.some((row) => row.children[0].textContent === "Dedicated apps"));
+  assert.match(el("delivery-help").textContent, /^No credential issued yet/);
+  // Until the controller records the reader request, there is nothing to review or replay.
+  assert.deepEqual([el("dedicated-reader").hidden, el("dedicated-reader").disabled], [true, true]);
+  // A lost answer resent with the same slot, name and limit returns the same operation.
+  choose(S1); type("name", "Acme é");
+  ctx.responses.push(answer(recorded, true));
+  await d("submit").click();
+  assert.match(d("message").textContent, /^Already recorded earlier with this slot, name and limit: the server returned the same operation and created no second tenant\./);
+  assert.ok(d("message").textContent.includes(`Reader request ${S1.reader_operation_id} is recorded. Recorded or approved does not mean the reader app runs or serves.`));
+  assert.deepEqual([el("dedicated-reader").hidden, el("dedicated-reader").disabled], [false, false]);
+  // Another name for a used slot is refused.
+  choose(S1); type("name", "Someone else");
+  ctx.responses.push(fail(409, "operation_request_conflict"));
+  await d("submit").click();
+  assert.match(d("message").textContent, /already used with a different tenant name or vector limit/);
+  assert.equal(d("name").value, "Someone else");
+  // A late answer after signing out is dropped.
+  choose(S2); type("name", "Late");
+  ctx.responses.push(() => { tools.disconnect(); return answer(created(S2, { name: "Late" })); });
+  await d("submit").click();
+  assert.deepEqual([d("message").textContent, el("operation").value], ["", ""]);
+  // Only the planned body ever reaches the server: no shared tenant route, no query, no other fields.
+  assert.deepEqual(ctx.calls.map((c) => [c.method, c.path, Object.keys(c.body)]),
+    Array.from({ length: 6 }, () => ["POST", "/v1/admin/tenant-deployments", ["dedicated_profile", "name"]]));
+
+  // ---- Review and idempotently replay the controller's recorded reader request on its selected Create ----
+  signIn(capsFor([S1, S2]));
+  assert.ok(el("dedicated-reader").hidden && el("dedicated-reader").disabled);
+  // Not recorded yet: the controller records it after the writer's readiness is verified, so nothing is offered.
+  el("operation").value = S1.operation_id; el("operation").input();
+  ctx.responses.push({ operation: good });
+  await el("check").click();
+  assert.deepEqual([el("dedicated-reader").hidden, el("dedicated-reader").disabled], [true, true]);
+  ctx.responses.push({ operation: recorded });
+  await el("check").click();
+  assert.deepEqual([el("dedicated-reader").hidden, el("dedicated-reader").disabled], [false, false]);
+  // A draft in the reader form is never overwritten.
+  const calls = ctx.calls.length;
+  el("readers-max").value = "5";
+  await el("dedicated-reader").click();
+  assert.equal(el("readers-max").value, "5");
+  assert.match(el("readers-message").textContent, /already holds a different draft[\s\S]*nothing was filled in/);
+  el("readers-max").value = "";
+  el("reader-text").value = "manual profile";
+  await el("dedicated-reader").click();
+  assert.deepEqual([el("reader-text").value, el("readers-tenant").value], ["manual profile", ""]);
+  el("reader-text").value = "";
+  const READER_FORM = ["readers-tenant", "readers-mode", "readers-routing", "readers-origin", "readers-request-id", "readers-min", "readers-max",
+    "reader-identity", "reader-client", "reader-domain", "reader-capacity"];
+  const filled = { "readers-tenant": T, "readers-mode": "present", "readers-routing": "writer_only", "readers-origin": "", "readers-request-id": K1,
+    "readers-min": "1", "readers-max": "3", "reader-identity": identity.resource_id, "reader-client": identity.client_id, "reader-domain": domain,
+    "reader-capacity": "1073741824" };
+  await el("dedicated-reader").click();
+  assert.deepEqual(Object.fromEntries(READER_FORM.map((id) => [id, el(id).value])), filled);
+  assert.equal(ctx.calls.length, calls);
+  assert.deepEqual([el("readers-present").hidden, elements["tenant-deployment-readers-form"].open, elements["tenant-deployment-reader-plan-form"].open], [false, true, true]);
+  assert.equal(el("readers-plan-help").textContent, `Planned reader app: ${S1.reader_app} (operation ${S1.reader_operation_id}). Check that the profile names this app before recording.`);
+  const filledMessage = el("readers-message").textContent;
+  for (const part of [`"${S1.label}"`, `tenant ${T}`, S1.reader_app, "1 to 3 replicas", "Nothing was sent.", "The controller recorded this reader request",
+    "Prepare reader profile", "Record reader request", "replays that same recorded request", "Approve first reader plan",
+    "does not start the reader app or route customers"]) assert.ok(filledMessage.includes(part), part);
+  // Filling again with nothing different changes nothing.
+  await el("dedicated-reader").click();
+  assert.deepEqual(Object.fromEntries(READER_FORM.map((id) => [id, el(id).value])), filled);
+
+  // The existing Prepare -> Record (the same request the server may already hold) -> Approve chain, without retyping.
+  const appId = (name) => `/subscriptions/12345678-1234-1234-1234-123456789abc/resourceGroups/rg/providers/Microsoft.App/containerApps/${name}`;
+  const endpoint = `https://${S1.reader_app}.internal.${domain}`, bounds = { min_replicas: 1, max_replicas: 3 };
+  const body = { request_id: K1, identity, environment_default_domain: domain, ...bounds, capacity_bytes: 1073741824 };
+  const storage = { kind: "storage_target", content: { client_id: identity.client_id } };
+  const reader = JSON.stringify({ schema: "vlite.reader-profile/1-aca-internal", reader_app_id: appId(S1.reader_app),
+    resources: [{ id: appId(S1.reader_app), ownership: "owned", body: { identity: { type: "UserAssigned", userAssignedIdentities: { [identity.resource_id]: {} } } } }],
+    tenant_id: T, endpoint, files: [{ kind: "reader_apply", content: { capacity_bytes: body.capacity_bytes } }, storage, storage] });
+  const scaling = JSON.stringify({ schema: "vlite.reader-scaling/1", reader_app_id: appId(S1.reader_app), ...bounds });
+  const digests = { reader_profile: nodeSha(reader), scaling_rule: nodeSha(scaling) };
+  const submission = { idempotency_key: K1, contents: [reader, scaling],
+    request: { kind: "set_readers", tenant_id: T, fleet: { state: "present", ...bounds, ...digests, read_routing: "writer_only" } } };
+  const plan = { stage: "reader_plan", reader_operation_id: S1.reader_operation_id, submission,
+    approval_draft: { deployment_id: "blue", generation: 1, approval: { tenant_id: T, reader_app_id: appId(S1.reader_app), ...digests, identity, endpoint } },
+    expected_writer_projection: { role: "writer", deployment_id: "blue", projection_sha256: RC } };
+  ctx.responses.push({ operation_id: S1.operation_id, tenant_id: T, reader_plan: plan });
+  await el("reader-plan").click();
+  assert.deepEqual(plain(ctx.calls.at(-1)), { method: "POST", path: `/v1/admin/tenant-deployment-operations/${S1.operation_id}/reader-plan`, body,
+    options: { data: false, inspectorSummary: { action: "reader-plan", operation: S1.operation_id } } });
+  assert.deepEqual([el("reader-text").value, el("scaling-text").value], [reader, scaling]);
+  // Filling again after Prepare keeps the prepared documents.
+  await el("dedicated-reader").click();
+  assert.deepEqual([el("reader-text").value, el("scaling-text").value], [reader, scaling]);
+  const readerStatus = { operation_id: S1.reader_operation_id, kind: "set_readers", tenant_id: T, phase: "accepted", next_step: "x",
+    operation_generation: 1, lifecycle_generation: 1, receipt_digest: null, created_unix_ms: 0, desired: { kind: "set_readers", fleet: submission.request.fleet },
+    observed: { reserved: false, routed: false, terminal: false, cancellation_requested: false, release_pending: false, journal_steps: 0, uncertain_steps: 0 } };
+  ctx.responses.push({ duplicate: true, operation: readerStatus }, { operations: [], next_after: null });
+  await el("readers").click();
+  assert.deepEqual(plain(ctx.calls.at(-2)).body, submission);
+  assert.match(el("readers-message").textContent, /^Reused the same operation\.\n/);
+  assert.equal(el("approve-readers").hidden, false);
+  const receipt = { operation_id: S1.operation_id, reader_operation_id: S1.reader_operation_id, tenant_id: T, deployment_id: "blue", generation: 1, ...digests, duplicate: false };
+  ctx.responses.push({ reader_approval: receipt });
+  await el("approve-readers").click();
+  assert.match(ctx.confirms.at(-1), /^Approve the first reader plan/);
+  assert.deepEqual(plain(ctx.calls.at(-1)), { method: "POST", path: `/v1/admin/tenant-deployment-operations/${S1.operation_id}/approve-readers`,
+    body: { reader: body, reader_operation_id: S1.reader_operation_id, writer_projection_sha256: RC, approval_draft: plan.approval_draft },
+    options: { data: false, inspectorSummary: { action: "approve-readers", operation: S1.operation_id } } });
+  assert.equal(el("readers-message").textContent, `Approved first reader plan ${S1.reader_operation_id}. No app was deployed or route changed.`);
+
+  // Not offered for a Create whose reader request is not recorded, whose apps differ from its slot, that ended or is being
+  // cancelled, or whose slot is no longer listed.
+  for (const op of [good, { ...recorded, dedicated_aca: acaOf(S2, true) }, { ...recorded, dedicated_aca: undefined },
+    { ...recorded, phase: "cancelled", observed: { ...recorded.observed, terminal: true } }, { ...recorded, phase: "cancelling" },
+    { ...recorded, observed: { ...recorded.observed, cancellation_requested: true } }, { ...recorded, tenant_id: null }]) {
+    el("operation").value = S1.operation_id; el("operation").input();
+    ctx.responses.push({ operation: op });
+    await el("check").click();
+    assert.deepEqual([el("dedicated-reader").hidden, el("dedicated-reader").disabled], [true, true], JSON.stringify(op));
+  }
+  signIn(capsFor([S2]));
+  el("operation").value = S1.operation_id; el("operation").input();
+  ctx.responses.push({ operation: recorded });
+  await el("check").click();
+  assert.deepEqual([el("dedicated-reader").hidden, el("dedicated-reader").disabled], [true, true]);
+  tools.disconnect();
+  assert.deepEqual([el("dedicated-reader").hidden, d("create").hidden], [true, true]);
+  // The shared create keeps its own route and body (covered above); the dedicated form never stores anything in the tab.
+  assert.equal([...session.keys()].some((key) => /dedicated|profile/i.test(key)), false);
 }

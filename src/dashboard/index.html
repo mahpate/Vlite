@@ -735,6 +735,18 @@
     <p>Zero prevents vector growth. This limit covers all collections in the tenant. Larger u64 limits require a direct API client.</p>
     <button id="tenant-create" type="button" data-admin data-feature="tenants">Create tenant</button>
     </details>
+    <details id="tenant-dedicated-create" hidden>
+    <summary>Create a dedicated tenant (its own ACA writer and reader)</summary>
+    <p>Uses a slot your server operator prepared for your account: a writer app and a separate reader app on Azure Container Apps. Choose a slot, name the tenant and, if you want, set a lower vector limit. Each slot creates one tenant.</p>
+    <p id="tenant-dedicated-status" class="td-message" role="status" aria-live="polite"></p>
+    <label>Prepared slot<select id="tenant-dedicated-profile" data-admin aria-describedby="tenant-dedicated-help"></select></label>
+    <dl id="tenant-dedicated-facts" class="tenant-deployment-facts" hidden></dl>
+    <label>Tenant name (required, 1..64 UTF-8 bytes; no control characters)<input id="tenant-dedicated-name" data-admin maxlength="64" autocomplete="off"></label>
+    <label>Vector limit (optional: a whole number above 0, at most the slot's ceiling; blank uses the slot's setting)<input id="tenant-dedicated-max-vectors" data-admin inputmode="numeric" autocomplete="off" placeholder="Slot setting"></label>
+    <p id="tenant-dedicated-help" class="field-help">Confirm to reserve the tenant without routing traffic. If the response is lost, retry with the same slot, name and limit. After the writer passes its readiness check, the controller records the reader request. Each app still needs separate approval. Track the selected request under <strong>Dedicated ACA provisioning</strong>.</p>
+    <button id="tenant-dedicated-submit" data-admin type="button">Create dedicated tenant</button>
+    <p id="tenant-dedicated-message" class="td-message" role="status" aria-live="polite"></p>
+    </details>
     <details id="tenant-manage">
     <summary>Manage an existing tenant</summary>
     <label>Tenant ID to manage (32 hexadecimal characters; copy from the list)<input id="tenant-id" maxlength="32" pattern="[0-9a-fA-F]{32}" spellcheck="false"></label>
@@ -772,6 +784,7 @@
         <button id="tenant-deployment-writer-review" data-admin type="button" class="secondary" aria-describedby="tenant-deployment-operation-help" hidden>Review writer configuration</button>
         <button id="tenant-deployment-capacity-review" data-admin type="button" class="secondary" aria-describedby="tenant-deployment-operation-help" hidden>Review writer storage</button>
         <button id="tenant-deployment-compute-review" data-admin type="button" class="secondary" aria-describedby="tenant-deployment-operation-help" hidden>Check writer compute quota</button>
+        <button id="tenant-deployment-dedicated-reader" data-admin type="button" class="secondary" aria-describedby="tenant-deployment-operation-help" hidden disabled>Use its recorded reader settings</button>
         <button id="tenant-deployment-cancel" data-admin type="button" class="danger" aria-describedby="tenant-deployment-operation-help">Cancel operation</button>
       </div>
       <p id="tenant-deployment-operation-help" class="field-help">Sign in to use this.</p>
@@ -883,7 +896,7 @@
         <label>Fewest readers (0 or more)<input id="tenant-deployment-readers-min" data-admin inputmode="numeric" autocomplete="off"></label>
         <label>Most readers (1 or more, at least the fewest)<input id="tenant-deployment-readers-max" data-admin inputmode="numeric" autocomplete="off"></label>
         <label>Where searches go<select id="tenant-deployment-readers-routing" data-admin><option value="writer_only">Writer only (recommended; readers stand by)</option><option value="readers">Readers (production routing not yet available)</option></select></label>
-        <details>
+        <details id="tenant-deployment-reader-plan-form">
           <summary>Prepare the first reader profile from the writer</summary>
           <p class="field-help">Select the original Create operation above. After the encrypted writer publishes its first backup, the original administrator can fill both empty documents below. Keep reads on the writer and choose at least one reader. Leave the planned UUID blank to generate one.</p>
           <label>Reader managed identity resource ID<input id="tenant-deployment-reader-identity" data-admin autocomplete="off" spellcheck="false"></label>

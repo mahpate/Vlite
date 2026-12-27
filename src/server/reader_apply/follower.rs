@@ -150,6 +150,50 @@ impl ReaderApplyConfig {
     }
 }
 
+/// Keep the acquisition version through rollover, deferred cleanup and
+/// shutdown. A later pin at the same path is not ours to release.
+enum HeldPin {
+    Record(String),
+    Isolated(String),
+    Strict(cloud::ReaderPin),
+}
+
+impl HeldPin {
+    fn acquire(
+        sets: &Sets,
+        config: &ReaderApplyConfig,
+        set: &str,
+        reason: &str,
+        now: u64,
+    ) -> Result<Self, ApiError> {
+        if !config.isolated_pins {
+            return Ok(Self::Record(
+                sets.pin(set, reason, PinKind::Operation, now)?.id,
+            ));
+        }
+        if config.enrollment_target.is_some() {
+            return sets
+                .pin_reader_versioned(set, reason, now)
+                .map(Self::Strict);
+        }
+        Ok(Self::Isolated(sets.pin_reader(set, reason, now)?.id))
+    }
+
+    fn id(&self) -> &str {
+        match self {
+            Self::Record(id) | Self::Isolated(id) => id,
+            Self::Strict(held) => &held.pin.id,
+        }
+    }
+
+    fn confirm(&self, sets: &Sets, baseline: &Record) -> Result<(), ApiError> {
+        if let Self::Strict(held) = self {
+            sets.confirm_reader_pin(baseline, held)?;
+        }
+        Ok(())
+    }
+}
+
 struct State {
     served: usize,
     sealed: Option<(Box<SealedCut>, Arc<()>)>,
@@ -158,9 +202,9 @@ struct State {
     record: Record,
     manifest: Manifest,
     ha: Option<HaIdentity>,
-    pin: String,
+    pin: HeldPin,
     reset_standby: bool,
-    retired_pins: Vec<(String, String)>,
+    retired_pins: Vec<(String, HeldPin)>,
 }
 
 struct Follower {
@@ -454,10 +498,17 @@ impl ReaderApply {
         let reason = pin_reason(replica);
         let isolated = config.isolated_pins;
         if isolated {
-            for (set, pin) in sets.reader_pins()? {
-                if pin.reason == reason {
-                    sets.release_reader(&set, &pin.id)?;
+            for held in sets.listed_reader_pins()? {
+                if held.pin.reason == reason {
+                    if strict_record.is_some() {
+                        sets.release_reader_version(&held)?;
+                    } else {
+                        sets.release_reader(&held.set_id, &held.pin.id)?;
+                    }
                 }
+            }
+            if strict_record.is_some() {
+                sets.check_reader_release(&chosen.set_id, &reason, now)?;
             }
         } else {
             for record in listing
@@ -471,11 +522,7 @@ impl ReaderApply {
                 }
             }
         }
-        let pin = if isolated {
-            sets.pin_reader(&chosen.set_id, &reason, now)?
-        } else {
-            sets.pin(&chosen.set_id, &reason, PinKind::Operation, now)?
-        };
+        let pin = HeldPin::acquire(&sets, &config, &chosen.set_id, &reason, now)?;
         let dirs = slot_dirs(&config);
         let enrolled = (|| {
             for dir in &dirs {
@@ -503,7 +550,7 @@ impl ReaderApply {
             let key = config.encryption_key.as_ref();
             let fetched = sets.fetch_with_key(
                 &chosen.set_id,
-                &pin.id,
+                pin.id(),
                 &dirs[0],
                 config.capacity_bytes,
                 key,
@@ -591,6 +638,7 @@ impl ReaderApply {
                     }
                 }
                 target.validate(&config.target_file)?;
+                pin.confirm(&sets, &fetched.record)?;
                 target.recheck(&sets, head.expect("strict head validated"))?;
             }
             Ok((fetched, sequence))
@@ -599,7 +647,7 @@ impl ReaderApply {
             Ok(value) => value,
             Err(error) => {
                 clean_slots(&dirs);
-                release(&sets, isolated, &chosen.set_id, &pin.id, now);
+                release(&sets, &chosen.set_id, &pin, now);
                 return Err(error);
             }
         };
@@ -612,17 +660,17 @@ impl ReaderApply {
         let recovering = authority.as_ref().is_some_and(|observed| {
             observed.record.phase == crate::server::authority::Phase::Recovering
         });
-        let pinned = PinnedSet::new(&chosen.set_id, &pin.id);
+        let pinned = PinnedSet::new(&chosen.set_id, pin.id());
         if recovering {
             progress.record_unconfirmed(sequence, epoch, pinned);
         } else if !progress.publish_generation(sequence, epoch, anchor, now, Some(pinned)) {
             clean_slots(&dirs);
-            release(&sets, isolated, &chosen.set_id, &pin.id, now);
+            release(&sets, &chosen.set_id, &pin, now);
             return Err(clock_invalid());
         }
         if config.enrollment_target.is_some() && progress.freshness(progress.observation()).stale {
             clean_slots(&dirs);
-            release(&sets, isolated, &chosen.set_id, &pin.id, now);
+            release(&sets, &chosen.set_id, &pin, now);
             return Err(error(
                 "reader_apply_stale",
                 "strict enrollment consumed its freshness bound",
@@ -630,7 +678,7 @@ impl ReaderApply {
         }
         let mut event = json!({
             "event":"reader_apply_enrolled","set_id":chosen.set_id,
-            "sequence":sequence,"pin_id":pin.id
+            "sequence":sequence,"pin_id":pin.id()
         });
         if let Some(target) = &config.enrollment_target {
             event["epoch"] = json!(target.epoch);
@@ -653,7 +701,7 @@ impl ReaderApply {
                     record: fetched.record,
                     manifest: fetched.manifest,
                     ha: authority.and(fetched.ha),
-                    pin: pin.id,
+                    pin,
                     reset_standby: false,
                     retired_pins: Vec::new(),
                 }),
@@ -729,11 +777,11 @@ impl Drop for ReaderApply {
     }
 }
 
-fn release(sets: &Sets, isolated: bool, set: &str, pin: &str, now: u64) -> bool {
-    let released = if isolated {
-        sets.release_reader(set, pin)
-    } else {
-        sets.release(set, pin, now)
+fn release(sets: &Sets, set: &str, pin: &HeldPin, now: u64) -> bool {
+    let released = match pin {
+        HeldPin::Record(id) => sets.release(set, id, now),
+        HeldPin::Isolated(id) => sets.release_reader(set, id),
+        HeldPin::Strict(held) => sets.release_reader_version(held),
     };
     match released {
         Ok(_) => {
@@ -741,7 +789,7 @@ fn release(sets: &Sets, isolated: bool, set: &str, pin: &str, now: u64) -> bool 
                 "info",
                 "reader_apply",
                 json!({
-                    "event":"reader_apply_pin_released","set_id":set,"pin_id":pin
+                    "event":"reader_apply_pin_released","set_id":set,"pin_id":pin.id()
                 })
                 .to_string(),
             );
@@ -794,7 +842,7 @@ impl Follower {
             || Some(&archive.manifest.authority) != state.ha.as_ref()
             || self
                 .sets
-                .pinned_record(&head.set_id, &state.pin)?
+                .pinned_record(&head.set_id, state.pin.id())?
                 .manifest_sha256
                 != head.manifest_sha256
             || self.sets.read_authority()?.as_ref() != Some(authority)
@@ -885,12 +933,13 @@ impl Follower {
         } else {
             self.progress.applied().0
         };
-        let pin = if self.config.isolated_pins {
-            self.sets.pin_reader(&head.set_id, &self.pin_reason, now)?
-        } else {
-            self.sets
-                .pin(&head.set_id, &self.pin_reason, PinKind::Operation, now)?
-        };
+        let pin = HeldPin::acquire(
+            &self.sets,
+            &self.config,
+            &head.set_id,
+            &self.pin_reason,
+            now,
+        )?;
         let standby = 1 - state.served;
         // A failed fetch may leave an incomplete standby. The next ordinary
         // follow must restore it from the intact served generation first.
@@ -909,7 +958,7 @@ impl Follower {
             let key = self.config.encryption_key.as_ref();
             let fetched = self.sets.fetch_with_key(
                 &head.set_id,
-                &pin.id,
+                pin.id(),
                 dir,
                 self.config.capacity_bytes,
                 key,
@@ -975,7 +1024,7 @@ impl Follower {
                 if !matches_cut(&next, cut)
                     || self
                         .sets
-                        .pinned_record(&head.set_id, &pin.id)?
+                        .pinned_record(&head.set_id, pin.id())?
                         .manifest_sha256
                         != head.manifest_sha256
                 {
@@ -990,13 +1039,14 @@ impl Follower {
             if let Some(target) = &self.config.enrollment_target {
                 target.validate(&self.config.target_file)?;
             }
+            pin.confirm(&self.sets, &fetched.record)?;
             let current = self.sets.read_authority()?.ok_or_else(refused)?;
             if &current != authority
                 && !(cut.is_some()
                     && sealed_handoff_became_ready(authority, &current)
                     && self
                         .sets
-                        .pinned_record(&head.set_id, &pin.id)?
+                        .pinned_record(&head.set_id, pin.id())?
                         .manifest_sha256
                         == head.manifest_sha256
                     && self.sets.read_authority()?.as_ref() == Some(&current))
@@ -1006,7 +1056,7 @@ impl Follower {
                     "authority moved during rollover preparation",
                 ));
             }
-            let pinned = Some(PinnedSet::new(&head.set_id, &pin.id));
+            let pinned = Some(PinnedSet::new(&head.set_id, pin.id()));
             service
                 .swap_reader_generation_with(next, || {
                     if !self.progress.publish_generation(
@@ -1028,32 +1078,20 @@ impl Follower {
         let (fetched, sequence, sealed) = match prepared {
             Ok(value) => value,
             Err(error) => {
-                if !release(
-                    &self.sets,
-                    self.config.isolated_pins,
-                    &head.set_id,
-                    &pin.id,
-                    now,
-                ) {
-                    state.retired_pins.push((head.set_id.clone(), pin.id));
+                if !release(&self.sets, &head.set_id, &pin, now) {
+                    state.retired_pins.push((head.set_id.clone(), pin));
                 }
                 return Err(error);
             }
         };
         let old_set = std::mem::replace(&mut state.record, fetched.record).set_id;
-        let old_pin = std::mem::replace(&mut state.pin, pin.id);
+        let old_pin = std::mem::replace(&mut state.pin, pin);
         state.manifest = fetched.manifest;
         state.ha = fetched.ha;
         state.served = standby;
         state.sealed = sealed;
         state.strict_head = self.config.enrollment_target.as_ref().map(|_| head.clone());
-        if !release(
-            &self.sets,
-            self.config.isolated_pins,
-            &old_set,
-            &old_pin,
-            now,
-        ) {
+        if !release(&self.sets, &old_set, &old_pin, now) {
             state.retired_pins.push((old_set, old_pin));
         }
         log_stderr(
@@ -1071,20 +1109,14 @@ impl Follower {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         self.release_retired(&mut state, now);
         if !state.released {
-            state.released = release(
-                &self.sets,
-                self.config.isolated_pins,
-                &state.record.set_id,
-                &state.pin,
-                now,
-            );
+            state.released = release(&self.sets, &state.record.set_id, &state.pin, now);
         }
     }
 
     fn release_retired(&self, state: &mut State, now: u64) {
         state
             .retired_pins
-            .retain(|(set, pin)| !release(&self.sets, self.config.isolated_pins, set, pin, now));
+            .retain(|(set, pin)| !release(&self.sets, set, pin, now));
     }
 
     fn step(&self, service: &Service, now: u64) -> Step {
@@ -1326,6 +1358,9 @@ impl Follower {
                     "the archive head moved backwards",
                 ));
             }
+            // Pin I/O must precede the last authority read; a transfer can
+            // leave the old set published and its pin intact.
+            state.pin.confirm(&self.sets, &state.record)?;
             if let Some(target) = &self.config.enrollment_target
                 && let Some(advanced) = target
                     .concurrent_checkpoint(&self.sets, head.expect("strict head validated"))?
@@ -1364,6 +1399,7 @@ impl Follower {
             if let Some(target) = &self.config.enrollment_target {
                 // A retry must extend the installed head, not its predecessor.
                 state.strict_head = head.cloned();
+                state.pin.confirm(&self.sets, &state.record)?;
                 if let Some(advanced) = target
                     .concurrent_checkpoint(&self.sets, head.expect("strict head validated"))?
                 {
@@ -1412,13 +1448,7 @@ impl Follower {
                     } else {
                         error.code.into()
                     });
-                state.released = release(
-                    &self.sets,
-                    self.config.isolated_pins,
-                    &state.record.set_id,
-                    &state.pin,
-                    now,
-                );
+                state.released = release(&self.sets, &state.record.set_id, &state.pin, now);
                 Step::Failed
             }
         }

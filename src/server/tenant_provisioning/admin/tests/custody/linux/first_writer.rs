@@ -8,6 +8,7 @@ use crate::server::{
 use seed::custody::first_writer::{Admission, Outcome, Request, capacity};
 
 mod activation;
+mod dedicated;
 
 #[test]
 fn bootstrap_writer_is_an_explicit_file_only_operator_command() {
@@ -255,12 +256,15 @@ fn prepare_pending(
     let transfer = transfer_decision(&intent, &review(StatusReview::Seed)["acknowledgement"]);
     write("transfer", &transfer);
     watch.poll(d, Some(log)).unwrap();
-    let config = configuration_decision(
+    let mut config = configuration_decision(
         &intent,
         &grant.to_string(),
         &transfer.to_string(),
         &review(StatusReview::Writer),
     );
+    if !d.dedicated_aca_profiles.is_empty() {
+        config["watch_capacity"] = json!(true);
+    }
     write("configuration", &config);
     watch.poll(d, Some(log)).unwrap();
     let approval = d
@@ -1822,19 +1826,24 @@ fn issue_with_validator(
         .enable_all()
         .build()
         .unwrap();
-    let op = &Operations::operation_id("admin_token", name);
-    let mut input = request_for("admin_token", name, |p| {
-        bound_installer(p, op);
-        installer_share(p, name, "account", name, false);
-    });
-    input["request"]["name"] = json!(name);
-    let (status, created) = rt.block_on(rest.call(
-        "POST",
-        "/v1/admin/tenant-deployments?reader_trust=true",
-        Some(input),
-    ));
-    assert_eq!(status, StatusCode::ACCEPTED, "{created}");
-    assert!(created["reader_trust"].is_object());
+    let op = &if d.dedicated_aca_profiles.is_empty() {
+        let op = Operations::operation_id("admin_token", name);
+        let mut input = request_for("admin_token", name, |p| {
+            bound_installer(p, &op);
+            installer_share(p, name, "account", name, false);
+        });
+        input["request"]["name"] = json!(name);
+        let (status, created) = rt.block_on(rest.call(
+            "POST",
+            "/v1/admin/tenant-deployments?reader_trust=true",
+            Some(input),
+        ));
+        assert_eq!(status, StatusCode::ACCEPTED, "{created}");
+        assert!(created["reader_trust"].is_object());
+        op
+    } else {
+        rt.block_on(dedicated::issue(rest))
+    };
     let intent = d.ops.load(op).unwrap().intent;
     let quote = rt.block_on(rest.status(op));
     let (status, issued) = rt.block_on(rest.action(
@@ -2074,9 +2083,10 @@ fn check_successor_https<R>(
     service: &crate::server::Service,
     mount: &std::path::Path,
     connect: impl Fn(&Target) -> Result<Sets, ApiError>,
+    mut pending_watch: Option<bootstrap_writer::PublicationWatch>,
     approve_reader: impl FnOnce() -> R,
     activate_copy: impl FnOnce((Proof, Route), R) -> activation::Dispatched,
-) -> activation::Dispatched {
+) -> Option<activation::Dispatched> {
     use crate::server::{
         GatewayTrust, GatewayTrustConfig,
         tenant_provisioning::{aca::evidence::https, arm},
@@ -2132,6 +2142,9 @@ fn check_successor_https<R>(
         Valid,
         Activate,
         Moved(usize),
+        OtherReplica,
+        Restarted(usize),
+        Paused(usize),
         Revision,
         Overlong,
         Denied,
@@ -2146,6 +2159,12 @@ fn check_successor_https<R>(
     let mut activate = Some(activate_copy);
     let mut sent = None;
     for case in [
+        Case::OtherReplica,
+        Case::Restarted(2),
+        Case::Restarted(3),
+        Case::Paused(1),
+        Case::Paused(2),
+        Case::Paused(3),
         Case::Valid,
         Case::Activate,
         Case::Moved(2),
@@ -2235,9 +2254,25 @@ fn check_successor_https<R>(
             );
         }
         let origins = Cell::new(0);
+        let paused = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let clock = if matches!(case, Case::Paused(_)) {
+            let paused = paused.clone();
+            let wall = crate::server::serve_mode::unix_ms();
+            arm::Clock::for_test(move || {
+                let elapsed = if paused.load(Ordering::SeqCst) {
+                    runtime::S_CTL_MS
+                } else {
+                    0
+                };
+                Some((wall, std::time::Duration::from_millis(elapsed)))
+            })
+        } else {
+            arm::Clock::default()
+        };
         let result = bootstrap_writer::execute_over(d, None, op, &bytes, &connect, None, || {
             Ok(Probe {
                 http,
+                clock,
                 capture: (case == Case::Activate).then_some(&capture),
                 origin: Box::new(|id, owner, body| {
                     assert_eq!(id, plan["app_resource_id"]);
@@ -2283,7 +2318,22 @@ fn check_successor_https<R>(
                         &found,
                         vec![successor_revision(&live)],
                     )?;
-                    Some((found, inventory))
+                    let name = if case == Case::OtherReplica {
+                        "other"
+                    } else {
+                        "writer-local"
+                    };
+                    let replica = arm::record_successor_replica(
+                        id,
+                        body,
+                        &inventory,
+                        name,
+                        case == Case::Restarted(origins.get()),
+                    )?;
+                    if case == Case::Paused(origins.get()) {
+                        paused.store(true, Ordering::SeqCst);
+                    }
+                    Some((found, inventory, replica))
                 }),
             })
         });
@@ -2306,8 +2356,9 @@ fn check_successor_https<R>(
                             let controller = weak.upgrade().unwrap();
                             Probe {
                                 http: http.clone(),
+                                clock: arm::Clock::default(),
                                 capture: None,
-                                origin: Box::new(move |_, _, body| {
+                                origin: Box::new(move |id, _, body| {
                                     let lock =
                                         controller.seed_lock(&intended.operation_id).unwrap();
                                     assert!(matches!(
@@ -2322,7 +2373,14 @@ fn check_successor_https<R>(
                                         &found,
                                         vec![successor_revision(&live)],
                                     )?;
-                                    Some((found, inventory))
+                                    let replica = arm::record_successor_replica(
+                                        id,
+                                        body,
+                                        &inventory,
+                                        "writer-local",
+                                        false,
+                                    )?;
+                                    Some((found, inventory, replica))
                                 }),
                             }
                         }),
@@ -2393,6 +2451,22 @@ fn check_successor_https<R>(
                 report["proof"],
                 result.as_ref().unwrap()["bootstrap"]["proof"]
             );
+            if !d.dedicated_aca_profiles.is_empty() {
+                dedicated::verify_reader(
+                    d,
+                    &rest,
+                    &rt,
+                    intent,
+                    pending_watch.take().unwrap(),
+                    || {
+                        pending_step("renew_pending").unwrap();
+                    },
+                );
+                assert_eq!(reads.load(Ordering::SeqCst), 3);
+                drop(site);
+                trust.stop();
+                return None;
+            }
         } else if case == Case::Activate {
             sent = Some(activate.take().unwrap()(
                 capture.take().unwrap(),
@@ -2411,6 +2485,8 @@ fn check_successor_https<R>(
             Case::Valid
                 | Case::Activate
                 | Case::Moved(3)
+                | Case::Restarted(3)
+                | Case::Paused(3)
                 | Case::Denied
                 | Case::Listing
                 | Case::Withdrawn
@@ -2422,6 +2498,8 @@ fn check_successor_https<R>(
         );
         if matches!(case, Case::Denied | Case::Listing) {
             assert_eq!(result.unwrap_err().code, "validator_unauthenticated");
+        } else if matches!(case, Case::Paused(_)) {
+            assert_eq!(result.unwrap_err().code, "projection_stale");
         } else if !matches!(case, Case::Valid | Case::Activate) {
             assert_eq!(result.unwrap_err().code, "readiness_unproven", "{case:?}");
         } else {
@@ -2450,7 +2528,7 @@ fn check_successor_https<R>(
         "projection_pending_changed"
     );
     assert_eq!(store.get(&object, 65_536).unwrap().etag, withdrawn);
-    sent.unwrap()
+    sent
 }
 
 fn capacity_trial(measure: &Value, measured: &Value) -> Value {
@@ -4518,6 +4596,12 @@ fn generated_successor_starts_an_encrypted_pending_writer() {
     exercise_create("ordinary", true);
 }
 
+#[test]
+#[ignore = "tests/ha_tenant_installer.py supplies isolated loopback Blob containers"]
+fn dedicated_create_records_one_reader_after_authenticated_writer_readiness() {
+    exercise_create(dedicated::DEPLOYMENT, false);
+}
+
 fn exercise_create(deployment: &str, ordinary: bool) {
     use crate::server::{
         cloud_backup::Cond,
@@ -4535,7 +4619,11 @@ fn exercise_create(deployment: &str, ordinary: bool) {
     let reopen = || {
         let (store, prefix) = connect(&control).unwrap().coordination();
         let (object, operations) = Deployments::names(&prefix, "state.json");
-        lock_admin(Deployments::new(store, &object, &operations), dir.path())
+        let mut d = lock_admin(Deployments::new(store, &object, &operations), dir.path());
+        if deployment == dedicated::DEPLOYMENT {
+            dedicated::configure(&mut d);
+        }
+        d
     };
     let mut rest = fixture_with(false, Some(TOKEN));
     let admin = reopen();
@@ -4897,6 +4985,9 @@ fn exercise_create(deployment: &str, ordinary: bool) {
             );
             std::thread::sleep(std::time::Duration::from_millis(100));
         };
+        // The review record is visible before its final validation releases
+        // the seed lock. Don't race that validation with the first renewal.
+        drop(d.seed_lock(op).unwrap().lock().unwrap());
         assert!(!live_deployment.1.trim().is_empty());
         assert_eq!(
             serde_json::from_slice::<Value>(&live_deployment.0).unwrap()["approval"],
@@ -5431,11 +5522,12 @@ fn exercise_create(deployment: &str, ordinary: bool) {
     launch["schema"] = json!("vlite.local-writer-deployment/2");
     launch["launch"] = json!(image::capacity::PENDING_PROFILE);
     let config_digest = sha256_hex(&fs::read(decision("configuration")).unwrap());
-    let execute_over = |simulated: &crate::server::tenant_provisioning::worker::Simulated,
-                        controller: &str,
-                        upgrade: bool,
-                        during_read: &dyn Fn()| {
-        let mut watch = bootstrap_writer::capacity_watch::Watch::new(config_digest.clone());
+    let capacity_watch = || bootstrap_writer::capacity_watch::Watch::new(config_digest.clone());
+    let poll_over = |watch: &mut bootstrap_writer::capacity_watch::Watch,
+                     simulated: &worker::Simulated,
+                     controller: &str,
+                     upgrade: bool,
+                     during_read: &dyn Fn()| {
         let mut tick = || {
             watch.poll_over(
                 &d,
@@ -5459,6 +5551,16 @@ fn exercise_create(deployment: &str, ordinary: bool) {
         }
         tick()
     };
+    let execute_over =
+        |simulated: &worker::Simulated, controller: &str, upgrade: bool, during_read: &dyn Fn()| {
+            poll_over(
+                &mut capacity_watch(),
+                simulated,
+                controller,
+                upgrade,
+                during_read,
+            )
+        };
     let execute = |simulated: &worker::Simulated, controller: &str, upgrade: bool| {
         execute_over(simulated, controller, upgrade, &|| {})
     };
@@ -5506,27 +5608,37 @@ fn exercise_create(deployment: &str, ordinary: bool) {
         );
         assert!(d.ops.get(&dispatch_name).unwrap().is_none());
     }
-    let attempt = |found: Option<&Value>| {
+    let mut pending_watch = None;
+    let mut attempt = |found: Option<&Value>| {
         renew_now().unwrap();
+        let lose_reply = deployment == dedicated::DEPLOYMENT && found.is_none();
         crate::server::tenant_provisioning::arm::record_successor_attempt(
             &intent,
             desired,
             &archive.writer_identities[0],
             found,
+            lose_reply,
             |simulated, controller| {
                 let before = etag();
-                assert!(
-                    execute_over(simulated, controller, found.is_none(), &|| {
-                        let event = log.tail(1).unwrap().pop().unwrap();
-                        assert_eq!(event["action"], "bootstrap-writer-deliver");
-                        assert_eq!(
-                            event["decision_sha256"],
-                            sha256_hex(&fs::read(decision("deployment")).unwrap())
-                        );
-                        renew_now().unwrap();
-                    })
-                    .unwrap()
-                );
+                let mut watch = capacity_watch();
+                let result = poll_over(&mut watch, simulated, controller, found.is_none(), &|| {
+                    let event = log.tail(1).unwrap().pop().unwrap();
+                    assert_eq!(event["action"], "bootstrap-writer-deliver");
+                    assert_eq!(
+                        event["decision_sha256"],
+                        sha256_hex(&fs::read(decision("deployment")).unwrap())
+                    );
+                    renew_now().unwrap();
+                });
+                if lose_reply {
+                    assert_eq!(result.unwrap_err().code, "writer_key_delivery_unconfirmed");
+                    // Keep the same refused capacity watcher and the consumed
+                    // delivery intent. Only authenticated observation may follow.
+                    pending_watch =
+                        Some(bootstrap_writer::PublicationWatch::with_capacity(op, watch));
+                } else {
+                    assert!(result.unwrap());
+                }
                 assert_ne!(etag(), before);
             },
         )
@@ -5585,8 +5697,10 @@ fn exercise_create(deployment: &str, ordinary: bool) {
     live_scratch.close().unwrap();
     fs::remove_file(preflight).unwrap();
     let delivery_intent = d.ops.get(&dispatch_name).unwrap().unwrap();
-    let found = successor_app(&intent, desired);
-    assert!(attempt(Some(&found)).is_none());
+    if deployment != dedicated::DEPLOYMENT {
+        let found = successor_app(&intent, desired);
+        assert!(attempt(Some(&found)).is_none());
+    }
     assert_eq!(d.ops.get(&dispatch_name).unwrap().unwrap(), delivery_intent);
     assert!(
         sent["properties"]["template"]
@@ -5791,6 +5905,26 @@ fn exercise_create(deployment: &str, ordinary: bool) {
             assert_eq!(serving.record.epoch, 2);
             assert_eq!(serving.record.base, before.base);
             assert_eq!(serving.record.head.as_ref().unwrap().sequence, 1);
+            if deployment == dedicated::DEPLOYMENT {
+                assert!(
+                    check_successor_https(
+                        &d,
+                        &intent,
+                        &probe,
+                        &writer["bootstrap"]["plan"],
+                        service,
+                        mount,
+                        connect,
+                        pending_watch.take(),
+                        || panic!("approval must be explicit"),
+                        |_, _| panic!("must not activate"),
+                    )
+                    .is_none()
+                );
+                assert_eq!(d.ops.get(&dispatch_name).unwrap().unwrap(), delivery_intent);
+                advanced = Some(serving.record);
+                return;
+            }
             assert!(plan(&launch).is_err(), "no second launch after a claim");
             let decision = seed::custody::first_writer::LocalTransfer::read(&custody, op)
                 .unwrap()
@@ -6282,6 +6416,7 @@ fn exercise_create(deployment: &str, ordinary: bool) {
                 service,
                 mount,
                 connect,
+                None,
                 approve_first,
                 |proof, (resolved, verified)| {
                     activation::first_reader(
@@ -6297,7 +6432,8 @@ fn exercise_create(deployment: &str, ordinary: bool) {
                         &exact_plan["bootstrap"],
                     )
                 },
-            );
+            )
+            .expect("activation exercise");
             // Withdrawn: the scheduler refuses, writing nothing.
             let withdrawn = etag();
             assert_eq!(approve(&approval).1["error"]["code"], "readiness_unproven");
@@ -6428,6 +6564,9 @@ fn exercise_create(deployment: &str, ordinary: bool) {
             advanced = Some(reopened.read_authority().unwrap().unwrap().record);
         },
         |db| {
+            if deployment == dedicated::DEPLOYMENT {
+                return;
+            }
             let probe = db.collection(&format!("t{tenant}__probe")).unwrap();
             assert_eq!(probe.get(1).unwrap().unwrap().vector, [1.0, 0.0]);
         },

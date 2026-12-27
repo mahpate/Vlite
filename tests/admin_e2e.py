@@ -925,6 +925,7 @@ def exercise_tenant_deployments(browser):
     fake = TenantDeploymentApi()
     context, page, errors = mocked_page(browser, fake)
     control(page, "#tenants")
+    expect(page.locator("#tenant-dedicated-create")).to_be_hidden()
     expect(page.locator("#workspace-subtabs [role=tab]")).to_have_text(
         ["Users", "API keys", "Tenants", "Admin tokens", "Audit log"])
     for selector in ("#tenant-shared-create", "#tenant-manage", "#admin-tenant-deployments",
@@ -1079,7 +1080,8 @@ class TenantDeploymentWriteApi(TenantDeploymentApi):
             f"{DEPLOY_SUBMIT}/{tenant}/{'readers' if request['kind'] == 'set_readers' else 'retire'}")
         if len(set(digests)) != len(digests) or set(digests) != referenced or path != expected_path:
             return self.error(400, "operation_request_invalid")
-        fingerprint = (path, repr(request), tuple(sorted(contents)))
+        # The server hashes the typed payload, not the order of JSON object fields.
+        fingerprint = (path, json.dumps(request, sort_keys=True), tuple(sorted(contents)))
         if body["idempotency_key"] in self.keys:
             known, operation = self.keys[body["idempotency_key"]]
             if known != fingerprint:
@@ -1243,17 +1245,81 @@ def confirm_all(page, *expected, accept=True):
     confirm(page, expected[-1], accept=accept)
 
 
-def deployment_overflow(page):
+def deployment_overflow(page, selector="#admin-tenant-deployments"):
     for width, height in ((1280, 900), (768, 1000), (390, 844)):
         page.set_viewport_size({"width": width, "height": height})
-        control(page, "#admin-tenant-deployments")
-        overflow = page.evaluate("""() => {
-            const card = document.querySelector('#admin-tenant-deployments');
+        overflow = control(page, selector).evaluate("""card => {
             return { page: document.documentElement.scrollWidth - document.documentElement.clientWidth,
                      card: card.scrollWidth - card.clientWidth };
         }""")
         assert overflow["page"] <= 0 and overflow["card"] <= 0, (width, overflow)
     page.set_viewport_size({"width": 1280, "height": 900})
+
+
+def exercise_dedicated_create(browser):
+    key = "abcdef01-2345-4678-8abc-0123456789ab"
+    create = "759f0e134a992c669853206386126dec"
+    reader = sha("vlite.tenant-operation/1\0admin_token\0" + key)[:32]
+    apps = {"writer_app": "writer-0a122a57700e56c7",
+            "reader_app": "reader-" + sha(f"vlite.app-name/1\0{reader}\0reader")[:16],
+            "reader_operation_id": reader}
+    size = {"min_replicas": 1, "max_replicas": 3, "capacity_bytes": 1073741824}
+    settings = {"request_id": key, **size, "environment_default_domain": "blue-1.westus2.azurecontainerapps.io",
+                "identity": {"client_id": "11111111-2222-4333-8444-55555555abcd",
+                             "resource_id": "/subscriptions/12345678-1234-1234-1234-123456789abc/resourceGroups/rg/"
+                                            "providers/Microsoft.ManagedIdentity/userAssignedIdentities/reader-a"}}
+    slot = {"profile_id": sha("slot"), "operation_id": create, "label": "West", "max_vectors": 1000,
+            "reader": settings, **apps}
+
+    class DedicatedApi(TenantDeploymentWriteApi):
+        def submit(self, path, body):
+            if path != DEPLOY_SUBMIT:
+                return super().submit(path, body)
+            assert body == {"dedicated_profile": slot["profile_id"], "name": "Fabrikam", "max_vectors": 42}
+            operation = deployment(1, operation_id=create, tenant_id=TENANT, request_digest=sha("bound"),
+                                   desired={"kind": "create", "name": "Fabrikam", "max_vectors": 42},
+                                   dedicated_aca={**apps, **size, "reader_recorded": False})
+            self.operations.append(operation)
+            return 202, {"operation": operation, "duplicate": False}, {}
+
+    fake = DedicatedApi()
+    fake.caps["dedicated_aca_profiles"] = [slot]
+    context, page, errors = mocked_page(browser, fake)
+    control(page, "#tenants")
+    page.locator("#tenant-dedicated-create > summary").click()
+    page.locator("#tenant-dedicated-profile").select_option(slot["profile_id"])
+    for name in (apps["writer_app"], apps["reader_app"]):
+        expect(page.locator("#tenant-dedicated-facts")).to_contain_text(name)
+    page.locator("#tenant-dedicated-name").fill("Fabrikam")
+    page.locator("#tenant-dedicated-max-vectors").fill("42")
+    deployment_overflow(page, "#tenant-dedicated-create")
+    control(page, "#tenant-dedicated-submit").click()
+    confirm_all(page, apps["writer_app"], apps["reader_app"], "1 to 3 replicas")
+    expect(page.locator("#tenant-dedicated-message")).to_contain_text("without a route")
+    assert len(calls(fake, DEPLOY_SUBMIT, "POST")) == 1 and not calls(fake, "/v1/admin/tenants", "POST")
+    expect(control(page, "#tenant-deployment-operation")).to_have_value(create)
+    expect(page.locator("#tenant-deployment-dedicated-reader")).to_be_hidden()
+
+    # Model the controller's separate record and replay it through the actual reader form.
+    path = f"{DEPLOY_SUBMIT}/{TENANT}/readers"
+    _, plan, _ = fake.act("POST", [create, "reader-plan"], settings)
+    fake.submit(path, plan["reader_plan"]["submission"])
+    fake.operations[0]["dedicated_aca"]["reader_recorded"] = True
+    control(page, "#tenant-deployment-check").click()
+    control(page, "#tenant-deployment-dedicated-reader").click()
+    expect(page.locator("#tenant-deployment-readers-request-id")).to_have_value(key)
+    page.locator("#tenant-deployment-reader-plan").click()
+    expect(page.locator("#tenant-deployment-readers-message")).to_contain_text("Nothing was recorded or deployed")
+    page.locator("#tenant-deployment-readers").click()
+    confirm(page, "Planned reader app:")
+    expect(page.locator("#tenant-deployment-approve-readers")).to_be_visible()
+    assert len(fake.operations) == 2 and not calls(fake, f"{DEPLOY_OPS}/{create}/approve-readers", "POST")
+    assert calls(fake, path, "POST")[0]["body"] == plan["reader_plan"]["submission"]
+    assert settings["identity"]["client_id"] not in page.locator("#compatibility").text_content()
+    sign_out(page)
+    assert key not in visible_state(page)
+    assert not errors, errors
+    context.close()
 
 
 def exercise_tenant_deployment_requests(browser):
@@ -1657,6 +1723,7 @@ if __name__ == "__main__":
             exercise_cloud_backup(browser)
             exercise_auto_failover(browser)
             exercise_tenant_deployments(browser)
+            exercise_dedicated_create(browser)
             exercise_tenant_deployment_requests(browser)
         finally:
             browser.close()

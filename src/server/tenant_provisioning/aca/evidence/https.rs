@@ -8,7 +8,7 @@ use reqwest::{Url, blocking::Client};
 #[cfg(test)]
 pub(in crate::server::tenant_provisioning) mod fixture;
 
-const TIMEOUT: Duration = Duration::from_secs(10);
+pub(in crate::server::tenant_provisioning) const TIMEOUT: Duration = Duration::from_secs(10);
 
 fn target(binding: &Binding, live: Option<&str>) -> Result<Url, ApiError> {
     let Some((resource_id::Type::ContainerApp, name)) = resource_id::parse(binding.app()) else {
@@ -100,7 +100,16 @@ pub(in crate::server::tenant_provisioning) fn writer_listing(
     url: &Url,
     token: &str,
 ) -> Result<(u16, Value), String> {
-    let (body, _) = collections(client, url.clone(), None, token, TIMEOUT)
+    writer_listing_within(client, url, token, TIMEOUT)
+}
+
+pub(in crate::server::tenant_provisioning) fn writer_listing_within(
+    client: &Client,
+    url: &Url,
+    token: &str,
+    timeout: Duration,
+) -> Result<(u16, Value), String> {
+    let (body, _) = collections(client, url.clone(), None, token, timeout)
         .map_err(|_| "writer_listing_unproven")?;
     Ok((StatusCode::OK.as_u16(), body))
 }
@@ -201,6 +210,11 @@ mod tests {
             assert!(writer_listing(client, &url, "fixture").is_err());
         }
         assert!(writer_listing(&trusted, &url.join("?extra").unwrap(), "fixture").is_err());
+        assert!(writer_listing_within(&trusted, &url, "fixture", Duration::ZERO).is_err());
+        assert!(
+            Served::ready_get_within(&trusted, &url.join("/ready").unwrap(), Duration::ZERO)
+                .is_err()
+        );
         assert_eq!(requests.load(Ordering::SeqCst), 0);
         let (status, body) = writer_listing(&trusted, &url, "fixture").unwrap();
         assert_eq!(status, 200);

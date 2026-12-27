@@ -52,7 +52,7 @@ pub(in super::super) fn file_share(body: &Value) -> Option<(&str, &str)> {
     valid_share(account, share).then_some((account, share))
 }
 
-fn names(ops: &Operations, profile: &aca::Profile) -> Result<[String; 2], ApiError> {
+pub(in super::super) fn bindings(profile: &aca::Profile) -> Result<[String; 2], ApiError> {
     let dest = configured_destination(profile).map_err(|_| refused())?;
     let app = aca::without_seed_install_volume(&profile.bodies()[&dest.writer]);
     if !app["properties"]["template"]["volumes"]
@@ -69,13 +69,16 @@ fn names(ops: &Operations, profile: &aca::Profile) -> Result<[String; 2], ApiErr
         return Err(refused());
     }
     let (account, share) = file_share(&profile.bodies()[&dest.storage]).ok_or_else(refused)?;
-    let root = format!("{}/writer-storage", ops.prefix);
     let share = sha256_hex(format!("{account}/{share}").as_bytes());
     let child = sha256_hex(dest.storage.to_ascii_lowercase().as_bytes());
     Ok([
-        format!("{root}/shares/{share}.json"),
-        format!("{root}/mappings/{child}.json"),
+        format!("shares/{share}.json"),
+        format!("mappings/{child}.json"),
     ])
+}
+
+fn names(ops: &Operations, profile: &aca::Profile) -> Result<[String; 2], ApiError> {
+    Ok(bindings(profile)?.map(|binding| format!("{}/writer-storage/{binding}", ops.prefix)))
 }
 
 /// Reject known conflicts before retaining a new request. The create-only

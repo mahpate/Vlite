@@ -806,7 +806,7 @@ function New-VLiteHaReaderTemplate {
 }
 
 # Tenant-scoped reader storage grants (design-tenant-provisioning ITEM-008).
-# Pure builder: no I/O and no Azure call. It returns a custom data-plane-only
+# Pure builder: no I/O and no Azure call. By default it returns a data-plane-only
 # pin-writer role (no control-plane actions, so no container delete/write)
 # plus two condition-version-2.0 container-scoped assignments that confine one
 # reader identity to its own Blob prefix on the EXISTING storage account:
@@ -828,7 +828,8 @@ function New-VLiteHaReaderTemplate {
 # namespace and identity, in containers separate from the archive;
 # it adds one Storage Blob Data Reader assignment whose condition allows only a
 # read of '<control-prefix>control/projection.json' (no list, write or other path).
-# Without it the output is unchanged.
+# Without it the output is unchanged. DisposableTestCoordinationScope is
+# only for an operator-verified, single-use test container, never a tenant.
 function Assert-VLiteHaBlobPrefix {
     param([string]$Prefix, [string]$Label)
     # Same rule as cloud_backup.rs Target::validate; also excludes quotes, so a
@@ -851,7 +852,8 @@ function New-VLiteHaReaderStorageGrants {
         [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$SiblingPrefixes,
         # Opt-in: the generated tenant reader's approved control projection
         # target. Adds a read of exactly '<control-prefix>control/projection.json'.
-        [AllowNull()][object]$ControlProjection
+        [AllowNull()][object]$ControlProjection,
+        [AllowNull()][object]$DisposableTestCoordinationScope
     )
     # \z, not $: .NET '$' also matches before a trailing newline.
     $guid = '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z'
@@ -950,9 +952,24 @@ function New-VLiteHaReaderStorageGrants {
     $writes = "!(ActionMatches{'$blobs/write'}) AND !(ActionMatches{'$blobs/add/action'}) AND !(ActionMatches{'$blobs/delete'})"
     $pinCondition = "(($writes) OR " +
         "($name '$coordination' AND $path '$($prefix)reader-pins/')) AND " + (& $read $coordination)
-    # Custom role names must be unique per Entra tenant and role IDs are GUIDs,
-    # so both derive deterministically from the (case-insensitive) group scope.
-    $roleGuid = Get-VLiteHaDeterministicGuid "vlite-ha-reader-pin-writer|$($group.ToLowerInvariant())"
+    $disposable = $PSBoundParameters.ContainsKey('DisposableTestCoordinationScope')
+    if ($disposable) {
+        # Blob conditions cannot constrain Contributor's container write/delete.
+        # Require an explicit full scope AND a dedicated disposable name.
+        if ($DisposableTestCoordinationScope -isnot [string] -or
+            -not $DisposableTestCoordinationScope.Equals("$containers/$coordination", [StringComparison]::Ordinal) -or
+            $coordination -cnotmatch '\Aha-test-[0-9a-f]{32}\z') {
+            throw 'DisposableTestCoordinationScope must be the exact ARM ID of the ha-test-<32 lowercase hex> coordination container.'
+        }
+        if ($SiblingPrefixes.Length -ne 0) { throw 'Disposable tests require an empty sibling tenant inventory.' }
+        if ($null -eq $control) { throw 'Disposable tests require a separate ControlProjection.' }
+        $roleGuid = 'ba92f5b4-2d11-453d-a403-e96b0029c9fe'
+        $pinCondition = "($pinCondition) AND (!(ActionMatches{'$blobs/move/action'}))"
+    } else {
+        # Custom role names must be unique per Entra tenant and role IDs are GUIDs,
+        # so both derive deterministically from the (case-insensitive) group scope.
+        $roleGuid = Get-VLiteHaDeterministicGuid "vlite-ha-reader-pin-writer|$($group.ToLowerInvariant())"
+    }
     $roleIds = "/subscriptions/$SubscriptionId/providers/Microsoft.Authorization/roleDefinitions"
     # Assignment names are GUIDs too; deriving them from (scope, principal,
     # role) makes a re-render address the same assignment instead of a new one.
@@ -989,6 +1006,15 @@ function New-VLiteHaReaderStorageGrants {
             condition = "((!(ActionMatches{'$blobs/read'} AND NOT SubOperationMatches{'Blob.List'})) OR " +
                 "($name '$controlContainer' AND @Resource[$($blobs):path] StringEquals '$($control.prefix)control/projection.json')) AND " +
                 "(!(ActionMatches{'$blobs/read'} AND SubOperationMatches{'Blob.List'}))"
+        }
+    }
+    if ($disposable) {
+        return [ordered]@{
+            schema = 'vlite-ha-reader-storage-test-grants/1'
+            qualification = 'disposable_test_only_container_management_unqualified'
+            sibling_inventory = 'operator_asserted_empty'
+            roleDefinition = $null
+            assignments = $assignments
         }
     }
     [ordered]@{

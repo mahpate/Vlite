@@ -133,7 +133,11 @@ class OpenApiTests(unittest.TestCase):
                    if method == "post" and not path.endswith(("{action}", "/ready", "/reader-plan", "/approve-readers", "/seed-writer", "/deliver-writer-key"))]
         self.assertEqual(len(submits), 4)
         for path in submits:
-            self.assertEqual(body(path), submission, path)
+            if path == "/v1/admin/tenant-deployments":
+                self.assertEqual(body(path), {"oneOf": [
+                    submission, {"$ref": "#/components/schemas/DedicatedTenantCreate"}]})
+            else:
+                self.assertEqual(body(path), submission, path)
             responses = paths[path]["post"]["responses"]
             self.assertTrue({"200", "202", "401", "403", "409", "422", "503"} <= set(responses),
                             path)
@@ -141,6 +145,13 @@ class OpenApiTests(unittest.TestCase):
                 answer = responses[status]["content"]["application/json"]["schema"]
                 self.assertEqual(answer, {"$ref": "#/components/schemas/TenantDeploymentAccepted"})
         create = paths["/v1/admin/tenant-deployments"]["post"]
+        dedicated = schemas["DedicatedTenantCreate"]
+        self.assertFalse(dedicated["additionalProperties"])
+        self.assertEqual(set(dedicated["required"]), {"dedicated_profile", "name"})
+        self.assertEqual(set(dedicated["properties"]), {"dedicated_profile", "name", "max_vectors"})
+        caps = paths["/v1/capabilities"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
+        self.assertIn("dedicated_aca_profiles", caps["properties"])
+        self.assertIn("dedicated_aca", schemas["TenantDeploymentOperation"]["properties"])
         option, = create["parameters"]
         self.assertEqual((option["name"], option["in"], option["schema"]),
                          ("reader_trust", "query", {"type": "boolean", "default": False}))

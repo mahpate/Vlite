@@ -8,6 +8,7 @@ use seed::custody::first_writer::{
     BootstrapStep as Step, DecisionFile, DecisionKind, LocalCapacity, LocalPending, LocalTransfer,
     Outcome, PairedConfiguration, Platform, Probe, Request,
 };
+use std::time::{Duration, Instant};
 
 pub(super) mod capacity_watch;
 
@@ -259,10 +260,48 @@ enum Watched {
         refused: bool,
     },
     Capacity(capacity_watch::Watch),
+    FirstReader {
+        next: Option<Instant>,
+        delay: Duration,
+    },
     Done,
 }
 
+const MAX_READER_RETRY: Duration = Duration::from_secs(60);
+
+impl Watched {
+    // A consumed delivery is a scheduling hint, never readiness. On restart
+    // resume observation instead of replaying pre-claim writer steps.
+    fn after_delivery(d: &Deployments, op: &str) -> Result<Option<Self>, ApiError> {
+        if d.dedicated_aca_profiles.contains_key(op)
+            && seed::custody::first_writer::delivery_started(&d.ops, op)?
+        {
+            return Ok(Some(Self::FirstReader {
+                next: Some(Instant::now()),
+                delay: Duration::from_secs(5),
+            }));
+        }
+        Ok(None)
+    }
+
+    fn due(&self, now: Instant) -> bool {
+        match self {
+            Self::Done => false,
+            Self::FirstReader { next, .. } => next.is_some_and(|at| at <= now),
+            _ => true,
+        }
+    }
+}
+
 impl PublicationWatch {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn with_capacity(op: &str, watch: capacity_watch::Watch) -> Self {
+        Self {
+            after: op.to_owned(),
+            states: BTreeMap::from([(op.to_owned(), Watched::Capacity(watch))]),
+        }
+    }
+
     pub(super) fn tick(&mut self, d: &Deployments, log: Option<&audit::Log>) {
         match d.objects.read() {
             Err(error) => log_stderr(
@@ -272,10 +311,26 @@ impl PublicationWatch {
             ),
             Ok((snapshot, _)) => {
                 if let Err(error) = self.next(d, log, &snapshot) {
+                    let mut level = "warn";
                     let event = match self.states.get(&self.after) {
                         Some(Watched::Transfer(_)) => "tenant_writer_transfer_failed",
                         Some(Watched::Configuration { .. }) => "tenant_writer_configuration_failed",
                         Some(Watched::Capacity(watch)) => watch.failure_event(),
+                        Some(Watched::FirstReader { delay, .. })
+                            if *delay < MAX_READER_RETRY
+                                && matches!(
+                                    error.code,
+                                    "seed_bootstrap_mismatch"
+                                        | "pending_writer_busy"
+                                        | "pending_writer_transition"
+                                        | "projection_stale"
+                                        | "readiness_unproven"
+                                ) =>
+                        {
+                            level = "info";
+                            "tenant_first_reader_waiting"
+                        }
+                        Some(Watched::FirstReader { .. }) => "tenant_first_reader_request_failed",
                         _ => "tenant_writer_publication_failed",
                     };
                     let mut failure = json!({
@@ -288,7 +343,7 @@ impl PublicationWatch {
                     {
                         failure["recovery"] = json!(error.message);
                     }
-                    log_stderr("warn", "tenant_provisioning", failure.to_string());
+                    log_stderr(level, "tenant_provisioning", failure.to_string());
                 }
             }
         }
@@ -317,15 +372,23 @@ impl PublicationWatch {
             .filter(|op| Publication::eligible(d, grants, op))
             .collect();
         self.states.retain(|op, _| candidates.contains(op.as_str()));
+        let now = Instant::now();
         let Some(op) = candidates
             .iter()
             .copied()
-            .filter(|op| !matches!(self.states.get(*op), Some(Watched::Done)))
+            .filter(|op| self.states.get(*op).is_none_or(|state| state.due(now)))
             .min_by_key(|op| (*op <= self.after.as_str(), *op))
         else {
             return Ok(());
         };
         op.clone_into(&mut self.after);
+        // Delivery may have consumed the one-shot intent and lost the PUT
+        // reply. The running watcher must recover just as a restart would.
+        if matches!(self.states.get(op), None | Some(Watched::Capacity(_)))
+            && let Some(next) = Watched::after_delivery(d, op)?
+        {
+            self.states.insert(op.to_owned(), next);
+        }
         match self.states.get_mut(op) {
             Some(Watched::Transfer(watch)) => {
                 if watch.poll(d, log, op, |t| controller_archive(d, t, &grants.controller))? {
@@ -372,8 +435,19 @@ impl PublicationWatch {
             }
             Some(Watched::Capacity(watch)) => {
                 if watch.poll(d, grants, log, op)? {
-                    self.states.insert(op.to_owned(), Watched::Done);
+                    let next = Watched::after_delivery(d, op)?.unwrap_or(Watched::Done);
+                    self.states.insert(op.to_owned(), next);
                 }
+            }
+            Some(Watched::FirstReader { next, delay }) => {
+                if let Err(error) = dedicated::record_reader(d, log, op) {
+                    // Leave the seed lock available for Pending renewals during
+                    // cold start. A changed binding requires a catalog reload.
+                    *next = (error.code != "reader_plan_unbound").then(|| Instant::now() + *delay);
+                    *delay = (*delay * 2).min(MAX_READER_RETRY);
+                    return Err(error);
+                }
+                self.states.insert(op.to_owned(), Watched::Done);
             }
             Some(Watched::Refused) => {
                 if DecisionKind::Publication.absent(&d.custody()?, op)? {
@@ -1036,7 +1110,7 @@ pub(super) fn reader_plan(
     verified_reader_plan(d, operation, actor, reader, false)
 }
 
-fn verified_reader_plan(
+pub(super) fn verified_reader_plan(
     d: &Deployments,
     operation: &str,
     actor: &str,
@@ -1049,7 +1123,17 @@ fn verified_reader_plan(
             "planning requires the original administrator and a matching writer renewal",
         )
     };
-    let local = Renewal::local(d, operation).map_err(|_| unbound())?;
+    let local = Renewal::local(d, operation).map_err(|error| {
+        if error.status.is_server_error() {
+            ApiError::new(
+                error.status,
+                error.code,
+                "could not verify the first reader plan",
+            )
+        } else {
+            unbound()
+        }
+    })?;
     let renewal = d
         .writer_renewals
         .as_ref()
@@ -1058,7 +1142,10 @@ fn verified_reader_plan(
         .ok_or_else(unbound)?;
     let controller = renewal.controller(d)?;
     let intent = load(d, operation)?;
-    if intent.principal != actor || renewal.review.request_digest != intent.request_digest {
+    if intent.principal != actor
+        || renewal.review.request_digest != intent.request_digest
+        || dedicated::binding(&intent.payload).is_some_and(|bound| !bound.matches(actor, &reader))
+    {
         return Err(unbound());
     }
     if reader.identity.client_id.eq_ignore_ascii_case(controller) {
@@ -1119,6 +1206,12 @@ pub(super) fn approve_readers(
                 ..
             }
         )
+    {
+        return Err(mismatch());
+    }
+    let create = load(d, operation)?;
+    if let Some(bound) = dedicated::binding(&create.payload)
+        && (bound.operation_id != *id || !bound.recorded(&d.ops, &create)?)
     {
         return Err(mismatch());
     }

@@ -71,6 +71,23 @@ pub(in crate::server) struct ArchiveTarget {
     /// keep `Payload::Create` small.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) control_projection: Option<Box<ProjectionTarget>>,
+    /// An operator-selected first reader, not a fleet approval. Only the
+    /// dedicated Create handler can add this to the immutable target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) dedicated_reader: Option<Box<DedicatedReader>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DedicatedReader {
+    pub(super) profile_id: String,
+    pub(super) operation_id: String,
+    pub(super) idempotency_key_digest: String,
+    pub(super) identity: Identity,
+    pub(super) environment_default_domain: String,
+    pub(super) min_replicas: u32,
+    pub(super) max_replicas: u32,
+    pub(super) capacity_bytes: u64,
 }
 
 /// deploy.ps1's `DeploymentId` grammar (a private state path component),
@@ -999,6 +1016,7 @@ pub(super) mod tests {
             }],
             deployment_id: None,
             control_projection: None,
+            dedicated_reader: None,
         }
     }
 

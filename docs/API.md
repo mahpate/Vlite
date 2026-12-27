@@ -1753,6 +1753,11 @@ locked unless the flag is `true`.
 
 Optional startup settings in `--tenant-deployments-file` (not request fields):
 
+- `dedicated_aca_profiles` (array, default `[]`, **isolated Linux tests only**):
+  [single-use writer and reader profiles](HA-ACA.md#dedicated-tenant-profiles)
+  assigned to individual administrators. Requires `auto_seed_installer`,
+  `watch_writer_publications`, `watch_writer_pending` and `ready: "successor"`.
+  A profile cannot overlap a startup approval for the same Create.
 - `auto_seed_installer` (boolean, default `false`): after reservation,
   publish an eligible linked installer's encrypted seed. Failure can follow
   durable acceptance. Check status and retry unchanged with the original
@@ -1839,6 +1844,31 @@ Optional startup settings in `--tenant-deployments-file` (not request fields):
 
 Submission responses are 202 while the operation is not terminal; an
 identical retry of an ended operation returns 200 with its recorded state.
+
+**Dedicated profile Create.** If `GET /v1/capabilities` includes
+`dedicated_aca_profiles`, choose a `profile_id` assigned to the signed-in
+administrator. Send `POST /v1/admin/tenant-deployments` with
+`{"dedicated_profile":"<profile_id>","name":"Fabrikam","max_vectors":5000}`.
+Omit `max_vectors` to use the configured ceiling, or supply a positive
+integer no higher than it. The profile already supplies both request IDs,
+the encrypted writer settings and the first reader settings. Do not add
+`reader_trust=true`, a new key or documents. Retry the **same** profile,
+name and limit. An unavailable profile is refused; changing a retained
+request gives 409 `operation_request_conflict`. There is no fallback to
+`POST /v1/admin/tenants`.
+
+Create and individual status responses include `operation.dedicated_aca`
+with `writer_app`, `reader_app`, `reader_operation_id`, `min_replicas`,
+`max_replicas`, `capacity_bytes` and `reader_recorded`. The controller
+records a separate writer-only reader request after verifying the approved
+writer over signed HTTPS and checking its live Pending admission. Both
+profile UUIDs are exclusive across administrators, including after catalog
+removal. An interrupted Create must retry with the original parameters.
+`reader_recorded` requires the exact retained reader profile and scaling
+rule bound to this Create and writer delivery. It does not mean
+approved, deployed or routed. The normal reader-plan and approval steps
+still require the original administrator and exact reader settings.
+
 For [paired onboarding](HA-ACA.md#paired-writer-and-reader-requests), use
 `POST /v1/admin/tenant-deployments?reader_trust=true` with the normal create
 body. This option defaults to `false`. An eligible 202 adds `reader_trust`

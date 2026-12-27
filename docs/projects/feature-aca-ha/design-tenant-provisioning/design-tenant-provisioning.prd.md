@@ -887,7 +887,7 @@ None of the three items is Done. ITEM-006 and ITEM-007 are partial; ITEM-008 is 
     - **Deviation.** Seven files plus this PRD; the extra files are the binary usage line and `docs/HA-ACA.md` for the new opt-in.
   - **Per-tenant ABAC grant template (OD-005 owner decision; offline only).** Status: template implemented; effective cloud qualification blocked.
     - **Decision.** The owner chose per-tenant pin prefixes with Azure role-assignment conditions (ABAC) on the existing storage account. Shared account keys are not used. This is an implementation decision, not proof that the effective permissions are correct.
-    - **Builder.** `New-VLiteHaReaderStorageGrants` in `deploy/azure-container-apps/ha/templates.ps1` is pure: it performs no I/O or Azure call. It returns:
+    - **Builder.** `New-VLiteHaReaderStorageGrants` in `deploy/azure-container-apps/ha/templates.ps1` is pure: it performs no I/O or Azure call. By default it returns:
       - a custom pin-writer role with only the blob `read`, `write`, `add/action` and `delete` data actions, no control-plane actions, and resource-group assignable scope. Its GUID is the first 16 bytes of a SHA-256 of the lowercased resource-group scope, and its name is `VLite HA Reader Pin Writer <first 8 GUID chars>`, so it is deterministic and unique per scope (custom role names must be unique per Entra tenant);
       - a coordination-container assignment of that role whose condition allows write/add/delete only under `{prefix}reader-pins/`, reads only under `{prefix}`, and lists only with a request prefix under `{prefix}`;
       - a data-container assignment of the built-in Storage Blob Data Reader role (`2a2b9908-6ea1-4ae2-8e65-a410df84e7d1`), which has no write data actions, with the same read and list limits.
@@ -2527,6 +2527,62 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   to the retry and clear the result on sign-out. The operator still checks
   the gateway key independently. Submitting the resulting reader profile
   is a separate intent, not approval, deployment or routing.
+- **ITEM-024/010 single-use dedicated profiles (partial):** the optional
+  `dedicated_aca_profiles` controller catalog lets the assigned administrator
+  request an encrypted writer and its first reader from **Tenants** by
+  profile, name and optional quota. Bind the reader identity, operation,
+  domain, capacity and replica range in the original Create digest; keep
+  both raw idempotency keys out of operation history. Preserve the existing
+  shared and advanced paths. After the separate writer approvals and signed
+  Pending check, the publication worker may record the exact writer-only
+  reader request. Reconciliation must not resubmit a writer or change the
+  retained pair. Reader approval remains explicit. This is not reader ARM
+  dispatch, proof of independent permissions or fleet freshness, customer
+  activation or managed recovery. See the [operator instructions](../../../HA-ACA.md#dedicated-tenant-profiles).
+  The 2026-12-26 West US 2 Chromium trial verified a generated profile,
+  identical Create retries, one private encrypted Pending writer, automatic
+  reader recording without a controller restart and separate approval.
+  Both UUIDs have create-only reservations independent of the current
+  catalog. A partial reservation cannot create a tenant. The recorded
+  reader must match the original Create, reviewed writer delivery and
+  retained reader documents. A lost dispatch response resumes observation
+  only; a temporary operation-store failure leaves the reader retry armed.
+  The Linux/Azurite test dropped the sole writer PUT response and ran the
+  same capacity watcher through authenticated readiness, followed by a
+  fresh watcher. The [2026-12-27 Azure rehearsal](../../../HA-ACA.md#rehearse-the-first-encrypted-writer)
+  (`0fd699`, source snapshot `5bf21b2fd2b1`, private evidence seal
+  `6edf2b378302`) confirmed the Pending writer inventory and reader plan
+  only. The dropped response was a local fault injection, not a claim
+  about Azure delivery.
+- **ITEM-008/021 (still blocked):** the 2026-12-27 test observed the
+  [reader mount layout](../../../HA-ACA.md#rehearse-the-first-encrypted-writer)
+  on two simultaneous ACA replicas. A separate [scoped storage trial](../../../HA-ACA.md#add-or-replace-a-reader)
+  could create pins but not release them under reduced grants. Azure
+  refused the full custom role at the directory limit. Neither diagnostic
+  ran a VLite reader or supplied effective access or a freshness lease.
+  Strict isolated enrollment now checks a real pin create, read, delete
+  and absence before replacing follower slots. Enrollment and subsequent
+  confirmations require the published baseline and the replica's own
+  operation pin at its acquired ETag, followed by a fresh authority check.
+  Strict cleanup uses conditional deletion, including deferred releases.
+  Active probes bind each reply to the answering replica's mounted
+  configuration and recheck the fleet after the sweep. Inactive revisions
+  with draining replicas invalidate the observation. These
+  checks can refuse an unsafe start or observation, not grant permission
+  to publish a reader endpoint.
+- **ITEM-008 disposable reader test (2026-12-27, not qualification):**
+  `-DisposableTestCoordinationScope` requires the exact ARM ID of a
+  `ha-test-<32 lowercase hex>` coordination container, an empty sibling
+  inventory and a separate control projection. Its test-only schema emits
+  no role definition. It conditions Storage Blob Data Contributor on that
+  container, excludes moves and preserves the read-only data and projection
+  assignments. Container write and delete remain possible, so this cannot
+  replace the default data-only role for tenants. In [trial `1d971c`](../../../HA-ACA.md#add-or-replace-a-reader)
+  (source `5bf21b2fd2b1`, grant template `31f73a1c4119`, private evidence
+  seal `1d76547d862a`), the actual reader replayed a synthetic checkpoint,
+  stopped renewing after pin replacement and recovered on process restart.
+  This did not connect the dashboard's encrypted writer to a managed reader,
+  prove effective tenant permissions, or establish fleet freshness or failover.
 - **Controller reader preview:** the original Create actor can use
   `POST /v1/admin/tenant-deployment-operations/{operation}/reader-plan`
   while the controller holds the administrator directory. Use only the

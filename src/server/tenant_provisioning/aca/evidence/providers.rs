@@ -336,7 +336,7 @@ const REVISION_TYPE: &str = "Microsoft.App/containerApps/revisions";
 /// Doc-derived and unqualified (design PRD OD-002): the replica list path
 /// and shape, the managed-identity resource API version and its
 /// `tenantId`/`principalId`/`clientId` shape, and the app `etag` (else
-/// `systemData.lastModifiedAt`) as the read version.
+/// `systemData.lastModifiedAt`) as the app version.
 pub(in crate::server::tenant_provisioning) struct ArmFleet<'a> {
     pub(in crate::server::tenant_provisioning) observer: Observer,
     pub(in crate::server::tenant_provisioning) arm: &'a dyn ArmGet,
@@ -419,19 +419,27 @@ impl ArmFleet<'_> {
         }
         let revisions = self.revisions(&binding.app, name, desired, &app)?;
         let mut replicas = Vec::new();
-        let mut names = BTreeSet::new();
+        let mut instances = BTreeMap::new();
+        let mut containers = BTreeSet::new();
         for (revision, count) in &revisions {
             let listed = self.replicas(&binding.app, &revision.name)?;
             if u64::try_from(listed.len()).ok() != Some(*count) {
                 return Err(unproven());
             }
             for replica in listed {
-                if !names.insert(replica.to_ascii_lowercase()) {
+                replicas.push((replica.name.clone(), revision.name.clone()));
+                if !containers.insert(replica.container_id.clone())
+                    || instances
+                        .insert(replica.name.to_ascii_lowercase(), replica)
+                        .is_some()
+                {
                     return Err(unproven());
                 }
-                replicas.push((replica, revision.name.clone()));
             }
         }
+        // A restart need not change either the app ETag or the replica name.
+        let version =
+            sha256_hex(&serde_json::to_vec(&(version, instances)).map_err(|_| unproven())?);
         let fleet = PlatformFleet {
             target_generation: binding.target_generation,
             subject,
@@ -505,29 +513,89 @@ impl ArmFleet<'_> {
         Ok(revisions)
     }
 
-    /// Every listed replica name of `revision`; any malformed, foreign or
-    /// duplicate item refuses.
-    fn replicas(&self, app: &str, revision: &str) -> Result<Vec<String>, ApiError> {
+    fn replicas(&self, app: &str, revision: &str) -> Result<Vec<RunningReplica>, ApiError> {
         let path = format!("{app}/revisions/{revision}/replicas");
         let url =
             Url::parse(&format!("{BASE}{path}?api-version={ACA_API}")).map_err(|_| unproven())?;
-        let mut seen = BTreeSet::new();
-        let mut replicas = Vec::new();
-        for item in list(self.arm, url)? {
-            let name = aca::at(&item, &["name"])
-                .map_err(|_| unproven())?
-                .and_then(Value::as_str)
-                .ok_or_else(unproven)?;
-            let id_ok = match aca::at(&item, &["id"]).map_err(|_| unproven())? {
-                Some(Value::String(id)) => id.eq_ignore_ascii_case(&format!("{path}/{name}")),
-                _ => false,
-            };
-            if !safe_name(name) || !id_ok || !seen.insert(name.to_ascii_lowercase()) {
-                return Err(unproven());
-            }
-            replicas.push(name.to_owned());
+        list(self.arm, url)?
+            .iter()
+            .map(|item| RunningReplica::read(item, &path, &self.desired).ok_or_else(unproven))
+            .collect()
+    }
+}
+
+/// Correlate repeated reads of the same ACA container, never a lease or stop proof.
+#[derive(PartialEq, Eq, serde::Serialize)]
+pub(in crate::server::tenant_provisioning) struct RunningReplica {
+    pub(in crate::server::tenant_provisioning) name: String,
+    container_id: String,
+    restarts: u64,
+}
+
+impl RunningReplica {
+    pub(in crate::server::tenant_provisioning) fn read(
+        item: &Value,
+        path: &str,
+        desired: &Value,
+    ) -> Option<Self> {
+        let name = aca::at(item, &["name"]).ok()??.as_str()?;
+        let id = aca::at(item, &["id"]).ok()??.as_str()?;
+        let kind = aca::at(item, &["type"]).ok()??.as_str()?;
+        let properties = aca::at(item, &["properties"]).ok()??;
+        match aca::at(properties, &["initContainers"]).ok()? {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(init)) if init.is_empty() => {}
+            _ => return None,
         }
-        Ok(replicas)
+        let [container] = aca::at(properties, &["containers"])
+            .ok()??
+            .as_array()?
+            .as_slice()
+        else {
+            return None;
+        };
+        let [expected] = desired
+            .pointer("/properties/template/containers")?
+            .as_array()?
+            .as_slice()
+        else {
+            return None;
+        };
+        let container_id = aca::at(container, &["containerId"]).ok()??.as_str()?;
+        if !safe_name(name)
+            || !id.eq_ignore_ascii_case(&format!("{path}/{name}"))
+            || !kind.eq_ignore_ascii_case("Microsoft.App/containerApps/revisions/replicas")
+            || aca::at(properties, &["runningState"]).ok()?? != "Running"
+            || aca::at(container, &["name"]).ok()?? != expected.get("name")?.as_str()?
+            || aca::at(container, &["runningState"]).ok()?? != "Running"
+            || aca::at(container, &["started"]).ok()?? != true
+            || aca::at(container, &["ready"]).ok()?? != true
+            || !text(container_id)
+            || container_id.chars().any(char::is_whitespace)
+        {
+            return None;
+        }
+        Some(Self {
+            name: name.to_owned(),
+            container_id: container_id.to_owned(),
+            restarts: aca::at(container, &["restartCount"]).ok()??.as_u64()?,
+        })
+    }
+
+    #[cfg(test)]
+    pub(in crate::server::tenant_provisioning) fn sample(
+        path: &str,
+        name: &str,
+        container: &str,
+    ) -> Value {
+        serde_json::json!({
+            "id": format!("{path}/{name}"), "name": name,
+            "type":"Microsoft.App/containerApps/revisions/replicas",
+            "properties": {"runningState":"Running","containers":[{
+                "name":container, "runningState":"Running", "started":true, "ready":true,
+                "containerId":format!("containerd://{name}"), "restartCount":0
+            }]}
+        })
     }
 }
 
@@ -637,8 +705,8 @@ fn safe_name(name: &str) -> bool {
 /// The ARM adapter's revision grammar: a name `{app}--{suffix}`, an `id`
 /// `{app id}/revisions/{name}`, a `type` [`REVISION_TYPE`], a boolean
 /// `active`, a JSON integer replica count within u64 and an
-/// object template. Active while flagged or running replicas; its digest
-/// is the app's with this revision's template.
+/// object template. A deactivated revision with draining replicas cannot
+/// prove either reader eligibility or a completed drain.
 fn revision(
     item: &Value,
     id: &str,
@@ -666,6 +734,9 @@ fn revision(
     let properties = aca::at(item, &["properties"]).ok()??;
     let flagged = aca::at(properties, &["active"]).ok()??.as_bool()?;
     let replicas = aca::at(properties, &["replicas"]).ok()??.as_u64()?;
+    if !flagged && replicas != 0 {
+        return None;
+    }
     let template = aca::at(properties, &["template"])
         .ok()?
         .filter(|t| t.is_object())?;
@@ -682,7 +753,7 @@ fn revision(
     Some((
         Revision {
             name: name.into(),
-            active: flagged || replicas > 0,
+            active: flagged,
             config_digest: digest::observed_digest(desired, &shadow),
         },
         replicas,
@@ -1195,11 +1266,16 @@ mod tests {
                     }
                 }),
                 revisions: vec![revision_item(REVISION, true, 1)],
-                replicas: vec![json!({
-                    "id": format!("{APP}/revisions/{REVISION}/replicas/replica-0"),
-                    "name": "replica-0"
-                })],
+                replicas: vec![Self::replica_item("replica-0")],
             }
+        }
+
+        fn replica_item(name: &str) -> Value {
+            RunningReplica::sample(
+                &format!("{APP}/revisions/{REVISION}/replicas"),
+                name,
+                "reader",
+            )
         }
 
         fn arm(&self) -> Recorded {
@@ -1283,7 +1359,9 @@ mod tests {
         let reads = Inventory::new().arm();
         let fleet = read(&reads).unwrap();
         assert!(matches!(fleet.completeness, Completeness::Complete));
-        assert_eq!(fleet.version, "\"app-etag-1\"");
+        let mut changed = Inventory::new();
+        changed.app["etag"] = json!("\"app-etag-2\"");
+        assert_ne!(fleet.version, read(&changed.arm()).unwrap().version);
         assert!(fleet.remaining_lease <= Duration::from_millis(1_000));
         assert_eq!(fleet.value.subject, subject());
         assert_eq!(fleet.value.config_digest, fleet_binding().config_digest);
@@ -1292,6 +1370,36 @@ mod tests {
             vec![("replica-0".to_string(), REVISION.to_string())]
         );
         assert_eq!(collect(&reads).unwrap().replicas.len(), 1);
+    }
+
+    #[test]
+    fn replica_readiness_and_restarts_are_not_hidden_by_an_unchanged_app_etag() {
+        for (path, wrong) in [
+            ("/properties/runningState", json!("NotRunning")),
+            ("/properties/containers/0/ready", json!(false)),
+            ("/properties/containers/0/started", json!(false)),
+            ("/properties/containers/0/runningState", json!("Waiting")),
+            ("/properties/containers/0/containerId", json!(" ")),
+            ("/properties/containers/0/restartCount", json!(null)),
+            ("/properties/containers/0/name", json!("sidecar")),
+        ] {
+            let mut inventory = Inventory::new();
+            *inventory.replicas[0].pointer_mut(path).unwrap() = wrong;
+            assert_eq!(
+                read(&inventory.arm()).err().map(|e| e.code),
+                Some("reader_evidence_unproven"),
+                "{path}"
+            );
+        }
+        let mut inventory = Inventory::new();
+        let before = read(&inventory.arm()).unwrap();
+        let container = &mut inventory.replicas[0]["properties"]["containers"][0];
+        container["containerId"] = json!("containerd://replacement");
+        let after = read(&inventory.arm()).unwrap();
+        assert_eq!(before.value.replicas, after.value.replicas);
+        assert_ne!(before.version, after.version);
+        inventory.replicas[0]["properties"]["containers"][0]["restartCount"] = json!(1);
+        assert_ne!(after.version, read(&inventory.arm()).unwrap().version);
     }
 
     #[test]
@@ -1491,6 +1599,9 @@ mod tests {
 
     #[test]
     fn active_replica_counts_must_match_even_without_the_active_flag() {
+        refuses("a deactivated revision still has a ready replica", |i| {
+            i.revisions[0]["properties"]["active"] = json!(false);
+        });
         refuses("running replicas make revision active", |i| {
             i.revisions[0]["properties"]["active"] = json!(false);
             i.revisions[0]["properties"]["replicas"] = json!(2);
@@ -1524,7 +1635,8 @@ mod tests {
             let mut inventory = Inventory::new();
             inventory.app.as_object_mut().unwrap().remove("etag");
             inventory.app["systemData"] = json!({"lastModifiedAt": timestamp});
-            assert_eq!(read(&inventory.arm()).unwrap().version, timestamp);
+            assert_eq!(app_version(&inventory.app).as_deref(), Some(timestamp));
+            read(&inventory.arm()).unwrap();
         }
         for timestamp in [
             "",
@@ -1659,6 +1771,16 @@ mod tests {
             let twin = i.replicas[0].clone();
             i.replicas.push(twin);
         });
+        refuses("two replicas report one container", |i| {
+            let mut other = Inventory::replica_item("replica-1");
+            other["properties"]["containers"][0]["containerId"] =
+                i.replicas[0]["properties"]["containers"][0]["containerId"].clone();
+            i.revisions[0]["properties"]["replicas"] = json!(2);
+            i.replicas.push(other);
+        });
+        refuses("unexpected init container", |i| {
+            i.replicas[0]["properties"]["initContainers"] = json!([{"name":"extra"}]);
+        });
     }
 
     #[test]
@@ -1712,10 +1834,7 @@ mod tests {
         );
 
         let mut replica = Inventory::new();
-        replica.replicas[0] = json!({
-            "id": format!("{APP}/revisions/{REVISION}/replicas/replica-1"),
-            "name": "replica-1"
-        });
+        replica.replicas[0] = Inventory::replica_item("replica-1");
         let reads = replica.arm();
         assert!(read(&reads).is_ok());
         assert_eq!(

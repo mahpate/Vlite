@@ -56,6 +56,7 @@
 //!
 //! Operation handles are self-contained (a restart resumes from the string
 //! alone); [`Handle`] documents their grammar.
+use super::aca::evidence::providers::RunningReplica;
 use super::aca::{self, Arm, ArmError, Call, OWNER_TAG, Observed, Poll, Revision, Revisions, Verb};
 use super::resource_id::{self, Type};
 use super::seed::custody::delivery::{KeyProvenance, Successor};
@@ -1413,6 +1414,46 @@ impl ArmClient {
         })
     }
 
+    /// Revision counts can lead startup or lag replacement. A Pending writer
+    /// must also have a single running container in the verified inventory.
+    pub(super) fn successor_replica(
+        &self,
+        id: &str,
+        desired: &Value,
+        inventory: &Observed,
+    ) -> Option<RunningReplica> {
+        let Revisions::Complete(revisions) = &inventory.revisions else {
+            return None;
+        };
+        let token = self.token()?;
+        let mut writer = None;
+        for revision in revisions {
+            let path = format!("{id}/revisions/{}/replicas", revision.name);
+            let reply = self.fetch(&self.url(&path, ""), &token, None)?;
+            if reply.status != 200 {
+                return None;
+            }
+            let page = reply.json()?;
+            if !matches!(
+                aca::at(&page, &["nextLink"]).ok()?,
+                None | Some(Value::Null)
+            ) {
+                return None;
+            }
+            match (
+                revision.active,
+                aca::at(&page, &["value"]).ok()??.as_array()?.as_slice(),
+            ) {
+                (false, []) => {}
+                (true, [item]) if writer.is_none() => {
+                    writer = Some(RunningReplica::read(item, &path, desired)?);
+                }
+                _ => return None,
+            }
+        }
+        writer
+    }
+
     fn app_environment(desired: &Value) -> Option<&str> {
         let properties = desired.get("properties")?;
         let env = properties
@@ -1629,7 +1670,7 @@ impl Observation<'_> {
 
 type ClockSource = dyn Fn() -> Option<(u64, Duration)> + Send + Sync;
 
-struct Clock {
+pub(super) struct Clock {
     source: Box<ClockSource>,
     last: Mutex<Option<(u64, Duration, Duration)>>,
 }
@@ -1650,7 +1691,17 @@ impl Default for Clock {
 }
 
 impl Clock {
-    fn now(&self) -> Option<u64> {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn for_test(
+        source: impl Fn() -> Option<(u64, Duration)> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            source: Box::new(source),
+            last: Mutex::new(None),
+        }
+    }
+
+    pub(super) fn now(&self) -> Option<u64> {
         let mut last = self.last.lock().ok()?;
         let (wall, instant) = (self.source)()?;
         let wall_time = Duration::from_millis(wall);
@@ -2558,8 +2609,8 @@ impl super::seed::custody::delivery::Transport for KeyDelivery<'_> {
 #[cfg(all(test, target_os = "linux"))]
 pub(super) use tests::{
     ReaderAttempt, record_reader_attempt, record_reader_fleet, record_reader_origins,
-    record_successor_attempt, record_successor_inventory, record_writer_inventory,
-    record_writer_origin, refuse_successor_attempt,
+    record_successor_attempt, record_successor_inventory, record_successor_replica,
+    record_writer_inventory, record_writer_origin, refuse_successor_attempt,
 };
 
 #[cfg(test)]
@@ -7633,6 +7684,89 @@ mod tests {
         result
     }
 
+    #[cfg(target_os = "linux")]
+    pub(in crate::server::tenant_provisioning) fn record_successor_replica(
+        id: &str,
+        desired: &Value,
+        inventory: &Observed,
+        name: &str,
+        restarted: bool,
+    ) -> Option<RunningReplica> {
+        let Revisions::Complete(revisions) = &inventory.revisions else {
+            panic!("expected complete writer readback")
+        };
+        let path = format!("{id}/revisions/{}/replicas", revisions[0].name);
+        let container = desired["properties"]["template"]["containers"][0]["name"].as_str()?;
+        let mut item = RunningReplica::sample(&path, name, container);
+        if restarted {
+            item["properties"]["containers"][0]["containerId"] = json!("containerd://restarted");
+        }
+        let (listener, base) = bind();
+        let fake = serve(
+            listener,
+            vec![jwt_token(), on(line("GET", &path), page(vec![item], None))],
+        );
+        let result = adapter(&base, vec![], None).successor_replica(id, desired, inventory);
+        fake.finish();
+        result
+    }
+
+    #[test]
+    fn successor_checks_the_actual_container_and_refuses_incomplete_or_draining_inventory() {
+        let id = app("app-1");
+        let path = format!("{id}/revisions/app-1--current/replicas");
+        let old = format!("{id}/revisions/app-1--old/replicas");
+        let ready = RunningReplica::sample(&path, "writer-1", "vlite");
+        let mut starting = ready.clone();
+        starting["properties"]["containers"][0]["ready"] = json!(false);
+        let check = |response: String, previous: Option<Value>| {
+            let mut steps = vec![jwt_token(), on(line("GET", &path), response)];
+            let current = Revision {
+                name: "app-1--current".into(),
+                active: true,
+                config_digest: digest::config_digest(&desired(IMAGE)),
+            };
+            let mut revisions = vec![current.clone()];
+            if let Some(items) = previous {
+                steps.push(on(line("GET", &old), ok(items)));
+                revisions.push(Revision {
+                    name: "app-1--old".into(),
+                    active: false,
+                    ..current.clone()
+                });
+            }
+            let observed = Observed {
+                owner: Some(OWNER.into()),
+                config_digest: current.config_digest,
+                succeeded: true,
+                revisions: Revisions::Complete(revisions),
+                mounts: false,
+            };
+            let (listener, base) = bind();
+            let fake = serve(listener, steps);
+            let result =
+                adapter(&base, vec![], None).successor_replica(&id, &desired(IMAGE), &observed);
+            fake.finish();
+            result
+        };
+        for response in [
+            page(vec![], None),
+            page(vec![starting], None),
+            page(vec![ready.clone(), ready.clone()], None),
+            page(vec![ready.clone()], Some("another-page")),
+            status(403),
+        ] {
+            assert!(check(response, None).is_none());
+        }
+        let current = page(vec![ready], None);
+        let draining = RunningReplica::sample(&old, "old-1", "vlite");
+        assert!(check(current.clone(), Some(json!({"value":[draining]}))).is_none());
+        assert_eq!(
+            check(current, Some(json!({"value":[]}))).unwrap().name,
+            "writer-1"
+        );
+    }
+
     /// ITEM-010: the simulated environment of a successor binding
     /// ([`super::super::worker::successor_delivery`]) at the loopback
     /// `base`: its identity endpoint, and, with a `group`, isolation evidence
@@ -7671,8 +7805,9 @@ mod tests {
     /// bind the production successor delivery of `intent`'s operation
     /// through it, to `plan`'s successor body. With no `found` app, exactly
     /// the controller's JWT, the app's absent read, the identity read of
-    /// `identity`, two compute checks and one 201 PUT are scripted; the parsed
-    /// sent body is returned. With `found`, only the JWT and its read as
+    /// `identity`, two compute checks and one PUT are scripted. The response
+    /// may be dropped after reading that PUT; the parsed body is returned.
+    /// With `found`, only the JWT and its read as
     /// created by our identity; `None` is returned.
     #[cfg(target_os = "linux")]
     pub(in crate::server::tenant_provisioning) fn record_successor_attempt(
@@ -7680,6 +7815,7 @@ mod tests {
         plan: &Value,
         identity: &super::super::reader_inputs::Identity,
         found: Option<&Value>,
+        lose_reply: bool,
         run: impl FnOnce(&super::super::worker::Simulated, &str),
     ) -> Option<Value> {
         let id = plan["app_resource_id"].as_str().unwrap();
@@ -7721,10 +7857,14 @@ mod tests {
                     ),
                     usage(),
                     usage(),
-                    on(
-                        line("PUT", id),
-                        reply(201, &[], &created(&echo).to_string()),
-                    ),
+                    if lose_reply {
+                        dropped(line("PUT", id))
+                    } else {
+                        on(
+                            line("PUT", id),
+                            reply(201, &[], &created(&echo).to_string()),
+                        )
+                    },
                 ]);
             }
         }
@@ -7819,34 +7959,41 @@ mod tests {
         let plan = json!({"app_resource_id": id, "body": body});
         let intent = successor_intent(&id);
         let expected = successor_put(&body, successor_secrets(&key, &files));
-        let created = record_successor_attempt(&intent, &plan, &mi(), None, |env, controller| {
-            successor_transport(env, controller, &body, &files, |transport| {
-                transport.send(key_request(Method::GET, &id, None), None)?;
-                transport.associate(key_request(Method::GET, &id, None).url(), &mi())?;
-                let usage = || {
-                    let env = body["properties"]["managedEnvironmentId"].as_str().unwrap();
-                    transport.arm.environment_usages(env).unwrap();
+        let created =
+            record_successor_attempt(&intent, &plan, &mi(), None, false, |env, controller| {
+                successor_transport(env, controller, &body, &files, |transport| {
+                    transport.send(key_request(Method::GET, &id, None), None)?;
+                    transport.associate(key_request(Method::GET, &id, None).url(), &mi())?;
+                    let usage = || {
+                        let env = body["properties"]["managedEnvironmentId"].as_str().unwrap();
+                        transport.arm.environment_usages(env).unwrap();
+                        Ok(())
+                    };
+                    usage()?;
+                    let reply = transport
+                        .send(key_request(Method::PUT, &id, Some(&expected)), Some(&usage))?;
+                    assert_eq!(reply.status, 201);
                     Ok(())
-                };
-                usage()?;
-                let reply =
-                    transport.send(key_request(Method::PUT, &id, Some(&expected)), Some(&usage))?;
-                assert_eq!(reply.status, 201);
-                Ok(())
-            })
-            .unwrap();
-        });
+                })
+                .unwrap();
+            });
         assert_eq!(created, Some(expected));
         let found = bound_found(&id, Some(OWNER), PRINCIPAL);
-        let resumed =
-            record_successor_attempt(&intent, &plan, &mi(), Some(&found), |env, controller| {
+        let resumed = record_successor_attempt(
+            &intent,
+            &plan,
+            &mi(),
+            Some(&found),
+            false,
+            |env, controller| {
                 successor_transport(env, controller, &body, &files, |transport| {
                     let reply = transport.send(key_request(Method::GET, &id, None), None)?;
                     assert_eq!(reply.status, 200);
                     Ok(())
                 })
                 .unwrap();
-            });
+            },
+        );
         assert_eq!(resumed, None);
     }
 
@@ -7947,9 +8094,12 @@ mod tests {
         let reader = binding.identity();
         let revision = format!("{}--local", id.rsplit('/').next().unwrap());
         let replicas = format!("{id}/revisions/{revision}/replicas");
+        let container = desired["properties"]["template"]["containers"][0]["name"]
+            .as_str()
+            .unwrap();
         let listed: Vec<_> = names
             .iter()
-            .map(|name| json!({"name":name, "id":format!("{replicas}/{name}")}))
+            .map(|name| RunningReplica::sample(&replicas, name, container))
             .collect();
         let mut mapping = mi_found();
         mapping["properties"]["principalId"] = json!(OBSERVER);

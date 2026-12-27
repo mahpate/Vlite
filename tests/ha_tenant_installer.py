@@ -19,6 +19,7 @@ CASES = [
     DELIVERY + "installer_process::dashboard_installer_starts_a_pending_encrypted_writer",
     CUSTODY + "first_writer::encrypted_create_reopens_its_original_slot_and_archive_on_azurite",
     CUSTODY + "first_writer::generated_successor_starts_an_encrypted_pending_writer",
+    CUSTODY + "first_writer::dedicated_create_records_one_reader_after_authenticated_writer_readiness",
     "server::writer_authority::disposable::tests::flow::restart::encrypted_checkpoint_survives_sigkill_on_azurite",
 ]
 

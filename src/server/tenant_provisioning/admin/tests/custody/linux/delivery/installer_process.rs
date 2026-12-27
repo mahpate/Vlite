@@ -366,6 +366,39 @@ impl Runtime {
     }
 }
 
+/// Mount the exact files sent to ARM, not the local emulator's rewritten inputs.
+pub(in super::super) fn reader_projection(
+    sent: &Value,
+    dir: &Path,
+) -> crate::server::secret_projection::SecretProjection {
+    use crate::server::secret_projection::SecretProjection;
+    let template = &sent["properties"]["template"];
+    let env = template["containers"][0]["env"].as_array().unwrap();
+    let (deployment, app, role, generation) = SecretProjection::declared(|name| {
+        Some(
+            env.iter().find(|v| v["name"] == name)?["value"]
+                .as_str()?
+                .into(),
+        )
+    })
+    .unwrap()
+    .unwrap();
+    let secrets = sent["properties"]["configuration"]["secrets"]
+        .as_array()
+        .unwrap();
+    let files = template["volumes"][0]["secrets"].as_array().unwrap();
+    assert_eq!(files.len(), aca::READER_PROJECTIONS.len());
+    for (file, (_, name)) in files.iter().zip(aca::READER_PROJECTIONS) {
+        assert_eq!(file["path"], name);
+        let secret = secrets
+            .iter()
+            .find(|s| s["name"] == file["secretRef"])
+            .unwrap();
+        write_private(dir, name, secret["value"].as_str().unwrap().as_bytes()).unwrap();
+    }
+    SecretProjection::for_test(&deployment, &app, role, &generation.to_string(), dir).unwrap()
+}
+
 fn local_reader_file(name: &str, mut doc: Value) -> Value {
     let emulator = "/run/vlite-token/emulator.key";
     match name {
@@ -1295,16 +1328,21 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
             &actual,
         )
         .unwrap();
-        let router = |database, apply| {
+        let mounts = [seed_tests::private_dir(), seed_tests::private_dir()];
+        let router = |database, apply, dir| {
             let service = Service::try_new_with_encryption_key(database, actual.clone())
                 .unwrap()
                 .with_serve_mode(ServeMode::Reader)
                 .unwrap()
                 .with_reader_apply(apply)
+                .with_secret_projection(Some(reader_projection(&reader, dir)))
                 .with_gateway_trust(&trust);
             crate::server::router(service)
         };
-        let routers = [router(opened, &follower), router(second_db, &other)];
+        let routers = [
+            router(opened, &follower, mounts[0].path()),
+            router(second_db, &other, mounts[1].path()),
+        ];
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1350,6 +1388,17 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
         );
         let claims = signer.claims(&grant, &route.audience, source.generation(), wall_ms());
         let signed = signer.signer.sign_reader_probe(&claims, &context).unwrap();
+        for (index, mount) in mounts.iter().enumerate() {
+            fs::remove_file(mount.path().join("reader.json")).unwrap();
+            let missing = read(index, "/v1/collections", &[&raw], &signed);
+            assert_eq!(missing.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(
+                !missing
+                    .headers()
+                    .contains_key(reader_staleness::OBSERVATION)
+            );
+            write_private(mount.path(), "reader.json", secret(3).as_bytes()).unwrap();
+        }
         let wrong = sha256_hex(raw.as_bytes());
         for (path, challenges) in [
             ("/v1/collections", vec![]),
@@ -1424,11 +1473,13 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
             ("cancelled", 0, 0),
             ("foreign-owner", 0, 0),
             ("origin", 1, 0),
+            ("first-mount", 1, 1),
             ("during-origin", 1, 0),
             ("during-takeover", 1, 0),
             ("during-delivery", 1, 0),
             ("second-origin", 2, 1),
             ("cancel", 2, 1),
+            ("second-mount", 2, 2),
             ("late-origin", 3, 2),
             ("owner-rewrite", 3, 2),
             ("rewrite", 3, 2),
@@ -1509,6 +1560,14 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
                 _ => {}
             };
             observations.store(0, Ordering::SeqCst);
+            let changed = match race {
+                "first-mount" => Some(mounts[0].path().join("reader.json")),
+                "second-mount" => Some(mounts[1].path().join("reader.json")),
+                _ => None,
+            };
+            if let Some(file) = &changed {
+                fs::write(file, b"{}").unwrap();
+            }
             let result = arm::record_reader_origins(
                 &resolved,
                 checks,
@@ -1525,6 +1584,9 @@ fn dashboard_installer_starts_a_pending_encrypted_writer() {
                     )
                 },
             );
+            if let Some(file) = changed {
+                fs::write(file, secret(3)).unwrap();
+            }
             if let Some(etag) = restore {
                 coordination
                     .put(

@@ -119,6 +119,24 @@ mod linux {
         lock_admin(Deployments::new(memory.clone(), CONTROL, PREFIX), path)
     }
 
+    fn dedicated_config(
+        root: &Path,
+        slots: Value,
+        overrides: Value,
+    ) -> Result<TenantDeploymentsConfig, String> {
+        let (config, mut file) = runtime_files(root);
+        file["auto_seed_installer"] = json!(true);
+        file["watch_writer_publications"] = json!(true);
+        file["watch_writer_pending"] = json!(true);
+        file["ready"] = json!("successor");
+        file["dedicated_aca_profiles"] = slots;
+        file.as_object_mut()
+            .unwrap()
+            .extend(overrides.as_object().unwrap().clone());
+        fs::write(&config, file.to_string()).unwrap();
+        TenantDeploymentsConfig::read(&config)
+    }
+
     fn lock_admin(deployments: Deployments, path: &Path) -> Deployments {
         model_overlay(path);
         let public = path.join("tenant-gateway-public.json");
@@ -4620,7 +4638,12 @@ mod linux {
                         foreach ($storage in 'AzureFile', 'NfsAzureFile') {
                             $params.WriterStorageType = $storage
                             $pull = if ($storage -eq 'NfsAzureFile') { @{ ImageRegistryServer = 'example.azurecr.io'; ArchiveBeforeAck = $true } } else { @{} }
-                            New-VLiteHaTenantInstallerProfile @params @pull | ConvertTo-Json -Depth 32 -Compress
+                            $plan = New-VLiteHaTenantInstallerProfile @params @pull
+                            if ($storage -eq 'NfsAzureFile') {
+                                $slot.Writer = $params + $pull
+                                $plan.Dedicated = New-VLiteHaDedicatedTenantProfile @slot
+                            }
+                            $plan | ConvertTo-Json -Depth 32 -Compress
                         }
                     }
                 "#])
@@ -4687,6 +4710,16 @@ mod linux {
                     .get("nfsAzureFile")
                     .is_some()
                 {
+                    let slot = &plan["Dedicated"];
+                    assert_eq!(slot["writer"], plan["Submission"]);
+                    let config = tempfile::tempdir().unwrap();
+                    let catalog =
+                        dedicated_config(config.path(), json!([slot]), json!({})).unwrap();
+                    assert!(
+                        catalog
+                            .dedicated_aca_profiles
+                            .contains_key(&intent.operation_id)
+                    );
                     let before = d.ops.journal(&intent.operation_id).unwrap();
                     let mut moved = nfs_mapping(&plan);
                     moved["properties"]["nfsAzureFile"]["shareName"] = json!("/tenantsmb/other");

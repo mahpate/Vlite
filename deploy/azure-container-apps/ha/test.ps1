@@ -557,6 +557,42 @@ $fallbackGrant = (New-VLiteHaReaderStorageGrants @projArgs -ControlProjection $f
 Assert ($fallbackGrant.scope -ceq "$accountScope/test-reader-control" -and
     $fallbackGrant.condition -ceq $expectedControl.Replace("'test-reader-control-coordination'", "'test-reader-control'") -and
     $fallbackGrant.name -cne $controlGrant.name) 'Without coordination_container the GET must bind the control container.'
+
+# The built-in role is an explicit disposable-test exception, not a fallback
+# on a shared container or a substitute for the qualification proof.
+$trialArgs = $projArgs.Clone()
+$trialArgs.SiblingPrefixes = @()
+$trialArgs.Target = $tenantTarget.Clone()
+$trialArgs.Target.coordination_container = 'ha-test-1234567890abcdef1234567890abcdef'
+$trialScope = "$accountScope/$($trialArgs.Target.coordination_container)"
+$strict = New-VLiteHaReaderStorageGrants @trialArgs -ControlProjection $projection
+$trial = New-VLiteHaReaderStorageGrants @trialArgs -ControlProjection $projection -DisposableTestCoordinationScope $trialScope
+$trialPin = $trial.assignments[0]
+Assert ($trial.schema -ceq 'vlite-ha-reader-storage-test-grants/1' -and
+    $trial.qualification -ceq 'disposable_test_only_container_management_unqualified' -and
+    $trial.sibling_inventory -ceq 'operator_asserted_empty' -and
+    $null -eq $trial.roleDefinition -and $trial.assignments.Count -eq 3) 'Test grants must not create a custom role or claim qualification.'
+Assert ($trialPin.scope.Equals($trialScope, [StringComparison]::Ordinal) -and
+    $trialPin.roleDefinitionId -ceq "$roleIds/ba92f5b4-2d11-453d-a403-e96b0029c9fe" -and
+    $trialPin.name -cne $strict.assignments[0].name -and $trialPin.conditionVersion -ceq '2.0' -and
+    $trialPin.principalId -ceq $grantPrincipal -and $trialPin.principalType -ceq 'ServicePrincipal') 'Expected the test contributor only on the named coordination container.'
+Assert ($trialPin.condition.Equals("($($strict.assignments[0].condition)) AND (!(ActionMatches{'$blobs/move/action'}))", [StringComparison]::Ordinal)) `
+    'The test condition must keep all pin and list constraints and refuse moves.'
+Assert ((ConvertTo-Json $trial.assignments[1..2] -Depth 10 -Compress) -ceq
+    (ConvertTo-Json $strict.assignments[1..2] -Depth 10 -Compress)) 'The trial must not change data or control reads.'
+Assert ((New-VLiteHaReaderStorageGrants @trialArgs -ControlProjection $projection -DisposableTestCoordinationScope $trialScope).assignments[0].name -ceq
+    $trialPin.name) 'The test assignment must be stable across replays.'
+foreach ($wrong in @($null, '', (,$trialScope), $accountScope, "$accountScope/test-data", "$accountScope/test-reader-control",
+        "$trialScope$([char]0xad)", "$trialScope`n", "$trialScope-other")) {
+    Assert-Throws { New-VLiteHaReaderStorageGrants @trialArgs -ControlProjection $projection -DisposableTestCoordinationScope $wrong } 'DisposableTestCoordinationScope'
+}
+$shared = $trialArgs.Clone(); $shared.Target = $tenantTarget
+Assert-Throws { New-VLiteHaReaderStorageGrants @shared -ControlProjection $projection -DisposableTestCoordinationScope "$accountScope/test-coordination" } 'DisposableTestCoordinationScope'
+$shared = $trialArgs.Clone(); $shared.SiblingPrefixes = $projArgs.SiblingPrefixes
+Assert-Throws { New-VLiteHaReaderStorageGrants @shared -ControlProjection $projection -DisposableTestCoordinationScope $trialScope } 'sibling'
+Assert-Throws { New-VLiteHaReaderStorageGrants @trialArgs -DisposableTestCoordinationScope $trialScope } 'ControlProjection'
+Assert ((New-VLiteHaReaderStorageGrants @trialArgs -ControlProjection $projection).roleDefinition.name -ceq $pinRole.name) `
+    'A previous test call must not relax later grants.'
 foreach ($case in @(
         @{ Edit = { param($p) $p.account = 'otherstorage' }; Pattern = 'account' },
         @{ Edit = { param($p) $p.account = "test$([char]0xad)storage" }; Pattern = 'account' },

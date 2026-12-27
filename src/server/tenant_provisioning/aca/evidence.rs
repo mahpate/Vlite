@@ -18,7 +18,7 @@ use super::*;
 use crate::server::tenant_provisioning::archive_target;
 use crate::server::tenant_provisioning::reader_inputs::{self, Archive, Identity};
 use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Expected identity/scope comes from already resolved accepted inputs and the
 /// store's lifecycle route. None of these declarations is evidence by itself.
@@ -400,7 +400,7 @@ pub(super) struct ScopeProof {
 pub(super) struct FleetProof {
     binding: Binding,
     permission_subject: Subject,
-    leases: [Lease; 2],
+    leases: [Lease; 3],
     consumed: Cell<bool>,
     observed_at: Option<Duration>,
 }
@@ -506,8 +506,52 @@ pub(in crate::server::tenant_provisioning) fn collect_scope(
     })
 }
 
-/// Called only after ARM readback. The platform inventory and independent serving
-/// verifier must agree exactly; desired replica counts never fill an inventory.
+#[derive(PartialEq, Eq)]
+struct FleetInventory<'a> {
+    revisions: BTreeMap<&'a str, &'a Revision>,
+    replicas: BTreeMap<&'a str, &'a str>,
+}
+
+fn fleet_inventory<'a>(
+    fleet: &'a PlatformFleet,
+    scope: &ScopeProof,
+) -> Result<FleetInventory<'a>, ApiError> {
+    let binding = &scope.binding;
+    let mut revisions = BTreeMap::new();
+    let mut active = fleet.revisions.iter().filter(|r| r.active);
+    let revision = active.next().ok_or_else(unproven)?;
+    if fleet.target_generation != binding.target_generation
+        || !same_subject(&fleet.subject, &scope.subject)
+        || !fleet.app.eq_ignore_ascii_case(&binding.app)
+        || fleet.config_digest != binding.config_digest
+        || fleet.delivery_generation != binding.delivery_generation
+        || !fleet
+            .revisions
+            .iter()
+            .all(|r| !r.name.is_empty() && revisions.insert(r.name.as_str(), r).is_none())
+        || active.next().is_some()
+        || revision.config_digest != binding.config_digest
+    {
+        return Err(unproven());
+    }
+    let mut replicas = BTreeMap::new();
+    if fleet.replicas.is_empty()
+        || !fleet.replicas.iter().all(|(name, rev)| {
+            !name.is_empty()
+                && rev == &revision.name
+                && replicas.insert(name.as_str(), rev.as_str()).is_none()
+        })
+    {
+        return Err(unproven());
+    }
+    Ok(FleetInventory {
+        revisions,
+        replicas,
+    })
+}
+
+/// Called only after ARM readback. The independent serving sweep must match
+/// the same complete platform inventory read before and after the sweep.
 pub(in crate::server::tenant_provisioning) fn collect_fleet(
     scope: &PinScope,
     app: &str,
@@ -525,45 +569,17 @@ pub(in crate::server::tenant_provisioning) fn collect_fleet(
     let observed_at = Some(started);
     let fleet = platform.read_fleet(&request)?;
     let fleet_lease = fleet.check(&request, started)?;
-    let fleet = fleet.value;
-    let mut revisions = BTreeSet::new();
-    let active: Vec<_> = fleet.revisions.iter().filter(|r| r.active).collect();
-    if fleet.target_generation != binding.target_generation
-        || !same_subject(&fleet.subject, &scope.subject)
-        || !fleet.app.eq_ignore_ascii_case(&binding.app)
-        || fleet.config_digest != binding.config_digest
-        || fleet.delivery_generation != binding.delivery_generation
-        || !fleet
-            .revisions
-            .iter()
-            .all(|r| !r.name.is_empty() && revisions.insert(&r.name))
-        || active.len() != 1
-        || active[0].config_digest != binding.config_digest
-    {
-        return Err(unproven());
-    }
-    let revision = &active[0].name;
-    let inventory: BTreeSet<_> = fleet.replicas.iter().cloned().collect();
-    let names: BTreeSet<_> = fleet.replicas.iter().map(|(name, _)| name).collect();
-    if inventory.is_empty()
-        || inventory.len() != fleet.replicas.len()
-        || names.len() != fleet.replicas.len()
-        || inventory
-            .iter()
-            .any(|(name, rev)| name.is_empty() || rev != revision)
-    {
-        return Err(unproven());
-    }
+    let inventory = fleet_inventory(&fleet.value, scope)?;
     scope.lease.check()?;
     fleet_lease.check()?;
     let started = monotonic().ok_or_else(unproven)?;
-    let state = serving.read_serving(&request, &fleet)?;
+    let state = serving.read_serving(&request, &fleet.value)?;
     let state_lease = state.check(&request, started)?;
     let state = state.value;
-    let observed: BTreeSet<_> = state
+    let observed: BTreeMap<_, _> = state
         .replicas
         .iter()
-        .map(|r| (r.replica.clone(), r.revision.clone()))
+        .map(|r| (r.replica.as_str(), r.revision.as_str()))
         .collect();
     let head = state.authority.head.as_ref().ok_or_else(unproven)?;
     if state.target_generation != binding.target_generation
@@ -573,7 +589,7 @@ pub(in crate::server::tenant_provisioning) fn collect_fleet(
         || state.authority.lineage != format!("{:016x}", binding.lineage)
         || Some(state.authority.epoch) != binding.epoch
         || observed.len() != state.replicas.len()
-        || inventory != observed
+        || inventory.replicas != observed
         || state.replicas.iter().any(|r| {
             !r.app.eq_ignore_ascii_case(&binding.app)
                 || r.set_id != head.set_id
@@ -591,13 +607,31 @@ pub(in crate::server::tenant_provisioning) fn collect_fleet(
     scope.lease.check()?;
     fleet_lease.check()?;
     state_lease.check()?;
+
+    let recheck = Request::new(binding)?;
+    if recheck.nonce() == request.nonce() {
+        return Err(unproven());
+    }
+    let started = monotonic().ok_or_else(unproven)?;
+    let confirmed = platform.read_fleet(&recheck)?;
+    let confirmed_lease = confirmed.check(&recheck, started)?;
+    if confirmed.version != fleet.version || fleet_inventory(&confirmed.value, scope)? != inventory
+    {
+        return Err(unproven());
+    }
+    within_bounds(&state.replicas, observed_at)?;
+    scope.lease.check()?;
+    let leases = [fleet_lease, state_lease, confirmed_lease];
+    for lease in &leases {
+        lease.check()?;
+    }
     Ok(FleetObservation {
         authority: state.authority,
         replicas: state.replicas,
         collected: Some(FleetProof {
             binding: binding.clone(),
             permission_subject: scope.subject.clone(),
-            leases: [fleet_lease, state_lease],
+            leases,
             consumed: Cell::new(false),
             observed_at,
         }),

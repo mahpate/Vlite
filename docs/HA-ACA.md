@@ -1094,6 +1094,17 @@ not what a grant permits. Enrollment in this mode replaces only its own
 reader pin objects; a record pin from earlier legacy runs stays until
 removed. The forced-unpin route does not see reader pin objects.
 
+With both `isolated_pins` and a strict `enrollment_target`, startup
+creates a temporary operation pin, reads it back, deletes it and checks
+that it is gone **before replacing either follower slot**. Each strict
+release uses `If-Match` with the pin's original ETag (the observed ETag
+for abandoned pins on restart). Cleanup never retries with a replacement
+version or falls back to an unconditional delete. A refused delete stops
+enrollment even on a clean replica. After permissions take
+effect, restart with the same replica identity to release its stranded pin.
+For a retired replica use the stopped-replica recovery procedure. This
+check exercises the required operations, not the limits of the grant.
+
 `New-VLiteHaReaderStorageGrants` (`deploy/azure-container-apps/ha/templates.ps1`)
 is an offline, pure builder for the proposed per-tenant reader grants on the
 existing storage account. By default it returns one custom pin-writer role and two
@@ -1137,6 +1148,56 @@ remain follow-ups. It invokes nothing and its result reports
 conditions, whether every reader list carries the prefix, role-assignment
 propagation and mount behaviour are all unqualified, and present reader fleets
 still refuse `pin_scope_unproven`.
+
+If Azure reports `RoleDefinitionLimitExceeded`, stop before assigning
+the reader role for a tenant. The [custom role limit](https://learn.microsoft.com/azure/role-based-access-control/troubleshoot-limits#symptom---no-more-role-definitions-can-be-created)
+is directory-wide. Ask the directory administrator for capacity for the
+data-only pin role. Do not substitute Storage Blob Data Contributor on
+shared or tenant storage: Blob path conditions cannot prevent it from
+changing or deleting the coordination container.
+Being able to create a new pin does not mean the reader can release it.
+
+**Disposable tests only.** To rehearse without creating a role definition,
+pass `-DisposableTestCoordinationScope` to `New-VLiteHaReaderStorageGrants`
+with the exact, case-sensitive ARM ID of a new `ha-test-<32 lowercase hex>`
+coordination container. Supply `-SiblingPrefixes @()` and a separate
+`-ControlProjection`. Verify ownership, private access, an empty container
+and no other tenants before assigning anything. The builder checks the
+name and inputs, not Azure inventory. Use only synthetic data and a fresh
+test identity. Revoke its assignments before removing the test resources.
+
+The test template uses Storage Blob Data Contributor **only** at that
+container, keeps the pin, read and list conditions, and excludes Blob moves.
+The archive data and control projection grants stay read-only. The result
+has schema `vlite-ha-reader-storage-test-grants/1`, `roleDefinition: null`
+and qualification `disposable_test_only_container_management_unqualified`.
+There is no automatic fallback. This template cannot prove effective
+access or authorize managed reader deployment.
+
+**Scoped Blob trial (2026-12-27 UTC).** The test directory refused the
+custom role. A separate synthetic workload with narrower grants could
+read and list the tenant archive, read the exact control projection and
+create a pin. It could not delete that pin. Root and sibling listings
+and writes to set records and authority were denied. The first replica
+saw partially propagated grants; the results above are from a fresh
+replica. This was not VLite enrollment or a complete permissions check.
+The temporary apps, grants, identities and containers were removed.
+
+**Disposable reader trial (2026-12-27 UTC, West US 2, `1d971c`).** A private
+ACA app ran `vlite-server` against a synthetic, unencrypted archive.
+The fixture publisher needed a fresh replica with unchanged grants after
+an initial readback failed. All 40 Blob checks then matched, including 25
+expected access denials. Deleting a replaced pin with its old ETag returned
+412; deleting the current version returned 202 and a subsequent GET returned
+404. The strict reader replayed the baseline at sequence 4 through checkpoint
+6 and refused writes. After an identical-byte pin replacement, readiness
+returned 503 after 513 ms. The last successful direct read had a reported
+age of 9,959 ms; the first `reader_stale` refusal reported 10,161 ms.
+Shutdown preserved the replacement. Restarting the process on the same
+replica cleared the abandoned pin, replayed the checkpoint and released
+the new pin on shutdown. Both apps drained to zero before removal and the
+original Azure inventory was restored. This was not a live encrypted writer
+and reader pair, a production freshness guarantee or a managed failover.
 
 The positional served path must be exactly
 `<follower_dir>\reader-a\database.vlite`; the second private slot is
@@ -1204,9 +1265,15 @@ response headers age that observation to completion; a later confirmation
 cannot extend it. A request that needs a second database access after the
 sequence or epoch changes returns 503 `reader_stale` instead of combining
 positions. During strict incremental follow, the new position is unconfirmed
-until the post-swap authority check succeeds. Reads and readiness refuse
-with `reader_stale` in that interval. If the same writer publishes another
-checkpoint during either check, the reader verifies that it extends the
+until the post-swap authority check succeeds. Strict isolated readers
+also recheck the published set, installation, manifest and their own
+operation pin after enrollment or rollover I/O, before each confirmation
+or swap and after an incremental swap. Neither a record pin with the same
+ID nor a rewrite with identical bytes can replace the acquired Blob version.
+The last authority read follows the pin check. A transient read failure
+does not refresh the last confirmation. An unconfirmed new position or
+an expired previous confirmation returns `reader_stale`. If the same
+writer publishes another checkpoint during either check, the reader verifies that it extends the
 selected history, keeps its pin and retries from that newer checkpoint
 without refreshing the old confirmation. A concurrent write is not a
 reason to re-enroll. A changed claim or divergent history cannot use
@@ -1277,6 +1344,14 @@ its identity, revisions and replicas, plus the observer's own identity and
 filtered role assignments. A different principal on token refresh, an
 ambiguous response or an incomplete inventory stops the check.
 
+The collector requires a second, independently requested inventory after
+the serving sweep. Revision order and replica order may change, but the
+app version, revision membership, replica names, container IDs and restart
+counts must agree. Each expected container must be running, started and
+ready. An inactive revision with replicas still draining invalidates the
+inventory, even if its containers report ready. The second read consumes
+the original time and evidence budgets; it cannot renew them.
+
 These reads cannot establish the reader's effective Blob permissions or how
 current the platform's replica list is. A successful GET, an ETag or a
 configured timeout does not authorize publication.
@@ -1308,10 +1383,18 @@ writer and the approved endpoint. It signs a separate `vlp1` request with
 the tenant validator key. The signature binds the challenge to the control
 generation, snapshot digest, writer-only route and acknowledged read-only
 credential. An ordinary gateway or readiness envelope still authorizes
-only ordinary reads on that route. The reader must finish the diagnostic
-on the same unexpired, clock-qualified projection. Even a renewal during
-the read requires a fresh attempt. Losing the operation claim, delivery
-acknowledgement or control object version invalidates the sweep.
+only ordinary reads on that route. Each answering reader must also
+re-read its five mounted configuration files. The controller checks the
+answer against the approved file digests, deployment, reader app and
+secret generation. The startup token and database key are not part of
+this check. A missing file refuses the diagnostic; a different file on
+even one replica invalidates the sweep. This checks the bytes observed,
+not exclusive access to the mount.
+
+The reader must finish on the same unexpired, clock-qualified control
+projection. Even a renewal during the read requires a fresh attempt.
+Losing the operation claim, delivery acknowledgement or control object
+version invalidates the sweep.
 
 Before each Active GET, the controller checks the approved reader app
 and its environment in ARM. Only the matching internal ACA hostname may
@@ -2072,6 +2155,82 @@ on reread and still prevents replay of older revisions. A backwards step in
 the backend's monotonic clock refuses admission until restart. `ready` publishes a new
 checked witness and checks the live installation receipt and lineage. This
 does not by itself provide continuous refresh, activate a route or qualify a reader fleet.
+
+#### Dedicated tenant profiles
+
+For an isolated managed-controller rehearsal, offer one preallocated
+writer and reader pair per new tenant. The administrator can choose that
+profile in **Tenants** without editing ARM JSON. Shared creation is
+unchanged. A profile is a request template, **not** an approval to launch
+an app or serve traffic.
+
+Start with the [encrypted writer](#generated-encrypted-writer) parameter
+dictionary `$writer` and the private gateway public file. Set `Principal`
+to the dashboard administrator's exact `user:<32 lowercase hex>` ID or
+`admin_token` for the bootstrap token. `TenantName` labels the profile;
+the administrator supplies the actual name. Set `MaxVectors` to cap the
+administrator's choice, or omit it for no operator ceiling. Keep both
+UUIDs stable and unique across profiles and administrators. Use a distinct
+deployment ID matching `^[a-z0-9][a-z0-9-]{0,62}$`, storage child, share and two
+workload identities per pair. Both identities must be in the environment's
+resource group and distinct from the controller. Both Blob prefixes must
+be under `tenants/<DeploymentId>/`.
+
+```powershell
+. .\deploy\azure-container-apps\ha\tenant-installer-profile.ps1
+$writer.ArchiveBeforeAck = $true
+$slot = New-VLiteHaDedicatedTenantProfile -Writer $writer `
+    -ReaderRequestId $savedReaderUuid -ReaderIdentityId $readerIdentityId `
+    -ReaderClientId $readerClientId -EnvironmentDefaultDomain $environmentDefaultDomain `
+    -MinReplicas 1 -MaxReplicas 3 -CapacityBytes 1073741824
+$controller.dedicated_aca_profiles = @($slot)
+$controller | ConvertTo-Json -Depth 32 -WarningAction Stop
+```
+
+Here `$controller` is the existing deployment configuration dictionary,
+not the control target. Enable `auto_seed_installer`,
+`watch_writer_publications` and `watch_writer_pending`, set `ready` to
+`"successor"` and use the managed control identity. Keep the complete
+file within 64 KiB. The example requests 1–3 replicas; the controller
+accepts 1–16 and a positive per-replica database capacity up to 1 GiB.
+These are input limits, not measured capacity or quota. Use the actual
+environment default domain, not an app URL.
+
+1. In **Tenants → Create a dedicated tenant**, choose a prepared slot,
+   enter a name and optional limit, review both app names and confirm.
+   The server reserves the tenant without routing traffic. If the response
+   is lost, retry the same slot, name and limit. Both UUIDs are claimed
+   before the Create is accepted. A partial claim can only be completed by
+   that same request. Removing the slot does not free either ID.
+2. Preserve and acknowledge the read-only validator. Complete the separate
+   [writer decisions](#rehearse-the-first-encrypted-writer), including the
+   exact transfer, capacity, Pending and launch approvals. No decision is
+   implied by choosing a profile.
+3. After authenticated Pending readiness, the controller checks the original
+   writer projection and enrollment and records the separate reader request
+   with `writer_only` routing. Under **Dedicated ACA provisioning**, select
+   **Check status** on the Create. Once `reader_recorded` is true, choose
+   **Use its recorded reader settings**, then **Prepare reader profile**.
+   Review the documents. **Record reader request** replays that same
+   request; **Approve first reader plan** is a separate decision. Keep the
+   original profile configured for this workflow. Changing the catalog
+   cannot replace the pair on an existing tenant.
+
+If the writer PUT response is lost, the running controller and a restarted
+controller both use the delivery intent to resume observation, never to
+resend the PUT. The intent alone does not prove that the writer exists.
+During startup or a temporary operation-store failure the controller
+spaces out retries from five seconds up to one minute so Pending
+renewals can run. If it reports
+`tenant_first_reader_request_failed` with `reader_plan_unbound`, verify
+the original profile, domain and Pending decisions before restarting the
+controller with its retained state. Never resubmit the writer to rearm
+the reader check.
+
+This stops at the recorded and separately approved plan. Approval does
+not provide the independent Blob permission and fleet evidence needed to
+launch the reader. Pending readiness cannot authorize a customer key,
+an Active route or automatic failover.
 
 #### Paired writer and reader requests
 
@@ -3492,6 +3651,52 @@ were stopped and checked for zero replicas before removal. Cleanup removed
 the temporary grants, identities, containers and images and verified the
 original resource inventory.
 
+**Dedicated dashboard trial (2026-12-26 UTC, West US 2).** In an isolated
+test build, Chromium selected a PowerShell-generated slot in **Tenants**
+and requested 42 vectors against a ceiling of 1,000. The original request
+and retry returned the same tenant. After the separate operator decisions,
+the controller dispatched one encrypted, internal writer. Without a
+restart, it checked signed Pending readiness and recorded the reader
+request before the browser reviewed it. The dashboard reused the request
+and separately approved its 1–3 replica plan.
+
+A repeat trial with bounded readiness retries logged three waits during
+startup before recording the reader. A signed check observed epoch 2 at
+witness revision 33 and renewal advanced it to 37. Some renewals found
+the writer busy during startup and review; `projection_stale` appeared
+only after controller shutdown. In both trials the writer served only
+readiness and validator checks. There was no reader deployment, customer
+application key or active route. Both apps were drained to zero replicas
+before deletion and the original test inventory was restored.
+
+**Writer inventory rehearsal (2026-12-27 UTC, West US 2).** In test
+`0fd699`, two identical dashboard submissions reserved one tenant. The
+controller dispatched one private writer. After three startup waits it
+recorded the first reader request. The administrator replayed that request
+and approved the plan separately. Signed Pending readiness observed
+epoch 2 at witness revision 28; renewals advanced to 32. The first
+independent startup sample was incomplete. Three complete ARM samples
+around evidence collection then agreed on the same ready writer container
+with no restarts. The writer logged only successful readiness and
+collection-list GETs. The observed `projection_stale` errors began after
+the controller stopped.
+
+No reader was deployed. Customer routing and application-key issuance
+remained refused. Both test apps drained to zero before removal. The
+temporary assignments, identities, containers and images were removed,
+and the original resource and access inventories matched. This verifies
+Pending observation, not a serving lease, durable recovery or failover.
+
+**Reader mount trial (2026-12-27 UTC, West US 2).** Two simultaneous
+Consumption replicas ran a diagnostic image with the reader template's
+five configuration files, separate token volume and `EmptyDir`. As UID
+10001 each opened all six public markers as regular files on read-only
+mounts and held distinct private files in both follower slots. ARM
+reported the same running containers without restarts before and after
+the checks. The app had no identity or ingress and was drained to zero
+before deletion. This tests the mount layout, not the VLite reader,
+effective permissions, storage capacity or serving freshness.
+
 **ACA mount observation.** In a West US 2 Consumption test on 2026-12-22
 (`745521caf66c4f38b0244a90dd7b63d3`), an isolated app without ingress or
 identity mounted six public JSON markers under `/run/vlite` using the
@@ -3618,6 +3823,14 @@ head (`pending_writer_transition`). A concurrent control update or
 projection write also invalidates that pass, not the decision. On the next
 pass the worker checks all four files and the live stores again. It can
 only renew a matching witness, never repeat a spent initialization.
+
+The signed Pending check reads the actual replicas of every writer
+revision. The sole ready container must belong to the replica recorded
+by the claiming writer; no older revision may still have replicas.
+The controller checks the same container ID and restart count before
+and after the signed read. A changed replica, an incomplete listing or
+an expired witness means retry the observation, not the deployment.
+This local elapsed-time check does not qualify a cross-host clock.
 
 **Managed ACA observation (2026-12-23).** In test run
 `d0a60660ec5644e4a852dfa54d2fb57e`, Job `ha-cap-d0a60660ec56` ran the

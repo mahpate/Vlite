@@ -660,6 +660,38 @@ impl Resolved {
             .map(|secret| (secret.name.clone(), secret.sha256.clone()))
             .collect()
     }
+
+    /// Only the approved configuration files, never the startup token or database key.
+    pub(super) fn expected_projection(&self) -> Result<Value, ApiError> {
+        let deployment = self
+            .projection_deployment_id
+            .as_deref()
+            .ok_or_else(projection_unbound)?;
+        let (_, app) = self
+            .reader
+            .resource
+            .rsplit_once('/')
+            .ok_or_else(projection_unbound)?;
+        let mut digests = serde_json::Map::new();
+        for file in &self.secrets {
+            let Some((aca::READER_SECRET_MOUNT, name)) = file.path.rsplit_once('/') else {
+                return Err(projection_unbound());
+            };
+            if digests
+                .insert(name.to_owned(), json!(file.sha256))
+                .is_some()
+            {
+                return Err(projection_unbound());
+            }
+        }
+        crate::server::secret_projection::SecretProjection::expected_reader(
+            deployment,
+            app,
+            self.delivery.generation,
+            &digests,
+        )
+        .map_err(|_| projection_unbound())
+    }
 }
 
 // Only for a locally generated draft or an already approved retained pair.

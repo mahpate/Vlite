@@ -311,6 +311,7 @@
       facts.push(["Request SHA-256 for operator approval", o.request_digest]);
     }
     if (receipt) facts.push(["Receipt (needed to retire this tenant)", receipt]);
+    if (o.kind === "create") facts.push(...deploymentDedicatedFacts(o.dedicated_aca));
     return {
       headline: `${deployLabel(DEPLOY_KINDS, o.kind)}: ${deployLabel(DEPLOY_PHASES, o.phase)}`,
       facts,
@@ -438,6 +439,7 @@
   const TD_REQUEST_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
   // Matches Rust Operations::operation_id for the verified API actor.
   const deploymentPlannedOperation = (principal, requestId) => sha256Hex(`vlite.tenant-operation/1\0${principal}\0${requestId}`).slice(0, 32);
+  const boundAppName = (operation, label) => `${label}-${sha256Hex(`vlite.app-name/1\0${operation}\0${label}`).slice(0, 16)}`;
   const archiveError = (reason) => new Error(`Archive target ${reason}; no request sent`);
   function archiveObject(value, fields, label) {
     if (!object(value)) throw archiveError(`${label} must be a JSON object`);
@@ -597,7 +599,7 @@
       || typeof review.authority_revision !== "string" || !OPERATION_ID.test(review.authority_revision)
       || !exact(draft, ["app_resource_id", "config_digest", "receipt", "binding_sha256"])
       || !label || label.endsWith("-") || label.includes("--") || match[1].endsWith(".")
-      || match[2] !== `${label}-${sha256Hex(`vlite.app-name/1\0${op.operation_id}\0${label}`).slice(0, 16)}`
+      || match[2] !== boundAppName(op.operation_id, label)
       || !listed(selected.desired?.resources) || !listed(op.desired?.resources)
       || ![draft.config_digest, draft.receipt, draft.binding_sha256].every(digest)
       || !exact(files, paths) || !paths.every((path) => digest(files[path]))) {
@@ -754,7 +756,7 @@
     const operation = deploymentPlannedOperation(principal, requestId);
     if (origin === operation) throw new Error("Scaling an existing reader requires a new request UUID; no request sent");
     // Rust aca::bound_app_name with the reader label.
-    const appName = `reader-${sha256Hex(`vlite.app-name/1\0${origin || operation}\0reader`).slice(0, 16)}`;
+    const appName = boundAppName(origin || operation, "reader");
     return { requestId, operation, appName, origin };
   }
   function plannedReaderApp(profile, plan) {
@@ -849,6 +851,160 @@
       || readerDigest !== fleet.reader_profile || scalingDigest !== fleet.scaling_rule) throw invalid();
     return { reader, scaling, approval: { reader: body, reader_operation_id: plan.operation,
       writer_projection_sha256: witness.projection_sha256, approval_draft: result.approval_draft } };
+  }
+  // ---- Dedicated ACA create (ITEM-024/010): a single-use writer+reader slot the operator prepared for one administrator ----
+  // GET /v1/capabilities lists the slots (dedicated_aca_profiles) only to that administrator on an enabled controller. Each names
+  // its Create operation, its writer app, its separate reader app and the reader request that the controller records itself once
+  // the writer's readiness is verified. The create body is only the slot, the tenant name and an optional lower vector limit.
+  const DEDICATED_KEYS = ["profile_id", "label", "operation_id", "writer_app", "reader_app", "reader_operation_id", "max_vectors", "reader"];
+  const DEDICATED_READER_KEYS = ["request_id", "identity", "environment_default_domain", "min_replicas", "max_replicas", "capacity_bytes"];
+  const DEDICATED_ACA_KEYS = ["writer_app", "reader_app", "reader_operation_id", "min_replicas", "max_replicas", "capacity_bytes", "reader_recorded"];
+  // A reader copy holds one database, so its capacity is at most the engine's MAX_DATABASE_BYTES.
+  const READER_CAPACITY_MAX = 1073741824;
+  const READER_DOMAIN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.[a-z][a-z0-9]{0,62}\.azurecontainerapps\.io$/;
+  const replicaCount = (n, min) => Number.isSafeInteger(n) && n >= min && n <= 16;
+  const readerCapacity = (n) => Number.isSafeInteger(n) && n >= 1 && n <= READER_CAPACITY_MAX;
+  // One slot exactly as listed and consistent with the signed-in administrator, or null.
+  function dedicatedSlot(item, actor) {
+    const reader = item?.reader, identity = reader?.identity;
+    const group = typeof identity?.resource_id === "string" ? ARCHIVE_IDENTITY.exec(identity.resource_id) : null;
+    if (!actor || !exact(item, DEDICATED_KEYS) || !exact(reader, DEDICATED_READER_KEYS) || !exact(identity, ["resource_id", "client_id"])
+      || typeof item.profile_id !== "string" || !HEX64.test(item.profile_id)
+      || typeof item.label !== "string" || item.label.trim() === "" || CONTROL.test(item.label) || LONE_SURROGATE.test(item.label)
+      || typeof item.operation_id !== "string" || !OPERATION_ID.test(item.operation_id)
+      || typeof reader.request_id !== "string" || !TD_REQUEST_UUID.test(reader.request_id)
+      // Pinned to this administrator: the reader request is the account's own planned operation (Rust Operations::operation_id).
+      || item.reader_operation_id !== deploymentPlannedOperation(actor, reader.request_id) || item.reader_operation_id === item.operation_id
+      || item.writer_app !== boundAppName(item.operation_id, "writer") || item.reader_app !== boundAppName(item.reader_operation_id, "reader")
+      || !(item.max_vectors === null || (Number.isSafeInteger(item.max_vectors) && item.max_vectors > 0))
+      || !group || group[1].endsWith(".") || typeof identity.client_id !== "string" || !ARCHIVE_CLIENT_ID.test(identity.client_id)
+      || identity.client_id === READER_TRUST_ZERO_CLIENT
+      || typeof reader.environment_default_domain !== "string" || !READER_DOMAIN.test(reader.environment_default_domain)
+      || !replicaCount(reader.min_replicas, 1) || !replicaCount(reader.max_replicas, reader.min_replicas) || !readerCapacity(reader.capacity_bytes)) return null;
+    return {
+      profile_id: item.profile_id, label: item.label, operation_id: item.operation_id, writer_app: item.writer_app, reader_app: item.reader_app,
+      reader_operation_id: item.reader_operation_id, max_vectors: item.max_vectors,
+      reader: { request_id: reader.request_id, identity: { resource_id: identity.resource_id, client_id: identity.client_id },
+        environment_default_domain: reader.environment_default_domain, min_replicas: reader.min_replicas, max_replicas: reader.max_replicas,
+        capacity_bytes: reader.capacity_bytes },
+    };
+  }
+  // { configured, slots, invalid }: configured when the server lists slots at all; invalid counts entries not offered.
+  function deploymentDedicatedProfiles(caps, principal) {
+    const listed = object(caps) ? caps.dedicated_aca_profiles : undefined;
+    if (listed === undefined || listed === null) return { configured: false, slots: [], invalid: 0 };
+    if (!Array.isArray(listed)) return { configured: true, slots: [], invalid: 1 };
+    const actor = typeof principal === "string" && TD_PRINCIPAL.test(principal) ? principal : null;
+    const parsed = listed.map((item) => dedicatedSlot(item, actor));
+    // A slot that repeats another one's slot ID, operation, app or reader request is ambiguous: neither is offered.
+    const names = (slot) => [slot.profile_id, slot.operation_id, slot.reader_operation_id, slot.writer_app, slot.reader_app, slot.reader.request_id];
+    const uses = new Map();
+    for (const slot of parsed) if (slot) for (const name of names(slot)) uses.set(name, (uses.get(name) ?? 0) + 1);
+    const slots = parsed.filter((slot) => slot && names(slot).every((name) => uses.get(name) === 1));
+    return { configured: true, slots, invalid: listed.length - slots.length };
+  }
+  function deploymentDedicatedSlotFacts(slot) {
+    const reader = slot.reader;
+    return [
+      ["Writer app", slot.writer_app],
+      ["Reader app (separate)", slot.reader_app],
+      ["Reader replicas", `${reader.min_replicas} to ${reader.max_replicas}`],
+      ["Capacity per reader copy", `${reader.capacity_bytes} bytes`],
+      ["Vector limit ceiling", slot.max_vectors === null ? "None: a blank limit means no limit" : `${slot.max_vectors} (used when the limit is blank)`],
+      ["Create operation ID", slot.operation_id],
+      ["Reader request operation ID", slot.reader_operation_id],
+    ];
+  }
+  // Blank uses the slot's ceiling (or no limit when it has none); a typed limit may only lower it.
+  function dedicatedLimit(value, ceiling) {
+    const text = typeof value === "string" ? value.trim() : "";
+    if (text === "") return null;
+    const blank = ceiling === null ? "blank for no limit" : `blank for the slot's ceiling of ${ceiling}`;
+    if (!/^[1-9][0-9]*$/.test(text)) throw new Error(`Vector limit must be a whole number above 0, or ${blank}; no request sent`);
+    const limit = Number(text);
+    if (!Number.isSafeInteger(limit)) throw new Error(`Vector limit must be at most ${Number.MAX_SAFE_INTEGER}; no request sent`);
+    if (ceiling !== null && limit > ceiling) {
+      throw new Error(`Vector limit ${limit} is above this slot's ceiling of ${ceiling}. Enter at most ${ceiling}, or leave it blank to use the ceiling; no request sent`);
+    }
+    return limit;
+  }
+  function deploymentDedicatedSubmission(slot, form) {
+    const name = tenantName(form?.name);
+    if (!name.trim()) throw new Error("Tenant name is required; no request sent");
+    const limit = dedicatedLimit(form?.maxVectors, slot.max_vectors);
+    const reader = slot.reader;
+    return {
+      path: DEPLOY_SUBMIT,
+      body: { dedicated_profile: slot.profile_id, name, ...(limit === null ? {} : { max_vectors: limit }) },
+      confirm: [
+        `Create dedicated tenant "${name}" from slot "${slot.label}"?`,
+        `Vector limit: ${limit !== null ? limit : slot.max_vectors !== null ? `${slot.max_vectors} (the slot's ceiling)` : "none (the slot sets no ceiling)"}.`,
+        `Writer app: ${slot.writer_app} (its own Azure Container App).`,
+        `Reader app: ${slot.reader_app} (a separate Azure Container App) with ${reader.min_replicas} to ${reader.max_replicas} replicas and ${reader.capacity_bytes} bytes per copy.`,
+        `Operation ID: ${slot.operation_id}. Reader request: ${slot.reader_operation_id}.`,
+        "This slot can be used once. If the answer is lost, select Create dedicated tenant again with the same slot, name and limit: the server returns the same operation and creates no second tenant. Another name or limit for a used slot is refused.",
+        "This records the request: the server adds the tenant now, without a route. The controller records the separate reader request after the writer's readiness is verified. Starting either app and routing customers depend on separate checks, not on this request.",
+      ].join("\n"),
+    };
+  }
+  const dedicatedAcaMatches = (d, slot) => exact(d, DEDICATED_ACA_KEYS) && d.writer_app === slot.writer_app && d.reader_app === slot.reader_app
+    && d.reader_operation_id === slot.reader_operation_id && d.min_replicas === slot.reader.min_replicas
+    && d.max_replicas === slot.reader.max_replicas && d.capacity_bytes === slot.reader.capacity_bytes && typeof d.reader_recorded === "boolean";
+  // The answer's Create must be this slot's, with both apps, the reader request and settings, the name and the effective limit.
+  function deploymentDedicatedReceipt(value, slot, body) {
+    const op = value?.operation, desired = op?.desired;
+    if (!object(value) || typeof value.duplicate !== "boolean" || !object(op) || op.operation_id !== slot.operation_id || op.kind !== "create"
+      || typeof op.tenant_id !== "string" || !OPERATION_ID.test(op.tenant_id) || !object(desired) || desired.name !== body.name
+      || !dedicatedAcaMatches(op.dedicated_aca, slot)) return null;
+    const limit = body.max_vectors ?? slot.max_vectors;
+    return (limit === null ? desired.max_vectors === undefined || desired.max_vectors === null : desired.max_vectors === limit) ? op : null;
+  }
+  function dedicatedAcaShape(d) {
+    return exact(d, DEDICATED_ACA_KEYS) && typeof d.writer_app === "string" && /^writer-[0-9a-f]{16}$/.test(d.writer_app)
+      && typeof d.reader_app === "string" && /^reader-[0-9a-f]{16}$/.test(d.reader_app)
+      && typeof d.reader_operation_id === "string" && OPERATION_ID.test(d.reader_operation_id)
+      && replicaCount(d.min_replicas, 1) && replicaCount(d.max_replicas, d.min_replicas) && readerCapacity(d.capacity_bytes)
+      && typeof d.reader_recorded === "boolean";
+  }
+  // Status facts of a dedicated Create. A recorded (or approved) reader request is not a running reader.
+  function deploymentDedicatedFacts(d) {
+    if (d === undefined || d === null) return [];
+    if (!dedicatedAcaShape(d)) return [["Dedicated apps", "Unrecognized (the server sent unexpected details)"]];
+    return [
+      ["Dedicated apps", `Writer ${d.writer_app}; reader ${d.reader_app} (a separate app)`],
+      ["Planned reader replicas", `${d.min_replicas} to ${d.max_replicas}; ${d.capacity_bytes} bytes per copy`],
+      ["Reader request", d.reader_recorded
+        ? `Recorded (operation ${d.reader_operation_id}). Recorded or approved does not mean the reader app runs or serves.`
+        : `Not recorded yet (operation ${d.reader_operation_id}). The controller records it after the writer's readiness is verified.`],
+    ];
+  }
+  function deploymentDedicatedRecorded(value, op) {
+    const d = op.dedicated_aca, limit = op.desired.max_vectors;
+    return [
+      value.duplicate === true
+        ? "Already recorded earlier with this slot, name and limit: the server returned the same operation and created no second tenant."
+        : "Recorded. The server added the tenant now, without a route.",
+      `${deploymentView(op).headline} · Tenant ID ${op.tenant_id} · Operation ID ${op.operation_id}`,
+      `Writer app ${d.writer_app}; reader app ${d.reader_app} (a separate app) with ${d.min_replicas} to ${d.max_replicas} replicas.`,
+      `Vector limit: ${Number.isSafeInteger(limit) ? limit : "none"}.`,
+      d.reader_recorded
+        ? `Reader request ${d.reader_operation_id} is recorded. Recorded or approved does not mean the reader app runs or serves.`
+        : `Reader request ${d.reader_operation_id} is not recorded yet; the controller records it after the writer's readiness is verified.`,
+      "Nothing was launched or routed. Starting each app and routing customers depend on separate checks.",
+      "This create is now selected under Dedicated ACA provisioning (Check or cancel an operation) for the first key, writer readiness and the reader review.",
+      `Next step: ${typeof op.next_step === "string" ? op.next_step : "--"}`,
+    ].join("\n");
+  }
+  const DEDICATED_HINTS = {
+    operation_request_conflict: "This slot was already used with a different tenant name or vector limit. A slot creates one tenant only, so nothing new was recorded. Under Dedicated ACA provisioning, select Load operations to find that tenant, or ask the server operator for a new slot.",
+  };
+  const DEDICATED_RETRY = "The outcome is unknown: the server may already have recorded it. Select Create dedicated tenant again without changing the slot, name or limit. The slot always names the same operation, so the server returns it and creates no second tenant.";
+  const DEDICATED_RETRY_AFTER_FIX = "Sending it again fails the same way until the cause is fixed (for \"tenant capacity reached\", report it to the server operator). Then select Create dedicated tenant again without changing the slot, name or limit: the server returns the same operation and creates no second tenant.";
+  // A request that was sent (dedicatedSent) and may be recorded says how to repeat exactly it; the slot is its idempotency.
+  function deploymentDedicatedExplain(error) {
+    const text = deploymentExplain(error, { ...DEPLOY_HINTS, ...DEDICATED_HINTS });
+    if (error?.dedicatedSent !== true || !deploymentRetryable(error)) return text;
+    return `${text}\n${error.code === "invalid_input" ? DEDICATED_RETRY_AFTER_FIX : DEDICATED_RETRY}`;
   }
   function deploymentRetireSubmission(form) {
     const tenant = tenantId(form?.tenant);
@@ -1116,6 +1272,8 @@
   }
   // Form fields of the tenant deployment forms (cleared on sign-out) and where each form reports.
   const TD = (name) => `tenant-deployment-${name}`;
+  // The dedicated create form on the main Tenants panel.
+  const DED = (name) => `tenant-dedicated-${name}`;
   const TD_PROFILES = ["writer", "init", "reader", "scaling"];
   const TD_PREVIEW = ["reader-identity", "reader-client", "reader-domain", "reader-capacity"];
   const TD_FIELDS = ["operation", "name", "max-vectors", "resources", "secrets", "archive-target", "archive-request-id", "reader-trust", "readers-tenant", "readers-mode", "readers-min", "readers-max",
@@ -1150,8 +1308,12 @@
       ...TD_FIELDS, ...TD_BUTTONS, ...TD_NOTES, ...Object.values(TD_MESSAGES), ...TD_GRANT_FIELDS, ...TD_DELIVERY,
       "tenant-deployment-operation-status", "tenant-deployment-operation-facts", "tenant-deployment-operation-help",
       TD("readers-present"), TD("readers-plan-help"), TD("reader-trust-bundle"), TD("seed-report"),
+      ...["create", "status", "profile", "facts", "name", "max-vectors", "submit", "message"].map(DED), TD("dedicated-reader"),
     ];
     for (const name of controls) if (!$(name)) throw new Error(`admin markup is missing control #${name}`);
+    // Dedicated slots offered to this administrator, from the last capabilities (never stored). Any edit of the slot, name or
+    // limit bumps the revision, so a confirmation shown for other values sends nothing.
+    let dedicated = { configured: false, slots: [], invalid: 0 }, dedicatedRevision = 0;
     const readersPresent = $(TD("readers-present")), readerRequestId = $(TD("readers-request-id")), readerPlanHelp = $(TD("readers-plan-help"));
     const readerOrigin = $(TD("readers-origin"));
     // The last verified public reader bundle, shown as plain text only (never stored); cleared by any later create and on sign-out.
@@ -1346,6 +1508,7 @@
         : reviewable ? "Review seed loss report checks the encrypted archive with the original administrator's publication approval. It does not accept loss or transfer the writer."
         : transferred ? "The original administrator can review the reserved app and file hashes before the writer claims the transfer. After local configuration approval, review storage or check current ACA compute quota. Neither action deploys the writer."
         : "Check status reads the operation's current state. Cancel reads it again, shows what will be cancelled and asks you to confirm.";
+      gateDedicated(allowed, shown);
       gateDelivery(allowed, shown);
     }
     function gateDelivery(allowed, shown) {
@@ -1639,6 +1802,120 @@
       }
       clearReaderReview();
       show(TD_MESSAGES.tdReaders, `${receipt.duplicate ? "Already approved" : "Approved"} first reader plan ${receipt.reader_operation_id}. No app was deployed or route changed.`);
+    }, deploymentExplain);
+    // ---- Dedicated ACA create on the main Tenants panel (ITEM-024/010) ----
+    const dedicatedSelected = () => dedicated.slots.find((slot) => slot.profile_id === $(DED("profile")).value) ?? null;
+    // The listed slot of a Create whose apps and reader settings match it, once the controller recorded its reader request;
+    // never for a Create that ended or is being cancelled. Prepare, Record and Approve then only review and replay that request.
+    function dedicatedRecordedSlot(op) {
+      if (!object(op) || op.kind !== "create" || deploymentTerminal(op) || op.phase === "cancelling" || op.observed?.cancellation_requested === true
+        || typeof op.tenant_id !== "string" || !OPERATION_ID.test(op.tenant_id) || op.dedicated_aca?.reader_recorded !== true) return null;
+      const slot = dedicated.slots.find((item) => item.operation_id === op.operation_id);
+      return slot && dedicatedAcaMatches(op.dedicated_aca, slot) ? slot : null;
+    }
+    function dedicatedShow() {
+      const slot = dedicatedSelected(), { configured, slots, invalid } = dedicated;
+      cList(DED("facts"), slot ? deploymentDedicatedSlotFacts(slot) : [], factRow);
+      const unverified = invalid ? ` ${plural(invalid, "more slot", "more slots")} could not be verified and ${invalid === 1 ? "is" : "are"} not offered; ask the server operator to check ${invalid === 1 ? "it" : "them"}.` : "";
+      $(DED("status")).textContent = !configured ? ""
+        : (slots.length ? `${plural(slots.length, "prepared slot is", "prepared slots are")} available for your account.`
+          : "No prepared slot is available for your account. Ask the server operator to prepare one.") + unverified;
+    }
+    // Every sign-in lists the slots again and asks for a choice: nothing from an earlier list is used.
+    function dedicatedLoad(caps) {
+      dedicated = deploymentDedicatedProfiles(caps, tdPrincipal);
+      dedicatedRevision++;
+      const option = (value, text) => { const item = document.createElement("option"); item.value = value; item.textContent = text; return item; };
+      $(DED("profile")).replaceChildren?.(...(dedicated.configured
+        ? [option("", "Choose a prepared slot"), ...dedicated.slots.map((slot) => option(slot.profile_id, `${slot.label} (${slot.writer_app} + ${slot.reader_app})`))]
+        : []));
+      $(DED("profile")).value = "";
+      show(DED("message"), "");
+      dedicatedShow();
+    }
+    function dedicatedForget() {
+      dedicated = { configured: false, slots: [], invalid: 0 };
+      dedicatedRevision++;
+      $(DED("profile")).replaceChildren?.();
+      for (const id of [DED("profile"), DED("name"), DED("max-vectors")]) $(id).value = "";
+      show(DED("message"), "");
+      dedicatedShow();
+    }
+    function gateDedicated(allowed, shown) {
+      $(DED("create")).hidden = !allowed || !dedicated.configured;
+      const usable = allowed && dedicated.slots.length > 0;
+      for (const id of [DED("profile"), DED("name"), DED("max-vectors")]) $(id).disabled = !usable;
+      $(DED("submit")).disabled = !usable || !dedicatedSelected();
+      const recorded = allowed && shown && dedicatedRecordedSlot(tdOp) !== null;
+      $(TD("dedicated-reader")).disabled = $(TD("dedicated-reader")).hidden = !recorded;
+    }
+    $(DED("profile")).addEventListener("change", () => { dedicatedRevision++; show(DED("message"), ""); dedicatedShow(); gateTenantDeployments(); });
+    for (const id of [DED("name"), DED("max-vectors")]) for (const type of ["input", "change"]) $(id).addEventListener(type, () => { dedicatedRevision++; });
+    // Sends exactly { dedicated_profile, name, max_vectors? } after confirmation. The slot names one Create, so resending the same
+    // slot, name and limit after an unknown outcome returns that operation; only a matching receipt selects it.
+    on(DED("submit"), "tdDedicated", async (mark) => {
+      need("tenantDeployments");
+      const slot = dedicatedSelected();
+      if (!slot) throw new Error("Choose a prepared slot first; nothing was sent.");
+      const submission = deploymentDedicatedSubmission(slot, { name: $(DED("name")).value, maxVectors: $(DED("max-vectors")).value });
+      const revision = dedicatedRevision, principal = tdPrincipal;
+      if (!await ctx.confirm(submission.confirm)) { if (current(mark)) show(DED("message"), "Nothing was sent."); return; }
+      if (!current(mark)) return;
+      if (principal !== tdPrincipal || revision !== dedicatedRevision || dedicatedSelected() !== slot) {
+        show(DED("message"), "The slot, name or limit changed while you were confirming; nothing was sent. Review them and select Create dedicated tenant again.");
+        return;
+      }
+      show(DED("message"), "Sending…");
+      let value;
+      try {
+        value = await ctx.api("POST", submission.path, submission.body,
+          { data: false, inspectorSummary: { action: "dedicated-create", dedicated_profile: slot.profile_id } });
+      } catch (error) {
+        if (error !== null && typeof error === "object") error.dedicatedSent = true;
+        throw error;
+      }
+      if (!current(mark)) return;
+      const op = deploymentDedicatedReceipt(value, slot, submission.body);
+      if (!op) {
+        throw new Error("The server's answer did not confirm this dedicated create: it named another operation, apps, name or limit, so nothing is selected. Select Create dedicated tenant again with the same slot, name and limit: the server returns the existing operation and creates no second tenant.");
+      }
+      if (tdCancelPending?.operation !== op.operation_id) tdCancelPending = null;
+      for (const id of [DED("profile"), DED("name"), DED("max-vectors")]) $(id).value = "";
+      dedicatedRevision++;
+      dedicatedShow();
+      tdShowOperation(op);
+      show(DED("message"), deploymentDedicatedRecorded(value, op));
+    }, deploymentDedicatedExplain);
+    // Fills the reader form from the slot of the selected Create once the controller recorded its reader request, so nothing
+    // is retyped. It sends nothing and never replaces a draft. Prepare reader profile, Record reader request (an idempotent
+    // replay of that same recorded request) and Approve first reader plan stay separate steps, each with its own review.
+    on(TD("dedicated-reader"), "tdReaders", async () => {
+      need("tenantDeployments");
+      const op = tdOp, slot = op && tdOperationField() === op.operation_id ? dedicatedRecordedSlot(op) : null;
+      if (!slot) throw new Error("Select Check status on a dedicated Create whose reader request the controller recorded, with its slot still listed for your account; nothing was filled in.");
+      const reader = slot.reader;
+      const wanted = {
+        "readers-tenant": op.tenant_id, "readers-mode": "present", "readers-routing": "writer_only", "readers-origin": "",
+        "readers-request-id": reader.request_id, "readers-min": String(reader.min_replicas), "readers-max": String(reader.max_replicas),
+        "reader-identity": reader.identity.resource_id, "reader-client": reader.identity.client_id,
+        "reader-domain": reader.environment_default_domain, "reader-capacity": String(reader.capacity_bytes),
+      };
+      const draft = Object.entries(wanted).some(([name, value]) => $(TD(name)).value !== "" && $(TD(name)).value !== value)
+        || ["reader", "scaling"].some((name) => $(TD(`${name}-file`)).files?.length
+          || ($(TD(`${name}-text`)).value !== "" && $(TD(`${name}-text`)).value !== prepared?.[name]));
+      if (draft) throw new Error("The reader form already holds a different draft. Clear it first (or finish that request); nothing was filled in.");
+      let edited = false;
+      for (const [name, value] of Object.entries(wanted)) if ($(TD(name)).value !== value) { $(TD(name)).value = value; edited = true; }
+      if (edited) tdFormEdited("tdReaders");
+      readersPresent.hidden = false;
+      tdShowReadersPlan();
+      for (const id of [TD("readers-form"), TD("reader-plan-form")]) { const details = $(id); if (details) details.open = true; }
+      show(TD_MESSAGES.tdReaders, [
+        `Filled in the reader settings of slot "${slot.label}" for tenant ${op.tenant_id}: reader app ${slot.reader_app} (request ${slot.reader_operation_id}), ${reader.min_replicas} to ${reader.max_replicas} replicas, ${reader.capacity_bytes} bytes per copy, reads on the writer. Nothing was sent.`,
+        "The controller recorded this reader request after verifying the writer's readiness. Select Prepare reader profile to review its documents, then Record reader request, which replays that same recorded request (the server returns it), then Approve first reader plan.",
+        "Recording or approving does not start the reader app or route customers.",
+      ].join("\n"));
+      focusAfterRun(TD("reader-plan"));
     }, deploymentExplain);
     on(TD("retire"), "tdRetire", (mark) => tdSubmit(mark, "tdRetire", async () => deploymentRetireSubmission({
       tenant: $(TD("retire-tenant")).value, receipt: $(TD("retire-receipt")).value, reason: $(TD("retire-reason")).value,
@@ -1942,7 +2219,10 @@
       capabilities(caps) {
         const principal = deploymentPrincipal(caps);
         if (tdPrincipal !== principal) { clearSeedReport(); clearPrepared(); }
+        // Another account starts with an empty dedicated form; the same account only chooses its slot again.
+        if (tdPrincipal !== principal) for (const id of [DED("name"), DED("max-vectors")]) $(id).value = "";
         tdPrincipal = tdLastPrincipal = principal;
+        dedicatedLoad(caps);
         tdShowReadersPlan(); tdCancelSweep(() => false); gate();
       },
       disconnect(options = {}) {
@@ -1957,6 +2237,7 @@
         for (const form of Object.keys(TD_FORM_FIELDS)) tdClearForm(form);
         $(TD("grant-name")).value = ""; $(TD("grant-graphs")).value = ""; $(TD("grant-days")).value = "30";
         for (const op of DELIVERY_OPS) $(TD(`grant-op-${op}`)).checked = false;
+        dedicatedForget();
         gate(true);
       },
       forgetAccountCancels() { tdCancelSweep((owner) => owner.startsWith("user:")); },
@@ -1973,6 +2254,7 @@
     deploymentCancelScope, DEPLOY_RETRY_AFTER_FIX, deliveryGrant, deliveryState, deliveryRequest, deliveryMask,
     deliveryBound, deliveryGrantText, DELIVERY_OPS, DELIVERY_HINTS, DELIVERY_UNKNOWN, TD_MESSAGES,
     deploymentReadyRequest, deploymentReadyReport, READY_HINTS, deploymentPairedReceipt,
+    deploymentDedicatedProfiles, deploymentDedicatedSubmission, deploymentDedicatedReceipt, deploymentDedicatedExplain,
   };
   const api = { init, utils };
   if (typeof window !== "undefined") window.VLiteTenantDeployments = api;

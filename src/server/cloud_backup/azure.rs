@@ -703,6 +703,23 @@ impl Container {
             Err(failure(&response))
         }
     }
+
+    fn delete_with(&self, name: &str, etag: Option<&str>) -> Result<(), StoreError> {
+        retry(|| {
+            let mut headers = Vec::new();
+            if let Some(etag) = etag {
+                condition(&mut headers, &Cond::Match(etag));
+            }
+            let response = self.send(Verb::DELETE, self.url(name, &[])?, headers, None)?;
+            if response.status().is_success() {
+                return Ok(());
+            }
+            match failure(&response) {
+                StoreError::NotFound => Ok(()),
+                error => Err(error),
+            }
+        })
+    }
 }
 
 fn condition(headers: &mut Vec<(&'static str, String)>, cond: &Cond<'_>) {
@@ -825,16 +842,12 @@ impl ObjectStore for Container {
     }
 
     fn delete(&self, name: &str) -> Result<(), StoreError> {
-        retry(|| {
-            let response = self.send(Verb::DELETE, self.url(name, &[])?, Vec::new(), None)?;
-            if response.status().is_success() {
-                return Ok(());
-            }
-            match failure(&response) {
-                StoreError::NotFound => Ok(()),
-                error => Err(error),
-            }
-        })
+        self.delete_with(name, None)
+    }
+
+    fn delete_if_match(&self, name: &str, etag: &str) -> Result<(), StoreError> {
+        validate_delete_etag(etag)?;
+        self.delete_with(name, Some(etag))
     }
 
     fn list_page(
@@ -1164,6 +1177,45 @@ mod tests {
     fn created(etag: Option<&str>) -> String {
         let etag = etag.map_or(String::new(), |e| format!("etag: {e}\r\n"));
         format!("HTTP/1.1 201 Created\r\n{etag}content-length: 0\r\nconnection: close\r\n\r\n")
+    }
+
+    #[test]
+    fn conditional_reader_pin_delete_keeps_the_original_version_on_retry() {
+        let reply = |status: &str, code: &str| {
+            format!(
+                "HTTP/1.1 {status}\r\nx-ms-error-code: {code}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            )
+        };
+        let (address, handle) = serve(vec![
+            reply("503 Service Unavailable", "ServerBusy"),
+            reply("412 Precondition Failed", "ConditionNotMet"),
+            reply("404 Not Found", "BlobNotFound"),
+            reply("202 Accepted", ""),
+        ]);
+        let c = container(&format!("{address}/devstoreaccount1/data"));
+        let pin = "p/reader-pins/a.json";
+        for invalid in ["", "*", "\"*\"", "W/\"weak\"", "a,b", "old\r\n", "\""] {
+            assert!(matches!(
+                c.delete_if_match(pin, invalid),
+                Err(StoreError::Failed(_))
+            ));
+        }
+        assert_eq!(c.delete_if_match(pin, "\"old\""), Err(StoreError::Conflict));
+        c.delete_if_match(pin, "\"old\"").unwrap();
+        c.delete(pin).unwrap();
+        let heads = handle.join().unwrap();
+        for (i, head) in heads.iter().enumerate() {
+            assert!(head.starts_with("DELETE /devstoreaccount1/data/p/reader-pins/a.json "));
+            let matches: Vec<_> = head
+                .lines()
+                .filter(|l| l.starts_with("if-match:"))
+                .collect();
+            if i < 3 {
+                assert_eq!(matches, ["if-match: \"old\""]);
+            } else {
+                assert!(matches.is_empty());
+            }
+        }
     }
 
     #[test]
