@@ -30,6 +30,10 @@ COPY docs/projects/feature-aca-ha/design-tenant-provisioning/dd009-d9-v1-values-
 
 FROM source AS test
 ARG TARGETARCH
+# Leave room to import the test image alongside BuildKit's cached test binaries.
+ENV CARGO_PROFILE_DEV_DEBUG=line-tables-only \
+    CARGO_PROFILE_TEST_DEBUG=line-tables-only \
+    CARGO_INCREMENTAL=0
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,target=/app/target/debug,sharing=locked \

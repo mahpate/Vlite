@@ -1396,6 +1396,8 @@ cargo run --bin vlite-smoke -- verify smoke.vlite
 
 `docker compose --profile test run --build --rm tests` runs the whole Rust
 suite in the development image, and runtime image builds run it by default.
+The `test` stage keeps line numbers for backtraces but omits full debug
+symbols and incremental build files to limit disk use.
 Builds use the checked-in lockfile and Rust 1.89, but base images can change,
 so images are not bit-for-bit reproducible.
 
