@@ -3,6 +3,8 @@
 
 use super::*;
 use crate::maintenance::{self, compaction::TransformError};
+#[cfg(not(windows))]
+use crate::server::compaction::free_bytes as scratch_free_bytes;
 use std::fs::File;
 
 /// Only the job slot is shared across live compaction generations. The
@@ -335,6 +337,29 @@ fn run(
     Ok(report)
 }
 
+// Only preview scratch is measurable on Windows. The shared restore and
+// writer admission checks must retain their existing platform restrictions.
+#[cfg(windows)]
+fn scratch_free_bytes(dir: &FilePath) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null_mut;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(
+            directory: *const u16,
+            available: *mut u64,
+            total: *mut u64,
+            free: *mut u64,
+        ) -> i32;
+    }
+    let path: Vec<_> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut available = 0;
+    // SAFETY: path is NUL-terminated, available is writable, and both
+    // optional totals are omitted. Use the caller's quota, not volume size.
+    let ok = unsafe { GetDiskFreeSpaceExW(path.as_ptr(), &mut available, null_mut(), null_mut()) };
+    (ok != 0).then_some(available)
+}
+
 fn stage(
     directory: &FilePath,
     name: &str,
@@ -361,7 +386,7 @@ fn stage(
             "preview supports backups up to 1 GiB",
         ));
     }
-    let free = compaction::free_bytes(scratch).ok_or_else(|| {
+    let free = scratch_free_bytes(scratch).ok_or_else(|| {
         failed(
             "space_unavailable",
             "could not measure free space for the private preview",
@@ -458,4 +483,12 @@ fn transform_failed(error: TransformError) -> ApiError {
             "could not compact the private backup copy; check scratch space and backup compatibility",
         ),
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn preview_can_measure_available_space_on_the_admin_volume() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(scratch_free_bytes(dir.path()).is_some());
+    assert_eq!(scratch_free_bytes(&dir.path().join("missing")), None);
 }

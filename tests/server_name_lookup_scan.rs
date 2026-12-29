@@ -117,17 +117,17 @@ const ALLOWED: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "src/server/memory.rs",
-        "prepare",
+        "start_plan",
         ".collection(",
-        "Startup provisioning of the evidence collection the operator's binding file names, run \
-         before any request is served; no request names it.",
+        "Checks that the operator's configured evidence collection exists at startup or on a \
+         read-only restore or preview copy. No request supplies the collection name.",
     ),
     (
         "src/server/memory.rs",
-        "prepare",
+        "start_plan",
         ".graph(",
-        "Startup provisioning of the graph the operator's binding file names, run before any \
-         request is served; no request names it.",
+        "Checks that the operator's configured graph exists at startup or on a read-only \
+         restore or preview copy. No request supplies the graph name.",
     ),
     (
         "src/server/memory/reload.rs",
