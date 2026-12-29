@@ -248,7 +248,7 @@
     const features = object(caps?.features) ? caps.features : {};
     const routes = Array.isArray(caps?.routes) ? caps.routes : [];
     const offline = { allowed: false, reason: "Sign in first." };
-    if (!connected || !object(caps)) return { users: offline, tenants: offline, lifecycle: offline, tls: offline, replication: offline, compaction: offline, cloudBackup: offline, autoFailover: offline, tenantDeployments: offline };
+    if (!connected || !object(caps)) return { users: offline, tenants: offline, lifecycle: offline, tls: offline, replication: offline, compaction: offline, preview: offline, cloudBackup: offline, autoFailover: offline, tenantDeployments: offline };
     const admin = role === "admin";
     const notAdmin = (what) => `${what} requires a super admin: a super-admin account or the bootstrap admin token (current role: ${role ?? "unknown"}). Editors, viewers, read-only and scoped credentials cannot use it.`;
     const users = !admin ? { allowed: false, reason: notAdmin("User management") }
@@ -279,13 +279,16 @@
       : { allowed: true, reason: "" };
     // With no admin token the server answers status reads but refuses these admin routes with 401, which would sign the dashboard out.
     const open = object(caps.identity) && caps.identity.kind === "open";
+    const preview = !admin ? { allowed: false, reason: notAdmin("Compaction preview") }
+      : open || features.backup_compaction_preview !== true ? { allowed: false, reason: "Preview needs a supported, unencrypted standalone server with administrator authentication and a private admin directory." }
+      : { allowed: true, reason: "" };
     const needsToken = (what) => `${what} needs configured admin authentication. This server has no admin token, so it refuses these requests. Restart it with an admin token (VLITE_AUTH_TOKEN), then sign in.`;
     // Admin-only; whether this server can switch it is shown after Refresh status. Status still loads without an admin token.
     const autoFailover = !admin ? { allowed: false, reason: notAdmin("Automatic failover") }
       : open ? { allowed: true, reason: "", change: false, changeReason: needsToken("Turning automatic failover on or off") }
       : { allowed: true, reason: "", change: true, changeReason: "" };
     const tenantDeployments = tenantDeploymentTools.utils.tenantDeploymentAvailability(caps, connected);
-    return { users, tenants, lifecycle, tls, replication, compaction, cloudBackup, autoFailover, tenantDeployments };
+    return { users, tenants, lifecycle, tls, replication, compaction, preview, cloudBackup, autoFailover, tenantDeployments };
   }
 
   const HINTS = {
@@ -309,6 +312,8 @@
     tls_reload_failed: "The TLS files on the server are invalid or unreadable. Nothing changed: the previous certificates remain active. Fix the files on the server host and retry.",
     settings_version_conflict: "The compaction settings changed in another session. The card now shows the latest status; review it and try again.",
     compaction_busy: "A compaction is already running. Wait for it to finish; the card updates on its own.",
+    preview_busy: "A preview is already running. Check the latest preview for the backup you started with.",
+    preview_not_found: "No preview is available for this backup. Only the latest preview is kept, until the server restarts.",
     job_active: "A compaction is already running. Wait for it to finish; the card updates on its own.",
     job_finished: "That compaction already finished. Refresh to see its result.",
     selection_in_progress: "Too late to cancel: the server is already switching to the compacted file.",
@@ -389,6 +394,34 @@
     let n = value, unit = -1;
     while (n >= 1024 && unit < units.length - 1) { n /= 1024; unit++; }
     return unit < 0 ? exact : `${n.toFixed(n >= 100 ? 0 : 1)} ${units[unit]} (${exact})`;
+  }
+  const unit = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+  function previewView(report) {
+    const count = n => Number.isSafeInteger(n) && n >= 0;
+    if (!object(report) || !["source_bytes", "candidate_bytes", "saved_bytes", "elapsed_ms", "records", "graphs", "active_keys", "unmatched_keys", "memory_bindings"].every(k => count(report[k]))
+      || report.saved_bytes !== Math.max(0, report.source_bytes - report.candidate_bytes)
+      || report.unmatched_keys > report.active_keys || !canonicalU64(report.history_floor_sequence)
+      || typeof report.memory_bindings_valid !== "boolean" || (report.memory_bindings_valid ? !count(report.orphan_bindings) : report.orphan_bindings !== null))
+      throw new Error("Invalid compaction preview report.");
+    const warning = report.unmatched_keys > 0 || !report.memory_bindings_valid || report.orphan_bindings > 0;
+    const growth = report.candidate_bytes - report.source_bytes;
+    const savings = report.saved_bytes ? `The copy would save ${formatBytes(report.saved_bytes)}.`
+      : growth > 0 ? `Compaction would save no space. The copy is ${formatBytes(growth)} larger.`
+      : "Compaction would save no space.";
+    return {
+      headline: `${savings}${warning ? " Review the key and memory binding checks below." : ""} The live database is unchanged.`,
+      tone: warning ? "blocked" : "ready",
+      facts: [
+        ["Selected backup", formatBytes(report.source_bytes)],
+        ["Compacted copy", formatBytes(report.candidate_bytes)],
+        ["Rehearsal time", `${report.elapsed_ms.toLocaleString("en-US")} ms (not predicted downtime)`],
+        ["Reopened and verified", `${unit(report.records, "record")}, ${unit(report.graphs, "graph")}`],
+        ["API key scopes", `${report.active_keys} active, ${report.unmatched_keys} unmatched. No secrets or sign-ins tested.`],
+        ["Memory bindings", report.memory_bindings_valid ? `${report.memory_bindings} matched, ${unit(report.orphan_bindings, "orphaned record")}`
+          : `${report.memory_bindings} configured. The backup does not match the current bindings.`],
+        ["Change feed", `Using the compacted file would require a new snapshot for cursors before sequence ${report.history_floor_sequence}.`],
+      ],
+    };
   }
   const utcTime = (ms) => Number.isSafeInteger(ms) ? new Date(ms).toISOString().replace("T", " ").replace(/:\d\d\.\d{3}Z$/, " UTC") : "--";
   const mib = (bytes) => Number.isSafeInteger(bytes) ? String(Number((bytes / MIB).toFixed(3))) : "";
@@ -520,7 +553,6 @@
     && !name.includes("//") && !name.slice(0, -1).split("/").some((part) => part === "." || part === "..");
   function cloudInterval(seconds) {
     if (!Number.isFinite(seconds) || seconds <= 0) return "unknown";
-    const unit = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
     if (seconds % 86400 === 0) return unit(seconds / 86400, "day");
     if (seconds % 3600 === 0) return unit(seconds / 3600, "hour");
     return unit(Number((seconds / 60).toFixed(2)), "minute");
@@ -720,6 +752,7 @@
       "tls-reload", "tls-result", "replication-after", "replication-max-bytes", "replication-export", "replication-download", "replication-result",
       "user-list", "user-id", "user-username", "user-role", "user-tenant", "user-password", "user-must-change", "user-disabled",
       "user-create", "user-save", "user-reset-password", "user-delete", "user-result",
+      "backup-name", "backup-preview", "backup-preview-refresh", "backup-preview-status", "backup-preview-facts",
       "compaction-status", "compaction-facts", "compaction-reasons", "compaction-refresh", "compaction-start", "compaction-cancel", "compaction-start-help",
       "compaction-ack", "compaction-ack-error", "compaction-ack-downtime", "compaction-ack-history", "compaction-enabled", "compaction-history-policy",
       "compaction-history-policy-error", "compaction-start-utc", "compaction-start-utc-error", "compaction-local-time", "compaction-window", "compaction-window-error",
@@ -738,7 +771,7 @@
       "auto-failover-status", "auto-failover-facts", "auto-failover-refresh", "auto-failover-toggle", "auto-failover-help", "auto-failover-result",
       ];
     for (const name of controls) if (!$(name)) throw new Error(`admin markup is missing control #${name}`);
-    const OUTPUTS = { users: "user-result", tenants: "tenant-result", tls: "tls-result", replication: "replication-result", compaction: "compaction-result", cloudBackup: "cloud-backup-result", autoFailover: "auto-failover-result", tenantDeployments: "tenant-deployment-result" };
+    const OUTPUTS = { users: "user-result", tenants: "tenant-result", tls: "tls-result", replication: "replication-result", compaction: "compaction-result", preview: "backup-preview-status", cloudBackup: "cloud-backup-result", autoFailover: "auto-failover-result", tenantDeployments: "tenant-deployment-result" };
     const TARGETS = { ...OUTPUTS, lifecycle: "tenant-result", tdOperation: "tenant-deployment-operation-message", tdCreate: "tenant-deployment-create-message", tdReaders: "tenant-deployment-readers-message", tdRetire: "tenant-deployment-retire-message", tdDelivery: "tenant-deployment-delivery-message", tdReady: "tenant-deployment-ready-message", tdDedicated: "tenant-dedicated-message" };
     let epoch = 0;
     let segment = null;
@@ -1158,6 +1191,83 @@
       const row = document.createElement("div"), dt = document.createElement("dt"), dd = document.createElement("dd");
       dt.textContent = term; dd.textContent = value; row.append(dt, dd); return row;
     };
+    let preview = null;
+    function previewMessage(message, tone = "idle", facts = []) {
+      show("backup-preview-status", message);
+      $("backup-preview-status").setAttribute("data-tone", tone);
+      cList("backup-preview-facts", facts, factRow);
+    }
+    function clearPreview() {
+      clearTimeout(preview?.timer);
+      preview = null;
+      previewMessage("");
+    }
+    function gatePreview() {
+      const name = $("backup-name").value;
+      if (preview && (name !== preview.name || !gates.preview.allowed)) clearPreview();
+      const valid = /^backup-(?!.*\.\.)[A-Za-z0-9.-]{1,83}\.vlite$/.test(name);
+      $("backup-preview").disabled = $("backup-preview-refresh").disabled = !gates.preview.allowed || !valid || !!preview?.pending;
+      if (!preview) previewMessage(gates.preview.reason || (valid ? "Ready to preview the selected backup." : "List snapshots and select a generated backup first."));
+    }
+    $("backup-name").addEventListener("change", gatePreview);
+    // Keep the foreground request and inspector free while the server works.
+    async function checkPreview(watch, start = false) {
+      const active = () => preview === watch && current(watch.mark) && $("backup-name").value === watch.name;
+      if (!active()) return;
+      const path = `/v1/admin/backups/${encodeURIComponent(watch.name)}/compaction-preview`;
+      const schedule = (message, delay) => {
+        if (Date.now() + delay > watch.deadline) {
+          previewMessage("Stopped polling after 30 minutes. The server may still be working. Check the latest preview.", "blocked");
+          watch.pending = false;
+          gatePreview();
+          return;
+        }
+        previewMessage(message, "busy");
+        watch.timer = setTimeout(() => checkPreview(watch), delay);
+      };
+      let reading = !start;
+      try {
+        const job = start ? await ctx.api("POST", path, {}, { data: false }) : await cRead(path);
+        reading = false;
+        if (!active()) return;
+        if (job?.name !== watch.name || typeof job.id !== "string" || !job.id || (start && job.status !== "running"))
+          throw new Error("Invalid compaction preview response.");
+        if (watch.id && watch.id !== job.id) throw new Error("A newer preview replaced this one. Check the latest preview.");
+        if (job.status === "running") {
+          watch.id = job.id;
+          watch.failures = 0;
+          return schedule(`Previewing ${watch.name}. You can keep working.`, 5000);
+        }
+        if (job.status === "failed") throw new Error(job.error?.message || "The compaction preview failed.");
+        if (job.status !== "succeeded") throw new Error("Invalid compaction preview status.");
+        const view = previewView(job.report);
+        previewMessage(`${watch.name}: ${view.headline}`, view.tone, view.facts);
+      } catch (error) {
+        if (!active()) return;
+        // Collection changes abort background reads. Never repeat a POST or a completed response.
+        if (reading && watch.id && (!Number.isInteger(error?.status) || [408, 429, 502, 503, 504].includes(error.status))) {
+          return schedule(`Waiting for preview status for ${watch.name}. Retrying automatically.`, Math.min(30000, 5000 * ++watch.failures));
+        }
+        previewMessage(explain(error), "blocked");
+      }
+      watch.pending = false;
+      gatePreview();
+    }
+    async function requestPreview(mark, start) {
+      need("preview");
+      gatePreview();
+      if ($("backup-preview").disabled) return;
+      const name = $("backup-name").value;
+      if (start && !await ctx.confirm(`Preview compaction for ${name}? The server will verify and compact a private temporary copy. This uses disk, memory and CPU. It does not change the backup, live database or restart selection.`)) return;
+      if (!current(mark) || $("backup-name").value !== name || preview?.pending) return;
+      preview = { mark, name, pending: true, deadline: Date.now() + 30 * 60 * 1000 };
+      previewMessage("Checking the selected backup...", "busy");
+      gatePreview();
+      await checkPreview(preview, start);
+    }
+    on("backup-preview", "preview", mark => requestPreview(mark, true));
+    on("backup-preview-refresh", "preview", mark => requestPreview(mark, false));
+
     function cloudRender(state) {
       cbState = object(state) ? state : null;
       cbView = cloudBackupView(cbState);
@@ -1389,12 +1499,14 @@
       $("replication-export").disabled = !gates.replication.allowed;
       $("replication-download").disabled = !gates.replication.allowed || segment === null;
       gateCompaction(offline);
+      gatePreview();
       gateCloudBackup(offline);
       gateAutoFailover(offline);
       tenantDeploymentController.gate(offline);
     }
     function reset() {
       epoch++;
+      clearPreview();
       segment = null;
       known = new Map();
       clearTimeout(timer); timer = null;

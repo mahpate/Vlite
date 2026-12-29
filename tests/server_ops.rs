@@ -914,6 +914,284 @@ async fn backups_have_manifests_verify_drill_and_bounded_retention() {
     service.close().await.unwrap();
 }
 
+async fn preview(app: &Router, name: &str) -> Value {
+    let uri = format!("/v1/admin/backups/{name}/compaction-preview");
+    let (status, job) = call(app, Some(ADMIN), "POST", &uri, Some(json!({}))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{job}");
+    assert_eq!(job["name"], name);
+    assert_eq!(job["status"], "running");
+    assert!(job["id"].is_string());
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let result = admin(app, "GET", &uri, None).await;
+            assert_eq!(result["id"], job["id"]);
+            if result["status"] != "running" {
+                return result;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("preview did not finish")
+}
+
+#[tokio::test]
+async fn compaction_preview_measures_only_the_backup_and_keeps_live_access() {
+    let dir = tempfile::tempdir().unwrap();
+    let admin_dir = dir.path().join("admin");
+    let path = dir.path().join("live.vlite");
+    let mut db = Database::create(&path, 2).unwrap();
+    db.create_graph("notes").unwrap();
+    db.graph_mut("notes")
+        .unwrap()
+        .create_node("one", &[], &Default::default())
+        .unwrap();
+    for i in 0..32 {
+        db.put(1, &[1., 2.], &[i; 4096]).unwrap();
+    }
+    let (service, app) = start(db, options(&admin_dir));
+    let caps = admin(&app, "GET", "/v1/capabilities", None).await;
+    assert_eq!(caps["features"]["backup_compaction_preview"], true);
+    assert_eq!(caps["features"]["compaction"], false);
+    let backup = admin(&app, "POST", "/v1/admin/backups", None).await;
+    let name = backup["name"].as_str().unwrap();
+    let source = admin_dir.join(name);
+    let manifest = admin_dir.join(format!("{name}.manifest.json"));
+    let original = std::fs::read(&source).unwrap();
+    let sidecar = std::fs::read(&manifest).unwrap();
+
+    // A newer collection and its grant must not be counted as part of this backup.
+    admin(
+        &app,
+        "POST",
+        "/v1/collections",
+        Some(json!({"name":"later","dimensions":2})),
+    )
+    .await;
+    let (id, token) = credential(&app, &["later"], &["read"], now_ms() + 600_000).await;
+    credential(&app, &["*"], &["backup"], now_ms() + 600_000).await;
+    let keys = std::fs::read(admin_dir.join("credentials.json")).unwrap();
+    let schedule = admin(&app, "GET", "/v1/admin/backups/schedule", None).await;
+    let live_len = std::fs::metadata(&path).unwrap().len();
+    let result = preview(&app, name).await;
+    assert_eq!(result["status"], "succeeded", "{result}");
+    assert!(!result.to_string().contains(&id));
+    assert!(!result.to_string().contains(&token));
+    let report = &result["report"];
+    let stage = dir.path().join("stage");
+    maintenance::convert_to_directory(&source, &stage).unwrap();
+    let expected = maintenance::backup(&stage, dir.path().join("candidate.vlite")).unwrap();
+    let before = original.len() as u64;
+    assert!(expected.file_bytes < before);
+    assert_eq!(report["source_bytes"], before);
+    assert_eq!(report["candidate_bytes"], expected.file_bytes);
+    assert_eq!(report["saved_bytes"], before - expected.file_bytes);
+    assert_eq!(
+        report["history_floor_sequence"],
+        backup["manifest"]["commits"].to_string()
+    );
+    assert!(report["elapsed_ms"].is_u64());
+    assert_eq!(report["records"], 1);
+    assert_eq!(report["graphs"], 1);
+    assert_eq!(report["active_keys"], 2);
+    assert_eq!(report["unmatched_keys"], 1);
+    assert_eq!(report["memory_bindings"], 0);
+    assert_eq!(report["memory_bindings_valid"], true);
+    assert_eq!(report["orphan_bindings"], 0);
+    assert_eq!(std::fs::read(source).unwrap(), original);
+    assert_eq!(std::fs::read(manifest).unwrap(), sidecar);
+    assert_eq!(
+        std::fs::read(admin_dir.join("credentials.json")).unwrap(),
+        keys
+    );
+    assert_eq!(std::fs::metadata(path).unwrap().len(), live_len);
+    assert!(!admin_dir.join("next-startup").exists());
+    assert!(!admin_dir.join("compaction").exists());
+    assert_eq!(
+        admin(&app, "GET", "/v1/admin/backups", None).await["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        admin(&app, "GET", "/v1/admin/backups/schedule", None).await,
+        schedule
+    );
+    let (status, _) = call(&app, Some(&token), "GET", "/v1/collections/later", None).await;
+    assert_eq!(status, StatusCode::OK);
+    service.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn compaction_preview_refuses_unverified_or_changed_backups_without_repair() {
+    let dir = tempfile::tempdir().unwrap();
+    let admin_dir = dir.path().join("admin");
+    let (service, app) = start(
+        Database::create(dir.path().join("live.vlite"), 2).unwrap(),
+        options(&admin_dir),
+    );
+    let backup = admin(&app, "POST", "/v1/admin/backups", None).await;
+    let name = backup["name"].as_str().unwrap();
+    let manifest = admin_dir.join(format!("{name}.manifest.json"));
+    let original = std::fs::read(&manifest).unwrap();
+    let result = preview(&app, name).await;
+    assert_eq!(result["status"], "succeeded", "{result}");
+    assert_eq!(result["report"]["saved_bytes"], 0);
+    // A shared reader also holds a live database, not a closed backup.
+    let reader = Database::open_read_only(admin_dir.join(name)).unwrap();
+    let result = preview(&app, name).await;
+    assert_eq!(result["error"]["code"], "verification_failed", "{result}");
+    reader.close().unwrap();
+    #[cfg(unix)]
+    {
+        let target = dir.path().join("other-manifest");
+        std::fs::rename(&manifest, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &manifest).unwrap();
+        let result = preview(&app, name).await;
+        assert_eq!(result["error"]["code"], "verification_failed", "{result}");
+        assert_eq!(std::fs::read(&target).unwrap(), original);
+        std::fs::remove_file(&manifest).unwrap();
+        std::fs::rename(target, &manifest).unwrap();
+    }
+    for (field, value) in [
+        ("verified_unix_ms", Value::Null),
+        ("collections", json!(1234)),
+    ] {
+        let mut bad = backup["manifest"].clone();
+        bad[field] = value;
+        std::fs::write(&manifest, bad.to_string()).unwrap();
+        let result = preview(&app, name).await;
+        assert_eq!(result["status"], "failed");
+        assert_eq!(result["error"]["code"], "verification_failed");
+        assert!(result.get("report").is_none());
+        assert_eq!(std::fs::read_to_string(&manifest).unwrap(), bad.to_string());
+    }
+    let duplicate = String::from_utf8(original.clone())
+        .unwrap()
+        .replacen('{', "{\"bytes\":0,", 1);
+    std::fs::write(&manifest, duplicate).unwrap();
+    assert_eq!(
+        preview(&app, name).await["error"]["code"],
+        "verification_failed"
+    );
+    std::fs::remove_file(&manifest).unwrap();
+    assert_eq!(
+        preview(&app, name).await["error"]["code"],
+        "verification_failed"
+    );
+    assert!(!manifest.exists());
+    std::fs::write(&manifest, &original).unwrap();
+    let mut corrupted = std::fs::read(admin_dir.join(name)).unwrap();
+    *corrupted.last_mut().unwrap() ^= 1;
+    std::fs::write(admin_dir.join(name), &corrupted).unwrap();
+    assert_eq!(
+        preview(&app, name).await["error"]["code"],
+        "verification_failed"
+    );
+    assert_eq!(std::fs::read(manifest).unwrap(), original);
+    assert_eq!(std::fs::read(admin_dir.join(name)).unwrap(), corrupted);
+    service.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn compaction_preview_excludes_the_owned_file_before_reading_the_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let name = "backup-123.vlite";
+    let owned = dir.path().join(name);
+    let db = Database::create(&owned, 2).unwrap();
+    // Embedders need not supply database_path. The name alone is not evidence.
+    let (service, app) = start(db, options(dir.path()));
+    let result = preview(&app, name).await;
+    assert_eq!(result["error"]["code"], "active_database", "{result}");
+    #[cfg(unix)]
+    {
+        let alias = "backup-456.vlite";
+        std::fs::hard_link(&owned, dir.path().join(alias)).unwrap();
+        let result = preview(&app, alias).await;
+        assert_eq!(result["error"]["code"], "active_database", "{result}");
+    }
+    service.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn compaction_preview_is_unavailable_for_encrypted_owners_with_or_without_a_key() {
+    for supply_key in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let key = EncryptionKey::from_bytes([1; 32]);
+        let db = Database::create_with_options(
+            dir.path().join("encrypted.vlite"),
+            2,
+            CreateOptions {
+                encryption: Some(key.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let service = if supply_key {
+            Service::try_new_with_encryption_key(db, key).unwrap()
+        } else {
+            Service::new(db)
+        };
+        let app =
+            configured_admin_router(service.clone(), options(&dir.path().join("admin"))).unwrap();
+        let caps = admin(&app, "GET", "/v1/capabilities", None).await;
+        assert_eq!(caps["features"]["backup_compaction_preview"], false);
+        let uri = "/v1/admin/backups/backup-123.vlite/compaction-preview";
+        let (status, value) = call(&app, Some(ADMIN), "POST", uri, Some(json!({}))).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(value["error"]["code"], "encrypted_compaction_unqualified");
+        service.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn compaction_preview_requires_authenticated_admin_and_a_generated_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let (service, app) = start(
+        v4(&dir.path().join("db.vlite")),
+        options(&dir.path().join("admin")),
+    );
+    let (_, scoped) = credential(&app, &["*"], &["backup"], now_ms() + 600_000).await;
+    let uri = "/v1/admin/backups/backup-123.vlite/compaction-preview";
+    for method in ["POST", "GET"] {
+        for token in [READER, scoped.as_str()] {
+            let (status, _) = call(&app, Some(token), method, uri, Some(json!({}))).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+    }
+    assert_eq!(
+        call(&app, Some(ADMIN), "GET", uri, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    for wrong in ["restore-123.vlite", "..%2Fdb.vlite"] {
+        let route = format!("/v1/admin/backups/{wrong}/compaction-preview");
+        let (status, _) = call(&app, Some(ADMIN), "POST", &route, Some(json!({}))).await;
+        assert!(status.is_client_error());
+    }
+    let (status, _) = call(&app, Some(ADMIN), "POST", uri, Some(json!({"apply":true}))).await;
+    assert!(status.is_client_error());
+    let backup = admin(&app, "POST", "/v1/admin/backups", None).await;
+    let result = preview(&app, backup["name"].as_str().unwrap()).await;
+    assert_eq!(result["status"], "failed");
+    assert_eq!(result["error"]["code"], "unsupported_source");
+    service.close().await.unwrap();
+
+    let (service, app) = start(
+        v4(&dir.path().join("open.vlite")),
+        ServerOptions {
+            admin_directory: Some(dir.path().join("open-admin")),
+            ..Default::default()
+        },
+    );
+    for method in ["GET", "POST"] {
+        let (status, value) = call(&app, None, method, uri, Some(json!({}))).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(value["error"]["code"], "authentication_required");
+    }
+    service.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn backup_errors_are_counted_and_scheduling_requires_admin_directory() {
     let dir = tempfile::tempdir().unwrap();

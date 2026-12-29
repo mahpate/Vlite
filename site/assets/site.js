@@ -114,7 +114,7 @@
         ["current-users.png", "Users & access: add people, choose their role and reset passwords."],
         ["current-credentials.png", "API keys: issue limited access, rotate secrets and inspect audit history."],
         ["current-tenants.png", "Tenants: create isolated namespaces, set vector limits and see each tenant's state and usage."],
-        ["current-backups.png", "Backups: inspect a consistent snapshot and available restore controls."],
+        ["current-backups.png", "Backups: preview compaction on a private copy and check space savings, key scopes and memory bindings."],
         ["current-compaction.png", "File compaction: see plain reasons when it is unavailable, compact now, or opt in to a UTC schedule."],
         ["current-replication.png", "Replication: export a bounded log segment for a separately managed replica."],
         ["current-automation.png", "Automation: inspect and configure scheduled index maintenance."],

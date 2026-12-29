@@ -664,6 +664,56 @@ timestamps answers 409 `timestamps_unavailable` (restore by `sequence`
 instead). A restore never replaces the active database; select it for the next
 startup through the existing admin selection route.
 
+### Preview compaction on a backup
+
+In **Administration → Backup & recovery**, select a generated local backup
+and choose **Preview compaction**. This measures a copy of the backup,
+not the live database. It neither starts a live job nor changes the backup,
+its manifest, the startup selection or any schedule.
+
+This requires an unencrypted standalone server with `VLITE_ADMIN_DIR`, administrator
+authentication and `features.backup_compaction_preview`. Only a super
+administrator can start or read a preview, not a scoped `backup` key.
+
+1. `POST /v1/admin/backups/{name}/compaction-preview` with `{}`. Use the
+   `backup-*.vlite` name from `GET /v1/admin/backups`, not a path, a restore
+   or a Blob set ID. The server returns 202 with `{id,name,status:"running"}`.
+   One preview runs at a time (409 `preview_busy`). It does not reserve a
+   live database worker.
+2. `GET` the same path and match `id` before displaying the result. Only
+   the latest job is kept in memory. It survives a live compaction, not
+   a process restart. An unknown or replaced backup name returns
+   404 `preview_not_found`. If maintenance interrupts polling, retry the
+   status read, not the submission.
+3. Check `status` even on HTTP 200. `failed` includes `error.code` and
+   `error.message`. `succeeded` means the compacted copy passed the data and
+   graph comparison and reopened read-only. Check `report` for compatibility:
+   `active_keys` and `unmatched_keys` compare unexpired, unrevoked key scopes
+   with the candidate lineage, collection IDs and names, and tenant-qualified
+   graph names. They do **not** test sign-in or replay secrets.
+   `memory_bindings` and `memory_bindings_valid` check that bound resources
+   and matching records already exist. They do not provision or exercise
+   memory scopes. `orphan_bindings` counts records outside that configuration,
+   or is null if the check failed.
+
+`source_bytes`, `candidate_bytes` and `saved_bytes` are measured file sizes
+and their difference (zero savings if the file grew). `elapsed_ms` is rehearsal
+time, not predicted downtime. `records` and `graphs` describe the backup.
+`history_floor_sequence` is a decimal string. Using such a compacted file
+would require consumers with older history to take a new snapshot. Preview
+does not change any live cursor.
+
+The worker requires a closed backup and rechecks the private copy against
+its verified manifest. A missing or mismatched manifest fails without repair.
+Only supported unencrypted format 5 files up to 1 GiB can be measured;
+retained import state and expiry deadlines are refused. Budget CPU, memory
+and temporary space (four times the backup size plus the larger of 64 MiB
+or 10%). Scratch files use the server's temporary directory on Unix and
+the private admin directory on Windows. The worker checks available space
+before copying and removes scratch files on success or failure. The backup
+can be on Azure Files if identity and locking checks pass; this does **not**
+qualify that mount for a live switch.
+
 ### File compaction (experimental, off by default)
 
 A single-file database keeps old pages after updates and deletes, so the file

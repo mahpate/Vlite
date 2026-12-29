@@ -1254,6 +1254,47 @@ impl Store {
         Ok(counts)
     }
 
+    /// Counts active keys and those whose scopes don't match the candidate.
+    /// Snapshot grants without secrets; release the lock before scanning graphs.
+    pub(super) fn preview_scopes(
+        &self,
+        candidate: &crate::maintenance::compaction::Manifest,
+        now: u64,
+    ) -> Result<(usize, usize), ApiError> {
+        let active: Vec<_> = self
+            .entries
+            .lock()
+            .map_err(internal)?
+            .iter()
+            .filter(|entry| entry.state(now) == "active")
+            .map(Entry::grant)
+            .collect();
+        let graphs: std::collections::BTreeSet<_> = candidate
+            .graphs
+            .iter()
+            .flat_map(|graphs| graphs.values())
+            .map(|graph| graph.name.as_str())
+            .collect();
+        // Lineage applies even to wildcards and graph-only keys. Each explicit
+        // target must match, not just one of the grants for the same ID.
+        let fits = |grant: &Grant| {
+            grant.lineage == candidate.lineage
+                && grant.collections.iter().all(|(name, id)| {
+                    grant.owns(name)
+                        && candidate
+                            .collections
+                            .get(id)
+                            .is_some_and(|c| c.name == *name)
+                })
+                && grant
+                    .graphs
+                    .iter()
+                    .all(|name| name == "*" || graphs.contains(grant.qualify(name).as_str()))
+        };
+        let matched = active.iter().flatten().filter(|grant| fits(grant)).count();
+        Ok((active.len(), active.len() - matched))
+    }
+
     /// Writes a temp file, fsyncs it, atomically replaces the store and
     /// fsyncs the directory. Failures before the replacement leave the old
     /// file in place; a failure after it means the new content is visible
@@ -2018,5 +2059,193 @@ pub(super) mod tests {
         api.id = "abcdefghijkl".to_owned();
         let api = Principal::of(&api).grant().unwrap();
         assert!(api.api_credential);
+    }
+
+    /// A scanned compaction candidate holding the collection `docs` and the
+    /// graph `g`, and the same names stored for `tenant`.
+    fn compacted(tenant: &str) -> crate::maintenance::compaction::Manifest {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("candidate.vlite");
+        let mut db = crate::Database::create(&path, 2).unwrap();
+        for prefix in [String::new(), format!("t{tenant}__")] {
+            let spec = crate::CollectionSpec {
+                dimensions: 2,
+                settings: Default::default(),
+            };
+            db.create_collection(&format!("{prefix}docs"), spec)
+                .unwrap();
+            db.create_graph(&format!("{prefix}g")).unwrap();
+        }
+        db.close().unwrap();
+        crate::maintenance::compaction::scan_path(&path)
+            .unwrap()
+            .unwrap()
+    }
+
+    /// What `preview_scopes` counts for a store holding `entries`.
+    fn preview(
+        entries: Vec<Entry>,
+        candidate: &crate::maintenance::compaction::Manifest,
+    ) -> (usize, usize) {
+        let store = Store {
+            directory: PathBuf::new(),
+            entries: Mutex::new(entries),
+        };
+        store.preview_scopes(candidate, 1).unwrap()
+    }
+
+    /// EPIC-009 ITEM-021: an active key fits a compaction candidate only when
+    /// the candidate has its lineage (wildcard and graph-only keys too), each
+    /// explicit collection target under its stored ID and name, and each
+    /// named graph under its tenant-qualified name. `["*"]` may match none.
+    #[test]
+    fn preview_scopes_checks_lineage_collection_targets_and_graph_names() {
+        let (a, b) = (
+            "0123456789abcdef0123456789abcdef",
+            "fedcba9876543210fedcba9876543210",
+        );
+        let candidate = compacted(a);
+        let a_docs = format!("t{a}__docs");
+        let id = |name: &str| {
+            let (id, _) = candidate
+                .collections
+                .iter()
+                .find(|(_, stored)| stored.name == name)
+                .unwrap();
+            *id
+        };
+        let (docs, tenant_docs) = (id("docs"), id(&a_docs));
+        let key = |tenant: Option<&str>| Entry {
+            lineage: format!("{:016x}", candidate.lineage),
+            tenant_id: tenant.map(str::to_owned),
+            ..entry("aaaaaaaaaaaa")
+        };
+        let targets = |tenant: Option<&str>, scopes: &[(&str, u16)]| Entry {
+            all: false,
+            collections: scopes
+                .iter()
+                .map(|&(name, id)| Scope {
+                    name: name.to_owned(),
+                    id,
+                })
+                .collect(),
+            ..key(tenant)
+        };
+        let graphs = |tenant: Option<&str>, names: &[&str]| Entry {
+            operations: vec!["graph_read".to_owned()],
+            graphs: Some(names.iter().map(|&name| name.to_owned()).collect()),
+            ..key(tenant)
+        };
+        let stale = |entry: Entry| Entry {
+            lineage: format!("{:016x}", candidate.lineage.wrapping_add(1).max(1)),
+            ..entry
+        };
+        let cases = [
+            ("every collection", key(None), true),
+            ("every collection of a tenant", key(Some(a)), true),
+            ("a target", targets(None, &[("docs", docs)]), true),
+            (
+                "a tenant's target",
+                targets(Some(a), &[(a_docs.as_str(), tenant_docs)]),
+                true,
+            ),
+            ("a named graph", graphs(None, &["g"]), true),
+            ("a tenant's named graph", graphs(Some(a), &["g"]), true),
+            (
+                "every graph of a tenant with none",
+                graphs(Some(b), &["*"]),
+                true,
+            ),
+            ("another lineage", stale(key(None)), false),
+            (
+                "another lineage, graphs only",
+                stale(graphs(None, &["*"])),
+                false,
+            ),
+            (
+                "a target ID now naming another collection",
+                targets(None, &[("docs", tenant_docs)]),
+                false,
+            ),
+            (
+                "a renamed target",
+                targets(None, &[("renamed", docs)]),
+                false,
+            ),
+            (
+                "a matching name cannot mask a stale target with the same ID",
+                targets(None, &[("docs", docs), ("renamed", docs)]),
+                false,
+            ),
+            (
+                "a dropped target",
+                targets(None, &[("docs", docs), ("gone", u16::MAX)]),
+                false,
+            ),
+            (
+                "another tenant's target",
+                targets(Some(b), &[(a_docs.as_str(), tenant_docs)]),
+                false,
+            ),
+            ("a missing graph", graphs(None, &["absent"]), false),
+            (
+                "a graph only another tenant has",
+                graphs(Some(b), &["g"]),
+                false,
+            ),
+        ];
+        let mut misjudged = Vec::new();
+        for (case, entry, fits) in cases {
+            assert!(entry.validate().is_some(), "{case}");
+            if preview(vec![entry], &candidate) != (1, usize::from(!fits)) {
+                misjudged.push(case);
+            }
+        }
+        assert!(misjudged.is_empty(), "misjudged: {misjudged:?}");
+        // Without graphs a wildcard still fits; a named graph does not.
+        let without = crate::maintenance::compaction::Manifest {
+            graphs: None,
+            ..candidate.clone()
+        };
+        assert_eq!(preview(vec![graphs(None, &["*"])], &without), (1, 0));
+        assert_eq!(preview(vec![graphs(None, &["g"])], &without), (1, 1));
+    }
+
+    /// Revoked and expired keys are not counted, whatever they are bound to,
+    /// and the preview changes no credential.
+    #[test]
+    fn preview_scopes_counts_only_active_keys_and_changes_nothing() {
+        let candidate = compacted("0123456789abcdef0123456789abcdef");
+        let now = 1_000;
+        let (fits, stale) = (candidate.lineage, candidate.lineage.wrapping_add(1).max(1));
+        let bound = |id: &str, lineage: u64| Entry {
+            lineage: format!("{lineage:016x}"),
+            ..entry(id)
+        };
+        let entries = vec![
+            bound("aaaaaaaaaaaa", fits),
+            Entry {
+                expires_unix_ms: now + 1,
+                ..bound("bbbbbbbbbbbb", stale)
+            },
+            Entry {
+                revoked_unix_ms: Some(1),
+                ..bound("cccccccccccc", stale)
+            },
+            Entry {
+                expires_unix_ms: now,
+                ..bound("dddddddddddd", stale)
+            },
+            Entry {
+                expires_unix_ms: now,
+                ..bound("eeeeeeeeeeee", fits)
+            },
+        ];
+        let store = Store {
+            directory: PathBuf::new(),
+            entries: Mutex::new(entries.clone()),
+        };
+        assert_eq!(store.preview_scopes(&candidate, now).unwrap(), (2, 1));
+        assert!(*store.entries.lock().unwrap() == entries);
     }
 }

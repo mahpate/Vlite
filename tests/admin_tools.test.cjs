@@ -20,6 +20,7 @@ const ids = ["tenant-list", "tenant-name", "tenant-max-vectors", "tenant-create"
   "tls-reload", "tls-result", "replication-after", "replication-max-bytes", "replication-export", "replication-download", "replication-result",
   "user-list", "user-id", "user-username", "user-role", "user-tenant", "user-password", "user-must-change", "user-disabled",
   "user-create", "user-save", "user-reset-password", "user-delete", "user-result",
+  "backup-name", "backup-preview", "backup-preview-refresh", "backup-preview-status", "backup-preview-facts",
   "compaction-status", "compaction-facts", "compaction-reasons", "compaction-refresh", "compaction-start", "compaction-cancel", "compaction-start-help",
   "compaction-ack", "compaction-ack-error", "compaction-ack-downtime", "compaction-ack-history", "compaction-enabled", "compaction-history-policy",
   "compaction-history-policy-error", "compaction-start-utc", "compaction-start-utc-error", "compaction-local-time", "compaction-window", "compaction-window-error",
@@ -608,6 +609,7 @@ const reset = () => { for (const e of Object.values(elements)) { e.listeners.len
   await elements["tenant-create"].click();
   await elements["replication-export"].click();
   assert.equal(ctx.calls.length, count);
+  await backupPreviewTests();
   await compactionTests();
   await cloudBackupTests();
   await autoFailoverTests();
@@ -617,6 +619,103 @@ const reset = () => { for (const e of Object.values(elements)) { e.listeners.len
   await dedicatedCreateTests();
   console.log("admin tools tests passed");
 })().catch((error) => { console.error(error); process.exit(1); });
+
+async function backupPreviewTests() {
+  reset();
+  timers.length = 0;
+  const ctx = fakeCtx(), tools = init(ctx);
+  const select = elements["backup-name"], start = elements["backup-preview"], refresh = elements["backup-preview-refresh"];
+  const status = elements["backup-preview-status"], grid = elements["backup-preview-facts"];
+  const facts = () => grid.children.flatMap(row => row.children.map(cell => cell.textContent)).join(" ");
+  const name = "backup-123-4-5.vlite", path = `/v1/admin/backups/${name}/compaction-preview`;
+  const running = { id: "1234567890abcdef", name, status: "running" };
+  const report = { source_bytes: 4096, candidate_bytes: 1024, saved_bytes: 3072, elapsed_ms: 210,
+    records: 7, graphs: 2, active_keys: 5, unmatched_keys: 1, memory_bindings: 2, memory_bindings_valid: false,
+    orphan_bindings: null, history_floor_sequence: "9007199254740993" };
+  const done = { ...running, status: "succeeded", report };
+  const caps = { role: "admin", features: { backup_compaction_preview: true, compaction: false } };
+  select.value = name;
+  for (const denied of [adminCaps, { ...caps, role: "read_only" }, { ...caps, role: "scoped" }]) {
+    tools.capabilities(ctx.caps = denied);
+    assert.ok(start.disabled && refresh.disabled);
+    await start.click();
+    await refresh.click();
+  }
+  tools.capabilities(ctx.caps = caps);
+  for (const invalid of ["", "../backup-x.vlite", "restore-a.vlite"]) {
+    select.value = invalid;
+    select.change();
+    await start.click();
+  }
+  select.value = name;
+  select.change();
+  assert.equal(start.disabled, false, "not gated on live compaction");
+  ctx.answer = false;
+  await start.click();
+  assert.equal(ctx.calls.length + ctx.reads.length, 0);
+  ctx.answer = true;
+  ctx.responses.push(running);
+  await start.click();
+  assert.ok(start.disabled);
+  await start.click();
+  assert.equal(ctx.calls.length, 1);
+  assert.deepEqual([ctx.calls[0].method, ctx.calls[0].path, ctx.calls[0].options.data], ["POST", path, false]);
+  assert.deepEqual(Object.keys(ctx.calls[0].body), []);
+  // A collection change aborts background reads; live compaction can also temporarily fence them.
+  ctx.readResponses.push(Object.assign(new Error("collection changed"), { name: "AbortError" }),
+    Object.assign(new Error("in maintenance"), { status: 503 }));
+  await timers.at(-1).fn();
+  assert.ok(start.disabled, "keep watching the accepted preview after an interrupted GET");
+  const firstDelay = timers.at(-1).ms;
+  await timers.at(-1).fn();
+  assert.ok(start.disabled && timers.at(-1).ms > firstDelay);
+  ctx.readResponses.push(done);
+  await timers.at(-1).fn();
+  assert.deepEqual(ctx.reads, [path, path, path]);
+  assert.equal(ctx.calls.length, 1, "retry the status read, not the submission");
+  assert.equal(start.disabled, false);
+  assert.equal(status.attributes["data-tone"], "blocked");
+  assert.match(status.textContent, /3,072 bytes/);
+  for (const value of ["4,096 bytes", "1,024 bytes", "210 ms", "7 records", "2 graphs", "1 unmatched", "9007199254740993", "new snapshot"])
+    assert.ok(facts().includes(value), `${value}: ${facts()}`);
+  assert.match(facts(), /2 .*not match/);
+  ctx.readResponses.push({ ...done, report: { ...report, candidate_bytes: 4200, saved_bytes: 0, records: 1, graphs: 1,
+    unmatched_keys: 0, memory_bindings_valid: true, orphan_bindings: 1 } });
+  await refresh.click();
+  assert.match(status.textContent, /no space/i);
+  assert.match(status.textContent, /104 bytes larger/);
+  assert.match(facts(), /4,200 bytes/);
+  assert.ok(facts().includes("1 record, 1 graph "));
+  assert.ok(facts().includes("1 orphaned record "));
+  assert.equal(status.attributes["data-tone"], "blocked");
+  ctx.readResponses.push({ ...done, report: { ...report, saved_bytes: 9999 } });
+  await refresh.click();
+  assert.match(status.textContent, /invalid/i);
+  assert.equal(facts(), "");
+  ctx.readResponses.push({ ...running, status: "failed", error: { code: "verification_failed", message: "Checksum mismatch" } });
+  await refresh.click();
+  assert.match(status.textContent, /Checksum mismatch/);
+  ctx.responses.push(running);
+  await start.click();
+  ctx.readResponses.push({ ...done, id: "aaaaaaaaaaaaaaaa" });
+  await timers.at(-1).fn();
+  assert.match(status.textContent, /replaced/i);
+  assert.equal(facts(), "");
+  for (const stop of [() => { select.value = "backup-2.vlite"; select.change(); }, () => tools.disconnect()]) {
+    select.value = name;
+    select.change();
+    ctx.responses.push(running);
+    await start.click();
+    let release;
+    ctx.readResponses.push(new Promise(resolve => { release = resolve; }));
+    const pending = timers.at(-1).fn();
+    stop();
+    release(done);
+    await pending;
+    assert.equal(facts(), "", "a late reply cannot repopulate the old backup");
+    assert.ok(!status.textContent.includes(name));
+  }
+}
 
 // ---- File compaction: pure helpers, then the card controller against a fake backend. ----
 async function compactionTests() {

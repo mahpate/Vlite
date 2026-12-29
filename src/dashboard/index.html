@@ -967,7 +967,17 @@
     <p><strong>Recovery order:</strong> list or create a backup, select it below, verify or drill it, then stage a restored copy. Select that copy only when ready for an operator-managed restart.</p>
     <button id="list-backups" data-admin type="button" class="secondary">List snapshots</button>
     <button id="create-backup" data-admin data-write type="button">Create consistent backup</button>
-    <label>Backup to restore<select id="backup-name"></select></label>
+    <label>Selected backup<select id="backup-name"></select></label>
+    <fieldset class="compaction-schedule">
+      <legend>Compaction preview</legend>
+      <p id="backup-preview-help">Measure space savings on a temporary copy of a verified local backup. This does not pause the live database, select a new file or schedule compaction.</p>
+      <div class="compaction-actions">
+        <button id="backup-preview" data-admin data-feature="backup_compaction_preview" aria-describedby="backup-preview-help" type="button">Preview compaction</button>
+        <button id="backup-preview-refresh" data-admin data-feature="backup_compaction_preview" type="button" class="secondary">Check latest preview</button>
+      </div>
+      <p id="backup-preview-status" class="compaction-status" role="status" aria-live="polite" data-tone="idle">List snapshots to select a backup.</p>
+      <dl id="backup-preview-facts" class="compaction-facts" hidden></dl>
+    </fieldset>
     <button id="stage-restore" data-admin data-write type="button">Validate / stage restored copy</button>
     <label>Restored copy for next startup<select id="restore-name"></select></label>
     <button id="select-restore" data-admin data-write type="button" class="danger">Select restored copy for restart</button>

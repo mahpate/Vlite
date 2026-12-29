@@ -246,6 +246,54 @@ const AGGREGATE_ROUTES: [(&str, &str, Option<&str>); 11] = [
 ];
 
 #[tokio::test]
+async fn compaction_preview_checks_the_backup_against_the_served_memory_bindings() {
+    let rig = Rig::new();
+    let backup = async |app: &Router| {
+        let (status, body) = call(app, "POST", "/v1/admin/backups", ADMIN, None).await;
+        assert_eq!(status, 201, "{body}");
+        body["name"].as_str().unwrap().to_owned()
+    };
+    let old = rig.run(None, &backup).await;
+    let file = bindings(1, WINDOW, "a");
+    rig.run(Some(&file), async |app| {
+        let request = remember_body("a", "keep");
+        assert_eq!(memory(app, "remember", &request).await.0, 200);
+        let current = backup(app).await;
+        for (name, compatible) in [(old, false), (current, true)] {
+            let path = format!("/v1/admin/backups/{name}/compaction-preview");
+            let (status, _) = call(app, "POST", &path, ADMIN, Some(&json!({}))).await;
+            assert_eq!(status, 202);
+            let result = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                loop {
+                    let (status, body) = call(app, "GET", &path, ADMIN, None).await;
+                    assert_eq!(status, 200, "{body}");
+                    if body["status"] != "running" {
+                        break body;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(result["status"], "succeeded", "{result}");
+            let report = &result["report"];
+            assert_eq!(report["memory_bindings"], 1);
+            assert_eq!(report["memory_bindings_valid"], compatible);
+            assert_eq!(report["orphan_bindings"].is_null(), !compatible);
+            assert_eq!(report["active_keys"], 1);
+            assert_eq!(report["unmatched_keys"], 0);
+            for private in ["notes_graph", "notes_ev", ID, SECRET] {
+                assert!(!result.to_string().contains(private));
+            }
+        }
+        let (status, replay) = memory(app, "remember", &request).await;
+        assert_eq!(status, 200, "{replay}");
+        assert_eq!(replay["replayed"], true);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn the_first_start_records_the_binding_and_a_restart_changes_nothing() {
     let rig = Rig::new();
     let file = bindings(1, WINDOW, "a");

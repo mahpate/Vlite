@@ -767,6 +767,13 @@ async fn capabilities(
         ("accounts", s.admin.users.is_some()),
         ("password_login", s.admin.users.is_some()),
         ("memory_bindings_reload", reloadable(&s)),
+        (
+            "backup_compaction_preview",
+            scoped
+                && !open
+                && s.serve.mode == super::ServeMode::Standalone
+                && s.previews.supported(),
+        ),
         ("compaction", s.admin.compaction.get().is_some()),
         ("cloud_backup", s.admin.cloud.get().is_some()),
         // Managed tenant-deployment routes are served (`--tenant-deployments-file`).
@@ -780,6 +787,7 @@ async fn capabilities(
     routes.extend(
         [
             "/v1/changes",
+            "/v1/admin/backups/{name}/compaction-preview",
             "/v1/admin/compaction",
             "/v1/admin/compaction/config",
             "/v1/admin/compaction/jobs",

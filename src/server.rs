@@ -266,6 +266,7 @@ pub struct Service {
     format_version: u32,
     lineage: Option<u64>,
     ops: Arc<ops::Ops>,
+    previews: ops::Previews,
     imports: Arc<Mutex<collections::Reservations>>,
     /// Authentication state that the other transports of this engine adopt:
     /// the most recently configured REST router's, unless a later router
@@ -376,6 +377,7 @@ impl Service {
         let format_version = database.format_version();
         let lineage = database.lineage();
         let graph_enabled = database.is_graph_enabled();
+        let previews = ops::Previews::new(&database, encryption_key.is_some());
         // Derived compact blocks this build cannot decode were skipped at
         // open, which logged this record through `log` (the server installs
         // no logger); keep it once in the admin log. Nothing is rebuilt.
@@ -393,6 +395,7 @@ impl Service {
             .slow_threshold_ns
             .store(500_000_000, Ordering::Relaxed);
         Ok(Self {
+            previews,
             ops: Arc::new(ops::Ops::new(
                 Arc::downgrade(&database),
                 workers.clone(),
@@ -760,6 +763,7 @@ impl Service {
             ));
         }
         let mut next = Self::try_new_with_key(database, self.encryption_key.clone())?;
+        next.previews.inherit_job(&self.previews);
         next.providers = self.providers.clone();
         next.tls = self.tls.clone();
         next.snapshot_reads = self.snapshot_reads;
@@ -970,6 +974,7 @@ impl Service {
     pub async fn close(&self) -> crate::Result<()> {
         let database = self.database.clone();
         let ops = self.ops.clone();
+        let previews = self.previews.clone();
         let webhooks = self.webhooks.clone();
         let group = self.group_commit.clone();
         let cloud = self.admin.cloud.get().cloned();
@@ -983,6 +988,7 @@ impl Service {
             }
             webhooks.shutdown();
             ops.shutdown();
+            previews.shutdown();
             if let Some(cloud) = cloud {
                 cloud.shutdown(std::time::Duration::from_secs(10));
             }

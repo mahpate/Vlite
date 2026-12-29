@@ -217,7 +217,7 @@ def capture(output):
         backend, api = connect(name, token, native)
         capabilities = api("/v1/capabilities")
         required = ("recommendations", "facets", "change_feed", "tenants",
-                    "scoped_credentials", "auto_maintenance", "backup_restore", "webhooks")
+                    "scoped_credentials", "auto_maintenance", "backup_restore", "backup_compaction_preview", "webhooks")
         unavailable = [feature for feature in required if not capabilities["features"].get(feature)]
         if unavailable:
             raise RuntimeError(f"Capture database lacks required capabilities: {unavailable}")
@@ -542,7 +542,11 @@ def capture(output):
             save("current-users.png")
             show("#list-backups").click()
             expect(page.locator("#backup-name option")).to_have_count(1)
-            save("current-backups.png")
+            show("#backup-preview").click()
+            expect(page.locator("#confirmation-text")).to_contain_text("Preview compaction")
+            page.locator("#confirmation button[value=confirm]").click()
+            expect(page.locator("#backup-preview-facts")).to_contain_text("Reopened and verified", timeout=60_000)
+            save("current-backups.png", "#backup-preview-facts")
             show("#compaction-refresh").click()
             expect(page.locator("#compaction-status")).not_to_have_text("Compaction status not loaded.")
             expect(page.locator("#compaction-enabled")).not_to_be_checked()

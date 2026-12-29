@@ -37,7 +37,7 @@ use tokio::sync::Notify;
 /// The only qualified runtime profile.
 pub(super) const PROFILE: &str = "linux-local-ext4-v1";
 /// Largest source file the profile was qualified with.
-const PROFILE_MAX: u64 = 1 << 30;
+pub(super) const PROFILE_MAX: u64 = 1 << 30;
 const MIB: u64 = 1 << 20;
 /// Drain budget for admitted requests and worker permits.
 const DRAIN: Duration = Duration::from_secs(30);
@@ -1182,9 +1182,36 @@ pub(super) fn free_bytes(dir: &Path) -> Option<u64> {
     Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub(super) fn free_bytes(dir: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null_mut;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(
+            directory: *const u16,
+            available: *mut u64,
+            total: *mut u64,
+            free: *mut u64,
+        ) -> i32;
+    }
+    let path: Vec<_> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut available = 0;
+    // SAFETY: path is NUL-terminated, available is writable, and both
+    // optional totals are omitted. Use the caller's quota, not volume size.
+    let ok = unsafe { GetDiskFreeSpaceExW(path.as_ptr(), &mut available, null_mut(), null_mut()) };
+    (ok != 0).then_some(available)
+}
+
+#[cfg(not(any(unix, windows)))]
 pub(super) fn free_bytes(_dir: &Path) -> Option<u64> {
     None
+}
+
+pub(super) fn space_needed(bytes: u64) -> u64 {
+    bytes
+        .saturating_mul(4)
+        .saturating_add((64 * MIB).max(bytes / 10))
 }
 
 fn reason(code: &'static str) -> Value {
@@ -1266,13 +1293,8 @@ fn reasons(
     if bytes > PROFILE_MAX {
         out.push("source_too_large");
     }
-    if let Some(free) = free_bytes(&c.dir) {
-        let need = bytes
-            .saturating_mul(4)
-            .saturating_add((64 * MIB).max(bytes / 10));
-        if free < need {
-            out.push("insufficient_space");
-        }
+    if free_bytes(&c.dir).is_some_and(|free| free < space_needed(bytes)) {
+        out.push("insufficient_space");
     }
     if let Ok(mut marker) = std::fs::File::open(c.dir.join("next-startup")) {
         let mut name = String::new();
@@ -2329,6 +2351,14 @@ thread_local! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn preview_can_measure_available_space_on_the_admin_volume() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(free_bytes(dir.path()).is_some());
+        assert_eq!(free_bytes(&dir.path().join("missing")), None);
+    }
 
     #[tokio::test]
     async fn status_never_pairs_an_older_job_with_a_newer_fence() {

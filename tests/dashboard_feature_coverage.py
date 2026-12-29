@@ -199,7 +199,7 @@ chain("GET", "/v1/changes", "feed-load", (
 # Keep the established admin control inventory, but require request linkage here,
 # rather than counting a method/path string elsewhere in the script as evidence.
 ADMIN_SPECIAL = {
-    "list-backups", "cred-list", "cred-table", "backup-verify", "backup-drill",
+    "list-backups", "cred-list", "cred-table", "backup-verify", "backup-drill", "backup-preview", "backup-preview-refresh",
     "tenant-save-settings", "tenant-suspend", "tenant-resume", "replication-export",
     "obs-refresh", "webhook-list", "tenant-list", "compaction-refresh", "compaction-cancel", "cloud-backup-unpin",
     "tenant-deployment-refresh", "tenant-deployment-create", "tenant-deployment-readers", "tenant-deployment-retire",
@@ -252,6 +252,16 @@ for action, control in (("verify", "backup-verify"), ("drill", "backup-drill")):
         (loop, 'on(name, async () =>'),
         (loop, 'ctx.api("POST", `/v1/admin/backups/${backup}/${verb}`'),
     ))
+for method, control, start, request in (
+    ("POST", "backup-preview", "true", 'ctx.api("POST", path, {}, { data: false })'),
+    ("GET", "backup-preview-refresh", "false", "cRead(path)"),
+):
+    chain(method, "/v1/admin/backups/{name}/compaction-preview", control, (
+        (on(control), f"requestPreview(mark, {start})"),
+        ("async function requestPreview(mark, start)", "checkPreview(preview, start)"),
+        ("async function checkPreview(watch, start = false)", "const path = `/v1/admin/backups/${encodeURIComponent(watch.name)}/compaction-preview`"),
+        ("async function checkPreview(watch, start = false)", request),
+    ), "admin-tools.js")
 for method, suffix, control in (
     ("PUT", "settings", "tenant-save-settings"),
     ("POST", "suspend", "tenant-suspend"), ("POST", "resume", "tenant-resume"),

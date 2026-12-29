@@ -427,6 +427,11 @@ in [the supplemental results](../benchmarks/RESULTS.md#supplemental-070-measurem
 
 ## Server file compaction
 
+A standalone administrator can [preview compaction on a verified backup](API.md#preview-compaction-on-a-backup)
+without pausing the live owner. The temporary candidate is checked and
+discarded, not installed. A successful preview does not override any of the
+live compaction restrictions below.
+
 A single-file database keeps old pages after updates and deletes until it is
 compacted to a new file. Offline, `vlite-maintain compact` writes that new
 file. The managed `vlite-server` can also do it while it runs, from the

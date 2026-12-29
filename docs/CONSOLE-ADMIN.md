@@ -92,18 +92,18 @@ Listing and rotation show graph scope; rotation preserves permissions.
   and audit. Edit host files first.
 - **Monitoring:** request rates, errors, latency, a per-route table and the
   live log tail.
-- **Backup and restore:** list and create snapshots, verify or drill a backup,
-  stage a restored copy and select it for the next restart. Read the scheduled
-  backup policy before editing it; runtime changes do not rewrite environment
-  settings. No action replaces the live file.
-- **Cloud backup** (Azure Blob, off by default): policy, runs, clean-up,
-  drills, holds and new-copy restores. See
-  [API.md](API.md#cloud-backups-to-azure-blob-opt-in-off-by-default).
-- **File compaction** (experimental, local Linux ext4): shows status,
-  plain reasons, safe **Cancel** and before/after bytes.
-  **Compact now** pauses reads and writes (503), dropping older history.
-  Automatic runs are off by default (UTC window). See
-  [API.md](API.md#file-compaction-experimental-off-by-default).
+- **Backup and restore:** list, create, verify or drill snapshots. Stage and
+  select a restored copy for restart. Review schedules before editing;
+  runtime changes leave environment settings intact.
+- **[Preview compaction](API.md#preview-compaction-on-a-backup):** measure savings
+  and check key scopes and memory bindings on a temporary copy of a verified
+  backup. The live file stays online and unchanged.
+- **[Cloud backup](API.md#cloud-backups-to-azure-blob-opt-in-off-by-default)**
+  (Azure Blob, opt-in): policy, runs, cleanup, drills, holds and new-copy restores.
+- **[File compaction](API.md#file-compaction-experimental-off-by-default)**
+  (experimental, local Linux ext4): status, reasons, safe **Cancel** and
+  before/after sizes. **Compact now** pauses reads and writes (503) and
+  drops older history. UTC scheduling defaults off.
 - **Automation:** read or update the automatic index maintenance policy, or run
   one tick. Changes last until restart. Per-collection index work stays in
   **Collections → Index**.

@@ -12,7 +12,7 @@ use axum::Router;
 use super::{Service, reserved};
 use crate::Database;
 use crate::memory::binding::{Binding, BindingError, BindingState, Recorded};
-use crate::memory::startup::{Refusal, plan};
+use crate::memory::startup::{Plan, Refusal, plan};
 use crate::memory::{MemoryMut, MemoryScope};
 
 pub(super) use reload::{bindings_status, preflight_bindings, reload_bindings};
@@ -26,6 +26,9 @@ pub(super) const PROVISION_FAILED: &str = "a memory binding scope could not be p
 pub(super) const RECORDS_INVALID: &str = "a memory binding record in the database is not valid";
 pub(super) const RECORDS_UNREADABLE: &str = "the memory binding records could not be read";
 pub(super) const RECORD_FAILED: &str = "a memory binding record could not be written";
+/// Compaction preview refusals ([`preview_bindings`]); they name nothing either.
+const PREVIEW_WRITABLE: &str = "a memory binding preview needs a read-only database";
+const RECORD_PENDING: &str = "a memory binding record is missing or differs from the bindings file";
 
 /// The message of a refused start: fixed text, one per class.
 fn refusal_message(refusal: Refusal) -> &'static str {
@@ -120,22 +123,9 @@ fn prepare(
     bindings: &reserved::Bindings,
     now_ms: u64,
 ) -> Result<Vec<Recorded>, &'static str> {
-    if !db.is_graph_enabled() {
-        return if bindings.is_configured() {
-            Err(GRAPH_DISABLED)
-        } else {
-            Ok(Vec::new())
-        };
-    }
-    // Every binding is checked before the first write.
-    for binding in bindings.iter() {
-        let (graph, evidence) = resources(binding);
-        db.graph(&graph).map_err(|_| GRAPH_MISSING)?;
-        if let Some(evidence) = &evidence {
-            db.collection(evidence).map_err(|_| EVIDENCE_MISSING)?;
-        }
-    }
-    let planned = plan(db, bindings.set(), now_ms).map_err(refusal_message)?;
+    let Some(planned) = start_plan(db, bindings, now_ms)? else {
+        return Ok(Vec::new());
+    };
     if db.is_read_only() {
         return Ok(planned.orphans);
     }
@@ -178,6 +168,34 @@ fn prepare(
     Ok(planned.orphans)
 }
 
+/// The checks of [`prepare`], none of which writes: a graph-enabled database
+/// when the file names a binding, then every bound resource, then [`plan`].
+/// `None` when the database has no graphs and the file names no binding.
+fn start_plan(
+    db: &Database,
+    bindings: &reserved::Bindings,
+    now_ms: u64,
+) -> Result<Option<Plan>, &'static str> {
+    if !db.is_graph_enabled() {
+        return if bindings.is_configured() {
+            Err(GRAPH_DISABLED)
+        } else {
+            Ok(None)
+        };
+    }
+    // Every binding is checked before the first write.
+    for binding in bindings.iter() {
+        let (graph, evidence) = resources(binding);
+        db.graph(&graph).map_err(|_| GRAPH_MISSING)?;
+        if let Some(evidence) = &evidence {
+            db.collection(evidence).map_err(|_| EVIDENCE_MISSING)?;
+        }
+    }
+    plan(db, bindings.set(), now_ms)
+        .map(Some)
+        .map_err(refusal_message)
+}
+
 /// Runs the startup binding checks of `set` read-only against the database
 /// copy at `path` (a restored backup): bound resources exist, the records are
 /// valid and `set` passes the rotation rules against them. Returns the
@@ -204,6 +222,25 @@ pub(super) fn verify_restored_with_key(
     .map_err(|_| RECORDS_UNREADABLE)?;
     let orphans = prepare(&mut db, &reserved::Bindings::new(set.clone()), now_ms)?;
     Ok((set.bindings.len(), orphans.len()))
+}
+
+/// Check the read-only candidate without provisioning scopes. Unlike a restore,
+/// a preview must not count missing or outdated records as matching.
+pub(super) fn preview_bindings(
+    db: &Database,
+    bindings: &reserved::Bindings,
+    now_ms: u64,
+) -> Result<usize, &'static str> {
+    if !db.is_read_only() {
+        return Err(PREVIEW_WRITABLE);
+    }
+    let Some(planned) = start_plan(db, bindings, now_ms)? else {
+        return Ok(0);
+    };
+    if !planned.writes.is_empty() {
+        return Err(RECORD_PENDING);
+    }
+    Ok(planned.orphans.len())
 }
 
 /// The memory routes: none (plain 404) unless the file names a binding

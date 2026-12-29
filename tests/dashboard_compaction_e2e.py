@@ -35,6 +35,7 @@ EXE = ".exe" if os.name == "nt" else ""
 class Server:
     def __init__(self, binary, workdir, faults=""):
         workdir.mkdir(parents=True, exist_ok=True)
+        self.workdir = workdir
         password = workdir / "password.txt"
         password.write_text(PASSWORD, encoding="utf-8")
         env = {key: value for key, value in os.environ.items() if not key.startswith("VLITE_")}
@@ -44,6 +45,7 @@ class Server:
             "VLITE_COMPACTION_TEST_PROFILE": "1",
             "VLITE_COMPACTION_FAULT": faults,
             "VLITE_ADMIN_DIR": str(workdir / "admin"),
+            "TMPDIR": str(workdir),
             "VLITE_ADMIN_USERNAME": USER,
             "VLITE_ADMIN_PASSWORD_FILE": str(password),
         })
@@ -109,6 +111,43 @@ def no_overflow(page):
         target = page.locator("#compaction-start").bounding_box()
         assert target["height"] >= 44, (width, target)
     page.set_viewport_size({"width": 1280, "height": 900})
+
+
+def preview_compaction(page, server):
+    """Preview the selected backup without creating a restore or starting a live job."""
+    backup = server.call("POST", "/v1/admin/backups", {})
+    before = server.call("GET", "/v1/admin/compaction")
+    control(page, "#list-backups").click()
+    expect(page.locator("#backup-name")).to_have_value(backup["name"])
+    control(page, "#backup-preview").click()
+    confirm(page, "Preview compaction for " + backup["name"])
+    expect(page.locator("#backup-preview-status")).to_contain_text("The copy would save", timeout=60_000)
+    facts = page.locator("#backup-preview-facts")
+    expect(facts).to_contain_text("10 records")
+    expect(facts).to_contain_text("new snapshot")
+    path = f"/v1/admin/backups/{backup['name']}/compaction-preview"
+    report = server.call("GET", path)["report"]
+    assert report["saved_bytes"] > 0 and report["source_bytes"] == backup["manifest"]["bytes"]
+    expect(page.locator("#backup-preview-status")).to_contain_text(f"{report['saved_bytes']:,} bytes")
+    assert not list(server.workdir.rglob("vlite-preview-*"))
+    items = server.call("GET", "/v1/admin/backups")["items"]
+    assert len(items) == 1 and items[0]["manifest"] == backup["manifest"]
+    sidecar = server.workdir / "admin" / (backup["name"] + ".manifest.json")
+    original = sidecar.read_bytes()
+    mismatched = json.dumps({**backup["manifest"], "crc32": backup["manifest"]["crc32"] ^ 1}).encode()
+    sidecar.write_bytes(mismatched)
+    control(page, "#backup-preview").click()
+    confirm(page, "Preview compaction for " + backup["name"])
+    expect(page.locator("#backup-preview-status")).to_contain_text("manifest checksum", timeout=60_000)
+    expect(facts).to_be_hidden()
+    assert sidecar.read_bytes() == mismatched
+    assert not list(server.workdir.rglob("vlite-preview-*"))
+    sidecar.write_bytes(original)
+    after = server.call("GET", "/v1/admin/compaction")
+    assert after["file"]["bytes"] == before["file"]["bytes"]
+    for key in ("job", "last_job", "selection", "settings_version"):
+        assert after[key] == before[key], key
+    control(page, "#admin-compaction")
 
 
 def compact_now(page, server):
@@ -178,7 +217,8 @@ def settings(page, server):
 def read_only(browser, server):
     page = browser.new_page()
     open_card(page, server, READ)
-    for selector in ("#compaction-start", "#compaction-save", "#compaction-enabled"):
+    for selector in ("#compaction-start", "#compaction-save", "#compaction-enabled",
+                     "#backup-preview", "#backup-preview-refresh"):
         expect(page.locator(selector)).to_be_disabled()
     expect(page.locator('[data-admin-availability="compaction"]')).to_contain_text("Needs a super admin")
     page.close()
@@ -235,6 +275,7 @@ def main():
             page.on("pageerror", lambda error: errors.append(str(error)))
             open_card(page, server)
             no_overflow(page)
+            preview_compaction(page, server)
             compact_now(page, server)
             settings(page, server)
             read_only(browser, server)

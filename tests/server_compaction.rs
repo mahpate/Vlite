@@ -383,6 +383,36 @@ fn created_id(reply: &Reply) -> u64 {
 }
 
 #[test]
+fn preview_survives_a_live_generation_switch() {
+    let f = Fixture::new();
+    let server = f.start("");
+    churn(&server, 1, 8);
+    let backup = server.call("POST", "/v1/admin/backups", json!({}));
+    let name = backup.body["name"].as_str().unwrap();
+    let path = format!("/v1/admin/backups/{name}/compaction-preview");
+    let accepted = server.call("POST", &path, json!({}));
+    assert_eq!(accepted.status, 202, "{}", accepted.body);
+    let live = server.compact(&key(1));
+    assert_eq!(live["outcome"], "succeeded", "{live}");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let preview = server.call("GET", &path, Value::Null);
+        assert_eq!(preview.status, 200, "{}", preview.body);
+        assert_eq!(preview.body["id"], accepted.body["id"]);
+        if preview.body["status"] != "running" {
+            assert_eq!(preview.body["status"], "succeeded", "{}", preview.body);
+            assert_eq!(
+                preview.body["report"]["source_bytes"],
+                backup.body["manifest"]["bytes"]
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
 fn manual_compaction_preserves_data_cas_ids_and_lineage_and_repeats() {
     let f = Fixture::new();
     let server = f.start("");

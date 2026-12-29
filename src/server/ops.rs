@@ -1,9 +1,8 @@
 //! Bounded background operations (F6 automatic maintenance, F7 scheduled
 //! backups with manifests, verification, drills and retention).
 //!
-//! One worker thread, started only when something is enabled. Every job takes
-//! a database worker permit first (busy → skipped and counted), never switches
-//! the active file and never migrates. `Service::close` stops and joins it.
+//! Scheduled jobs share database worker permits. The backup-only preview
+//! has its own single slot, independent of the live database generation.
 use super::*;
 use crate::{HnswMaintenancePolicy, HnswPressure, HnswRebuildStatus};
 use std::{
@@ -14,6 +13,9 @@ use std::{
     thread::JoinHandle,
     time::Duration,
 };
+
+mod preview;
+pub(super) use preview::Previews;
 
 const MANIFEST_LIMIT: u64 = 64 * 1024;
 const DAY_MS: u64 = 86_400_000;
@@ -923,20 +925,48 @@ fn manifest_path(directory: &FilePath, name: &str) -> PathBuf {
     directory.join(format!("{name}.manifest.json"))
 }
 
+/// Do not follow links at the last component. Check the resulting handle
+/// for a regular file before reading it.
+fn unfollowed_options() -> std::fs::OpenOptions {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT: a link is opened, not followed.
+        options.custom_flags(0x0020_0000);
+    }
+    options
+}
+
+pub(super) fn open_unfollowed(path: &FilePath) -> std::io::Result<std::fs::File> {
+    unfollowed_options().open(path)
+}
+
 /// Bounded read; a missing, symlinked or invalid manifest reads as None.
 pub(super) fn read_manifest(directory: &FilePath, name: &str) -> Option<Value> {
     let path = manifest_path(directory, name);
-    let meta = std::fs::symlink_metadata(&path).ok()?;
-    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > MANIFEST_LIMIT {
+    read_manifest_file(open_unfollowed(&path).ok()?)
+}
+
+fn read_manifest_file(file: std::fs::File) -> Option<Value> {
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MANIFEST_LIMIT {
         return None;
     }
     let mut text = Vec::new();
-    std::fs::File::open(path)
-        .ok()?
-        .take(MANIFEST_LIMIT)
-        .read_to_end(&mut text)
-        .ok()?;
-    serde_json::from_slice(&text).ok()
+    file.take(MANIFEST_LIMIT + 1).read_to_end(&mut text).ok()?;
+    if text.len() as u64 > MANIFEST_LIMIT {
+        return None;
+    }
+    serde_json::from_slice::<unique_json::UniqueJson>(&text)
+        .ok()
+        .map(|json| json.0)
 }
 
 fn write_manifest(directory: &FilePath, name: &str, manifest: &Value) -> Result<(), ApiError> {
@@ -1118,6 +1148,10 @@ pub(super) fn routes() -> Router<Service> {
         .route("/v1/admin/backups/schedule/run", post(schedule_run))
         .route("/v1/admin/backups/{name}/verify", post(verify))
         .route("/v1/admin/backups/{name}/drill", post(drill))
+        .route(
+            "/v1/admin/backups/{name}/compaction-preview",
+            get(preview::status).post(preview::start),
+        )
 }
 
 async fn auto_get(State(service): State<Service>) -> Result<Json<Value>, ApiError> {

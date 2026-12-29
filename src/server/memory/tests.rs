@@ -623,3 +623,93 @@ async fn startup_without_a_database_is_only_an_error_when_bindings_are_configure
     configured.close().await.unwrap();
     assert!(startup(&configured).is_err());
 }
+
+// ------------------------------------------------------ compaction preview
+
+/// A closed file at `path` holding the resources of `BINDINGS`, started with
+/// `text` (records written, scopes provisioned) unless it is `None`.
+fn closed_copy(path: &std::path::Path, started: Option<&str>) {
+    let mut db = Database::create(path, 2).unwrap();
+    db.create_graph("notes_graph").unwrap();
+    db.create_collection("notes_ev", spec()).unwrap();
+    if let Some(text) = started {
+        assert_eq!(prepare(&mut db, &bindings(text)), Ok(()));
+    }
+    drop(db);
+}
+
+#[test]
+fn a_preview_accepts_only_bindings_whose_start_would_write_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("candidate.vlite");
+    closed_copy(&path, Some(BINDINGS));
+    let before = std::fs::read(&path).unwrap();
+    let db = Database::open_read_only(&path).unwrap();
+    let none = reserved::Bindings::default();
+    assert_eq!(preview_bindings(&db, &none, NOW), Ok(1), "an orphan");
+    let preview = |text: &str| preview_bindings(&db, &bindings(text), NOW);
+    assert_eq!(preview(BINDINGS), Ok(0));
+    let changed = BINDINGS.replace(r#""agent":"a""#, r#""agent":"c""#);
+    let rotated = changed.replace(r#""generation":1"#, r#""generation":2"#);
+    assert_eq!(
+        preview(&rotated),
+        Err(RECORD_PENDING),
+        "a start rewrites it"
+    );
+    assert_eq!(
+        preview(&changed),
+        Err("a memory binding changed without a higher generation")
+    );
+    assert_eq!(
+        preview(&BINDINGS.replace("86400000", "86400001")),
+        Err("a memory binding changed its graph, evidence collection or receipt window")
+    );
+    assert_eq!(
+        preview(&BINDINGS.replace("\"notes_graph\"", "\"absent_graph\"")),
+        Err(GRAPH_MISSING)
+    );
+    assert_eq!(
+        preview(&BINDINGS.replace("\"notes_ev\"", "\"absent_ev\"")),
+        Err(EVIDENCE_MISSING)
+    );
+    drop(db);
+    assert_eq!(std::fs::read(&path).unwrap(), before, "nothing is written");
+    // The restore check is unchanged: it accepts the rotation a start applies.
+    assert_eq!(
+        verify_restored(&path, bindings(&rotated).set(), NOW),
+        Ok((1, 0))
+    );
+}
+
+#[test]
+fn a_preview_refuses_records_that_a_start_would_still_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("never-started.vlite");
+    closed_copy(&path, None);
+    let db = Database::open_read_only(&path).unwrap();
+    assert_eq!(
+        preview_bindings(&db, &bindings(BINDINGS), NOW),
+        Err(RECORD_PENDING)
+    );
+    let none = reserved::Bindings::default();
+    assert_eq!(preview_bindings(&db, &none, NOW), Ok(0));
+    drop(db);
+    // The restore check of the same copy is unchanged: a start writes them.
+    assert_eq!(
+        verify_restored(&path, bindings(BINDINGS).set(), NOW),
+        Ok((1, 0))
+    );
+}
+
+#[test]
+fn a_preview_refuses_a_writable_database_and_writes_nothing() {
+    let db = database("notes_graph", "notes_ev");
+    let sequence = db.sequence;
+    assert_eq!(
+        preview_bindings(&db, &bindings(BINDINGS), NOW),
+        Err(PREVIEW_WRITABLE)
+    );
+    assert_eq!(db.sequence, sequence);
+    assert!(record(&db, "notes_graph").is_none());
+    assert!(!provisioned(&db, "notes_graph", &scope("@root", "a", None)));
+}

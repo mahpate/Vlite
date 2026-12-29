@@ -81,25 +81,6 @@ fn read_identity(_: &std::fs::File) -> std::io::Result<FileId> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
-/// Opens `path` read-only; a link at its last component is opened, or
-/// refused, but never followed.
-fn open_unfollowed(path: &FilePath) -> std::io::Result<std::fs::File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        // FILE_FLAG_OPEN_REPARSE_POINT: a link is opened, not followed.
-        options.custom_flags(0x0020_0000);
-    }
-    options.open(path)
-}
-
 /// A spool the port settled as materialized, with its file's identity: it
 /// is recorded once its set is confirmed.
 pub(super) struct Settled {
@@ -220,7 +201,7 @@ fn reclaim(fence: &writer_fence::WriterFence, earlier: &Confirmed, by: &Supersed
 /// The file at `path` is still the recorded spool: a regular file, not a
 /// link, of exactly `bytes`, with `identity`.
 fn unchanged(path: &FilePath, bytes: u64, identity: FileId) -> Result<(), String> {
-    let file = open_unfollowed(path).map_err(|error| error.to_string())?;
+    let file = crate::server::ops::open_unfollowed(path).map_err(|error| error.to_string())?;
     let meta = file.metadata().map_err(|error| error.to_string())?;
     if !meta.file_type().is_file() {
         return Err("not a regular file".into());

@@ -58,6 +58,8 @@ INVENTORY = {
     ("POST", "/v1/admin/backups/schedule/run"): ("console-tools.js", "backup-schedule-run"),
     ("POST", "/v1/admin/backups/{name}/verify"): ("console-tools.js", "backup-verify"),
     ("POST", "/v1/admin/backups/{name}/drill"): ("console-tools.js", "backup-drill"),
+    ("POST", "/v1/admin/backups/{name}/compaction-preview"): ("admin-tools.js", "backup-preview"),
+    ("GET", "/v1/admin/backups/{name}/compaction-preview"): ("admin-tools.js", "backup-preview-refresh"),
     ("GET", "/v1/admin/credentials"): ("console-tools.js", "cred-list"),
     ("POST", "/v1/admin/credentials"): ("console-tools.js", "cred-create"),
     ("POST", "/v1/admin/credentials/{id}/rotate"): ("console-tools.js", "cred-table"),
