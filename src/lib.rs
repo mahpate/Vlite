@@ -905,6 +905,9 @@ pub struct Database {
     version: u32,
     lineage: Option<u64>,
     sequence: u64,
+    /// Retained history boundary for webhook admission without rescanning the log.
+    #[cfg(feature = "server")]
+    history_floor: u64,
     end: u64,
     poisoned: bool,
     /// Internal server-only durability scope; never exposed to embedded callers.
@@ -1637,6 +1640,8 @@ impl Database {
             version,
             lineage,
             sequence: 0,
+            #[cfg(feature = "server")]
+            history_floor: 0,
             end: header.len() as u64,
             poisoned: false,
             group_active: false,
@@ -1795,6 +1800,8 @@ impl Database {
             version: loaded.version,
             lineage: loaded.lineage,
             sequence: loaded.sequence,
+            #[cfg(feature = "server")]
+            history_floor: loaded.history_floor,
             end: loaded.end,
             poisoned: false,
             group_active: false,
@@ -2174,6 +2181,10 @@ impl Database {
         let (end, flags) = chain.install(built, sealed)?;
         self.end = end;
         self.flags = flags;
+        #[cfg(feature = "server")]
+        {
+            self.history_floor = floor;
+        }
         Ok(Some(floor))
     }
 
@@ -3054,6 +3065,10 @@ impl Database {
 
     fn replica_install(&mut self, loaded: format::Loaded) {
         self.sequence = loaded.sequence;
+        #[cfg(feature = "server")]
+        {
+            self.history_floor = loaded.history_floor;
+        }
         self.end = loaded.end;
         self.collections = loaded
             .collections

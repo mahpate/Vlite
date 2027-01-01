@@ -61,10 +61,13 @@ cursor; monitor delivery status and provision consumer-side idempotency.
 
 ## After restoring or replacing the database
 
-A cursor from another lineage or past the selected database's head blocks
-delivery. Existing subscriptions report the reason in `last_error`; new
-registrations return 409 `cursor_compacted` or `cursor_ahead`. The server
-does not discard the checkpoint or guess which events were delivered.
+A cursor from another lineage, past the database head or older than
+retained history blocks delivery. Existing subscriptions report the reason
+in `last_error`; new registrations return 409 `cursor_compacted`,
+`cursor_ahead` or `cursor_before_history`. The server never skips an
+outstanding delivery to resume. If there are **no subscriptions** at
+startup, a same-lineage checkpoint can advance an obsolete position to the
+history floor, preserving all retained changes.
 
 Stop writes and the server. Preserve the old database and admin state,
 including the cursor. Reconcile each receiver with a fresh snapshot of the

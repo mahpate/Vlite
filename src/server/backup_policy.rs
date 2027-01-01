@@ -1403,7 +1403,7 @@ impl Runtime {
         Ok(Busy(&self.busy))
     }
 
-    fn staging(&self) -> PathBuf {
+    pub(super) fn staging(&self) -> PathBuf {
         self.dir.join(STAGING)
     }
 

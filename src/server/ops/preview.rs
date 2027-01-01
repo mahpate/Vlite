@@ -173,6 +173,7 @@ pub(super) async fn start(
         .directory
         .clone()
         .ok_or_else(admin_directory_disabled)?;
+    let scratch_parent = scratch_parent(&service.admin)?;
     let credentials = service
         .admin
         .credentials
@@ -192,7 +193,14 @@ pub(super) async fn start(
     let worker = std::thread::Builder::new()
         .name("vlite-compaction-preview".into())
         .spawn(move || {
-            let result = run(&directory, &backup, active, &credentials, &bindings);
+            let result = run(
+                &directory,
+                &scratch_parent,
+                &backup,
+                active,
+                &credentials,
+                &bindings,
+            );
             ops.audit(json!({"event":"backup_compaction_preview", "name":backup,
                 "ok":result.is_ok(), "code":result.as_ref().err().map(|error| error.code)}));
             result
@@ -309,21 +317,32 @@ fn open_input(path: &FilePath, active: Option<FileId>) -> Result<File, ApiError>
     Ok(file)
 }
 
+fn scratch_parent(admin: &admin::AdminState) -> Result<PathBuf, ApiError> {
+    // Never put preview directories directly in the recovery inventory.
+    // Windows needs a private parent from which to inherit ACLs.
+    if cfg!(unix) {
+        let temp = std::env::temp_dir();
+        if admin.directory.as_ref() != Some(&temp) {
+            return Ok(temp);
+        }
+    }
+    Ok(admin
+        .cloud
+        .get()
+        .ok_or_else(admin_directory_disabled)?
+        .staging())
+}
+
 fn run(
     directory: &FilePath,
+    scratch_parent: &FilePath,
     name: &str,
     active: Option<FileId>,
     credentials: &credentials::Store,
     bindings: &reserved::Served,
 ) -> Result<Value, ApiError> {
     let started = Instant::now();
-    // Unix scratch is private on creation and need not be on the backup
-    // share. Windows inherits the ACL of the private admin directory.
-    #[cfg(unix)]
-    let parent = std::env::temp_dir();
-    #[cfg(not(unix))]
-    let parent = directory.to_owned();
-    let scratch = cloud_backup::private_dir(&parent, "vlite-preview-").map_err(internal)?;
+    let scratch = cloud_backup::private_dir(scratch_parent, "vlite-preview-").map_err(internal)?;
     let result = stage(directory, name, scratch.path(), active)
         .and_then(|frozen| rehearse(&frozen, scratch.path(), credentials, bindings));
     scratch.close().map_err(|_| {
@@ -481,6 +500,30 @@ fn transform_failed(error: TransformError) -> ApiError {
             "could not compact the private backup copy; check scratch space and backup compatibility",
         ),
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn preview_scratch_does_not_block_concurrent_recovery_inventory() {
+    use crate::server::recovery_bundle::{capture, stable};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (service, _router) = admin::configured_service(
+        Service::new(Database::create_in_memory(1, Default::default()).unwrap()),
+        ServerOptions {
+            admin_directory: Some(dir.path().join("admin")),
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    let before = capture(&service.admin, &service.webhooks, 1).unwrap();
+    let parent = scratch_parent(&service.admin).unwrap();
+    let held = cloud_backup::private_dir(&parent, "vlite-preview-").unwrap();
+    let during = capture(&service.admin, &service.webhooks, 1).unwrap();
+    stable(&before, &during).unwrap();
+    held.close().unwrap();
+    service.close().await.unwrap();
 }
 
 #[cfg(all(test, windows))]

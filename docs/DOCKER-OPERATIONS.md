@@ -180,10 +180,11 @@ volume and its administrative snapshots/state in the separate
 `api-admin-data` volume mounted at `/admin`. `VLITE_ADMIN_DIR=/admin` is
 configured in Compose. The image prepares `/admin` as UID/GID `10001`, which
 also initializes the named volume with the service user's writable
-permissions. The API uses `TMPDIR=/admin` for private scratch while its
-root filesystem stays read-only. For a [backup compaction preview](API.md#preview-compaction-on-a-backup),
-allow four times the backup size plus the larger of 64 MiB or 10% free
-on that volume. The API token is mounted from `.secrets/api-token` as a Docker
+permissions. The API uses `TMPDIR=/data` so temporary files stay out of
+the admin inventory and the root filesystem stays read-only. For a
+[backup compaction preview](API.md#preview-compaction-on-a-backup), allow
+four times the backup size plus the larger of 64 MiB or 10% free on
+`api-data`. The API token is mounted from `.secrets/api-token` as a Docker
 secret. No read-only token is required by default. An optional
 `VLITE_READ_ONLY_TOKEN` can be passed from the host environment.
 

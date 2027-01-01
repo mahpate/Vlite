@@ -710,8 +710,9 @@ its verified manifest. A missing or mismatched manifest fails without repair.
 Only supported unencrypted format 5 files up to 1 GiB can be measured;
 retained import state and expiry deadlines are refused. Budget CPU, memory
 and temporary space (four times the backup size plus the larger of 64 MiB
-or 10%). Scratch files use the server's temporary directory on Unix and
-the private admin directory on Windows. The worker checks available space
+or 10%). On Unix, keep the server's temporary directory outside the admin
+inventory. Windows uses private staging under `cloud-backup` in the admin
+directory; this does not require a cloud account. The worker checks available space
 before copying and removes scratch files on success or failure. The backup
 can be on Azure Files if identity and locking checks pass; this does **not**
 qualify that mount for a live switch.

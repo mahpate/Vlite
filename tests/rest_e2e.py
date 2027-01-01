@@ -79,6 +79,12 @@ def published_port():
 
 
 def preview_backup(port):
+    # Cloud backup inventories the admin root while a preview may hold scratch.
+    compose("exec", "-T", "api", "sh", "-ec", '''
+        scratch=$(mktemp -d "$TMPDIR/vlite-preview-XXXXXXXXXXXX")
+        trap 'rmdir "$scratch"' EXIT
+        test ! -e "$VLITE_ADMIN_DIR/${scratch##*/}"
+    ''')
     backup = request(port, "POST", "/v1/admin/backups", {}, expected=201)
     path = f"/v1/admin/backups/{backup['name']}/compaction-preview"
     job = request(port, "POST", path, {}, expected=202)

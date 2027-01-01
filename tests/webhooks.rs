@@ -234,12 +234,24 @@ async fn a_failed_initial_checkpoint_refuses_startup_and_can_be_retried() {
 
 #[tokio::test]
 async fn restored_lineage_blocks_delivery_until_the_cursor_is_reconciled_offline() {
+    check_stale_cursor(false, "cursor_compacted").await;
+}
+
+#[tokio::test]
+async fn a_checkpoint_cannot_silently_skip_outstanding_webhook_deliveries() {
+    check_stale_cursor(true, "cursor_before_history").await;
+}
+
+async fn check_stale_cursor(checkpoint: bool, code: &str) {
     let dir = tempfile::tempdir().unwrap();
     let admin = dir.path().join("admin");
     let cursor = admin.join("webhooks.cursor");
     let source = dir.path().join("source.vlite");
-    let restored = dir.path().join("restored.vlite");
-    let db = Database::create(&source, 1).unwrap();
+    let db = if checkpoint {
+        Database::create_directory(&source, 1, Default::default()).unwrap()
+    } else {
+        Database::create(&source, 1).unwrap()
+    };
     let old_head = db.feed_cursor().unwrap();
     let token = "webhook_test_token_0123456789012345";
     let configure = |db| {
@@ -264,7 +276,17 @@ async fn restored_lineage_blocks_delivery_until_the_cursor_is_reconciled_offline
     let status = format!("{hooks}/{}", created["id"].as_str().unwrap());
     service.close().await.unwrap();
     assert_eq!(FeedCursor::load(&cursor).unwrap(), Some(old_head));
-    vlite::maintenance::restore(&source, &restored).unwrap();
+    let restored = if checkpoint {
+        let mut db = Database::open(&source).unwrap();
+        db.put(1, &[1.0], b"undelivered").unwrap();
+        assert_eq!(db.checkpoint().unwrap(), Some(1));
+        db.close().unwrap();
+        source
+    } else {
+        let restored = dir.path().join("restored.vlite");
+        vlite::maintenance::restore(&source, &restored).unwrap();
+        restored
+    };
 
     let (service, app) = configure(Database::open(&restored).unwrap());
     for path in [hooks, &status] {
@@ -278,12 +300,9 @@ async fn restored_lineage_blocks_delivery_until_the_cursor_is_reconciled_offline
         };
         assert!(item["last_error"].as_str().unwrap().contains("cursor"));
     }
-    assert_eq!(
-        call(&app, "POST", hooks, token, Some(input.clone()))
-            .await
-            .status(),
-        StatusCode::CONFLICT
-    );
+    let refused = call(&app, "POST", hooks, token, Some(input.clone())).await;
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    assert_eq!(json_body(refused).await["error"]["code"], code);
     service.close().await.unwrap();
     assert_eq!(FeedCursor::load(&cursor).unwrap(), Some(old_head));
 

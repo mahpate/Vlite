@@ -21,8 +21,9 @@ in effect.
   an exact cut.
 - Before accepting the first webhook subscription, the server saves a
   durable starting position. If that fails, startup stops. A cursor from
-  a different lineage or beyond the restored head blocks webhook delivery
-  and new registrations until [receivers are resynchronized](https://github.com/mahpate/Vlite/blob/v0.7.15/docs/WEBHOOKS.md#after-restoring-or-replacing-the-database).
+  a different lineage, beyond the restored head or behind the retained
+  history of a subscription blocks delivery and new registrations until
+  [receivers are resynchronized](https://github.com/mahpate/Vlite/blob/v0.7.15/docs/WEBHOOKS.md#after-restoring-or-replacing-the-database).
 - A caught-up webhook dispatcher skips log scans and cursor rewrites. It
   retries a failed cursor save even while idle. Shutdown interrupts retry
   waits without advancing past undelivered work. Receivers must still

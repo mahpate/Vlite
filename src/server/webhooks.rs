@@ -92,20 +92,21 @@ impl Dispatcher {
             let db = owner
                 .as_ref()
                 .ok_or_else(|| std::io::Error::other("database closed"))?;
-            Progress::open(directory.join("webhooks.cursor"), db)
+            Progress::open(
+                directory.join("webhooks.cursor"),
+                db,
+                !loaded.subscriptions.is_empty(),
+            )
         };
         let progress = match progress {
             Ok(progress) => Some(progress),
             Err(
                 error @ (Error::CursorCompacted { .. }
                 | Error::CursorAhead { .. }
+                | Error::CursorBeforeHistory { .. }
                 | Error::ChangeFeedRequiresUpgrade),
             ) => {
-                let error = ApiError::from(error);
-                if !loaded.subscriptions.is_empty() {
-                    super::logs::stderr("error", "webhooks", error.message.clone());
-                }
-                loaded.blocked = Some(error);
+                loaded.block(error);
                 None
             }
             Err(error) => {
@@ -270,6 +271,18 @@ const EVENT_KINDS: [&str; 10] = [
     "graph_batch",
 ];
 impl WebhookState {
+    fn block(&mut self, error: Error) {
+        let error = ApiError::from(error);
+        if !self.subscriptions.is_empty() {
+            super::logs::stderr(
+                "error",
+                "webhooks",
+                json!({"event":"webhook_feed_read_failed","code":error.code}).to_string(),
+            );
+        }
+        self.blocked = Some(error);
+    }
+
     fn public_subscription(&self, s: &Subscription) -> Value {
         let default = Delivery::default();
         let d = self.deliveries.get(&s.id).unwrap_or(&default);
@@ -459,25 +472,37 @@ struct Progress {
 }
 
 impl Progress {
-    fn open(path: PathBuf, database: &Database) -> crate::Result<Self> {
+    fn open(path: PathBuf, database: &Database, has_subscriptions: bool) -> crate::Result<Self> {
         let saved = FeedCursor::load(&path)?;
         let head = database.feed_cursor()?;
-        let cursor = if let Some(cursor) = saved {
-            cursor.check_lineage(head.lineage)?;
-            if cursor.sequence > head.sequence {
-                return Err(Error::CursorAhead {
+        let mut cursor = saved.unwrap_or(head);
+        cursor.check_lineage(head.lineage)?;
+        if cursor.sequence > head.sequence {
+            return Err(Error::CursorAhead {
+                cursor: cursor.sequence,
+                head: head.sequence,
+            });
+        }
+        if cursor.sequence < database.history_floor {
+            if has_subscriptions {
+                return Err(Error::CursorBeforeHistory {
                     cursor: cursor.sequence,
-                    head: head.sequence,
+                    floor: database.history_floor,
                 });
             }
-            cursor
-        } else {
+            // Managed compaction excludes subscriptions. No receiver can
+            // need the discarded prefix; keep every retained commit.
+            cursor = FeedCursor {
+                sequence: database.history_floor,
+                ..head
+            };
+        }
+        if saved != Some(cursor) {
             // Pin a durable baseline before registration, not at the first
             // poll, which may already follow an acknowledged write.
             database.sync()?;
-            head.save(&path)?;
-            head
-        };
+            cursor.save(&path)?;
+        }
         Ok(Self {
             path,
             cursor,
@@ -558,6 +583,14 @@ fn run_dispatcher(
                 read_failed = false;
                 let Some(batch) = batch else { continue };
                 batch
+            }
+            Err(error @ Error::CursorBeforeHistory { .. }) => {
+                dispatcher
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .block(error);
+                return;
             }
             Err(error) => {
                 if !read_failed {
@@ -688,13 +721,71 @@ pub(super) fn hmac_sha256_bytes(secret: &[u8], message: &[u8]) -> [u8; 32] {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn checkpoint_overtaking_the_dispatcher_blocks_registration_and_preserves_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let admin = dir.path().join("admin");
+        let path = admin.join("webhooks.cursor");
+        let db =
+            Database::create_directory(dir.path().join("store"), 1, Default::default()).unwrap();
+        let initial = db.feed_cursor().unwrap();
+        let (service, _app) = admin::configured_service(
+            Service::new(db),
+            ServerOptions {
+                admin_directory: Some(admin),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let register = || {
+            create(
+                State(service.clone()),
+                Ok(Json(Create {
+                    url: "http://127.0.0.1:9/hook".into(),
+                    secret: "webhook-test-secret".into(),
+                    collections: None,
+                    events: None,
+                    graphs: None,
+                })),
+            )
+        };
+        let _ = register().await.unwrap();
+        {
+            // Hold the same guard across both operations so no poll can see the put.
+            let mut owner = service.database.write().unwrap();
+            let db = owner.as_mut().unwrap();
+            db.put(1, &[1.0], b"missed").unwrap();
+            assert_eq!(db.checkpoint().unwrap(), Some(1));
+            db.put(2, &[2.0], b"retained").unwrap();
+            assert!(matches!(
+                Progress::open(path.clone(), db, true),
+                Err(Error::CursorBeforeHistory { floor: 1, .. })
+            ));
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while service.webhooks.state.lock().unwrap().blocked.is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "checkpoint gap was not reported"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(register().await.unwrap_err().code, "cursor_before_history");
+        assert_eq!(FeedCursor::load(&path).unwrap(), Some(initial));
+        service.close().await.unwrap();
+        let db = Database::open(dir.path().join("store")).unwrap();
+        let empty = Progress::open(path, &db, false).unwrap();
+        assert_eq!(empty.poll(&db).unwrap().unwrap().changes[0].sequence, 2);
+    }
+
     #[test]
     fn failed_checkpoint_retries_at_head_without_replaying_or_skipping_changes() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("webhooks.cursor");
         let mut db = Database::create(dir.path().join("data.vlite"), 1).unwrap();
         db.put(1, &[1.0], b"history").unwrap();
-        let mut progress = Progress::open(path.clone(), &db).unwrap();
+        let mut progress = Progress::open(path.clone(), &db, true).unwrap();
         let initial = db.feed_cursor().unwrap();
         assert_eq!(FeedCursor::load(&path).unwrap(), Some(initial));
         assert!(progress.poll(&db).unwrap().is_none());
@@ -730,7 +821,7 @@ mod tests {
         };
         foreign.save(&path).unwrap();
         assert!(matches!(
-            Progress::open(path.clone(), &db),
+            Progress::open(path.clone(), &db, true),
             Err(Error::CursorCompacted { .. })
         ));
         let ahead = FeedCursor {
@@ -739,7 +830,7 @@ mod tests {
         };
         ahead.save(&path).unwrap();
         assert!(matches!(
-            Progress::open(path.clone(), &db),
+            Progress::open(path.clone(), &db, true),
             Err(Error::CursorAhead { .. })
         ));
         assert_eq!(FeedCursor::load(path).unwrap(), Some(ahead));
