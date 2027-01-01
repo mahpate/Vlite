@@ -21,6 +21,7 @@ use std::{
 use tower::ServiceExt;
 use vlite::{
     Database, FormatVersion,
+    changes::FeedCursor,
     server::{BearerToken, ServerOptions, Service, configured_admin_router},
 };
 
@@ -137,6 +138,61 @@ async fn call(
         .oneshot(request.body(Body::from(bytes)).unwrap())
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn caught_up_dispatcher_leaves_the_checkpoint_alone_until_a_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::create(dir.path().join("data.vlite"), 2).unwrap();
+    db.put(1, &[1.0, 2.0], b"history").unwrap();
+    db.sync().unwrap();
+    let mut head = db.feed_cursor().unwrap();
+    let admin = dir.path().join("admin");
+    std::fs::create_dir(&admin).unwrap();
+    let path = admin.join("webhooks.cursor");
+    // Loading accepts a trailing newline; a redundant save would remove it.
+    let saved = format!("{}\n", head.to_token());
+    std::fs::write(&path, &saved).unwrap();
+    let token = "webhook_test_token_0123456789012345";
+    let service = Service::new(db);
+    let configure = |directory| {
+        configured_admin_router(
+            service.clone(),
+            ServerOptions {
+                admin_token: Some(BearerToken::new(token).unwrap()),
+                admin_directory: Some(directory),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    // Routers of the same service share the last configured dispatcher.
+    let first = dir.path().join("first");
+    std::fs::create_dir(&first).unwrap();
+    let old_path = first.join("webhooks.cursor");
+    std::fs::write(&old_path, &saved).unwrap();
+    let _earlier = configure(first);
+    let app = configure(admin);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+
+    let response = call(
+        &app,
+        "PUT",
+        "/v1/vectors/2",
+        token,
+        Some(json!({"vector":[2,3]})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    head.sequence += 1;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while FeedCursor::load(&path).unwrap() != Some(head) {
+        assert!(Instant::now() < deadline, "dispatcher did not resume");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    service.close().await.unwrap();
+    assert_eq!(std::fs::read_to_string(old_path).unwrap(), saved);
 }
 
 #[tokio::test]

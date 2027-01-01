@@ -29,6 +29,9 @@ write failure.
   Atomic batches appear entirely before or entirely after capture.
 * Default `get`, `browse`, and search TTL visibility uses the capture's clock.
   Their `_at` variants accept an explicit Unix-millisecond clock.
+* Collection and snapshot browsing seek past the exclusive `after` ID and
+  copy only the records returned. `next_after` names the last returned ID
+  only when another record is visible at the same clock.
 * `len()` counts physical records, including records hidden by TTL.
 * Capture is O(1). The first subsequent mutation copies the ID tree, sharing
   unchanged immutable records; only modified record bodies require copying.

@@ -103,6 +103,24 @@ pub(crate) fn contains_geo(metadata: &Metadata) -> bool {
         .any(|value| matches!(value, MetadataValue::GeoPoint { .. }))
 }
 
+fn field_len(key: &str, value: &MetadataValue) -> usize {
+    2 + key.len()
+        + 1
+        + match value {
+            MetadataValue::String(value) => 4 + value.len(),
+            MetadataValue::Integer(_) | MetadataValue::Float(_) => 8,
+            MetadataValue::Boolean(_) => 1,
+            MetadataValue::GeoPoint { .. } => 16,
+        }
+}
+
+pub(crate) fn encoded_len(metadata: &Metadata) -> usize {
+    4 + metadata
+        .iter()
+        .map(|(key, value)| field_len(key, value))
+        .sum::<usize>()
+}
+
 pub(crate) fn validate(metadata: &Metadata) -> Result<usize> {
     if metadata.len() > MAX_METADATA_FIELDS {
         return Err(Error::InvalidMetadata("metadata exceeds 64 fields"));
@@ -115,15 +133,7 @@ pub(crate) fn validate(metadata: &Metadata) -> Result<usize> {
             ));
         }
         validate_value(value)?;
-        length += 2
-            + key.len()
-            + 1
-            + match value {
-                MetadataValue::String(value) => 4 + value.len(),
-                MetadataValue::Integer(_) | MetadataValue::Float(_) => 8,
-                MetadataValue::Boolean(_) => 1,
-                MetadataValue::GeoPoint { .. } => 16,
-            };
+        length += field_len(key, value);
         if length > MAX_METADATA_BYTES {
             return Err(Error::InvalidMetadata(
                 "encoded metadata exceeds 65536 bytes",
@@ -134,7 +144,12 @@ pub(crate) fn validate(metadata: &Metadata) -> Result<usize> {
 }
 
 pub(crate) fn encode(metadata: &Metadata) -> Vec<u8> {
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(encoded_len(metadata));
+    encode_into(metadata, &mut bytes);
+    bytes
+}
+
+pub(crate) fn encode_into(metadata: &Metadata, bytes: &mut impl crate::format::EntrySink) {
     bytes.extend_from_slice(&(metadata.len() as u32).to_le_bytes());
     for (key, value) in metadata {
         bytes.extend_from_slice(&(key.len() as u16).to_le_bytes());
@@ -166,7 +181,6 @@ pub(crate) fn encode(metadata: &Metadata) -> Vec<u8> {
             }
         }
     }
-    bytes
 }
 
 pub(crate) fn decode(bytes: &[u8]) -> Result<Metadata> {

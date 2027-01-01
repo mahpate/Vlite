@@ -747,7 +747,7 @@ impl Ops {
         let result = (|| {
             let directory = directory.ok_or_else(admin_directory_disabled)?;
             let (name, staged) = self.with_database(|db| snapshot(db, &directory))?;
-            let mut manifest = publish(&directory, staged, &name)?;
+            let (_, mut manifest) = publish(&directory, staged, &name)?;
             let runs = {
                 let mut inner = lock(&self.inner)?;
                 inner.backup_state.runs += 1;
@@ -1069,18 +1069,14 @@ pub(super) struct Retained {
     pub identity: Option<super::backup_policy::reclaim::FileId>,
 }
 
-/// Verifies the staged copy, publishes it without clobbering and writes its
-/// manifest (verified at creation).
+/// Return the inspection used for the manifest. Once published, the backup
+/// can already be locked by another reader.
 pub(super) fn publish(
     directory: &FilePath,
     staged: tempfile::NamedTempFile,
     name: &str,
-) -> Result<Value, ApiError> {
-    let verification = crate::maintenance::verify(staged.path())?;
-    if verification.inspection.incomplete_tail_bytes != 0 {
-        return Err(unprocessable("database snapshot has an incomplete tail"));
-    }
-    let detail = crate::maintenance::inspect_detail(staged.path())?;
+) -> Result<(crate::maintenance::Inspection, Value), ApiError> {
+    let (verification, detail) = crate::maintenance::verify_summary(staged.path(), None)?;
     staged
         .persist_noclobber(directory.join(name))
         .map_err(internal)?;
@@ -1088,7 +1084,7 @@ pub(super) fn publish(
     let now = now_ms();
     let manifest = manifest_json(name, now, &verification, &detail);
     write_manifest(directory, name, &manifest)?;
-    Ok(manifest)
+    Ok((verification.inspection, manifest))
 }
 
 fn manifest_json(
@@ -1417,12 +1413,7 @@ async fn verify(
                 message,
             )
         };
-        let verification =
-            crate::maintenance::verify(&path).map_err(|_| failed("backup failed validation"))?;
-        if verification.inspection.incomplete_tail_bytes != 0 {
-            return Err(failed("backup has an incomplete tail"));
-        }
-        let detail = crate::maintenance::inspect_detail(&path)
+        let (verification, detail) = crate::maintenance::verify_summary(&path, None)
             .map_err(|_| failed("backup failed validation"))?;
         let now = now_ms();
         // Every derived field is recomputed from the backup bytes; a stored

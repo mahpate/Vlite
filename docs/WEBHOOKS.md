@@ -34,8 +34,9 @@ request before returning any 2xx status.
 
 Delivery is **at least once**. Each attempted request has a ten-second timeout;
 non-2xx/network failures are retried with exponential waits of 1, 2, 4 and 8
-seconds. If a feed batch is still undelivered, its durable cursor is not
-advanced; a process restart resumes from the last saved cursor. Successful
+seconds. Shutdown interrupts these waits, but lets an in-flight request finish.
+If a feed batch is still undelivered, its durable cursor is not advanced;
+a process restart resumes from the last saved cursor. Successful
 subscriptions in a partially delivered batch can receive duplicate events on
 retry. Consumers should deduplicate by `(sequence, ordinal, collection)`.
 Status `GET /v1/admin/webhooks` and `GET /v1/admin/webhooks/{id}` reports
@@ -44,9 +45,12 @@ attempts, last success and last error. Remove subscriptions with
 
 The cursor is shared by all subscriptions. New subscriptions receive changes
 from the current dispatcher position onward, not a replay of all historical
-records. The engine change feed scans the log from its beginning per poll and
-returns commit-boundary batches; this simple implementation is intended for
-moderate volumes, not a high-throughput event-broker replacement. Events do not
+records. When both the lineage and sequence match the database head, the
+dispatcher skips the log scan and leaves the cursor file untouched. It retries
+a failed cursor save even if no new commits arrive. Initializing a missing
+cursor or catching up still scans the log from the beginning and returns
+commit-boundary batches. This implementation is intended for moderate volumes,
+not a high-throughput event-broker replacement. Events do not
 include expiry actions (expiry is represented on the original put), and
 `settings_updated`/`vectors_updated` are change notifications rather than full
 snapshot payloads. There is no event-level dead-letter queue or per-subscription

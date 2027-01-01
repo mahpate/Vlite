@@ -57,8 +57,8 @@ pub fn reencrypt(
         while let Some(frame) = format::next_frame(&mut file, &header, offset)? {
             offset += frame.disk.len() as u64;
             match &cipher {
-                Some(cipher) => output.write_all(&cipher.seal_frame(&frame.plain)?)?,
-                None => output.write_all(&frame.plain)?,
+                Some(cipher) => output.write_all(&cipher.seal_frame(frame.plain())?)?,
+                None => output.write_all(frame.plain())?,
             }
         }
         Ok(())
@@ -332,6 +332,18 @@ pub(crate) fn read_segment<R: Read + Seek>(
 ) -> Result<(LogSegment, crate::compact::Skips)> {
     let header = format::read_log_header_with(file, key, known)?;
     let lineage = header.lineage.ok_or(Error::ChangeFeedRequiresUpgrade)?;
+    format::with_frame_scan(file, header, after_sequence, |file, header| {
+        scan_segment(file, header, lineage, after_sequence, max_bytes)
+    })
+}
+
+fn scan_segment<R: Read>(
+    file: &mut R,
+    header: format::LogHeader,
+    lineage: u64,
+    after_sequence: u64,
+    max_bytes: usize,
+) -> Result<(LogSegment, crate::compact::Skips)> {
     let mut offset = header.start;
     let mut head = 0u64;
     let mut frames = Vec::new();
@@ -344,7 +356,7 @@ pub(crate) fn read_segment<R: Read + Seek>(
         header.dimensions,
         header.collection_floor,
     );
-    while let Some(frame) = format::next_checked_frame(file, &header, offset, check.as_mut())? {
+    while let Some(frame) = format::read_sequential_frame(file, &header, offset, check.as_mut())? {
         let at = offset;
         offset += frame.disk.len() as u64;
         if frame.operation == format::OP_TIME_ANCHOR {

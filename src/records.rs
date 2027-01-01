@@ -1247,35 +1247,7 @@ impl ReadSnapshot {
         self.browse_at(after, limit, self.captured_at_ms)
     }
     pub fn browse_at(&self, after: Option<u64>, limit: usize, now_ms: u64) -> Result<BrowsePage> {
-        if !(1..=MAX_BROWSE_PAGE).contains(&limit) {
-            return Err(Error::InvalidQuery("browse limit must be 1..=1000"));
-        }
-        #[cfg(test)]
-        if let Some(page) = compact_browse(&self.records, &self.expiries, after, limit, now_ms)? {
-            return Ok(page);
-        }
-        self.records.resident()?;
-        use std::ops::Bound::{Excluded, Unbounded};
-        let mut hits: Vec<_> = self
-            .records
-            .resident()?
-            .range((after.map_or(Unbounded, Excluded), Unbounded))
-            .filter(|(id, _)| {
-                !self
-                    .expiries
-                    .get(id)
-                    .is_some_and(|expiry| *expiry <= now_ms)
-            })
-            .take(limit + 1)
-            .map(|(&id, record)| BrowseHit {
-                id,
-                record: record.clone(),
-            })
-            .collect();
-        let more = hits.len() > limit;
-        hits.truncate(limit);
-        let next_after = more.then(|| hits.last().expect("nonempty page").id);
-        Ok(BrowsePage { hits, next_after })
+        browse_records(&self.records, &self.expiries, after, limit, now_ms)
     }
     pub fn search(&self, query: &[f32], k: usize) -> Result<Vec<SearchHit>> {
         self.search_filtered_with_metric(query, k, &[], DistanceMetric::SquaredL2)
@@ -1365,35 +1337,59 @@ pub struct BrowsePage {
     pub next_after: Option<u64>,
 }
 
-#[cfg(test)]
-fn compact_browse(
+fn browse_records(
     records: &CollectionRecords,
     expiries: &BTreeMap<u64, u64>,
     after: Option<u64>,
     limit: usize,
     now_ms: u64,
-) -> Result<Option<BrowsePage>> {
-    let Some(scan) = records.compact_iter(after) else {
-        return Ok(None);
-    };
-    let mut hits = Vec::with_capacity(limit.saturating_add(1));
+) -> Result<BrowsePage> {
+    use std::ops::Bound::{Excluded, Unbounded};
+
+    if !(1..=MAX_BROWSE_PAGE).contains(&limit) {
+        return Err(Error::InvalidQuery("browse limit must be 1..=1000"));
+    }
+    #[cfg(test)]
+    if let Some(scan) = records.compact_iter(after) {
+        return collect_browse_page(scan, expiries, limit, now_ms);
+    }
+    let scan = records
+        .resident()?
+        .range((after.map_or(Unbounded, Excluded), Unbounded))
+        .map(|(&id, record)| Ok((id, record)));
+    collect_browse_page(scan, expiries, limit, now_ms)
+}
+
+fn collect_browse_page<'a>(
+    scan: impl Iterator<Item = Result<(u64, &'a Record)>>,
+    expiries: &BTreeMap<u64, u64>,
+    limit: usize,
+    now_ms: u64,
+) -> Result<BrowsePage> {
+    let mut hits: Vec<BrowseHit> = Vec::new();
     for row in scan {
         let (id, record) = row?;
         if expiries.get(&id).is_some_and(|expiry| *expiry <= now_ms) {
             continue;
         }
+        // Only the existence of another live record matters, not its contents.
+        if hits.len() == limit {
+            let next_after = hits.last().map(|hit| hit.id);
+            return Ok(BrowsePage { hits, next_after });
+        }
+        if hits.is_empty() {
+            // A late cursor or TTL filtering can leave just one row on a large page.
+            hits.reserve_exact(limit.min(32));
+        }
         hits.push(BrowseHit {
             id,
             record: record.clone(),
         });
-        if hits.len() > limit {
-            break;
-        }
     }
-    let more = hits.len() > limit;
-    hits.truncate(limit);
-    let next_after = more.then(|| hits.last().expect("nonempty page").id);
-    Ok(Some(BrowsePage { hits, next_after }))
+    Ok(BrowsePage {
+        hits,
+        next_after: None,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1561,43 +1557,8 @@ impl CollectionRef<'_> {
             assert!(flusher.sync_now().is_err());
             assert!(flusher.failed());
         }
-        if !(1..=MAX_BROWSE_PAGE).contains(&limit) {
-            return Err(Error::InvalidQuery("browse limit must be 1..=1000"));
-        }
         let state = self.db.state(self.id);
-        #[cfg(test)]
-        if let Some(page) = compact_browse(&state.records, &state.expiries, after, limit, now_ms)? {
-            return Ok(page);
-        }
-        let mut selected = Vec::with_capacity(limit.saturating_add(1));
-        for (&id, record) in state
-            .records
-            .resident()?
-            .iter()
-            .filter(|(id, _)| after.is_none_or(|after| **id > after))
-        {
-            if state
-                .expiries
-                .get(&id)
-                .is_some_and(|expiry| *expiry <= now_ms)
-            {
-                continue;
-            }
-            selected.push(BrowseHit {
-                id,
-                record: record.clone(),
-            });
-            if selected.len() > limit {
-                break;
-            }
-        }
-        let has_more = selected.len() > limit;
-        selected.truncate(limit);
-        let next_after = has_more.then(|| selected.last().expect("nonempty page").id);
-        Ok(BrowsePage {
-            hits: selected,
-            next_after,
-        })
+        browse_records(&state.records, &state.expiries, after, limit, now_ms)
     }
 
     /// Groups exact vector-search hits by a typed metadata value. Records without

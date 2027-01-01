@@ -140,21 +140,24 @@ reproduces a bounded comparison.
 
 ## Resumable ingestion
 
-On v4, `import_chunk(job, chunk, operations, policy)` atomically commits
-accepted rows and a durable checkpoint in one synchronized frame. Legacy files
-return `ImportsRequireUpgrade`.
+On v4 and v5, `import_chunk(job, chunk, operations, policy)` atomically commits
+accepted rows and a checkpoint in one frame. Legacy files return
+`ImportsRequireUpgrade`.
 
 - **Replay.** Replaying the latest chunk with the same SHA-256 identity
-  returns `AlreadyCommitted` without writing. Different content or policy, a
-  sequence gap or the wrong collection is a conflict. Job IDs increase
+  returns `AlreadyCommitted` without writing. VLite hashes the submitted rows
+  (including skipped rows) and policy incrementally, without staging an encoded
+  copy of the chunk. Different content or policy, a sequence gap or the
+  wrong collection is a conflict. Job IDs increase
   monotonically; `next_import_job_id` allocates the next one.
 - **Policies.** `RejectChunk` reports invalid rows and writes nothing.
   `SkipInvalid` commits valid rows and reports skips with bounded details; an
   all-skipped chunk still records its checkpoint.
 - **Closing.** `finish_import` and `abort_import` close a job. **Abort does
   not roll back committed chunks.**
-- **Bounds.** A chunk, including checkpoint overhead, must fit the
-  4,096-operation / 16 MiB batch limits. Counters are full-width integers.
+- **Bounds.** The engine accepts at most 4,096 submitted operations and
+  16 MiB of encoded accepted rows, excluding the checkpoint. It checks the
+  byte limit before copying the accepted subset. Counters are full-width integers.
   Compaction keeps open-job counters and the latest replay identity but may
   drop closed-job status, so the job registry is not an audit log.
 - **REST reservations** stay in memory until their first chunk commits, and

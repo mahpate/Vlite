@@ -129,7 +129,7 @@ fn frames(bytes: &[u8], key: Option<&EncryptionKey>) -> (format::LogHeader, Vec<
     let mut frames = Vec::new();
     while let Some(frame) = format::next_frame(&mut cursor, &header, offset).unwrap() {
         offset += frame.disk.len() as u64;
-        frames.push(frame.plain);
+        frames.push(frame.decrypted.unwrap_or(frame.disk));
     }
     assert_eq!(offset, bytes.len() as u64);
     (header, frames)

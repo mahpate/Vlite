@@ -1446,10 +1446,10 @@ fn import_registry_restores_closed_jobs_and_its_high_water() {
 
     // A suffix marker reusing an ID at or below the high water is corrupt.
     let marker = |job| {
-        format::batch_frame_v4(
-            5,
+        format::FrameWriter::bare(5).batch(
             0,
             &[put(1)],
+            16 + 8,
             Some(&ImportMarker {
                 job,
                 chunk: 1,
@@ -1514,7 +1514,7 @@ fn job_frame(sequence: u64, job: u64, flags: u32) -> Vec<u8> {
         flags,
         digest: if closing { [0; 32] } else { [1; 32] },
     };
-    format::batch_frame_v4(sequence, 0, &rows, Some(&marker))
+    format::FrameWriter::bare(sequence).batch(0, &rows, rows.len() * (16 + 8), Some(&marker))
 }
 
 /// `import_chunk` never opens a 65th job (`TooManyImports`, the existing

@@ -13,9 +13,9 @@ use vlite::{
     server::{
         BearerToken, CloudRestore, GatewayTrust, GatewayTrustConfig, GroupCommitConfig, Managed,
         ManagedHandle, ReaderApply, ReaderApplyConfig, RecoveryError, RestoreMode, ServeMode,
-        ServerOptions, Service, TenantDeploymentsConfig, WriterAuthority, configure_then_bind,
-        configured_admin_router, read_token_file, secret_projection::SecretProjection,
-        selected_database,
+        ServerOptions, Service, StartupSelection, TenantDeploymentsConfig, WriterAuthority,
+        configure_then_bind, configured_admin_router, read_token_file,
+        secret_projection::SecretProjection, selected_database,
     },
 };
 
@@ -1011,62 +1011,37 @@ fn open(config: &Config) -> vlite::Result<(Database, PathBuf)> {
     let selected = config
         .admin_directory
         .as_deref()
-        .map(selected_database)
+        .map(StartupSelection::resolve)
         .transpose()?
         .flatten();
     let select_ms = started.elapsed().as_millis();
-    let path = selected.as_deref().unwrap_or(&config.path);
+    let has_selection = selected.is_some();
     let opening = std::time::Instant::now();
-    let opened = |mode: &str| {
+    let opened = |mode: &str, path: &Path| {
         vlite::server::log_stderr(
             "info",
             "server",
             json!({"event":"startup_open","mode":mode,"path":path.display().to_string(),
-                "selected":selected.is_some(),"select_ms":select_ms,
+                "selected":has_selection,"select_ms":select_ms,
                 "open_ms":opening.elapsed().as_millis()})
             .to_string(),
         );
     };
     if config.serve_mode == ServeMode::Reader {
-        // Validated: no admin directory, so `path` is the configured file.
+        // Validated: readers have no admin directory.
+        let path = &config.path;
         let db = config.encryption_key.as_ref().map_or_else(
             || Database::open_read_only(path),
             |key| Database::open_read_only_encrypted(path, key),
         )?;
-        opened("reader");
+        opened("reader", path);
         return Ok((db, path.to_path_buf()));
     }
-    let db = match config.encryption_key.as_ref().map_or_else(
-        || Database::open(path),
-        |key| Database::open_encrypted(path, key),
-    ) {
-        Ok(db) => db,
-        Err(vlite::Error::Io(error))
-            if error.kind() == std::io::ErrorKind::NotFound
-                && config.dimensions.is_some()
-                && selected.is_none() =>
-        {
-            if let Some(key) = &config.encryption_key {
-                Database::create_with_options(
-                    &config.path,
-                    config.dimensions.expect("guarded dimensions"),
-                    vlite::CreateOptions {
-                        format: Some(config.format),
-                        encryption: Some(key.clone()),
-                        ..Default::default()
-                    },
-                )?
-            } else {
-                Database::create_with_format(
-                    &config.path,
-                    config.dimensions.expect("guarded dimensions"),
-                    config.format,
-                )?
-            }
-        }
-        Err(error) => return Err(error),
+    let (db, path) = match selected {
+        Some(selection) => selection.open(config.encryption_key.as_ref())?,
+        None => (open_configured_writer(config)?, config.path.clone()),
     };
-    opened("writer");
+    opened("writer", &path);
     if let Some(expected) = config.dimensions
         && db.dimensions() != expected
     {
@@ -1076,7 +1051,31 @@ fn open(config: &Config) -> vlite::Result<(Database, PathBuf)> {
         });
     }
     let db = db.with_durability(config.durability)?;
-    Ok((db, path.to_path_buf()))
+    Ok((db, path))
+}
+
+fn open_configured_writer(config: &Config) -> vlite::Result<Database> {
+    let path = &config.path;
+    let opened = config.encryption_key.as_ref().map_or_else(
+        || Database::open(path),
+        |key| Database::open_encrypted(path, key),
+    );
+    match (opened, config.dimensions) {
+        (Err(vlite::Error::Io(error)), Some(dimensions))
+            if error.kind() == std::io::ErrorKind::NotFound =>
+        {
+            Database::create_with_options(
+                path,
+                dimensions,
+                vlite::CreateOptions {
+                    format: Some(config.format),
+                    encryption: config.encryption_key.clone(),
+                    ..Default::default()
+                },
+            )
+        }
+        (result, _) => result,
+    }
 }
 
 /// Graceful-stop signals, registered before any listener binds: Ctrl-C

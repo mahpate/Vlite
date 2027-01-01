@@ -1560,8 +1560,7 @@ async fn backup(State(s): State<Service>) -> Result<(StatusCode, Json<Value>), A
     let ops = s.ops.clone();
     s.run(move |db| {
         let (name, staged) = super::ops::snapshot(db, &dir)?;
-        let manifest = super::ops::publish(&dir, staged, &name)?;
-        let report = crate::maintenance::inspect(dir.join(&name))?;
+        let (report, manifest) = super::ops::publish(&dir, staged, &name)?;
         ops.audit(json!({"event":"backup_created","name":name,"bytes":manifest["bytes"]}));
         Ok((
             StatusCode::CREATED,
@@ -1669,33 +1668,74 @@ async fn select_restore(
 /// Resolves only a validated generated restored copy. A selection remains active
 /// across restarts until the operator removes the private marker offline.
 pub fn selected_database(directory: &FilePath) -> std::io::Result<Option<PathBuf>> {
-    // The compaction selection authority wins over the legacy marker.
-    if let Some(path) = super::compaction::selected(directory)? {
-        return Ok(Some(path));
+    StartupSelection::resolve(directory)?
+        .map(StartupSelection::validated_path)
+        .transpose()
+}
+
+/// Keep the path private until inspection or a validated writer open succeeds.
+pub struct StartupSelection {
+    path: PathBuf,
+    from_marker: bool,
+}
+
+impl StartupSelection {
+    pub fn resolve(directory: &FilePath) -> std::io::Result<Option<Self>> {
+        // Compaction authority takes precedence and verifies the candidate lineage.
+        if let Some(path) = super::compaction::selected(directory)? {
+            return Ok(Some(Self {
+                path,
+                from_marker: false,
+            }));
+        }
+        let marker = directory.join("next-startup");
+        let metadata = match std::fs::symlink_metadata(&marker) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            result => result?,
+        };
+        if !metadata.is_file() {
+            return Err(std::io::Error::other(
+                "startup marker must be a regular file",
+            ));
+        }
+        let file = super::ops::open_unfollowed(&marker)?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::other("startup marker changed during open"));
+        }
+        let mut name = String::new();
+        file.take(97).read_to_string(&mut name)?;
+        let path = safe_file(directory, &name, "restore-")
+            .map_err(|_| std::io::Error::other("invalid startup selection"))?;
+        Ok(Some(Self {
+            path,
+            from_marker: true,
+        }))
     }
-    let marker = directory.join("next-startup");
-    if !marker.try_exists()? {
-        return Ok(None);
+
+    fn validated_path(self) -> std::io::Result<PathBuf> {
+        if self.from_marker {
+            let report = crate::maintenance::inspect(&self.path)
+                .map_err(|_| std::io::Error::other("startup selection failed validation"))?;
+            if report.incomplete_tail_bytes != 0 {
+                return Err(std::io::Error::other(
+                    "startup selection has incomplete tail",
+                ));
+            }
+        }
+        Ok(self.path)
     }
-    if std::fs::symlink_metadata(&marker)?.file_type().is_symlink() {
-        return Err(std::io::Error::other(
-            "startup marker must not be a symlink",
-        ));
+
+    pub fn open(self, key: Option<&crate::EncryptionKey>) -> crate::Result<(Database, PathBuf)> {
+        if let Some(key) = key {
+            // Keep the existing selection restrictions for keyed starts.
+            let path = self.validated_path()?;
+            return Ok((Database::open_encrypted(&path, key)?, path));
+        }
+        // Open validates every frame and rejects incomplete tails under the
+        // writer lock. Inspecting first would replay the entire restore twice.
+        let db = Database::open(&self.path)?;
+        Ok((db, self.path))
     }
-    let mut name = String::new();
-    std::fs::File::open(marker)?
-        .take(97)
-        .read_to_string(&mut name)?;
-    let path = safe_file(directory, &name, "restore-")
-        .map_err(|_| std::io::Error::other("invalid startup selection"))?;
-    let report = crate::maintenance::inspect(&path)
-        .map_err(|_| std::io::Error::other("startup selection failed validation"))?;
-    if report.incomplete_tail_bytes != 0 {
-        return Err(std::io::Error::other(
-            "startup selection has incomplete tail",
-        ));
-    }
-    Ok(Some(path))
 }
 
 #[cfg(test)]
@@ -1703,6 +1743,49 @@ mod tests {
     use super::*;
     use axum::{body::Body, http::Request};
     use tower::ServiceExt;
+
+    #[test]
+    fn marker_resolution_defers_replay_until_exclusive_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "restore-startup.vlite";
+        let path = dir.path().join(name);
+        let mut owner = Database::create(&path, 1).unwrap();
+        std::fs::write(dir.path().join("next-startup"), name).unwrap();
+
+        // Inspection needs the file lock, but resolving the marker must not.
+        assert!(selected_database(dir.path()).is_err());
+        let selected = StartupSelection::resolve(dir.path()).unwrap().unwrap();
+        owner.put(1, &[1.0], b"last write").unwrap();
+        owner.close().unwrap();
+
+        let (db, opened) = selected.open(None).unwrap();
+        assert_eq!(opened, path);
+        assert_eq!(db.len(), 1);
+        assert!(matches!(Database::open(&path), Err(Error::Locked)));
+    }
+
+    #[test]
+    fn a_key_does_not_make_an_encrypted_file_a_valid_restore_marker_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "restore-encrypted.vlite";
+        let key = crate::EncryptionKey::from_bytes([7; 32]);
+        Database::create_with_options(
+            dir.path().join(name),
+            1,
+            crate::CreateOptions {
+                encryption: Some(key.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .close()
+        .unwrap();
+        std::fs::write(dir.path().join("next-startup"), name).unwrap();
+
+        assert!(selected_database(dir.path()).is_err());
+        let selected = StartupSelection::resolve(dir.path()).unwrap().unwrap();
+        assert!(selected.open(Some(&key)).is_err());
+    }
 
     fn poison<T>(mutex: &Mutex<T>) {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

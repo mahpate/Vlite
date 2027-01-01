@@ -8,9 +8,9 @@ use crate::{
     quantize::Quantization,
     text_index::MAX_TEXT_FIELDS,
 };
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, digest::Output};
 use std::collections::{BTreeMap, HashMap};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek, SeekFrom, Take};
 
 #[cfg(test)]
 type CompactBaseRows = BTreeMap<u16, BTreeMap<u64, (u64, Option<u64>)>>;
@@ -136,19 +136,127 @@ const MAX_CREATE_BODY: usize = 1 + MAX_COLLECTION_NAME + 4 + MAX_SETTINGS_BLOB;
 pub(crate) const MAX_EXTENDED_BODY: usize =
     MAX_DIMENSIONS * 4 + 4 + MAX_PAYLOAD_BYTES + crate::MAX_METADATA_BYTES;
 
-pub(crate) fn extended_body(vector: &[f32], payload: &[u8], metadata: &crate::Metadata) -> Vec<u8> {
-    let mut body = Vec::new();
-    push_extended(&mut body, vector, payload, metadata);
-    body
+fn extended_body_len(vector: &[f32], payload: &[u8], metadata: &crate::Metadata) -> usize {
+    vector.len() * 4 + 4 + payload.len() + crate::metadata::encoded_len(metadata)
 }
 
-fn push_extended(body: &mut Vec<u8>, vector: &[f32], payload: &[u8], metadata: &crate::Metadata) {
-    for value in vector {
+/// Frame writers, import retries and record ETags share the same encoders.
+pub(crate) trait EntrySink {
+    fn extend_from_slice(&mut self, bytes: &[u8]);
+
+    fn push(&mut self, byte: u8) {
+        self.extend_from_slice(&[byte]);
+    }
+
+    /// Size hint for growable outputs only.
+    fn reserve(&mut self, _additional: usize) {}
+}
+
+impl EntrySink for Vec<u8> {
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        Vec::extend_from_slice(self, bytes);
+    }
+
+    fn reserve(&mut self, additional: usize) {
+        Vec::reserve(self, additional);
+    }
+}
+
+pub(crate) const DIGEST_BUFFER_BYTES: usize = 4096;
+
+/// Batch small fields and vector components, but hash large payloads directly.
+pub(crate) struct EntryDigest {
+    hasher: Sha256,
+    buffer: [u8; DIGEST_BUFFER_BYTES],
+    used: usize,
+}
+
+impl EntrySink for EntryDigest {
+    #[inline]
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        let end = self.used + bytes.len();
+        if let Some(space) = self.buffer.get_mut(self.used..end) {
+            space.copy_from_slice(bytes);
+            self.used = end;
+        } else {
+            self.flush_and_append(bytes);
+        }
+    }
+}
+
+impl EntryDigest {
+    pub(crate) fn new() -> Self {
+        Self {
+            hasher: Sha256::new(),
+            buffer: [0; DIGEST_BUFFER_BYTES],
+            used: 0,
+        }
+    }
+
+    // Keep the hash update out of the hot path for each four-byte component.
+    #[inline(never)]
+    fn flush_and_append(&mut self, bytes: &[u8]) {
+        self.hasher.update(&self.buffer[..self.used]);
+        if bytes.len() >= self.buffer.len() {
+            self.hasher.update(bytes);
+            self.used = 0;
+        } else {
+            self.buffer[..bytes.len()].copy_from_slice(bytes);
+            self.used = bytes.len();
+        }
+    }
+
+    pub(crate) fn finalize(mut self) -> Output<Sha256> {
+        self.hasher.update(&self.buffer[..self.used]);
+        self.hasher.finalize()
+    }
+}
+
+pub(crate) fn push_vector(body: &mut impl EntrySink, vector: &[f32]) {
+    // Feed 64-byte blocks so dense vectors don't check sink capacity for every float.
+    let (blocks, tail) = vector.as_chunks::<16>();
+    for block in blocks {
+        body.extend_from_slice(block.map(f32::to_le_bytes).as_flattened());
+    }
+    for value in tail {
         body.extend_from_slice(&value.to_le_bytes());
     }
+}
+
+fn push_extended(
+    body: &mut impl EntrySink,
+    vector: &[f32],
+    payload: &[u8],
+    metadata: &crate::Metadata,
+) {
+    push_vector(body, vector);
     body.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     body.extend_from_slice(payload);
-    body.extend_from_slice(&crate::metadata::encode(metadata));
+    crate::metadata::encode_into(metadata, body);
+}
+
+#[cfg(feature = "server")]
+pub(crate) fn extended_body_digest(record: &Record) -> Output<Sha256> {
+    let mut digest = EntryDigest::new();
+    push_extended(
+        &mut digest,
+        &record.vector,
+        &record.payload,
+        &record.metadata,
+    );
+    digest.finalize()
+}
+
+fn push_sized_extended(
+    body: &mut impl EntrySink,
+    vector: &[f32],
+    payload: &[u8],
+    metadata: &crate::Metadata,
+) {
+    let len = extended_body_len(vector, payload, metadata);
+    body.reserve(4 + len);
+    body.extend_from_slice(&(len as u32).to_le_bytes());
+    push_extended(body, vector, payload, metadata);
 }
 
 /// Builds op-14 record blocks of one collection. Callers push records in
@@ -176,16 +284,12 @@ impl RecordBlock {
         self.body.push(u8::from(expiry.is_some()));
         self.body
             .extend_from_slice(&expiry.unwrap_or(0).to_le_bytes());
-        let length_at = self.body.len();
-        self.body.extend_from_slice(&[0; 4]);
-        push_extended(
+        push_sized_extended(
             &mut self.body,
             &record.vector,
             &record.payload,
             &record.metadata,
         );
-        let length = (self.body.len() - length_at - 4) as u32;
-        self.body[length_at..length_at + 4].copy_from_slice(&length.to_le_bytes());
         self.count += 1;
     }
 
@@ -206,7 +310,6 @@ impl RecordBlock {
             sequence,
             0,
             self.count,
-            self.body.len() as u32,
             &self.body,
         );
         self.count = 0;
@@ -215,16 +318,47 @@ impl RecordBlock {
     }
 }
 
-/// Body bytes the record occupies in a single-record frame (used for
-/// reclaimable-space estimates; excludes the 52-byte prefix+footer).
+/// Body bytes of an op-1 or op-4 put, also used for reclaimable-space estimates.
 pub(crate) fn record_body_len(record: &Record) -> u64 {
-    let vector = record.vector.len() as u64 * 4;
     if record.metadata.is_empty() {
-        vector + record.payload.len() as u64
+        record.vector.len() as u64 * 4 + record.payload.len() as u64
     } else {
-        let metadata = crate::metadata::validate(&record.metadata).unwrap_or(0) as u64;
-        vector + 4 + record.payload.len() as u64 + metadata
+        extended_body_len(&record.vector, &record.payload, &record.metadata) as u64
     }
+}
+
+/// A validated put. Feeds can discard an old record without copying its
+/// vector or payload out of the verified frame.
+pub(crate) struct CheckedRecord<'a> {
+    vector: &'a [[u8; 4]],
+    payload: &'a [u8],
+    metadata: crate::Metadata,
+}
+
+impl CheckedRecord<'_> {
+    pub(crate) fn into_record(self) -> Record {
+        Record {
+            vector: decode_components(self.vector),
+            payload: self.payload.to_vec(),
+            metadata: self.metadata,
+        }
+    }
+}
+
+pub(crate) fn checked_put(
+    body: &[u8],
+    dimensions: usize,
+    offset: u64,
+) -> Result<CheckedRecord<'_>> {
+    let (vector, payload) = dimensions
+        .checked_mul(4)
+        .and_then(|end| body.split_at_checked(end))
+        .ok_or_else(|| corrupt(offset, "truncated record vector"))?;
+    Ok(CheckedRecord {
+        vector: checked_components(vector, offset)?,
+        payload,
+        metadata: crate::Metadata::new(),
+    })
 }
 
 pub(crate) fn decode_extended(
@@ -233,11 +367,20 @@ pub(crate) fn decode_extended(
     offset: u64,
     allow_geo: bool,
 ) -> Result<Record> {
+    checked_extended(body, dimensions, offset, allow_geo).map(CheckedRecord::into_record)
+}
+
+pub(crate) fn checked_extended(
+    body: &[u8],
+    dimensions: usize,
+    offset: u64,
+    allow_geo: bool,
+) -> Result<CheckedRecord<'_>> {
     let vector_end = dimensions * 4;
     if body.len() < vector_end + 8 {
         return Err(corrupt(offset, "truncated metadata record"));
     }
-    let vector = decode_vector(&body[..vector_end], offset)?;
+    let vector = checked_components(&body[..vector_end], offset)?;
     let payload_len = u32_at(body, vector_end) as usize;
     if payload_len > MAX_PAYLOAD_BYTES {
         return Err(corrupt(offset, "oversized metadata record payload"));
@@ -245,8 +388,7 @@ pub(crate) fn decode_extended(
     let payload_end = vector_end + 4 + payload_len;
     let payload = body
         .get(vector_end + 4..payload_end)
-        .ok_or_else(|| corrupt(offset, "truncated metadata payload"))?
-        .to_vec();
+        .ok_or_else(|| corrupt(offset, "truncated metadata payload"))?;
     let metadata = crate::metadata::decode(
         body.get(payload_end..)
             .ok_or_else(|| corrupt(offset, "missing metadata"))?,
@@ -255,7 +397,7 @@ pub(crate) fn decode_extended(
     if !allow_geo && crate::metadata::contains_geo(&metadata) {
         return Err(corrupt(offset, "geo metadata requires format v5"));
     }
-    Ok(Record {
+    Ok(CheckedRecord {
         vector,
         payload,
         metadata,
@@ -290,7 +432,7 @@ impl ImportMarker {
         }
     }
 
-    fn encode(&self) -> Vec<u8> {
+    fn encode_entry(&self, bytes: &mut Vec<u8>) {
         let split = |count: u64| (count as u32, (count >> 32) as u32);
         let (committed_low, committed_high) = split(self.rows_committed);
         let (skipped_low, skipped_high) = split(self.rows_skipped);
@@ -299,7 +441,9 @@ impl ImportMarker {
             self.is_snapshot() || (committed_high == 0 && skipped_high == 0),
             "chunk/close import marker counts exceed u32"
         );
-        let mut bytes = Vec::with_capacity(self.len());
+        bytes.extend_from_slice(&[8, 0, 0, 0]);
+        bytes.extend_from_slice(&self.job.to_le_bytes());
+        bytes.extend_from_slice(&(self.len() as u32).to_le_bytes());
         bytes.extend_from_slice(&self.chunk.to_le_bytes());
         bytes.extend_from_slice(&committed_low.to_le_bytes());
         bytes.extend_from_slice(&skipped_low.to_le_bytes());
@@ -309,7 +453,6 @@ impl ImportMarker {
             bytes.extend_from_slice(&committed_high.to_le_bytes());
             bytes.extend_from_slice(&skipped_high.to_le_bytes());
         }
-        bytes
     }
 
     /// Decodes a 52- or 60-byte body; `decode_batch` checks that the length
@@ -621,10 +764,11 @@ pub(crate) fn time_anchor_frame(next_sequence: u64, timestamp_ms: u64) -> Vec<u8
         next_sequence,
         0,
         0,
-        8,
         &timestamp_ms.to_le_bytes(),
     )
 }
+
+const ANCHOR_BYTES: usize = PREFIX_SIZE + 8 + FOOTER_SIZE;
 
 fn header_with(version: u32, dimensions: usize, lineage: u64, collection_floor: u16) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(HEADER_SIZE as usize);
@@ -638,67 +782,162 @@ fn header_with(version: u32, dimensions: usize, lineage: u64, collection_floor: 
     bytes
 }
 
-/// Wraps a body with prefix and footer. `collection` occupies bytes 5..7.
+/// Wrap an existing body whose length is the prefix's payload length.
 fn wrap(
     operation: u8,
     collection: u16,
     sequence: u64,
     id: u64,
     count: u32,
-    payload_len: u32,
     body: &[u8],
 ) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(PREFIX_SIZE + body.len() + FOOTER_SIZE);
-    bytes.extend_from_slice(b"VREC");
-    bytes.push(operation);
-    bytes.extend_from_slice(&collection.to_le_bytes());
-    bytes.push(0);
-    bytes.extend_from_slice(&sequence.to_le_bytes());
-    bytes.extend_from_slice(&id.to_le_bytes());
-    bytes.extend_from_slice(&count.to_le_bytes());
-    bytes.extend_from_slice(&payload_len.to_le_bytes());
-    bytes.extend_from_slice(&crc32(&bytes).to_le_bytes());
-    bytes.extend_from_slice(body);
-    let checksum = crc32(&bytes);
-    bytes.extend_from_slice(b"VCMT");
-    bytes.extend_from_slice(&checksum.to_le_bytes());
-    bytes.extend_from_slice(&sequence.to_le_bytes());
-    bytes
+    FrameWriter::bare(sequence).encode(
+        operation,
+        collection,
+        id,
+        count,
+        body.len() as u32,
+        |bytes| bytes.extend_from_slice(body),
+    )
+}
+
+/// A plaintext timestamped commit reserves its anchor before the frame. The
+/// clock is still sampled at append time, after encoding and validation.
+#[derive(Clone, Copy)]
+pub(crate) struct FrameWriter {
+    pub sequence: u64,
+    pub reserve_anchor: bool,
+}
+
+impl FrameWriter {
+    pub(crate) fn bare(sequence: u64) -> Self {
+        Self {
+            sequence,
+            reserve_anchor: false,
+        }
+    }
+
+    fn encode(
+        self,
+        operation: u8,
+        collection: u16,
+        id: u64,
+        count: u32,
+        payload_len: u32,
+        encode_body: impl FnOnce(&mut Vec<u8>),
+    ) -> Vec<u8> {
+        let offset = if self.reserve_anchor { ANCHOR_BYTES } else { 0 };
+        let body_len = plain_body_len(operation, count, payload_len);
+        let mut bytes = Vec::with_capacity(offset + PREFIX_SIZE + body_len + FOOTER_SIZE);
+        bytes.resize(offset, 0);
+        bytes.extend_from_slice(b"VREC");
+        bytes.push(operation);
+        bytes.extend_from_slice(&collection.to_le_bytes());
+        bytes.push(0);
+        bytes.extend_from_slice(&self.sequence.to_le_bytes());
+        bytes.extend_from_slice(&id.to_le_bytes());
+        bytes.extend_from_slice(&count.to_le_bytes());
+        bytes.extend_from_slice(&payload_len.to_le_bytes());
+        bytes.extend_from_slice(&crc32(&bytes[offset..]).to_le_bytes());
+        encode_body(&mut bytes);
+        assert_eq!(bytes.len(), offset + PREFIX_SIZE + body_len);
+        let checksum = crc32(&bytes[offset..]);
+        bytes.extend_from_slice(b"VCMT");
+        bytes.extend_from_slice(&checksum.to_le_bytes());
+        bytes.extend_from_slice(&self.sequence.to_le_bytes());
+        bytes
+    }
+
+    pub(crate) fn put(
+        self,
+        collection: u16,
+        id: u64,
+        vector: &[f32],
+        payload: &[u8],
+        metadata: &crate::Metadata,
+    ) -> Vec<u8> {
+        let count = vector.len() as u32;
+        if metadata.is_empty() {
+            self.encode(1, collection, id, count, payload.len() as u32, |bytes| {
+                push_vector(bytes, vector);
+                bytes.extend_from_slice(payload);
+            })
+        } else {
+            let len = extended_body_len(vector, payload, metadata);
+            self.encode(4, collection, id, count, len as u32, |bytes| {
+                push_extended(bytes, vector, payload, metadata);
+            })
+        }
+    }
+
+    pub(crate) fn put_with_expiry(
+        self,
+        collection: u16,
+        id: u64,
+        vector: &[f32],
+        payload: &[u8],
+        metadata: &crate::Metadata,
+        expiry: Option<u64>,
+    ) -> Vec<u8> {
+        let len = 9 + extended_body_len(vector, payload, metadata);
+        self.encode(
+            9,
+            collection,
+            id,
+            vector.len() as u32,
+            len as u32,
+            |bytes| {
+                bytes.push(u8::from(expiry.is_some()));
+                bytes.extend_from_slice(&expiry.unwrap_or(0).to_le_bytes());
+                push_extended(bytes, vector, payload, metadata);
+            },
+        )
+    }
+
+    /// V5 metadata-only frame. Vector, payload and expiry are retained.
+    pub(crate) fn metadata(self, collection: u16, id: u64, metadata: &crate::Metadata) -> Vec<u8> {
+        let len = crate::metadata::encoded_len(metadata);
+        self.encode(8, collection, id, 0, len as u32, |bytes| {
+            crate::metadata::encode_into(metadata, bytes);
+        })
+    }
+
+    /// `entries_bytes` is the validated data size, excluding any v4+ import marker.
+    pub(crate) fn batch(
+        self,
+        collection: u16,
+        operations: &[Mutation],
+        entries_bytes: usize,
+        marker: Option<&ImportMarker>,
+    ) -> Vec<u8> {
+        let count = operations.len() + usize::from(marker.is_some());
+        let body_len = entries_bytes + marker.map_or(0, |marker| 16 + marker.len());
+        self.encode(3, collection, 0, count as u32, body_len as u32, |bytes| {
+            encode_batch_entries(operations, bytes);
+            if let Some(marker) = marker {
+                marker.encode_entry(bytes);
+            }
+        })
+    }
 }
 
 /// Advance frame (op 13) declaring checkpoint sequence `sequence`; it has an
 /// empty body and zero collection, ID and count fields.
 pub(crate) fn advance_frame(sequence: u64) -> Vec<u8> {
-    wrap(OP_ADVANCE, 0, sequence, 0, 0, 0, &[])
+    wrap(OP_ADVANCE, 0, sequence, 0, 0, &[])
 }
 
 /// Graph frame (op 12, DO-003) carrying one encoded graph body of `count`
 /// entries, `reclaims` of them reclaim entries. The ID prefix field holds
 /// `reclaims`; the collection and reserved fields are zero.
 pub(crate) fn graph_frame(sequence: u64, reclaims: u64, count: u32, body: &[u8]) -> Vec<u8> {
-    wrap(
-        OP_GRAPH,
-        0,
-        sequence,
-        reclaims,
-        count,
-        body.len() as u32,
-        body,
-    )
+    wrap(OP_GRAPH, 0, sequence, reclaims, count, body)
 }
 
 /// Graph snapshot frame (op 15): one canonical checkpoint graph body of
 /// `count` entries, laid out like an op-12 frame.
 pub(crate) fn graph_snapshot_frame(sequence: u64, count: u32, body: &[u8]) -> Vec<u8> {
-    wrap(
-        OP_GRAPH_SNAPSHOT,
-        0,
-        sequence,
-        0,
-        count,
-        body.len() as u32,
-        body,
-    )
+    wrap(OP_GRAPH_SNAPSHOT, 0, sequence, 0, count, body)
 }
 
 /// Single put/delete frame for the default collection (byte-identical to v1–v3).
@@ -715,35 +954,14 @@ pub(crate) fn record_frame(
     record: Option<&Record>,
 ) -> Vec<u8> {
     match record {
-        None => wrap(2, collection, sequence, id, 0, 0, &[]),
-        Some(record) if !record.metadata.is_empty() => {
-            let body = extended_body(&record.vector, &record.payload, &record.metadata);
-            wrap(
-                4,
-                collection,
-                sequence,
-                id,
-                record.vector.len() as u32,
-                body.len() as u32,
-                &body,
-            )
-        }
-        Some(record) => {
-            let mut body = Vec::with_capacity(record.vector.len() * 4 + record.payload.len());
-            for value in &record.vector {
-                body.extend_from_slice(&value.to_le_bytes());
-            }
-            body.extend_from_slice(&record.payload);
-            wrap(
-                1,
-                collection,
-                sequence,
-                id,
-                record.vector.len() as u32,
-                record.payload.len() as u32,
-                &body,
-            )
-        }
+        None => wrap(2, collection, sequence, id, 0, &[]),
+        Some(record) => FrameWriter::bare(sequence).put(
+            collection,
+            id,
+            &record.vector,
+            &record.payload,
+            &record.metadata,
+        ),
     }
 }
 
@@ -755,38 +973,18 @@ pub(crate) fn record_frame_v5(
     record: &Record,
     expiry: Option<u64>,
 ) -> Vec<u8> {
-    let mut body = Vec::new();
-    body.push(u8::from(expiry.is_some()));
-    body.extend_from_slice(&expiry.unwrap_or(0).to_le_bytes());
-    body.extend_from_slice(&extended_body(
+    FrameWriter::bare(sequence).put_with_expiry(
+        collection,
+        id,
         &record.vector,
         &record.payload,
         &record.metadata,
-    ));
-    wrap(
-        9,
-        collection,
-        sequence,
-        id,
-        record.vector.len() as u32,
-        body.len() as u32,
-        &body,
+        expiry,
     )
 }
 
-/// V5 metadata-only frame. The record's vector, payload and expiry are retained.
-pub(crate) fn metadata_frame_v5(
-    sequence: u64,
-    collection: u16,
-    id: u64,
-    metadata: &crate::Metadata,
-) -> Vec<u8> {
-    let body = crate::metadata::encode(metadata);
-    wrap(8, collection, sequence, id, 0, body.len() as u32, &body)
-}
-
 /// Canonical batch-entry encoding shared by batch frames and import digests.
-pub(crate) fn encode_batch_entries(operations: &[Mutation], bytes: &mut Vec<u8>) {
+pub(crate) fn encode_batch_entries(operations: &[Mutation], bytes: &mut impl EntrySink) {
     for operation in operations {
         match operation {
             Mutation::PutWithMetadata {
@@ -795,11 +993,9 @@ pub(crate) fn encode_batch_entries(operations: &[Mutation], bytes: &mut Vec<u8>)
                 payload,
                 metadata,
             } => {
-                let body = extended_body(vector, payload, metadata);
                 bytes.extend_from_slice(&[4, 0, 0, 0]);
                 bytes.extend_from_slice(&id.to_le_bytes());
-                bytes.extend_from_slice(&(body.len() as u32).to_le_bytes());
-                bytes.extend_from_slice(&body);
+                push_sized_extended(bytes, vector, payload, metadata);
             }
             Mutation::Put {
                 id,
@@ -809,9 +1005,7 @@ pub(crate) fn encode_batch_entries(operations: &[Mutation], bytes: &mut Vec<u8>)
                 bytes.extend_from_slice(&[1, 0, 0, 0]);
                 bytes.extend_from_slice(&id.to_le_bytes());
                 bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-                for value in vector {
-                    bytes.extend_from_slice(&value.to_le_bytes());
-                }
+                push_vector(bytes, vector);
                 bytes.extend_from_slice(payload);
             }
             Mutation::Delete { id } => {
@@ -823,50 +1017,8 @@ pub(crate) fn encode_batch_entries(operations: &[Mutation], bytes: &mut Vec<u8>)
     }
 }
 
-pub(crate) fn batch_frame(sequence: u64, operations: &[Mutation], body_bytes: usize) -> Vec<u8> {
-    let mut body = Vec::with_capacity(body_bytes);
-    encode_batch_entries(operations, &mut body);
-    debug_assert_eq!(body.len(), body_bytes);
-    wrap(
-        3,
-        0,
-        sequence,
-        0,
-        operations.len() as u32,
-        body.len() as u32,
-        &body,
-    )
-}
-
-/// v4 batch frame for one collection, optionally ending with an import marker.
-pub(crate) fn batch_frame_v4(
-    sequence: u64,
-    collection: u16,
-    operations: &[Mutation],
-    marker: Option<&ImportMarker>,
-) -> Vec<u8> {
-    let mut body = Vec::new();
-    encode_batch_entries(operations, &mut body);
-    if let Some(marker) = marker {
-        body.extend_from_slice(&[8, 0, 0, 0]);
-        body.extend_from_slice(&marker.job.to_le_bytes());
-        body.extend_from_slice(&(marker.len() as u32).to_le_bytes());
-        body.extend_from_slice(&marker.encode());
-    }
-    let count = operations.len() + usize::from(marker.is_some());
-    wrap(
-        3,
-        collection,
-        sequence,
-        0,
-        count as u32,
-        body.len() as u32,
-        &body,
-    )
-}
-
-/// Full SHA-256 over the canonical batch-entry encoding of `operations`
-/// followed by one policy byte (REQ-009 exactly-once chunk identity).
+/// Materialized reference for the streaming import identity (REQ-009).
+#[cfg(test)]
 pub(crate) fn import_digest(operations: &[Mutation], policy: u8) -> [u8; 32] {
     let mut bytes = Vec::new();
     encode_batch_entries(operations, &mut bytes);
@@ -883,7 +1035,7 @@ pub(crate) fn collection_create_frame(
 ) -> Vec<u8> {
     let mut body = Vec::new();
     push_create(&mut body, name, dimensions, settings);
-    wrap(5, 0, sequence, u64::from(id), 0, body.len() as u32, &body)
+    wrap(5, 0, sequence, u64::from(id), 0, &body)
 }
 
 /// Precise create frame (op 17) of a named collection with its stored
@@ -901,15 +1053,7 @@ pub(crate) fn precise_create_frame(
     body.push(precision.code());
     body.resize(PRECISE_HEADER, 0);
     push_create(&mut body, name, dimensions, settings);
-    wrap(
-        OP_COLLECTION_PRECISE,
-        0,
-        sequence,
-        u64::from(id),
-        0,
-        body.len() as u32,
-        &body,
-    )
+    wrap(OP_COLLECTION_PRECISE, 0, sequence, u64::from(id), 0, &body)
 }
 
 /// The op-5 create body.
@@ -929,24 +1073,16 @@ pub(crate) fn compact_block_frame(
     count: u32,
     body: &[u8],
 ) -> Vec<u8> {
-    wrap(
-        OP_COMPACT_BLOCK,
-        owner,
-        sequence,
-        id,
-        count,
-        body.len() as u32,
-        body,
-    )
+    wrap(OP_COMPACT_BLOCK, owner, sequence, id, count, body)
 }
 
 pub(crate) fn collection_drop_frame(sequence: u64, id: u16) -> Vec<u8> {
-    wrap(6, 0, sequence, u64::from(id), 0, 0, &[])
+    wrap(6, 0, sequence, u64::from(id), 0, &[])
 }
 
 pub(crate) fn settings_frame(sequence: u64, id: u16, settings: &CollectionSettings) -> Vec<u8> {
     let body = encode_settings(settings);
-    wrap(7, 0, sequence, u64::from(id), 0, body.len() as u32, &body)
+    wrap(7, 0, sequence, u64::from(id), 0, &body)
 }
 
 fn metric_code(metric: DistanceMetric) -> u8 {
@@ -1063,17 +1199,26 @@ pub(crate) fn decode_settings(
     Ok(settings)
 }
 
-pub(crate) fn decode_vector(bytes: &[u8], offset: u64) -> Result<Vec<f32>> {
-    let vector: Vec<_> = bytes
-        .as_chunks::<4>()
-        .0
+fn checked_components(bytes: &[u8], offset: u64) -> Result<&[[u8; 4]]> {
+    let (components, _) = bytes.as_chunks::<4>();
+    if components
         .iter()
-        .map(|chunk| f32::from_le_bytes(*chunk))
-        .collect();
-    if vector.iter().any(|value| !value.is_finite()) {
+        .any(|value| !f32::from_le_bytes(*value).is_finite())
+    {
         return Err(corrupt(offset, "non-finite stored vector component"));
     }
-    Ok(vector)
+    Ok(components)
+}
+
+fn decode_components(components: &[[u8; 4]]) -> Vec<f32> {
+    components
+        .iter()
+        .map(|chunk| f32::from_le_bytes(*chunk))
+        .collect()
+}
+
+pub(crate) fn decode_vector(bytes: &[u8], offset: u64) -> Result<Vec<f32>> {
+    checked_components(bytes, offset).map(decode_components)
 }
 
 pub(crate) fn decode_batch(
@@ -1086,6 +1231,36 @@ pub(crate) fn decode_batch(
     // Every entry has a 16-byte header, so the body bounds the entries
     // whatever `count` claims.
     let mut operations = Vec::with_capacity(count.min(body.len() / 16));
+    let marker = read_batch(
+        body,
+        count,
+        dimensions,
+        offset,
+        version,
+        Some(&mut operations),
+    )?;
+    Ok((operations, marker))
+}
+
+pub(crate) fn check_batch(
+    body: &[u8],
+    count: usize,
+    dimensions: usize,
+    offset: u64,
+    version: u32,
+) -> Result<()> {
+    read_batch(body, count, dimensions, offset, version, None).map(drop)
+}
+
+/// Parse and check every entry even when the caller needs no mutations.
+fn read_batch(
+    body: &[u8],
+    count: usize,
+    dimensions: usize,
+    offset: u64,
+    version: u32,
+    mut operations: Option<&mut Vec<Mutation>>,
+) -> Result<Option<ImportMarker>> {
     let mut marker = None;
     let mut position = 0usize;
     for index in 0..count {
@@ -1139,33 +1314,39 @@ pub(crate) fn decode_batch(
             position = end;
         } else if operation == 4 {
             let end = position + payload_len;
-            let record = decode_extended(
+            let record = checked_extended(
                 body.get(position..end)
                     .ok_or_else(|| corrupt(offset, "truncated extended batch entry"))?,
                 dimensions,
                 offset,
                 version >= V5,
             )?;
-            operations.push(Mutation::PutWithMetadata {
-                id,
-                vector: record.vector,
-                payload: record.payload,
-                metadata: record.metadata,
-            });
+            if let Some(operations) = &mut operations {
+                let record = record.into_record();
+                operations.push(Mutation::PutWithMetadata {
+                    id,
+                    vector: record.vector,
+                    payload: record.payload,
+                    metadata: record.metadata,
+                });
+            }
             position = end;
         } else if operation == 1 {
             let end = position + dimensions * 4 + payload_len;
             let data = body
                 .get(position..end)
                 .ok_or_else(|| corrupt(offset, "truncated batch entry body"))?;
-            let vector = decode_vector(&data[..dimensions * 4], offset)?;
-            operations.push(Mutation::Put {
-                id,
-                vector,
-                payload: data[dimensions * 4..].to_vec(),
-            });
+            let record = checked_put(data, dimensions, offset)?;
+            if let Some(operations) = &mut operations {
+                let record = record.into_record();
+                operations.push(Mutation::Put {
+                    id,
+                    vector: record.vector,
+                    payload: record.payload,
+                });
+            }
             position = end;
-        } else {
+        } else if let Some(operations) = &mut operations {
             operations.push(Mutation::Delete { id });
         }
     }
@@ -1175,13 +1356,14 @@ pub(crate) fn decode_batch(
     // v4 prefixes admit one extra entry/76 bytes for a marker; data alone must
     // still respect the ordinary batch limits.
     let data_bytes = body.len() - marker.map_or(0, |marker| 16 + marker.len());
-    if operations.len() > MAX_BATCH_OPERATIONS || data_bytes > MAX_BATCH_BYTES {
+    let data_count = count - usize::from(marker.is_some());
+    if data_count > MAX_BATCH_OPERATIONS || data_bytes > MAX_BATCH_BYTES {
         return Err(corrupt(
             offset,
             "batch data exceeds operation or byte limits",
         ));
     }
-    Ok((operations, marker))
+    Ok(marker)
 }
 
 #[derive(Clone, Copy)]
@@ -1738,13 +1920,19 @@ pub(crate) struct RawFrame {
     pub count: u32,
     /// Exact on-disk bytes (sealed for encrypted logs).
     pub disk: Vec<u8>,
-    /// Plaintext `wrap` layout (equals `disk` for unencrypted logs).
-    pub plain: Vec<u8>,
+    /// Only encrypted logs need a separate plaintext buffer.
+    pub decrypted: Option<Vec<u8>>,
 }
 
 impl RawFrame {
+    /// Verified plaintext in `wrap` layout.
+    pub(crate) fn plain(&self) -> &[u8] {
+        self.decrypted.as_deref().unwrap_or(&self.disk)
+    }
+
     pub(crate) fn body(&self) -> &[u8] {
-        &self.plain[PREFIX_SIZE..self.plain.len() - FOOTER_SIZE]
+        let plain = self.plain();
+        &plain[PREFIX_SIZE..plain.len() - FOOTER_SIZE]
     }
 }
 
@@ -1771,6 +1959,57 @@ pub(crate) fn next_checked_frame<R: Read + Seek>(
         return Ok(None);
     }
     file.seek(SeekFrom::Start(offset))?;
+    read_frame(file, header, offset, check)
+}
+
+/// Scan from the first frame, where `read_log_header_with` left the file.
+/// The cursor estimates how much history we'll read, never where to seek.
+pub(crate) fn with_frame_scan<R: Read + Seek, T, E: From<Error>>(
+    file: &mut R,
+    header: LogHeader,
+    after: u64,
+    scan: impl FnOnce(&mut BufReader<Take<&mut R>>, LogHeader) -> std::result::Result<T, E>,
+) -> std::result::Result<T, E> {
+    let remaining = header.length - header.start;
+    let capacity = if header.flags & FLAG_COMPACT != 0 {
+        // Compact images check each prefix before any body read.
+        0
+    } else {
+        // Even an empty frame has a prefix and footer. Keep early pages
+        // small and bound read-ahead even for a cursor far past the head.
+        let hint = after.saturating_mul((PREFIX_SIZE + FOOTER_SIZE) as u64);
+        remaining.min(hint.clamp(2 << 10, 64 << 10)) as usize
+    };
+    let mut reader = BufReader::with_capacity(capacity, file.by_ref().take(remaining));
+    let result = scan(&mut reader, header);
+    // Even an early page, torn tail or error leaves the shared cursor
+    // after the bytes consumed, not at the end of the read-ahead.
+    let unread = reader.buffer().len();
+    if unread != 0 {
+        file.seek_relative(-(unread as i64)).map_err(Error::from)?;
+    }
+    result
+}
+
+/// Like `next_checked_frame`, but the input is already at `offset`.
+pub(crate) fn read_sequential_frame<R: Read>(
+    file: &mut R,
+    header: &LogHeader,
+    offset: u64,
+    check: Option<&mut crate::compact::ImageCheck>,
+) -> Result<Option<RawFrame>> {
+    if header.length.saturating_sub(offset) < PREFIX_SIZE as u64 {
+        return Ok(None);
+    }
+    read_frame(file, header, offset, check)
+}
+
+fn read_frame<R: Read>(
+    file: &mut R,
+    header: &LogHeader,
+    offset: u64,
+    check: Option<&mut crate::compact::ImageCheck>,
+) -> Result<Option<RawFrame>> {
     let mut prefix = [0; PREFIX_SIZE];
     file.read_exact(&mut prefix)?;
     if &prefix[..4] != b"VREC" {
@@ -1796,11 +2035,14 @@ pub(crate) fn next_checked_frame<R: Read + Seek>(
     if header.length - offset < disk_len as u64 {
         return Ok(None);
     }
-    let mut disk = prefix.to_vec();
-    disk.resize(disk_len, 0);
+    let mut disk = vec![0; disk_len];
+    disk[..PREFIX_SIZE].copy_from_slice(&prefix);
     file.read_exact(&mut disk[PREFIX_SIZE..])?;
     let sequence = u64_at(&prefix, 8);
-    let plain = verified_frame(&disk, header.cipher.as_ref(), sequence, offset)?.into_owned();
+    let decrypted = match verified_frame(&disk, header.cipher.as_ref(), sequence, offset)? {
+        std::borrow::Cow::Borrowed(_) => None,
+        std::borrow::Cow::Owned(plain) => Some(plain),
+    };
     Ok(Some(RawFrame {
         operation,
         collection: u16_at(&prefix, 5),
@@ -1808,7 +2050,7 @@ pub(crate) fn next_checked_frame<R: Read + Seek>(
         id: u64_at(&prefix, 16),
         count,
         disk,
-        plain,
+        decrypted,
     }))
 }
 
@@ -2896,7 +3138,7 @@ pub(crate) fn check_frame_writes(
     let collection = frame.collection;
     let count = frame.count as usize;
     let (_, dimensions, precision) =
-        check_frame_prefix(&frame.plain[..PREFIX_SIZE], version, offset, &target)?;
+        check_frame_prefix(&frame.plain()[..PREFIX_SIZE], version, offset, &target)?;
     let body = frame.body();
     let mut writes = Writes::default();
     let survives = |deleting_or_expiring: bool| {
@@ -2984,7 +3226,7 @@ pub(crate) fn check_frame_writes(
                 .try_for_each(|version| check_dense(precision, &version.vector, offset))?;
         }
         OP_RECORD_BLOCK => {
-            let block = decode_block(&frame.plain, dimensions, floor)
+            let block = decode_block(frame.plain(), dimensions, floor)
                 .ok_or_else(|| corrupt(offset, "invalid record block"))?;
             for entry in &block {
                 check_dense(precision, &entry.record.vector, offset)?;
@@ -3037,7 +3279,7 @@ fn touch_attached(loaded: &mut Loaded, collection: u16, record: u64, sequence: u
 }
 
 pub(crate) fn vector_frame(sequence: u64, collection: u16, body: &[u8]) -> Vec<u8> {
-    wrap(10, collection, sequence, 0, 0, body.len() as u32, body)
+    wrap(10, collection, sequence, 0, 0, body)
 }
 
 #[cfg(test)]
@@ -3056,21 +3298,27 @@ mod tests {
         bytes
     }
 
-    /// A file that counts the reads reaching it.
+    /// Counts the I/O reaching the backing file, not the read-ahead buffer.
+    #[derive(Default)]
     struct Counting {
         inner: std::io::Cursor<Vec<u8>>,
         reads: usize,
+        bytes: usize,
+        seeks: usize,
     }
 
     impl Read for Counting {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
             self.reads += 1;
-            self.inner.read(buf)
+            let n = self.inner.read(buf)?;
+            self.bytes += n;
+            Ok(n)
         }
     }
 
     impl Seek for Counting {
         fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+            self.seeks += 1;
             self.inner.seek(position)
         }
     }
@@ -3085,7 +3333,7 @@ mod tests {
         bytes.extend_from_slice(&torn[..PREFIX_SIZE + 4]);
         let mut file = Counting {
             inner: std::io::Cursor::new(bytes.clone()),
-            reads: 0,
+            ..Default::default()
         };
         let loaded = load(&mut file).unwrap();
         assert_eq!(loaded.sequence, 500);
@@ -3109,6 +3357,82 @@ mod tests {
             metadata: Default::default(),
         };
         record_frame_v5(sequence, 0, id, &record, None)
+    }
+
+    #[test]
+    fn feed_and_export_batch_small_reads_and_stop_at_the_consumed_bytes() {
+        use crate::changes::{
+            FeedCursor, GraphEventSet, GraphFeedCursor, read_changes, read_graph_changes,
+        };
+
+        let mut bytes = header_v5_flags(2, 9, 0, FLAG_TIMESTAMPS, None);
+        let commit = |n| [time_anchor_frame(n, 1000 + n), history_record(n, n)].concat();
+        for n in 1..=2048 {
+            bytes.extend_from_slice(&commit(n));
+        }
+        bytes.extend_from_slice(&time_anchor_frame(2049, 3049));
+        let consumed = (bytes.len() + PREFIX_SIZE) as u64;
+        bytes.extend_from_slice(&history_record(2049, 2049)[..PREFIX_SIZE + 4]);
+        let mut file = Counting {
+            inner: std::io::Cursor::new(bytes),
+            ..Default::default()
+        };
+        let (page, _) = read_changes(&mut file, None, None, &FeedCursor::beginning(), 1).unwrap();
+        assert!(page.has_more);
+        assert_eq!(page.next.sequence, 1);
+        // The next commit didn't fit, but the reader consumed it.
+        let after_two = HEADER_SIZE + 2 * commit(1).len() as u64;
+        assert_eq!(file.inner.position(), after_two);
+        assert!(
+            file.bytes <= 4096,
+            "{} bytes for a one-event page",
+            file.bytes
+        );
+
+        let tail = FeedCursor {
+            lineage: 9,
+            sequence: 2047,
+        };
+        let mode = GraphEventSet::Ttl;
+        let graph = GraphFeedCursor::at_commit(tail, mode);
+        let (feed, _) = read_changes(&mut file, None, None, &tail, 1).unwrap();
+        assert_eq!(feed.next.sequence, 2048);
+        assert_eq!(feed.changes[0].committed_at_ms, Some(3048));
+        assert_eq!(file.inner.position(), consumed);
+        let (ttl, _) = read_graph_changes(&mut file, None, None, &graph, mode, 1).unwrap();
+        assert_eq!(ttl.changes[0].change, feed.changes[0]);
+        assert_eq!(file.inner.position(), consumed);
+        let (segment, _) =
+            crate::logops::read_segment(&mut file, None, None, tail.sequence, 1).unwrap();
+        assert_eq!(segment.frames, commit(2048));
+        assert_eq!(file.inner.position(), consumed);
+        assert!(file.reads < 64, "{} backing reads", file.reads);
+        assert!(file.seeks < 20, "{} backing seeks", file.seeks);
+    }
+
+    #[test]
+    fn failed_scan_stops_at_the_bad_prefix_without_prefetching_compact_bodies() {
+        for flags in [0, FLAG_HISTORY | FLAG_COMPACT] {
+            let mut bytes = header_v5_flags(2, 9, 0, flags, None);
+            bytes.extend_from_slice(&history_record(1, 1));
+            bytes[HEADER_SIZE as usize] ^= 1;
+            let mut file = Counting {
+                inner: std::io::Cursor::new(bytes),
+                ..Default::default()
+            };
+            assert!(matches!(
+                crate::logops::read_segment(&mut file, None, None, u64::MAX, 1),
+                Err(Error::Corrupt {
+                    offset: HEADER_SIZE,
+                    ..
+                })
+            ));
+            let consumed = HEADER_SIZE + PREFIX_SIZE as u64;
+            assert_eq!(file.inner.position(), consumed);
+            if flags & FLAG_COMPACT != 0 {
+                assert_eq!(file.bytes as u64, consumed);
+            }
+        }
     }
 
     fn rejected(result: Result<Loaded>, reason: &str) {
@@ -3628,6 +3952,66 @@ mod tests {
     }
 
     #[test]
+    fn resumed_feeds_still_reject_bad_records_with_valid_checksums() {
+        use crate::changes::{
+            FeedCursor, GraphEventSet, GraphFeedCursor, GraphFeedError, read_changes,
+            read_graph_changes,
+        };
+
+        let mut record = Record {
+            vector: vec![f32::NAN],
+            payload: Vec::new(),
+            metadata: crate::Metadata::new(),
+        };
+        let plain = frame(1, 1, Some(&record));
+        let bad_vector = Mutation::Put {
+            id: 1,
+            vector: record.vector.clone(),
+            payload: Vec::new(),
+        };
+        record.vector[0] = 1.0;
+        record
+            .metadata
+            .insert("bad".into(), crate::MetadataValue::Float(f64::INFINITY));
+        let invalid = "invalid typed metadata encoding";
+        let too_many = vec![Mutation::Delete { id: 1 }; MAX_BATCH_OPERATIONS + 1];
+        let nonfinite = "non-finite stored vector component";
+        for (bad, expected) in [
+            (plain, nonfinite),
+            (
+                FrameWriter::bare(1).batch(0, &[bad_vector], 16 + 4, None),
+                nonfinite,
+            ),
+            (frame(1, 1, Some(&record)), invalid),
+            (record_frame_v5(1, 0, 1, &record, Some(123)), invalid),
+            (
+                FrameWriter::bare(1).batch(0, &too_many, 16 * too_many.len(), None),
+                "batch data exceeds operation or byte limits",
+            ),
+        ] {
+            let mut log = header_v5_flags(1, 9, 0, 0, None);
+            log.extend_from_slice(&bad);
+            let end = log.len() as u64;
+            let mut input = std::io::Cursor::new(log);
+            let at = FeedCursor {
+                lineage: 9,
+                sequence: 1,
+            };
+            let mode = GraphEventSet::Ttl;
+            let graph = GraphFeedCursor::at_commit(at, mode);
+            assert!(matches!(
+                read_changes(&mut input, None, None, &at, 1),
+                Err(Error::Corrupt { offset, reason }) if offset == end && reason == expected
+            ));
+            assert!(matches!(
+                read_graph_changes(&mut input, None, None, &graph, mode, 1),
+                Err(GraphFeedError::Engine(Error::Corrupt { offset, reason }))
+                    if offset == end && reason == expected
+            ));
+        }
+    }
+
+    #[test]
     fn metadata_validation_cannot_be_bypassed_with_valid_checksums() {
         let record = Record {
             vector: vec![1.0],
@@ -3664,7 +4048,7 @@ mod tests {
             payload: record.payload,
             metadata: record.metadata,
         }];
-        let original = batch_frame(1, &operations, 16 + 4 + 4 + 9);
+        let original = FrameWriter::bare(1).batch(0, &operations, 16 + 4 + 4 + 9, None);
         let mut frame = original.clone();
         frame[tag_offset + 16] = 99;
         refresh_record_checksums(&mut frame);
@@ -3760,7 +4144,7 @@ mod tests {
             },
             Mutation::Delete { id: 2 },
         ];
-        let original = batch_frame(1, &operations, 37);
+        let original = FrameWriter::bare(1).batch(0, &operations, 37, None);
         let cases = [
             (16, 1u64.to_le_bytes().to_vec()),
             (24, 0u32.to_le_bytes().to_vec()),

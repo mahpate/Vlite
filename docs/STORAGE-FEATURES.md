@@ -96,37 +96,46 @@ cursor.save(path)?;                                 // durable (tmp + fsync + re
   created or dropped, settings updated and vectors updated. Batch commits are
   never split, so a feed batch may exceed `max_events`. Expiry is not an
   event; consumers read `expires_at_ms` on the put.
+- When resuming, both the ordinary and TTL-aware feeds validate earlier
+  puts and vector batches without copying their vectors and payloads into
+  events. A cursor inside a commit still returns its remaining events.
 - Cursors hold lineage, sequence and a CRC-checked token. Errors:
   `CursorCompacted` (file compacted or restored; resync), `CursorAhead` (past
   the head) and `InvalidCursor` (damaged token).
 - Needs v4+ (`ChangeFeedRequiresUpgrade` otherwise). Each call scans the log
   from the start, O(log size), so use large batches and poll sparingly.
   Encrypted files are read with the database key.
+- Change feeds and replica exports use up to 64 KiB of read-ahead per scan.
+  Logs with compact checkpoint images check each frame prefix before reading
+  its body and do not read ahead.
 - `changes::read_log_changes(path, key, cursor, max)` reads a closed or copied
   log without opening a database.
 
 ## Read replicas
 
 ```rust
-let segment = primary.export_log(follower_sequence, 1 << 20)?;   // LogSegment
-let mut follower = ReplicaFollower::create(path, &segment, key)?; // first segment
-follower.apply(&next_segment)?;
-let lag = follower.status()?;   // applied_sequence, primary_head, lag
-follower.db().search(..)?;      // read-only access
+let first = primary.export_log(0, 1 << 20)?;
+let mut follower = ReplicaFollower::create(path, &first, key)?;
+let next = primary.export_log(follower.applied_sequence(), 1 << 20)?;
+let status = follower.apply(&next)?; // applied_sequence, primary_head, lag
+let hits = follower.db().search(&query, 10)?; // read-only access
 ```
 
 - Segments are whole commits authenticated by CRCs (and AEAD tags when
-  encrypted). Gaps, replays and foreign lineages fail with `ReplicaDiverged`
-  and leave the follower unchanged.
+  encrypted). Gaps, replays, foreign lineages, mismatched headers and
+  inconsistent revision ranges fail with `ReplicaDiverged`. A rejected
+  segment changes neither the applied sequence nor the reported primary
+  head or lag. Retry from `follower.applied_sequence()`.
 - Writes on a follower return `ReadOnlyReplica`; `promote()` closes it and
   returns a writable `Database`.
 - For file shipping, use `LogSegment::save`/`load`, `apply_file`, or
   `sync_from_log(path, max_bytes)` on a closed or copied primary. A live
   primary on Windows holds an exclusive lock, so ship `Database::export_log`
   segments instead.
-- Each apply replays the whole follower file (O(database size)) and drops its
-  in-memory ANN, so batch applies. A crashed apply's tail is discarded on
-  reopen. There is no network transport.
+- Each nonempty apply replays the whole follower file (O(database size)) and
+  drops its in-memory ANN, so batch applies. `create` rejects an incomplete
+  bootstrap. Only `open` discards a partial tail left by an interrupted
+  apply on an existing follower. There is no network transport.
 
 ## Disk-based ANN
 
@@ -261,6 +270,13 @@ point; `close()` syncs and a failed sync poisons the handle. The mode is not
 persisted. Server: `--durability periodic|full|none [--flush-interval-ms N]`;
 C ABI, Python and Node: `durability` and `flush_interval_ms` plus `sync`. See
 [periodic durability](REFERENCE.md#periodic-lazy-durability) for reopen cases.
+
+VLite encodes a record or batch directly into one pre-sized log frame, including
+any metadata and import checkpoint. Without commit timestamps, VLite appends
+that frame directly, or its sealed output for encrypted files. With timestamps,
+plaintext record and batch writes reserve space for the time anchor in the
+same buffer. Encrypted writes seal the anchor and commit separately. Both
+still use one append and follow the same durability rules.
 
 ## Key-value store
 

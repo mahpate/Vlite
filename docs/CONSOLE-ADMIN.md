@@ -300,8 +300,8 @@ hidden timer or retry. The synchronous index POST still returns 204.
 | Route | Behavior |
 |---|---|
 | `GET /v1/admin/backups` | Returns `{enabled,items:[{name,kind,bytes}],restart_required:true}`, where `kind` is `backup` or `restore`. Lists at most 1000 generated files. |
-| `POST /v1/admin/backups` with `{}` | Snapshots while the owner lock excludes writers, then syncs, validates and publishes a new `backup-*.vlite` without overwrite. Returns 201 `{name,inspection,restart_required:true}`. Copying delays other database work, so schedule large copies. |
-| `POST /v1/admin/restores` with `{"backup":"backup-....vlite"}` | Validates the backup and creates a new `restore-*.vlite`. Returns 201 with the same schema. Optional `sequence` or `timestamp_ms` selects a PITR target. |
+| `POST /v1/admin/backups` with `{}` | Syncs, copies and verifies under the owner lock. Publishes a new `backup-*.vlite` without overwrite. Returns 201 `{name,inspection,manifest,restart_required:true}` from that verification. Large backups delay writes. |
+| `POST /v1/admin/restores` with `{"backup":"backup-....vlite"}` | Validates the backup and creates a new `restore-*.vlite`. Returns 201 `{name,inspection,restart_required:true}`. Optional `sequence` or `timestamp_ms` selects a PITR target. |
 | `POST /v1/admin/restores/select` with `{"name":"restore-....vlite"}` | Revalidates the copy and records it in the private `next-startup` marker. Returns `{name,inspection,restart_required:true}`. |
 
 `inspection` is
@@ -310,10 +310,11 @@ Without `VLITE_ADMIN_DIR`, copy and select return 409. Paths, traversal,
 symlinks and overwrites are rejected, and invalid backups never replace the
 active database. Do not change snapshots by hand while the server runs.
 
-**Selection does not switch the live database.** At the next startup with the
-same `VLITE_ADMIN_DIR`, the server validates and opens the selected copy instead
-of its positional path. A `--create-if-missing` dimension must still match. A
-bad selection fails startup; it never falls back. The original file stays
+**Selection does not switch the live database.** On restart with the same
+`VLITE_ADMIN_DIR`, the writer validates an unencrypted restore as it opens it,
+without a separate replay. The `--create-if-missing` dimension must still match.
+Invalid selections, including broken marker links, stop startup without
+falling back to the positional database. The original file stays
 untouched. The marker persists: remove `next-startup` offline to return to the
 positional database, or select another copy. Do not move or delete a selected
 copy. There is no upload, download, delete or in-place recovery route.

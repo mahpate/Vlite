@@ -1,4 +1,4 @@
-//! Resumable chunked import (format v4 only, REQ-009/REQ-010).
+//! Resumable chunked import (format v4 and later, REQ-009/REQ-010).
 //!
 //! Each chunk commits its accepted rows plus one checkpoint marker (batch
 //! entry op 8) in a single atomic batch frame that is synced once. The marker
@@ -9,11 +9,9 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 
-use sha2::{Digest, Sha256};
-
 use crate::collection::CollectionMut;
-use crate::format::{self, ImportMarker, LoadedImportMarker};
-use crate::{Database, Error, MAX_BATCH_OPERATIONS, MAX_PAYLOAD_BYTES, Mutation, Result, metadata};
+use crate::format::{self, EntryDigest, EntrySink, ImportMarker, LoadedImportMarker};
+use crate::{Database, Error, MAX_BATCH_BYTES, MAX_BATCH_OPERATIONS, Mutation, Result};
 
 /// Maximum simultaneously open import jobs per database.
 pub const MAX_OPEN_IMPORTS: usize = 64;
@@ -455,49 +453,14 @@ fn invalid_code(error: &Error) -> &'static str {
     }
 }
 
-/// The same per-row checks `write_batch` applies, including v5-only geo
-/// values and a float16 collection's refusal of values that round to
-/// infinity. Rows are rounded only when the chunk commits; the digest is
-/// over the rows as submitted.
-fn validate_row(
-    dimensions: usize,
-    precision: Option<crate::compact::catalog::Precision>,
-    operation: &Mutation,
-    version: u32,
-) -> Result<()> {
-    let (vector, payload, metadata) = match operation {
-        Mutation::Put {
-            vector, payload, ..
-        } => (vector, payload, None),
-        Mutation::PutWithMetadata {
-            vector,
-            payload,
-            metadata,
-            ..
-        } => (vector, payload, Some(metadata)),
-        Mutation::Delete { .. } => return Ok(()),
-    };
-    crate::validate_stored(dimensions, precision, vector)?;
-    if payload.len() > MAX_PAYLOAD_BYTES {
-        return Err(Error::PayloadTooLarge(payload.len()));
-    }
-    if let Some(metadata) = metadata {
-        metadata::validate(metadata)?;
-        if metadata::contains_geo(metadata) && version < format::V5 {
-            return Err(Error::ExpiryRequiresUpgrade);
-        }
-    }
-    Ok(())
-}
-
 /// Escape entry for an invalid row in the digest stream. Op 0xFF never
 /// occurs in a canonical entry, and every length is a u64, so the stream
 /// stays injective even for rows whose canonical encoding would not be
 /// (wrong vector length, oversized fields).
 const INVALID_ENTRY_OP: u8 = 0xff;
 
-fn encode_invalid_row(operation: &Mutation, bytes: &mut Vec<u8>) {
-    fn length(bytes: &mut Vec<u8>, len: usize) {
+fn encode_invalid_row(operation: &Mutation, bytes: &mut impl EntrySink) {
+    fn length(bytes: &mut impl EntrySink, len: usize) {
         bytes.extend_from_slice(&(len as u64).to_le_bytes());
     }
     bytes.extend_from_slice(&[INVALID_ENTRY_OP, 0, 0, 0]);
@@ -522,9 +485,7 @@ fn encode_invalid_row(operation: &Mutation, bytes: &mut Vec<u8>) {
     bytes.push(kind);
     bytes.extend_from_slice(&id.to_le_bytes());
     length(bytes, vector.len());
-    for value in vector {
-        bytes.extend_from_slice(&value.to_le_bytes());
-    }
+    format::push_vector(bytes, vector);
     length(bytes, payload.len());
     bytes.extend_from_slice(payload);
     let Some(metadata) = metadata else { return };
@@ -560,25 +521,28 @@ fn encode_invalid_row(operation: &Mutation, bytes: &mut Vec<u8>) {
 }
 
 /// Full SHA-256 chunk identity over every submitted operation and the policy
-/// byte. With all rows valid it is exactly the canonical REQ-009 digest;
+/// byte. With all rows valid (no mask) it is the canonical REQ-009 digest;
 /// invalid rows contribute an injective escape entry instead.
-fn submitted_digest(operations: &[Mutation], valid: &[bool], policy: InvalidRowPolicy) -> [u8; 32] {
-    if valid.iter().all(|&valid| valid) {
-        return format::import_digest(operations, policy.code());
-    }
-    let mut hasher = Sha256::new();
-    let mut bytes = Vec::new();
-    for (operation, &valid) in operations.iter().zip(valid) {
-        bytes.clear();
-        if valid {
-            format::encode_batch_entries(std::slice::from_ref(operation), &mut bytes);
-        } else {
-            encode_invalid_row(operation, &mut bytes);
+fn submitted_digest(
+    operations: &[Mutation],
+    valid: Option<&[bool]>,
+    policy: InvalidRowPolicy,
+) -> [u8; 32] {
+    let mut digest = EntryDigest::new();
+    if let Some(valid) = valid {
+        assert_eq!(operations.len(), valid.len());
+        for (operation, &valid) in operations.iter().zip(valid) {
+            if valid {
+                format::encode_batch_entries(std::slice::from_ref(operation), &mut digest);
+            } else {
+                encode_invalid_row(operation, &mut digest);
+            }
         }
-        hasher.update(&bytes);
+    } else {
+        format::encode_batch_entries(operations, &mut digest);
     }
-    hasher.update([policy.code()]);
-    hasher.finalize().into()
+    digest.push(policy.code());
+    digest.finalize().into()
 }
 
 impl Database {
@@ -591,7 +555,7 @@ impl Database {
     }
 
     /// Smallest job ID a new import may use: one above every job ID already
-    /// used in this file (closed and evicted jobs included). v4 only.
+    /// used in this file (closed and evicted jobs included). Requires v4 or later.
     pub fn next_import_job_id(&self) -> Result<ImportJobId> {
         self.ensure_imports()?;
         self.imports
@@ -640,25 +604,28 @@ impl Database {
             return Err(Error::BatchTooLarge);
         }
         let state = self.state(collection);
-        let (dimensions, precision) = (state.dimensions, state.precision);
-        let mut valid = Vec::with_capacity(operations.len());
+        let mut valid = None;
         let mut invalid = Vec::new();
         let mut invalid_rows = 0u32;
+        let mut accepted_bytes = 0usize;
         for (row, operation) in operations.iter().enumerate() {
-            let result = validate_row(dimensions, precision, operation, self.version);
-            if let Err(error) = &result {
-                invalid_rows += 1;
-                if invalid.len() < MAX_REPORTED_INVALID_ROWS {
-                    invalid.push(InvalidRow {
-                        row: row as u32,
-                        code: invalid_code(error),
-                        message: error.to_string(),
-                    });
+            match self.validate_batch_entry(state, operation) {
+                Ok(bytes) => accepted_bytes = accepted_bytes.saturating_add(bytes),
+                Err(error) => {
+                    valid.get_or_insert_with(|| vec![true; operations.len()])[row] = false;
+                    invalid_rows += 1;
+                    if invalid.len() < MAX_REPORTED_INVALID_ROWS {
+                        invalid.push(InvalidRow {
+                            row: row as u32,
+                            code: invalid_code(&error),
+                            message: error.to_string(),
+                        });
+                    }
                 }
             }
-            valid.push(result.is_ok());
         }
-        let digest = submitted_digest(operations, &valid, policy);
+        // Only a last-chunk retry or a new checkpoint needs an identity.
+        let identity = || submitted_digest(operations, valid.as_deref(), policy);
         let accepted = operations.len() as u32 - invalid_rows;
         let mut report = ImportChunkReport {
             outcome: ImportChunkOutcome::Committed,
@@ -677,7 +644,7 @@ impl Database {
                         "import job belongs to another collection",
                     ));
                 }
-                if chunk == state.last_chunk && digest == state.last_digest {
+                if chunk == state.last_chunk && identity() == state.last_digest {
                     // A committed chunk never had invalid rows under RejectChunk.
                     report.outcome = ImportChunkOutcome::AlreadyCommitted;
                     report.rows_committed = accepted;
@@ -732,17 +699,23 @@ impl Database {
             report.outcome = ImportChunkOutcome::Rejected;
             return Ok(report);
         }
-        let rows: Cow<'_, [Mutation]> = if invalid_rows == 0 {
-            Cow::Borrowed(operations)
-        } else {
+        // Preserve conflict, attachment and rejection precedence, but never
+        // clone the accepted subset of a chunk too large to commit.
+        if accepted_bytes > MAX_BATCH_BYTES {
+            return Err(Error::BatchTooLarge);
+        }
+        let digest = identity();
+        let rows: Cow<'_, [Mutation]> = if let Some(valid) = valid {
             Cow::Owned(
                 operations
                     .iter()
-                    .zip(&valid)
-                    .filter(|(_, valid)| **valid)
+                    .zip(valid)
+                    .filter(|(_, valid)| *valid)
                     .map(|(operation, _)| operation.clone())
                     .collect(),
             )
+        } else {
+            Cow::Borrowed(operations)
         };
         let marker = ImportMarker {
             job,
@@ -800,7 +773,7 @@ impl Database {
 }
 
 impl CollectionMut<'_> {
-    /// Commits one chunk of an import job into this collection (v4 only).
+    /// Commits one chunk of an import job into this collection (v4 or later).
     ///
     /// Bounds: ≤4,096 operations (`BatchTooLarge`), accepted rows ≤16 MiB
     /// encoded; at most 64 open jobs (`TooManyImports`). A job is bound to
@@ -859,10 +832,13 @@ mod tests {
         let rows = [put(1, &[1.0, 2.0]), Mutation::Delete { id: 3 }];
         let policy = InvalidRowPolicy::SkipInvalid;
         let canonical = chunk_digest(&rows, policy);
-        assert_eq!(submitted_digest(&rows, &[true, true], policy), canonical);
-        assert_ne!(submitted_digest(&rows, &[false, true], policy), canonical);
+        assert_eq!(submitted_digest(&rows, None, policy), canonical);
         assert_ne!(
-            submitted_digest(&rows, &[true, true], InvalidRowPolicy::RejectChunk),
+            submitted_digest(&rows, Some(&[false, true]), policy),
+            canonical
+        );
+        assert_ne!(
+            submitted_digest(&rows, None, InvalidRowPolicy::RejectChunk),
             canonical
         );
         // A 4-d put on a 2-d collection whose tail spells `Delete { id: 3 }`
@@ -880,7 +856,46 @@ mod tests {
             ],
         )];
         assert_eq!(chunk_digest(&crafted, policy), canonical);
-        assert_ne!(submitted_digest(&crafted, &[false], policy), canonical);
+        assert_ne!(
+            submitted_digest(&crafted, Some(&[false]), policy),
+            canonical
+        );
+    }
+
+    #[test]
+    fn streamed_identity_matches_batch_bytes_across_buffer_boundaries() {
+        use crate::format::DIGEST_BUFFER_BYTES;
+
+        let policy = InvalidRowPolicy::RejectChunk;
+        // A put with two components precedes its payload with 24 bytes.
+        let exact = DIGEST_BUFFER_BYTES - 24;
+        for size in [
+            exact - 1,
+            exact,
+            exact + 1,
+            DIGEST_BUFFER_BYTES,
+            DIGEST_BUFFER_BYTES + 1,
+        ] {
+            let rows = [
+                Mutation::Put {
+                    id: 1,
+                    vector: vec![1.0, -0.0],
+                    payload: vec![0xa5; size],
+                },
+                Mutation::PutWithMetadata {
+                    id: 2,
+                    vector: vec![0.0, 3.5],
+                    payload: vec![0x5a; 100],
+                    metadata: [("k".into(), crate::MetadataValue::String("x".repeat(4096)))].into(),
+                },
+                Mutation::Delete { id: 1 },
+            ];
+            assert_eq!(
+                submitted_digest(&rows, None, policy),
+                chunk_digest(&rows, policy),
+                "{size} payload bytes"
+            );
+        }
     }
 
     #[test]

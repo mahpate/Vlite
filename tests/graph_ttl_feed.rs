@@ -657,6 +657,27 @@ fn split(sequence: u64, ordinal: u32) -> GraphFeedCursor {
     GraphFeedCursor::from_token(&token).unwrap()
 }
 
+#[test]
+fn ttl_resume_inside_a_vector_batch_keeps_the_unread_put() {
+    let mut db = Database::open_from_bytes(ttl_log::Log::new(2).bytes, None).unwrap();
+    db.write_batch(&[
+        vlite::Mutation::Delete { id: 1 },
+        vlite::Mutation::Put {
+            id: 2,
+            vector: vec![1.0, 2.0],
+            payload: b"keep".to_vec(),
+        },
+    ])
+    .unwrap();
+    let page = db.graph_changes_after(&split(1, 0), TTL, 1).unwrap();
+    let mut expected = put(1, 2, [1.0, 2.0], b"keep");
+    expected.ordinal = 1;
+    assert_eq!(page.changes.len(), 1);
+    assert_eq!(page.changes[0].change, expected);
+    assert_eq!(page.next, end(1));
+    assert!(!page.has_more);
+}
+
 fn lines(page: &GraphFeedBatch) -> Vec<String> {
     page.changes.iter().map(ttl_log::describe).collect()
 }

@@ -155,6 +155,48 @@ async fn escaped_metadata_pages_obey_response_byte_budget_and_always_advance() {
 }
 
 #[tokio::test]
+async fn exact_page_budget_includes_the_last_item_but_one_extra_byte_defers_it() {
+    let mut metadata: Metadata = (0..7)
+        .map(|i| (format!("field{i}"), MetadataValue::String("x".repeat(4096))))
+        .collect();
+    metadata.insert("key\"".into(), MetadataValue::String("\0\t".into()));
+    metadata.insert("pad".into(), MetadataValue::String(String::new()));
+    // All IDs have the same width. The original cap reserves 1 KiB and
+    // charges one separator per item, even for the first.
+    let item = json!({"id":u64::MAX.to_string(), "metadata":metadata});
+    let padding = (1_048_576 - 1024) / 32 - (item.to_string().len() + 1);
+    for (extra, count) in [(0, 32), (1, 31)] {
+        let mut db = Database::create_in_memory(1, Default::default()).unwrap();
+        let first = u64::MAX - 32;
+        metadata.insert("pad".into(), MetadataValue::String("x".repeat(padding)));
+        for id in first..u64::MAX {
+            if id == u64::MAX - 1 {
+                metadata.insert(
+                    "pad".into(),
+                    MetadataValue::String("x".repeat(padding + extra)),
+                );
+            }
+            db.put_with_metadata(id, &[1.0], b"", &metadata).unwrap();
+        }
+        db.put(u64::MAX, &[1.0], b"").unwrap();
+        let app = router(Service::new(db));
+        let (status, page, bytes) = get(&app, "/v1/vectors?limit=100").await;
+        assert_eq!(status, 200);
+        assert!(bytes <= 1_048_576);
+        assert_eq!(page["items"].as_array().unwrap().len(), count);
+        let last = first + count as u64 - 1;
+        assert_eq!(page["next_after"], last.to_string());
+        let uri = format!("/v1/collections/default/vectors?after={last}");
+        let (status, tail, _) = get(&app, &uri).await;
+        assert_eq!(status, 200);
+        assert_eq!(tail["items"].as_array().unwrap().len(), 1 + extra);
+        assert_eq!(tail["items"][0]["id"], (last + 1).to_string());
+        assert_eq!(tail["items"][extra]["id"], u64::MAX.to_string());
+        assert!(tail["next_after"].is_null());
+    }
+}
+
+#[tokio::test]
 async fn index_status_reflects_buffered_graph_without_building() {
     let directory = tempfile::tempdir().unwrap();
     let mut db = Database::create(directory.path().join("index.vlite"), 1).unwrap();

@@ -947,6 +947,17 @@ pub struct Database {
     compact_skipped: compact::Skips,
 }
 
+enum PendingFrame<'a> {
+    Bare(&'a [u8]),
+    ReservedAnchor(&'a mut [u8]),
+}
+
+impl<'a, T: AsRef<[u8]> + ?Sized> From<&'a T> for PendingFrame<'a> {
+    fn from(bytes: &'a T) -> Self {
+        Self::Bare(bytes.as_ref())
+    }
+}
+
 /// Source of commit timestamps (milliseconds since the Unix epoch).
 pub type CommitClock = Box<dyn FnMut() -> u64 + Send + Sync>;
 
@@ -2340,15 +2351,16 @@ impl Database {
         if expiry.is_some() && self.is_attached(collection, id) {
             return Err(Error::GraphAttachedRecordExpiry);
         }
-        let mut record = Record {
-            vector: vector.to_vec(),
+        let mut vector = vector.to_vec();
+        round_stored(state.precision, &mut vector)?;
+        let writer = self.next_frame_writer()?;
+        let mut frame = writer.put_with_expiry(collection, id, &vector, payload, metadata, expiry);
+        let record = Record {
+            vector,
             payload: payload.to_vec(),
             metadata: metadata.clone(),
         };
-        round_stored(state.precision, &mut record.vector)?;
-        let sequence = self.next_sequence()?;
-        let frame = format::record_frame_v5(sequence, collection, id, &record, expiry);
-        self.commit_frame(sequence, &frame)?;
+        let sequence = self.commit_encoded(writer, &mut frame)?;
         self.apply(collection, id, Some(record), sequence, expiry)?;
         Ok(sequence)
     }
@@ -2373,9 +2385,9 @@ impl Database {
         if current.is_none() {
             return Err(Error::RevisionMismatch { current: None });
         }
-        let sequence = self.next_sequence()?;
-        let frame = format::metadata_frame_v5(sequence, collection, id, metadata);
-        self.commit_frame(sequence, &frame)?;
+        let writer = self.next_frame_writer()?;
+        let mut frame = writer.metadata(collection, id, metadata);
+        let sequence = self.commit_encoded(writer, &mut frame)?;
         let applied =
             self.state_mut(collection)
                 .apply_metadata_committed(id, metadata.clone(), sequence);
@@ -2410,15 +2422,18 @@ impl Database {
             return Err(Error::MetadataRequiresUpgrade);
         }
         expected.check(state.revisions.get(&id).copied())?;
-        let mut record = Record {
-            vector: vector.to_vec(),
+        let mut vector = vector.to_vec();
+        round_stored(state.precision, &mut vector)?;
+        let writer = self.next_frame_writer()?;
+        // Allocate the short-lived frame before the resident payload so
+        // repeated puts can reuse the frame's storage.
+        let mut frame = writer.put(collection, id, &vector, payload, metadata);
+        let record = Record {
+            vector,
             payload: payload.to_vec(),
             metadata: metadata.clone(),
         };
-        round_stored(state.precision, &mut record.vector)?;
-        let sequence = self.next_sequence()?;
-        let frame = format::record_frame(sequence, collection, id, Some(&record));
-        self.commit_frame(sequence, &frame)?;
+        let sequence = self.commit_encoded(writer, &mut frame)?;
         self.apply(collection, id, Some(record), sequence, None)?;
         Ok(sequence)
     }
@@ -2471,16 +2486,44 @@ impl Database {
         }
         let body_bytes = self.validate_batch(collection, operations)?;
         self.ensure_no_attached_delete(collection, operations)?;
-        let sequence = self.next_sequence()?;
+        let writer = self.next_frame_writer()?;
         let operations = self.stored_batch(collection, operations)?;
-        let frame = if collection == 0 {
-            format::batch_frame(sequence, &operations, body_bytes)
-        } else {
-            format::batch_frame_v4(sequence, collection, &operations, None)
-        };
-        self.commit_frame(sequence, &frame)?;
+        let mut frame = writer.batch(collection, &operations, body_bytes, None);
+        let sequence = self.commit_encoded(writer, &mut frame)?;
         self.apply_batch(collection, &operations, sequence)?;
         Ok(())
+    }
+
+    /// Check one submitted row before rounding, and return its encoded size.
+    /// Imports must count only accepted rows against the batch byte limit.
+    fn validate_batch_entry(&self, state: &Collection, operation: &Mutation) -> Result<usize> {
+        let (vector, payload, metadata) = match operation {
+            Mutation::Put {
+                vector, payload, ..
+            } => (vector, payload, None),
+            Mutation::PutWithMetadata {
+                vector,
+                payload,
+                metadata,
+                ..
+            } => (vector, payload, Some(metadata)),
+            Mutation::Delete { .. } => return Ok(16),
+        };
+        validate_stored(state.dimensions, state.precision, vector)?;
+        if payload.len() > MAX_PAYLOAD_BYTES {
+            return Err(Error::PayloadTooLarge(payload.len()));
+        }
+        let mut bytes = 16 + vector.len() * 4 + payload.len();
+        if let Some(metadata) = metadata {
+            bytes += 4 + metadata::validate(metadata)?;
+            if metadata::contains_geo(metadata) && self.version < format::V5 {
+                return Err(Error::ExpiryRequiresUpgrade);
+            }
+            if self.version < 3 {
+                return Err(Error::MetadataRequiresUpgrade);
+            }
+        }
+        Ok(bytes)
     }
 
     /// Returns the encoded batch body length, allocating nothing: every
@@ -2493,37 +2536,7 @@ impl Database {
         let state = self.state(collection);
         let mut body_bytes = 0usize;
         for operation in operations {
-            let bytes = match operation {
-                Mutation::PutWithMetadata {
-                    vector,
-                    payload,
-                    metadata,
-                    ..
-                } => {
-                    validate_stored(state.dimensions, state.precision, vector)?;
-                    if payload.len() > MAX_PAYLOAD_BYTES {
-                        return Err(Error::PayloadTooLarge(payload.len()));
-                    }
-                    let metadata_bytes = metadata::validate(metadata)?;
-                    if metadata::contains_geo(metadata) && self.version < format::V5 {
-                        return Err(Error::ExpiryRequiresUpgrade);
-                    }
-                    if self.version < 3 {
-                        return Err(Error::MetadataRequiresUpgrade);
-                    }
-                    16 + vector.len() * 4 + 4 + payload.len() + metadata_bytes
-                }
-                Mutation::Put {
-                    vector, payload, ..
-                } => {
-                    validate_stored(state.dimensions, state.precision, vector)?;
-                    if payload.len() > MAX_PAYLOAD_BYTES {
-                        return Err(Error::PayloadTooLarge(payload.len()));
-                    }
-                    16 + vector.len() * 4 + payload.len()
-                }
-                Mutation::Delete { .. } => 16,
-            };
+            let bytes = self.validate_batch_entry(state, operation)?;
             body_bytes = body_bytes.checked_add(bytes).ok_or(Error::BatchTooLarge)?;
             if body_bytes > MAX_BATCH_BYTES {
                 return Err(Error::BatchTooLarge);
@@ -2608,18 +2621,39 @@ impl Database {
         if self.version < format::V4 {
             return Err(Error::ImportsRequireUpgrade);
         }
-        self.validate_batch(collection, operations)?;
-        let sequence = self.next_sequence()?;
+        let body_bytes = self.validate_batch(collection, operations)?;
+        let writer = self.next_frame_writer()?;
         let operations = self.stored_batch(collection, operations)?;
-        let frame = format::batch_frame_v4(sequence, collection, &operations, Some(marker));
-        self.commit_frame(sequence, &frame)?;
+        let mut frame = writer.batch(collection, &operations, body_bytes, Some(marker));
+        let sequence = self.commit_encoded(writer, &mut frame)?;
         self.apply_batch(collection, &operations, sequence)?;
         let name = &self.collections[&collection].name;
         self.imports.apply(collection, name, marker);
         Ok(sequence)
     }
 
-    fn commit_frame(&mut self, sequence: u64, frame: &[u8]) -> Result<()> {
+    fn next_frame_writer(&self) -> Result<format::FrameWriter> {
+        Ok(format::FrameWriter {
+            sequence: self.next_sequence()?,
+            reserve_anchor: self.has_commit_timestamps() && self.cipher.is_none(),
+        })
+    }
+
+    fn commit_encoded(&mut self, writer: format::FrameWriter, bytes: &mut [u8]) -> Result<u64> {
+        let frame = if writer.reserve_anchor {
+            PendingFrame::ReservedAnchor(bytes)
+        } else {
+            PendingFrame::Bare(bytes)
+        };
+        self.commit_frame(writer.sequence, frame)?;
+        Ok(writer.sequence)
+    }
+
+    fn commit_frame<'a>(
+        &mut self,
+        sequence: u64,
+        frame: impl Into<PendingFrame<'a>>,
+    ) -> Result<()> {
         if self.group_active || self.flusher.is_some() {
             self.commit_frame_with_sync(sequence, frame, |_| Ok(()))?;
             if let Some(flusher) = &self.flusher {
@@ -2712,38 +2746,45 @@ impl Database {
         Ok(value)
     }
 
-    fn commit_frame_with_sync(
+    fn commit_frame_with_sync<'a>(
         &mut self,
         sequence: u64,
-        frame: &[u8],
+        frame: impl Into<PendingFrame<'a>>,
         sync: impl FnOnce(&LockedFile) -> io::Result<()>,
     ) -> Result<()> {
         if self.read_only {
             return Err(Error::ReadOnly);
         }
-        let mut bytes = Vec::new();
-        let mut stamp = None;
-        if self.flags & format::FLAG_TIMESTAMPS != 0 {
-            let now = match &mut self.clock {
-                Some(clock) => clock(),
-                None => current_time_ms(),
-            };
-            stamp = Some(now);
-            bytes.extend_from_slice(&format::time_anchor_frame(sequence, now));
-        }
-        bytes.extend_from_slice(frame);
-        let sealed;
-        let output: &[u8] = if let Some(cipher) = &self.cipher {
-            let mut out = Vec::new();
-            let anchor_len = bytes.len() - frame.len();
-            if anchor_len > 0 {
-                out.extend_from_slice(&cipher.seal_frame(&bytes[..anchor_len])?);
+        let stamp = self.has_commit_timestamps().then(|| match &mut self.clock {
+            Some(clock) => clock(),
+            None => current_time_ms(),
+        });
+        let mut bytes;
+        let output: &[u8] = match (frame.into(), stamp, &self.cipher) {
+            (PendingFrame::ReservedAnchor(output), Some(now), None) => {
+                let anchor = format::time_anchor_frame(sequence, now);
+                output[..anchor.len()].copy_from_slice(&anchor);
+                output
             }
-            out.extend_from_slice(&cipher.seal_frame(frame)?);
-            sealed = out;
-            &sealed
-        } else {
-            &bytes
+            (PendingFrame::ReservedAnchor(_), _, _) => {
+                unreachable!("only plaintext timestamped writes reserve an anchor")
+            }
+            (PendingFrame::Bare(frame), Some(now), cipher) => {
+                // The anchor and commit share one append, but are sealed separately.
+                bytes = format::time_anchor_frame(sequence, now);
+                if let Some(cipher) = cipher {
+                    bytes = cipher.seal_frame(&bytes)?;
+                    bytes.extend_from_slice(&cipher.seal_frame(frame)?);
+                } else {
+                    bytes.extend_from_slice(frame);
+                }
+                &bytes
+            }
+            (PendingFrame::Bare(frame), None, Some(cipher)) => {
+                bytes = cipher.seal_frame(frame)?;
+                &bytes
+            }
+            (PendingFrame::Bare(frame), None, None) => frame,
         };
         // DD-009 S3, D-S8-2: the exact output is known and nothing is
         // appended yet; a refusal leaves the handle healthy.
@@ -5611,7 +5652,7 @@ mod tests {
                 payload: Vec::new(),
             },
         ];
-        let frame = format::batch_frame(2, &operations, 36);
+        let frame = format::FrameWriter::bare(2).batch(0, &operations, 36, None);
         let sync_count = Cell::new(0);
         let result = db.commit_frame_with_sync(2, &frame, |file| {
             sync_count.set(sync_count.get() + 1);
@@ -5627,6 +5668,70 @@ mod tests {
         assert_eq!(db.len(), 1);
         assert!(db.get(1).unwrap().is_none());
         assert_eq!(db.get(2).unwrap().unwrap().vector, [2.0]);
+    }
+
+    #[test]
+    fn commit_keeps_only_the_required_output_buffer_at_sync() {
+        use crate::test_globals::{counted, live};
+
+        let dir = tempfile::tempdir().unwrap();
+        let record = Record {
+            vector: vec![1.0, 2.0],
+            payload: vec![0x5a; MAX_PAYLOAD_BYTES],
+            metadata: Metadata::new(),
+        };
+        let frame = format::frame(1, 42, Some(&record));
+        let samples = [
+            ("plain", false, false),
+            ("timestamps", true, false),
+            ("encrypted", false, true),
+            ("both", true, true),
+        ]
+        .map(|(name, timestamps, encrypted)| {
+            let path = dir.path().join(name);
+            let key = encrypted.then(|| EncryptionKey::from_bytes([7; 32]));
+            let options = CreateOptions {
+                encryption: key.clone(),
+                commit_timestamps: timestamps,
+                ..CreateOptions::default()
+            };
+            let mut db = Database::create_with_options(&path, 2, options)
+                .unwrap()
+                .with_durability(Durability::Full)
+                .unwrap();
+            db.set_commit_clock(Box::new(|| 1234));
+            let start = db.end;
+            let mut held = None;
+            let (result, _) = counted(|| {
+                db.commit_frame_with_sync(1, &frame, |file| {
+                    held = Some(live());
+                    file.sync_all()
+                })
+            });
+            result.unwrap();
+            let written = (db.end - start) as usize;
+            assert_eq!(db.file.len().unwrap(), db.end);
+            db.close().unwrap();
+
+            let reopened = match &key {
+                Some(key) => Database::open_read_only_encrypted(&path, key),
+                None => Database::open_read_only(&path),
+            }
+            .unwrap();
+            assert!(reopened.get(42).unwrap() == Some(&record), "{name}");
+            assert_eq!(
+                reopened.commit_times,
+                timestamps.then_some((1, 1234)).as_slice()
+            );
+            let required = if encrypted || timestamps { written } else { 0 };
+            (name, held.expect("commit must sync"), required)
+        });
+        // The input is already encoded. Only a timestamp or encryption
+        // needs a separate output, never a second copy of that output.
+        eprintln!("commit buffers (mode, held at sync, required): {samples:?}");
+        for (name, held, required) in samples {
+            assert!(held <= required + 4096, "{name}: {samples:?}");
+        }
     }
 
     #[test]
@@ -5663,7 +5768,7 @@ mod tests {
     #[test]
     fn short_batch_writes_never_sync_and_success_syncs_once() {
         let operations = [Mutation::Delete { id: 1 }, Mutation::Delete { id: 2 }];
-        let frame = format::batch_frame(1, &operations, 32);
+        let frame = format::FrameWriter::bare(1).batch(0, &operations, 32, None);
         for cut in 0..frame.len() {
             let mut writer = FailingWriter {
                 bytes: Cursor::new(Vec::new()),

@@ -72,8 +72,8 @@ pub(crate) fn enable_temporal(
         while let Some(frame) = format::next_frame(&mut file, &header, offset)? {
             offset += frame.disk.len() as u64;
             match &cipher {
-                Some(cipher) => put(output, &cipher.seal_frame(&frame.plain)?)?,
-                None => put(output, &frame.plain)?,
+                Some(cipher) => put(output, &cipher.seal_frame(frame.plain())?)?,
+                None => put(output, frame.plain())?,
             }
         }
         Ok(())

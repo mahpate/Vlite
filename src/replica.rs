@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 #[cfg(test)]
 pub(crate) mod apply_phases;
 
-/// Replication progress. `lag` is `primary_head - applied_sequence` as of the
-/// newest segment seen; it is zero until a primary head is known.
+/// Replication progress. `lag` is `primary_head - applied_sequence`. Only
+/// accepted segments update the primary head; lag starts at zero on reopen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReplicaStatus {
     pub lineage: u64,
@@ -55,6 +55,7 @@ impl ReplicaFollower {
                 "bootstrap segment must start at revision 0",
             ));
         }
+        Self::check_range(segment)?;
         let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
         let written = file
             .write_all(&segment.header)
@@ -63,7 +64,7 @@ impl ReplicaFollower {
         drop(file);
         let opened = written
             .map_err(Error::from)
-            .and_then(|()| Self::open(path, key))
+            .and_then(|()| Self::open_complete(path, key))
             .and_then(|follower| {
                 if follower.db.sequence == segment.last_sequence
                     && follower.db.lineage == Some(segment.lineage)
@@ -75,7 +76,7 @@ impl ReplicaFollower {
             });
         match opened {
             Ok(mut follower) => {
-                follower.primary_head = segment.head_sequence.max(segment.last_sequence);
+                follower.primary_head = segment.head_sequence;
                 Ok(follower)
             }
             Err(error) => {
@@ -95,16 +96,21 @@ impl ReplicaFollower {
     /// segment is synced before it is acknowledged.
     pub fn open(path: impl AsRef<Path>, key: Option<&EncryptionKey>) -> Result<Self> {
         let path = path.as_ref();
-        let db = match Database::open_inner(path, key) {
+        match Self::open_complete(path, key) {
             Err(Error::IncompleteTail { .. }) => {
                 match key {
                     Some(key) => Database::discard_incomplete_tail_encrypted(path, key)?,
                     None => Database::discard_incomplete_tail(path)?,
                 };
-                Database::open_inner(path, key)?
+                Self::open_complete(path, key)
             }
-            other => other?,
-        };
+            other => other,
+        }
+    }
+
+    // A newly received bootstrap must be complete, never repaired as a crashed apply.
+    fn open_complete(path: &Path, key: Option<&EncryptionKey>) -> Result<Self> {
+        let db = Database::open_inner(path, key)?;
         db.ensure_all_resident()?;
         if db.lineage.is_none() {
             return Err(Error::ChangeFeedRequiresUpgrade);
@@ -149,6 +155,7 @@ impl ReplicaFollower {
             self.db
                 .replica_extend(&segment.frames, segment.last_sequence, self.key.as_ref())?;
         }
+        self.primary_head = self.primary_head.max(segment.head_sequence);
         Ok(self.status())
     }
 
@@ -167,12 +174,12 @@ impl ReplicaFollower {
                 self.key.as_ref(),
             )?;
         }
+        self.primary_head = self.primary_head.max(segment.head_sequence);
         Ok(self)
     }
 
-    /// `apply`'s checks of `segment` against this follower; records its
-    /// primary head and tells whether it carries commits to append.
-    fn admit(&mut self, segment: &LogSegment) -> Result<bool> {
+    /// Checks the segment without publishing its head until replay succeeds.
+    fn admit(&self, segment: &LogSegment) -> Result<bool> {
         let lineage = self.db.lineage.ok_or(Error::ChangeFeedRequiresUpgrade)?;
         if segment.lineage != lineage {
             return Err(Error::ReplicaDiverged("segment is from another lineage"));
@@ -182,8 +189,8 @@ impl ReplicaFollower {
                 "segment does not continue from the applied revision",
             ));
         }
+        Self::check_range(segment)?;
         self.check_header(&segment.header)?;
-        self.primary_head = self.primary_head.max(segment.head_sequence);
         Ok(!segment.is_empty())
     }
 
@@ -225,12 +232,25 @@ impl ReplicaFollower {
         self.db
     }
 
+    fn check_range(segment: &LogSegment) -> Result<()> {
+        if segment.last_sequence < segment.base_sequence
+            || segment.last_sequence > segment.head_sequence
+        {
+            return Err(Error::ReplicaDiverged("invalid segment revision range"));
+        }
+        if segment.is_empty() != segment.frames.is_empty() {
+            return Err(Error::ReplicaDiverged(
+                "segment frames disagree with its revision range",
+            ));
+        }
+        Ok(())
+    }
+
     fn check_header(&self, header: &[u8]) -> Result<()> {
-        use std::io::{Read, Seek, SeekFrom};
         let mut file = &self.db.file;
-        let mut current = vec![0u8; header.len()];
-        file.seek(SeekFrom::Start(0))?;
-        if file.read_exact(&mut current).is_err() || current != header {
+        let current =
+            crate::format::read_log_header_with(&mut file, None, self.db.cipher.as_ref())?;
+        if current.raw != header {
             return Err(Error::ReplicaDiverged(
                 "segment header differs from follower",
             ));
@@ -275,6 +295,7 @@ mod tests {
         // Both pass every check before the append and fail its replay.
         let mut beyond = next.clone();
         beyond.last_sequence += 1;
+        beyond.head_sequence = beyond.last_sequence;
         let mut tampered = next.clone();
         *tampered.frames.last_mut().unwrap() ^= 1;
         for failing in [&beyond, &tampered] {

@@ -10,8 +10,9 @@
 //! snapshot spread over many frames is loaded body by body, so no reader
 //! holds the decoded snapshot beside the state built from it.
 //!
-//! These are regression guards for that accounting, not fail-first
-//! tests. The counts exclude allocator headers and size-class rounding,
+//! The record and batch writers and the shared frame reader are also
+//! measured on plain, noncompact logs.
+//! The counts exclude allocator headers and size-class rounding,
 //! reported as the most live blocks; the record index bound relies on the
 //! node layout and minimum fill of the standard library's `BTreeMap`,
 //! which a toolchain may change, failing these guards.
@@ -112,6 +113,266 @@ fn held_alone<T>(value: T) -> isize {
     let ((), used) = measured(move || drop(value));
     assert_eq!(used.peak, 0, "dropping allocated: {used:?}");
     -used.retained
+}
+
+#[test]
+fn browse_only_copies_the_records_it_returns() {
+    serially(|| {
+        let mut db = Database::create_in_memory(1, Default::default()).unwrap();
+        db.put(0, &[0.0], b"before cursor").unwrap();
+        db.put(9, &[1.0], b"first").unwrap();
+        db.put_with_expiry(10, &[2.0], b"expired", &Metadata::new(), Some(100))
+            .unwrap();
+        db.put_with_expiry(
+            u64::MAX,
+            &[3.0],
+            &vec![0xa5; crate::MAX_PAYLOAD_BYTES],
+            &Metadata::new(),
+            Some(101),
+        )
+        .unwrap();
+        let snapshot = db.read_snapshot().unwrap();
+        let live = measured(|| db.browse_at(Some(8), 1, 100).unwrap());
+        let pinned = measured(|| snapshot.browse_at(Some(8), 1, 100).unwrap());
+        eprintln!("browse heap: live {:?}, snapshot {:?}", live.1, pinned.1);
+        for (page, used) in [live, pinned] {
+            assert_eq!(page.hits.len(), 1);
+            assert_eq!(page.hits[0].record.payload, b"first");
+            assert_eq!(page.next_after, Some(9));
+            assert!(used.peak < 4096, "copied the lookahead record: {used:?}");
+        }
+        let (tail, used) = measured(|| {
+            snapshot
+                .browse_at(Some(8), crate::records::MAX_BROWSE_PAGE, 101)
+                .unwrap()
+        });
+        assert_eq!(tail.hits.len(), 1);
+        assert_eq!(tail.next_after, None);
+        assert!(used.peak < 4096, "reserved a full sparse page: {used:?}");
+        assert_eq!(db.browse_at(Some(8), 1, 101).unwrap().next_after, None);
+        let last = snapshot.browse_at(Some(9), 1, 100).unwrap();
+        assert_eq!(last.hits[0].id, u64::MAX);
+        assert_eq!(last.hits[0].record.payload.len(), crate::MAX_PAYLOAD_BYTES);
+        assert_eq!(last.next_after, None);
+        assert!(
+            db.browse_at(Some(u64::MAX), 1, 100)
+                .unwrap()
+                .hits
+                .is_empty()
+        );
+    });
+}
+
+#[test]
+fn record_and_batch_encoders_allocate_only_the_final_frame() {
+    fn encode(build: impl FnOnce() -> Vec<u8>) -> (usize, Use) {
+        let (frame, used) = measured(build);
+        (frame.len(), used)
+    }
+
+    serially(|| {
+        let mut record = crate::Record {
+            vector: vec![1.0, -0.0],
+            payload: vec![0x5a; crate::MAX_PAYLOAD_BYTES],
+            metadata: Metadata::new(),
+        };
+        let plain = encode(|| format::frame(1, 1, Some(&record)));
+        record
+            .metadata
+            .insert("tag".into(), MetadataValue::String("x".repeat(4096)));
+        let tagged = encode(|| format::record_frame(1, 2, 1, Some(&record)));
+        let expiry = encode(|| format::record_frame_v5(1, 2, 1, &record, Some(FAR)));
+        let writer = format::FrameWriter::bare(1);
+        let metadata = encode(|| writer.metadata(2, 1, &record.metadata));
+        let body_bytes = 16 + format::record_body_len(&record) as usize;
+        let rows = [Mutation::PutWithMetadata {
+            id: 1,
+            vector: record.vector,
+            payload: record.payload,
+            metadata: record.metadata,
+        }];
+        let marker = ImportMarker {
+            job: 1,
+            chunk: 1,
+            rows_committed: 1,
+            rows_skipped: 0,
+            flags: 0,
+            digest: format::import_digest(&rows, 0),
+        };
+        let batch = encode(|| writer.batch(0, &rows, body_bytes, None));
+        let import = encode(|| writer.batch(2, &rows, body_bytes, Some(&marker)));
+        let samples = [
+            ("plain", plain),
+            ("tagged", tagged),
+            ("expiry", expiry),
+            ("metadata", metadata),
+            ("batch", batch),
+            ("import", import),
+        ];
+        eprintln!("encoded bytes and heap use: {samples:?}");
+        for (name, (len, used)) in samples {
+            assert_eq!(used.peak, len as isize, "{name}: {used:?}");
+        }
+    });
+}
+
+#[test]
+fn import_retries_and_refusals_do_not_stage_the_submitted_rows() {
+    use crate::{MAX_BATCH_BYTES, MAX_PAYLOAD_BYTES};
+
+    serially(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::create(dir.path().join("import.vlite"), 2).unwrap();
+        let skip = InvalidRowPolicy::SkipInvalid;
+        // The payloads alone fill the limit; their entry headers put it over.
+        let mut rows = vec![
+            Mutation::Put {
+                id: 1,
+                vector: vec![1.0, -0.0],
+                payload: vec![0x5a; MAX_PAYLOAD_BYTES],
+            };
+            MAX_BATCH_BYTES / MAX_PAYLOAD_BYTES
+        ];
+        let first = &rows[..4];
+        db.import_chunk(1, 1, first, POLICY).unwrap();
+        let (retry, valid) = measured(|| db.import_chunk(1, 1, first, POLICY));
+        assert_eq!(retry.unwrap().outcome, ImportChunkOutcome::AlreadyCommitted);
+        let (result, oversized) = measured(|| db.import_chunk(1, 2, &rows, POLICY));
+        assert!(matches!(result, Err(Error::BatchTooLarge)));
+
+        let last = rows.len();
+        rows.push(Mutation::Put {
+            id: 2,
+            vector: vec![1.0, 2.0],
+            payload: vec![0xa5; MAX_PAYLOAD_BYTES + 1],
+        });
+        let (report, rejected) = measured(|| db.import_chunk(1, 2, &rows, POLICY));
+        assert_eq!(report.unwrap().outcome, ImportChunkOutcome::Rejected);
+        let (result, mixed) = measured(|| db.import_chunk(1, 2, &rows, skip));
+        assert!(matches!(result, Err(Error::BatchTooLarge)));
+        assert!(matches!(
+            db.import_chunk(1, 1, &rows, skip),
+            Err(Error::ImportConflict(_))
+        ));
+        assert_eq!(db.sequence, 1);
+        let (report, skipped) = measured(|| db.import_chunk(1, 2, &rows[last..], skip));
+        assert_eq!(report.unwrap().rows_skipped, 1);
+        let (retry, invalid) = measured(|| db.import_chunk(1, 2, &rows[last..], skip));
+        assert_eq!(retry.unwrap().outcome, ImportChunkOutcome::AlreadyCommitted);
+        assert_eq!(db.sequence, 2);
+
+        let samples = [valid, oversized, rejected, mixed, skipped, invalid];
+        eprintln!("import retry, oversized, rejected, mixed, skip, skip retry: {samples:?}");
+        for used in samples {
+            assert!(used.peak <= 16 * 1024, "{used:?}");
+        }
+    });
+}
+
+#[test]
+fn plaintext_timestamps_do_not_need_a_second_frame_buffer() {
+    serially(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("anchored.vlite");
+        let options = CreateOptions {
+            commit_timestamps: true,
+            ..CreateOptions::default()
+        };
+        let mut db = Database::create_with_options(&path, 2, options).unwrap();
+        let mut now = 1000;
+        db.set_commit_clock(Box::new(move || {
+            now += 1;
+            now
+        }));
+        let payload = vec![0x5a; crate::MAX_PAYLOAD_BYTES];
+        let metadata = Metadata::from([("k".into(), MetadataValue::Integer(42))]);
+        let ((), put) = measured(|| {
+            db.put_with_metadata(1, &[1.0, 2.0], &payload, &metadata)
+                .unwrap()
+        });
+        // Deletes isolate the batch output from any resident payload copies.
+        let deletes = vec![Mutation::Delete { id: 2 }; MAX_BATCH_OPERATIONS];
+        let ((), batch) = measured(|| db.write_batch(&deletes).unwrap());
+        db.close().unwrap();
+        let reopened = Database::open_read_only(&path).unwrap();
+        assert_eq!(reopened.commit_times, [(1, 1001), (2, 1002)]);
+        assert_eq!(reopened.len(), 1);
+        assert!(reopened.get(1).unwrap().unwrap().payload == payload);
+
+        // The put also allocates the copy kept by the database.
+        eprintln!("timestamped writes: put {put:?}, batch {batch:?}");
+        assert!(put.peak <= 2 * payload.len() as isize + 4096, "put {put:?}");
+        assert!(
+            batch.peak <= 16 * deletes.len() as isize + 4096,
+            "batch {batch:?}"
+        );
+    });
+}
+
+#[test]
+fn resumed_feeds_do_not_copy_consumed_vectors_or_payloads() {
+    use crate::changes::{GraphEventSet, GraphFeedCursor, read_graph_changes};
+
+    serially(|| {
+        let mut record = crate::Record {
+            vector: vec![1.0; 4096],
+            payload: vec![0x5a; crate::MAX_PAYLOAD_BYTES],
+            metadata: Metadata::new(),
+        };
+        let plain = format::frame(1, 1, Some(&record));
+        let plain_entry = 16 + format::record_body_len(&record) as usize;
+        record
+            .metadata
+            .insert("k".into(), MetadataValue::Integer(3));
+        let tagged = format::frame(1, 1, Some(&record));
+        let tagged_entry = 16 + format::record_body_len(&record) as usize;
+        let expiring = format::record_frame_v5(1, 0, 1, &record, Some(FAR));
+        let operations = [
+            Mutation::Put {
+                id: 1,
+                vector: record.vector.clone(),
+                payload: record.payload.clone(),
+            },
+            Mutation::PutWithMetadata {
+                id: 2,
+                vector: record.vector,
+                payload: record.payload,
+                metadata: record.metadata,
+            },
+        ];
+        let batch =
+            format::FrameWriter::bare(1).batch(0, &operations, plain_entry + tagged_entry, None);
+        let after = FeedCursor {
+            lineage: LINEAGE,
+            sequence: 1,
+        };
+        let ttl = GraphEventSet::Ttl;
+        let graph = GraphFeedCursor::at_commit(after, ttl);
+        for frame in [plain, tagged, expiring, batch] {
+            let mut log = format::header_v5_flags(4096, LINEAGE, 0, 0, None);
+            log.extend_from_slice(&frame);
+            log.extend_from_slice(&format::frame(2, 1, None));
+            // Export verifies the same frames without building record events.
+            let (segment, raw) =
+                measured(|| logops::read_segment(&mut Cursor::new(&log), None, None, 1, 1));
+            assert_eq!(segment.unwrap().0.last_sequence, 2);
+            let (feed, ordinary) =
+                measured(|| read_changes(&mut Cursor::new(&log), None, None, &after, 1));
+            let (events, annotated) =
+                measured(|| read_graph_changes(&mut Cursor::new(&log), None, None, &graph, ttl, 1));
+            let page = feed.unwrap().0;
+            assert_eq!(page.changes.len(), 1);
+            assert_eq!(page.changes[0].kind, ChangeKind::Delete { id: 1 });
+            assert_eq!(events.unwrap().0.changes[0].change, page.changes[0]);
+            eprintln!(
+                "op {}: export {raw:?}, feed {ordinary:?}, TTL {annotated:?}",
+                frame[4]
+            );
+            for used in [ordinary, annotated] {
+                assert!(used.peak <= raw.peak + 8192, "op {}: {used:?}", frame[4]);
+            }
+        }
+    });
 }
 
 /// Record `i` under a sparse ID, scattered over `0..2^62`.
@@ -545,7 +806,41 @@ fn projected(log: &[u8], key: Option<&EncryptionKey>) -> isize {
 
 /// The bytes the buffers of `frame` hold.
 fn held_by(frame: &format::RawFrame) -> isize {
-    (frame.disk.capacity() + frame.plain.capacity()) as isize
+    (frame.disk.capacity() + frame.decrypted.as_ref().map_or(0, Vec::capacity)) as isize
+}
+
+#[test]
+fn plaintext_scans_hold_only_one_frame_beside_the_result() {
+    serially(|| {
+        let record = crate::Record {
+            vector: vec![1.0, 2.0],
+            payload: vec![0x5a; crate::MAX_PAYLOAD_BYTES],
+            metadata: Metadata::new(),
+        };
+        let frame = format::frame(1, 1, Some(&record));
+        let mut log = format::header_v5_flags(2, LINEAGE, 0, 0, None);
+        log.extend_from_slice(&frame);
+        let cursor = FeedCursor::beginning();
+        let (feed, feed_use) =
+            measured(|| read_changes(&mut Cursor::new(&log), None, None, &cursor, 1));
+        let (export, export_use) =
+            measured(|| logops::read_segment(&mut Cursor::new(&log), None, None, 0, 1));
+        let batch = feed.unwrap().0;
+        assert!(
+            matches!(&batch.changes[0].kind, ChangeKind::Put { record: r, .. } if r == &record)
+        );
+        assert_eq!(export.unwrap().0.frames, frame);
+
+        // Allow for the header and collection bookkeeping, not a second frame.
+        let limit = frame.len() as isize + 4096;
+        eprintln!(
+            "frame {} bytes, feed {feed_use:?}, export {export_use:?}",
+            frame.len()
+        );
+        for (reader, used) in [("feed", feed_use), ("export", export_use)] {
+            assert!(used.peak - used.retained <= limit, "{reader}: {used:?}");
+        }
+    });
 }
 
 /// A complete precision image of a store and a log of it followed by the
@@ -746,10 +1041,11 @@ fn readers_hold_replay_graph_state_record_indexes_and_one_frame() {
                 assert_eq!(snapshots.len(), bodies.len(), "{name}");
                 let start = snapshots[0].before;
                 let loading = snapshots.iter().map(|step| step.top()).max().unwrap() - start;
+                let buffers = if key.is_some() { 2 } else { 1 };
                 let one_body = snapshots
                     .iter()
                     .zip(&bodies)
-                    .map(|(step, body)| 2 * step.length as isize + body.peak)
+                    .map(|(step, body)| buffers * step.length as isize + body.peak)
                     .max()
                     .unwrap();
                 let loaded_at = steps.iter().position(|step| step.graph).unwrap();

@@ -91,7 +91,8 @@ fn followers_refuse_writes_and_bad_segments_leave_state_unchanged() {
     let directory = tempdir().unwrap();
     let mut primary = primary(&directory.path().join("p.vlite"));
     primary.put(1, &[1.0, 1.0], b"a").unwrap();
-    let first = primary.export_log(0, 1 << 20).unwrap();
+    primary.put(2, &[1.0, 1.0], b"b").unwrap();
+    let first = primary.export_log(0, 1).unwrap();
     let mut follower =
         ReplicaFollower::create(directory.path().join("f.vlite"), &first, None).unwrap();
     assert!(matches!(
@@ -104,9 +105,10 @@ fn followers_refuse_writes_and_bad_segments_leave_state_unchanged() {
         Err(Error::ReadOnlyReplica)
     ));
 
-    primary.put(2, &[1.0, 1.0], b"b").unwrap();
     primary.put(3, &[1.0, 1.0], b"c").unwrap();
     let good = primary.export_log(1, 1 << 20).unwrap();
+    let before = follower.status();
+    assert_eq!(before.lag, 1);
 
     // Gap: segment starting after the applied revision.
     let later = LogSegment {
@@ -128,22 +130,56 @@ fn followers_refuse_writes_and_bad_segments_leave_state_unchanged() {
     ));
     // Corrupted frame bytes fail checksum validation and roll back.
     let mut damaged = good.clone();
+    damaged.head_sequence += 1;
     let middle = damaged.frames.len() / 2;
     damaged.frames[middle] ^= 0x40;
     assert!(follower.apply(&damaged).is_err());
-    assert_eq!(follower.applied_sequence(), 1);
+    assert_eq!(follower.status(), before);
     assert_eq!(follower.db().len(), 1);
     // Truncated frame bytes also roll back.
     let mut short = good.clone();
     short.frames.truncate(short.frames.len() - 5);
     assert!(follower.apply(&short).is_err());
-    assert_eq!(follower.applied_sequence(), 1);
+    assert_eq!(follower.status(), before);
     // The file on disk is still exactly the bootstrap prefix and the good
     // segment still applies afterwards.
-    follower.apply(&good).unwrap();
+    assert_eq!(follower.apply(&good).unwrap().lag, 0);
     assert_eq!(follower.db().len(), 3);
     // Re-applying is rejected (not idempotent by design: callers resume from status).
     assert!(follower.apply(&good).is_err());
+}
+
+#[test]
+fn inconsistent_segment_progress_is_not_acknowledged() {
+    let directory = tempdir().unwrap();
+    let mut primary = primary(&directory.path().join("primary.vlite"));
+    let empty = primary.export_log(0, 1).unwrap();
+    let mut follower =
+        ReplicaFollower::create(directory.path().join("follower.vlite"), &empty, None).unwrap();
+    let before = follower.apply(&empty).unwrap();
+    primary.put(1, &[1.0, 1.0], b"one").unwrap();
+    let next = primary.export_log(0, 1).unwrap();
+
+    let mut hidden = next.clone();
+    hidden.last_sequence = hidden.base_sequence;
+    let mut missing = next.clone();
+    missing.frames.clear();
+    let mut beyond_head = next.clone();
+    beyond_head.head_sequence = beyond_head.base_sequence;
+    let bootstrap = directory.path().join("bootstrap.vlite");
+    for bad in [hidden, missing, beyond_head] {
+        assert!(matches!(
+            follower.apply(&bad),
+            Err(Error::ReplicaDiverged(_))
+        ));
+        assert_eq!(follower.status(), before);
+        assert!(matches!(
+            ReplicaFollower::create(&bootstrap, &bad, None),
+            Err(Error::ReplicaDiverged(_))
+        ));
+        assert!(!bootstrap.exists());
+    }
+    assert_eq!(follower.apply(&next).unwrap().applied_sequence, 1);
 }
 
 #[test]
@@ -208,12 +244,23 @@ fn follower_recovers_from_an_interrupted_apply_and_from_a_backup_copy() {
     primary.close().unwrap();
     maintenance::backup(&primary_path, &base).unwrap();
     let mut primary = Database::open(&primary_path).unwrap();
+    let mut bootstrap = primary.export_log(0, 1 << 20).unwrap();
     primary.put(7, &[1.0, 1.0], b"y").unwrap();
     let segment = primary.export_log(3, 1 << 20).unwrap();
 
+    // A new transfer must be complete; only an existing follower can be repaired.
+    let torn = &segment.frames[..segment.frames.len() / 2];
+    bootstrap.frames.extend_from_slice(torn);
+    let fresh = directory.path().join("fresh.vlite");
+    assert!(matches!(
+        ReplicaFollower::create(&fresh, &bootstrap, None),
+        Err(Error::IncompleteTail { .. })
+    ));
+    assert!(!fresh.exists());
+
     // Simulate a crash in the middle of an apply: partial frame at the tail.
     let mut bytes = fs::read(&base).unwrap();
-    bytes.extend_from_slice(&segment.frames[..segment.frames.len() / 2]);
+    bytes.extend_from_slice(torn);
     fs::write(&base, bytes).unwrap();
     let mut follower = ReplicaFollower::open(&base, None).unwrap();
     assert_eq!(follower.applied_sequence(), 3);
@@ -251,13 +298,16 @@ fn encrypted_replication_ships_ciphertext_and_needs_the_key() {
     assert!(!path.exists());
     let mut follower = ReplicaFollower::create(&path, &first, Some(&key)).unwrap();
     primary.put(2, &[1.0, 1.0], b"more").unwrap();
-    follower
-        .apply(
-            &primary
-                .export_log(follower.applied_sequence(), 1 << 20)
-                .unwrap(),
-        )
+    let next = primary
+        .export_log(follower.applied_sequence(), 1 << 20)
         .unwrap();
+    let mut truncated = next.clone();
+    truncated.header.pop();
+    assert!(matches!(
+        follower.apply(&truncated),
+        Err(Error::ReplicaDiverged(_))
+    ));
+    follower.apply(&next).unwrap();
     assert_eq!(follower.db().len(), 2);
     assert_eq!(
         follower.db().get(1).unwrap().unwrap().payload,

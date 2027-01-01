@@ -96,6 +96,8 @@ mod writer_authority;
 mod writer_fence;
 #[cfg(test)]
 mod writer_fence_bench;
+#[doc(hidden)]
+pub use admin::StartupSelection;
 pub use admin::{
     ServerOptions, configure_then_bind, configured_admin_router, read_token_file, selected_database,
 };
@@ -2720,11 +2722,44 @@ struct ListVectors {
     limit: Option<usize>,
 }
 
+#[derive(serde::Serialize)]
+struct VectorListItem<'a> {
+    id: String,
+    metadata: &'a crate::Metadata,
+}
+
+const VECTOR_PAGE_PREFIX: &[u8] = br#"{"items":["#;
+
+/// Write each item directly into the response. A full page stops even a
+/// heavily escaped string before it can grow the buffer past the page limit.
+struct VectorPageWriter<'a>(&'a mut Vec<u8>);
+
+impl std::io::Write for VectorPageWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        // The original budget reserves 1 KiB and counts a separator for
+        // every item, including the first (which has no comma).
+        const END: usize = VECTOR_PAGE_PREFIX.len() + 1_048_576 - 1024 - 1;
+        let end = self.0.len() + bytes.len();
+        if end > END {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        if end > self.0.capacity() {
+            self.0.reserve_exact(end.next_power_of_two() - self.0.len());
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 async fn list_vectors(
     State(service): State<Service>,
     Extension(role): Extension<admin::Role>,
     query: Result<Query<ListVectors>, QueryRejection>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
     list_in(service, role, Target::Legacy, query).await
 }
 
@@ -2733,7 +2768,7 @@ async fn collection_list_vectors(
     Extension(role): Extension<admin::Role>,
     target: Result<Path<String>, PathRejection>,
     query: Result<Query<ListVectors>, QueryRejection>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
     list_in(service, role, collection_path(target)?, query).await
 }
 
@@ -2742,7 +2777,7 @@ async fn list_in(
     role: admin::Role,
     target: Target,
     query: Result<Query<ListVectors>, QueryRejection>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
     let Query(query) = query.map_err(|error| {
         ApiError::new(StatusCode::BAD_REQUEST, "invalid_query", error.body_text())
     })?;
@@ -2762,32 +2797,42 @@ async fn list_in(
                 .resident()?
                 .range((after.map_or(Unbounded, Excluded), Unbounded))
                 .peekable();
-            let mut items = Vec::with_capacity(limit);
-            // Reserve envelope space; even maximally escaped single-record metadata fits.
-            let mut bytes = 1024usize;
+            let mut body = Vec::with_capacity(128);
+            body.extend_from_slice(VECTOR_PAGE_PREFIX);
             let mut last = None;
-            while let Some(&(&record_id, record)) = records.peek() {
-                if items.len() == limit {
+            for _ in 0..limit {
+                let Some(&(&record_id, record)) = records.peek() else {
                     break;
+                };
+                let start = body.len();
+                if last.is_some() {
+                    body.push(b',');
                 }
-                let item = json!({"id":record_id.to_string(), "metadata":record.metadata});
-                let size = serde_json::to_vec(&item).map_err(internal)?.len() + 1;
-                if bytes + size > 1_048_576 {
-                    break;
+                let item = VectorListItem {
+                    id: record_id.to_string(),
+                    metadata: &record.metadata,
+                };
+                if let Err(error) = serde_json::to_writer(VectorPageWriter(&mut body), &item) {
+                    if last.is_some()
+                        && error.io_error_kind() == Some(std::io::ErrorKind::WriteZero)
+                    {
+                        // Discard the partial item and its comma. Leave it for the next page.
+                        body.truncate(start);
+                        break;
+                    }
+                    return Err(internal(error));
                 }
-                bytes += size;
-                items.push(item);
-                last = Some(record_id);
+                last = Some(item.id);
                 records.next();
             }
-            let next_after = if records.peek().is_some() {
-                last.map(|id| id.to_string())
-            } else {
-                None
-            };
-            Ok(Json(json!({"items":items, "next_after":next_after})))
+            let next_after = records.peek().and(last);
+            body.extend_from_slice(br#"],"next_after":"#);
+            serde_json::to_writer(&mut body, &next_after).map_err(internal)?;
+            body.push(b'}');
+            Ok(body)
         })
         .await
+        .map(|body| ([(header::CONTENT_TYPE, "application/json")], body).into_response())
 }
 
 fn payload(text: &str) -> Result<Vec<u8>, ApiError> {
@@ -2899,15 +2944,8 @@ async fn info(
 /// nonce (v1–v3). The SHA-256 covers the full record content, so raw file
 /// clones that diverge fail closed. Unrelated writes never invalidate it.
 fn etag(ident: &str, collection: u16, id: u64, revision: u64, record: &Record) -> String {
-    let digest = Sha256::digest(crate::format::extended_body(
-        &record.vector,
-        &record.payload,
-        &record.metadata,
-    ));
-    format!(
-        "\"r2-{ident}-{collection}-{id}-{revision}-{}\"",
-        hex(&digest)
-    )
+    let digest = crate::format::extended_body_digest(record);
+    format!("\"r2-{ident}-{collection}-{id}-{revision}-{digest:x}\"")
 }
 
 fn current_etag(
@@ -3008,6 +3046,36 @@ async fn collection_fetch(
     fetch_in(service, role, target, id).await
 }
 
+// Keep the field order of the original serde_json::Value response.
+#[derive(serde::Serialize)]
+struct RecordResponse<'a> {
+    id: String,
+    metadata: &'a crate::Metadata,
+    #[serde(rename = "payload_base64", serialize_with = "serialize_payload")]
+    payload: &'a [u8],
+    revision: String,
+    #[serde(serialize_with = "serialize_vector")]
+    vector: &'a [f32],
+}
+
+fn serialize_payload<S: serde::Serializer>(
+    payload: &[u8],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(&base64::display::Base64Display::new(
+        payload,
+        &BASE64_STANDARD,
+    ))
+}
+
+fn serialize_vector<S: serde::Serializer>(
+    vector: &[f32],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    // Preserve the f64 number text produced by the original json! responses.
+    serializer.collect_seq(vector.iter().copied().map(f64::from))
+}
+
 async fn fetch_in(
     service: Service,
     role: admin::Role,
@@ -3015,21 +3083,42 @@ async fn fetch_in(
     id: u64,
 ) -> Result<Response, ApiError> {
     let fetched = fetch_core(&service, role, target, id).await?;
-    let body = Json(json!({
-        "id": id.to_string(),
-        "vector": fetched.record.vector,
-        "payload_base64": BASE64_STANDARD.encode(&fetched.record.payload),
-        "metadata": fetched.record.metadata,
-        "revision": fetched.revision.to_string(),
-    }));
+    let record = &fetched.record;
+    let response = RecordResponse {
+        id: id.to_string(),
+        metadata: &record.metadata,
+        payload: &record.payload,
+        revision: fetched.revision.to_string(),
+        vector: &record.vector,
+    };
+    // Reserve the exact padded base64 length plus a hint for the envelope,
+    // widened numbers and typed fields. Escaped metadata can still grow it.
+    let mut body = Vec::with_capacity(
+        128 + record.payload.len().div_ceil(3) * 4
+            + record.vector.len() * 24
+            + crate::metadata::encoded_len(&record.metadata)
+            + record.metadata.len() * 64,
+    );
+    serde_json::to_writer(&mut body, &response).map_err(internal)?;
+    // Short numbers (e.g. an all-zero vector) can leave most of the hint unused.
+    if body.capacity() > 2 * body.len() {
+        body.shrink_to_fit();
+    }
     let tag = etag(
         &service.etag_ident,
         fetched.collection,
         id,
         fetched.revision,
-        &fetched.record,
+        record,
     );
-    Ok(([(header::ETAG, tag)], body).into_response())
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::ETAG, &tag),
+        ],
+        body,
+    )
+        .into_response())
 }
 
 /// One record with its revision and resolved collection ID.
@@ -4621,6 +4710,166 @@ mod tests {
     use axum::{body::Body, http::Request};
     use std::time::Duration;
     use tower::ServiceExt;
+
+    fn peak_heap<T>(work: impl FnOnce(crate::test_globals::Session) -> T) -> (T, isize) {
+        use crate::test_globals::{LIVE, PEAK, measuring};
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let measurement = measuring();
+        let session = measurement.session();
+        session.enroll();
+        let live = LIVE.load(Relaxed);
+        let outer = PEAK.swap(live, Relaxed);
+        let result = work(session);
+        (result, PEAK.fetch_max(outer, Relaxed) - live)
+    }
+
+    #[test]
+    fn record_etag_preserves_wire_bytes_without_staging_the_body() {
+        use crate::{Metadata, MetadataValue};
+
+        let ident = "0123456789abcdef";
+        let mut record = Record {
+            vector: vec![1.0],
+            payload: Vec::new(),
+            metadata: Metadata::new(),
+        };
+        // Pin the original extended-body tags, including an empty metadata map.
+        assert_eq!(
+            etag(ident, 0, 1, 1, &record),
+            "\"r2-0123456789abcdef-0-1-1-480376c6bf738a0227f2bbf2b3506b7cde209152c0ba9a9077e5527169eb292e\""
+        );
+
+        record.vector = vec![-0.0; crate::MAX_DIMENSIONS];
+        record.vector[0] = 1.25;
+        record.payload = vec![0xa5; crate::MAX_PAYLOAD_BYTES];
+        record.metadata = Metadata::from([
+            ("text".into(), MetadataValue::String("x".repeat(4096))),
+            ("count".into(), MetadataValue::Integer(i64::MIN)),
+            ("active".into(), MetadataValue::Boolean(true)),
+            ("score".into(), MetadataValue::Float(-0.0)),
+            (
+                "point".into(),
+                MetadataValue::GeoPoint {
+                    latitude: -11.125,
+                    longitude: 64.5,
+                },
+            ),
+        ]);
+        let (tag, peak) = peak_heap(|_| etag(ident, 7, 42, 99, &record));
+        assert_eq!(
+            tag,
+            "\"r2-0123456789abcdef-7-42-99-bfc85eb290d3e53264c6f5b9854a3ab6eedc5955d0fdee785d9f86ebc6a7a6bf\""
+        );
+        eprintln!("record ETag peak heap bytes: {peak}");
+        assert!(peak < 1024, "staged the record: {peak} heap bytes");
+    }
+
+    #[test]
+    fn record_get_preserves_json_bytes_without_staging_the_vector_or_payload() {
+        use crate::{Metadata, MetadataValue};
+        use http_body_util::BodyExt;
+
+        // Count the response thread, not the worker that reads the record under the lock.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut peaks = Vec::new();
+        for (dimensions, size) in [(2, MAX_PAYLOAD_BYTES), (crate::MAX_DIMENSIONS, 0)] {
+            let mut db = Database::create_in_memory(dimensions, Default::default()).unwrap();
+            let mut vector = vec![0.1f32; dimensions];
+            vector[0] = -0.0;
+            let payload = vec![0xfb; size];
+            let metadata = Metadata::from([
+                ("n".into(), MetadataValue::Integer(i64::MIN)),
+                ("quote\"".into(), MetadataValue::String("a\nb".into())),
+            ]);
+            db.put_with_metadata(u64::MAX, &vector, &payload, &metadata)
+                .unwrap();
+            let expected = serde_json::to_vec(&json!({
+                "id": u64::MAX.to_string(),
+                "vector": vector,
+                "payload_base64": BASE64_STANDARD.encode(&payload),
+                "metadata": metadata,
+                "revision": db.revision(u64::MAX).unwrap().unwrap().to_string(),
+            }))
+            .unwrap();
+            let service = Service::new(db);
+            let (response, peak) = peak_heap(|_| {
+                runtime.block_on(fetch_in(
+                    service.clone(),
+                    admin::Role::Admin,
+                    Target::Legacy,
+                    u64::MAX,
+                ))
+            });
+            let response = response.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+            assert!(response.headers().contains_key(header::ETAG));
+            let bytes = runtime
+                .block_on(response.into_body().collect())
+                .unwrap()
+                .to_bytes();
+            assert!(
+                bytes.as_ref() == expected,
+                "{dimensions} dimensions, {size} payload bytes"
+            );
+            peaks.push((bytes.len(), peak));
+            runtime.block_on(service.close()).unwrap();
+        }
+        eprintln!("record GET (body, peak heap) bytes: {peaks:?}");
+        assert!(
+            peaks.iter().all(|&(_, peak)| peak < 2 * 1024 * 1024),
+            "{peaks:?}"
+        );
+    }
+
+    #[test]
+    fn record_page_does_not_stage_a_second_page_of_metadata() {
+        use http_body_util::BodyExt;
+
+        let mut db = Database::create_in_memory(1, Default::default()).unwrap();
+        let metadata = (0..15)
+            .map(|i| {
+                (
+                    format!("field{i}"),
+                    crate::MetadataValue::String("x".repeat(4000)),
+                )
+            })
+            .collect();
+        for id in 0..18 {
+            db.put_with_metadata(id, &[1.0], b"", &metadata).unwrap();
+        }
+        let app = router(Service::new(db));
+        let request = Request::builder()
+            .uri("/v1/vectors?limit=100")
+            .body(Body::empty())
+            .unwrap();
+        // Count both the database worker and the thread sending the response.
+        let (bytes, peak) = peak_heap(|session| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .on_thread_start(move || session.enroll())
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let response = app.oneshot(request).await.unwrap();
+                    assert_eq!(response.status(), StatusCode::OK);
+                    assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+                    response.into_body().collect().await.unwrap().to_bytes()
+                })
+        });
+        let page: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(page["items"].as_array().unwrap().len(), 17);
+        assert_eq!(page["next_after"], "16");
+        eprintln!(
+            "record page: {} body bytes, {peak} peak heap bytes",
+            bytes.len()
+        );
+        assert!(peak < 2 * 1024 * 1024, "page assembly used {peak} bytes");
+    }
 
     #[test]
     fn signed_in_user_grants_are_not_api_raw_access_credentials() {

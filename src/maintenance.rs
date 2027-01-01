@@ -915,10 +915,10 @@ fn write_v4(output: &mut File, loaded: &format::Loaded, lineage: u64) -> Result<
     let registry = import::Registry::from_markers(&loaded.imports);
     for (job, state) in registry.open_jobs() {
         let marker = import::snapshot_marker(job, state);
-        output.write_all(&format::batch_frame_v4(
-            next()?,
+        output.write_all(&format::FrameWriter::bare(next()?).batch(
             state.collection,
             &[],
+            0,
             Some(&marker),
         ))?;
     }
@@ -1429,10 +1429,10 @@ pub(crate) fn write_v5_image(
     // A precision image restated the whole registry instead.
     for (job, state) in registry.open_jobs().filter(|_| !precise) {
         let marker = import::snapshot_marker(job, state);
-        output.write_all(&format::batch_frame_v4(
-            next(floor)?,
+        output.write_all(&format::FrameWriter::bare(next(floor)?).batch(
             state.collection,
             &[],
+            0,
             Some(&marker),
         ))?;
     }
@@ -1871,10 +1871,10 @@ mod tests {
         let registry = import::Registry::from_markers(&loaded.imports);
         for (job, state) in registry.open_jobs() {
             let marker = import::snapshot_marker(job, state);
-            bytes.extend(seal(format::batch_frame_v4(
-                floor,
+            bytes.extend(seal(format::FrameWriter::bare(floor).batch(
                 state.collection,
                 &[],
+                0,
                 Some(&marker),
             )));
         }

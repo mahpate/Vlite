@@ -412,9 +412,7 @@ fn stage(
 
     // Check the bytes we actually compact, not just the source before
     // copying. Unlike Verify, a preview must never write a sidecar.
-    let verification = maintenance::verify(&frozen)
-        .map_err(|_| invalid("backup failed validation; verify the selected backup"))?;
-    let detail = maintenance::inspect_detail(&frozen)
+    let (verification, detail) = maintenance::verify_summary(&frozen, None)
         .map_err(|_| invalid("backup failed validation; verify the selected backup"))?;
     let fresh = manifest_json(name, now_ms(), &verification, &detail);
     if let Some(message) = manifest_mismatch(&manifest, &fresh) {

@@ -36,8 +36,8 @@ fn raw(sequence: u64, graph: u16, entries: Vec<GraphEntry>) -> format::RawFrame 
         sequence,
         id: reclaim_count(&body),
         count: body.entries.len() as u32,
-        disk: Vec::new(),
-        plain,
+        disk: plain,
+        decrypted: None,
     }
 }
 

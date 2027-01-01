@@ -1,14 +1,8 @@
 use super::*;
-use crate::changes::{Change, ChangeKind, FeedCursor};
+use crate::changes::{Change, ChangeBatch, ChangeKind, DEFAULT_FEED_BATCH, FeedCursor};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
-use std::{
-    collections::BTreeMap,
-    path::PathBuf,
-    sync::atomic::{AtomicBool, Ordering},
-    thread,
-    time::Duration,
-};
+use std::{collections::BTreeMap, path::PathBuf, sync::mpsc, thread, time::Duration};
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -36,24 +30,28 @@ struct Persisted {
     deliveries: BTreeMap<String, Delivery>,
 }
 
+#[derive(Default)]
 pub(super) struct Dispatcher {
     directory: Mutex<Option<PathBuf>>,
     state: Mutex<Persisted>,
-    cursor: Mutex<Option<FeedCursor>>,
-    stopping: Arc<AtomicBool>,
-    worker: Mutex<Option<thread::JoinHandle<()>>>,
+    worker: Mutex<Option<Worker>>,
 }
-impl Default for Dispatcher {
-    fn default() -> Self {
-        Self {
-            directory: Mutex::new(None),
-            state: Mutex::new(Persisted::default()),
-            cursor: Mutex::new(None),
-            stopping: Arc::new(AtomicBool::new(false)),
-            worker: Mutex::new(None),
-        }
+
+struct Worker {
+    stop: mpsc::Sender<()>,
+    thread: thread::JoinHandle<()>,
+}
+
+impl Worker {
+    fn stop(self) -> std::io::Result<()> {
+        // Disconnecting wakes both the idle poll and any delivery backoff.
+        drop(self.stop);
+        self.thread
+            .join()
+            .map_err(|_| std::io::Error::other("webhook dispatcher panicked"))
     }
 }
+
 impl Dispatcher {
     pub(super) fn configure(
         self: &Arc<Self>,
@@ -63,6 +61,15 @@ impl Dispatcher {
         let Some(directory) = directory else {
             return Ok(());
         };
+        // Routers built over one Service share a dispatcher. Retire the old
+        // cursor owner before changing its directory or subscription set.
+        let mut worker = self
+            .worker
+            .lock()
+            .map_err(|_| std::io::Error::other("webhook lock poisoned"))?;
+        if let Some(previous) = worker.take() {
+            previous.stop()?;
+        }
         *self
             .directory
             .lock()
@@ -78,22 +85,13 @@ impl Dispatcher {
             .state
             .lock()
             .map_err(|_| std::io::Error::other("webhook lock poisoned"))? = loaded;
-        let cursor_path = directory.join("webhooks.cursor");
-        *self
-            .cursor
-            .lock()
-            .map_err(|_| std::io::Error::other("webhook lock poisoned"))? =
-            FeedCursor::load(cursor_path)
-                .map_err(|e| std::io::Error::other(format!("invalid webhook cursor: {e}")))?;
+        let progress = Progress::load(directory.join("webhooks.cursor"))?;
         let this = self.clone();
-        let stop = self.stopping.clone();
-        let worker = thread::Builder::new()
+        let (stop, stopped) = mpsc::channel();
+        let thread = thread::Builder::new()
             .name("vlite-webhooks".into())
-            .spawn(move || run_dispatcher(this, service, stop))?;
-        *self
-            .worker
-            .lock()
-            .map_err(|_| std::io::Error::other("webhook lock poisoned"))? = Some(worker);
+            .spawn(move || run_dispatcher(this, service, progress, stopped))?;
+        *worker = Some(Worker { stop, thread });
         Ok(())
     }
     fn persist(&self) -> Result<(), ApiError> {
@@ -120,11 +118,14 @@ impl Dispatcher {
         Ok(self.state.lock().map_err(internal)?.subscriptions.len())
     }
     pub(super) fn shutdown(&self) {
-        self.stopping.store(true, Ordering::Release);
-        if let Ok(mut worker) = self.worker.lock()
-            && let Some(worker) = worker.take()
+        let mut worker = self
+            .worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(worker) = worker.take()
+            && let Err(error) = worker.stop()
         {
-            let _ = worker.join();
+            super::logs::stderr("error", "webhooks", error.to_string());
         }
     }
 }
@@ -405,7 +406,69 @@ fn event_json(change: &Change) -> Value {
     };
     json!({"sequence":change.sequence.to_string(),"ordinal":change.ordinal,"collection":change.collection,"committed_at_ms":change.committed_at_ms,"change":body})
 }
-fn run_dispatcher(dispatcher: Arc<Dispatcher>, service: Service, stopping: Arc<AtomicBool>) {
+
+/// Only the dispatcher thread advances this position. A failed checkpoint
+/// must still be retried when the database is idle.
+struct Progress {
+    path: PathBuf,
+    cursor: Option<FeedCursor>,
+    unsaved: bool,
+}
+
+impl Progress {
+    fn load(path: PathBuf) -> std::io::Result<Self> {
+        let cursor = FeedCursor::load(&path)
+            .map_err(|e| std::io::Error::other(format!("invalid webhook cursor: {e}")))?;
+        Ok(Self {
+            path,
+            cursor,
+            unsaved: false,
+        })
+    }
+
+    fn poll(&self, database: &Database) -> crate::Result<Option<ChangeBatch>> {
+        let head = database.feed_cursor()?;
+        if self.cursor == Some(head) {
+            return Ok(None);
+        }
+        // A first checkpoint still needs the feed's durability sync. Never
+        // reset a lagging or foreign cursor to the in-memory head.
+        database
+            .changes_after(&self.cursor.unwrap_or(head), DEFAULT_FEED_BATCH)
+            .map(Some)
+    }
+
+    fn advance(&mut self, next: FeedCursor) {
+        self.cursor = Some(next);
+        let result = next.save(&self.path);
+        if !self.unsaved
+            && let Err(error) = &result
+        {
+            super::logs::stderr(
+                "error",
+                "webhooks",
+                json!({"event":"webhook_cursor_save_failed","message":error.to_string()})
+                    .to_string(),
+            );
+        }
+        self.unsaved = result.is_err();
+    }
+
+    fn retry_save(&mut self) {
+        if self.unsaved
+            && let Some(cursor) = self.cursor
+        {
+            self.advance(cursor);
+        }
+    }
+}
+
+fn run_dispatcher(
+    dispatcher: Arc<Dispatcher>,
+    service: Service,
+    mut progress: Progress,
+    stopped: mpsc::Receiver<()>,
+) {
     // Events are delivered as the administrator would see them: a reserved
     // resource is never delivered, whoever subscribed.
     let scope = service.scope(admin::Role::Admin);
@@ -417,63 +480,49 @@ fn run_dispatcher(dispatcher: Arc<Dispatcher>, service: Service, stopping: Arc<A
         Ok(c) => c,
         Err(_) => return,
     };
-    while !stopping.load(Ordering::Acquire) {
-        thread::sleep(Duration::from_millis(500));
-        if stopping.load(Ordering::Acquire) {
-            break;
-        }
-        let current = dispatcher.cursor.lock().ok().and_then(|cursor| *cursor);
-        let (cursor, batch) = {
+    let stopping = |delay| {
+        !matches!(
+            stopped.recv_timeout(delay),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        )
+    };
+    let mut read_failed = false;
+    while !stopping(Duration::from_millis(500)) {
+        progress.retry_save();
+        let batch = {
             let Ok(owner) = service.database.read() else {
                 continue;
             };
             let Some(database) = owner.as_ref() else {
                 break;
             };
-            let cursor = match current {
-                Some(cursor) => cursor,
-                None => match database.feed_cursor() {
-                    Ok(cursor) => cursor,
-                    Err(_) => continue,
-                },
-            };
-            match database.changes_after(&cursor, 1000) {
-                Ok(mut batch) => {
-                    batch
-                        .changes
-                        .retain_mut(|change| scope.retain_feed_change(change));
-                    (cursor, batch)
+            progress.poll(database)
+        };
+        let mut batch = match batch {
+            Ok(batch) => {
+                read_failed = false;
+                let Some(batch) = batch else { continue };
+                batch
+            }
+            Err(Error::ChangeFeedRequiresUpgrade) => continue,
+            Err(error) => {
+                if !read_failed {
+                    super::logs::stderr(
+                        "error",
+                        "webhooks",
+                        json!({"event":"webhook_feed_read_failed","code":ApiError::from(error).code})
+                            .to_string(),
+                    );
+                    read_failed = true;
                 }
-                Err(_) => continue,
+                continue;
             }
         };
-        if current.is_none() {
-            if let Ok(mut saved) = dispatcher.cursor.lock() {
-                *saved = Some(cursor);
-            }
-            if let Some(path) = dispatcher
-                .directory
-                .lock()
-                .ok()
-                .and_then(|d| d.clone())
-                .map(|d| d.join("webhooks.cursor"))
-            {
-                let _ = cursor.save(path);
-            }
-        }
+        batch
+            .changes
+            .retain_mut(|change| scope.retain_feed_change(change));
         if batch.changes.is_empty() {
-            if let Ok(mut saved) = dispatcher.cursor.lock() {
-                *saved = Some(batch.next);
-            }
-            if let Some(path) = dispatcher
-                .directory
-                .lock()
-                .ok()
-                .and_then(|d| d.clone())
-                .map(|d| d.join("webhooks.cursor"))
-            {
-                let _ = batch.next.save(path);
-            }
+            progress.advance(batch.next);
             continue;
         }
         let subscriptions = dispatcher
@@ -503,9 +552,11 @@ fn run_dispatcher(dispatcher: Arc<Dispatcher>, service: Service, stopping: Arc<A
             let mut delivered = false;
             let mut attempts = 0u64;
             let mut last_error = String::new();
-            for attempt in 0..5 {
-                if stopping.load(Ordering::Acquire) {
-                    complete = false;
+            for delay in [0, 1, 2, 4, 8] {
+                if stopping(Duration::from_secs(delay)) {
+                    if attempts == 0 {
+                        return;
+                    }
                     break;
                 }
                 attempts = attempts.saturating_add(1);
@@ -532,9 +583,6 @@ fn run_dispatcher(dispatcher: Arc<Dispatcher>, service: Service, stopping: Arc<A
                         }
                     }
                 }
-                if attempt < 4 {
-                    thread::sleep(Duration::from_secs(1u64 << attempt));
-                }
             }
             if let Ok(mut state) = dispatcher.state.lock()
                 && let Some(delivery) = state.deliveries.get_mut(&sub.id)
@@ -554,20 +602,8 @@ fn run_dispatcher(dispatcher: Arc<Dispatcher>, service: Service, stopping: Arc<A
             }
         }
         if complete {
-            if let Ok(mut saved) = dispatcher.cursor.lock() {
-                *saved = Some(batch.next);
-            }
-            if let Some(path) = dispatcher
-                .directory
-                .lock()
-                .ok()
-                .and_then(|d| d.clone())
-                .map(|d| d.join("webhooks.cursor"))
-            {
-                let _ = batch.next.save(path);
-            }
+            progress.advance(batch.next);
         }
-        let _ = cursor;
     }
 }
 
@@ -592,4 +628,63 @@ pub(super) fn hmac_sha256_bytes(secret: &[u8], message: &[u8]) -> [u8; 32] {
     outer.extend(key.iter().map(|byte| byte ^ 0x5c));
     outer.extend_from_slice(&inner);
     sha2::Sha256::digest(outer).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_checkpoint_retries_at_head_without_replaying_or_skipping_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("webhooks.cursor");
+        let mut progress = Progress::load(path.clone()).unwrap();
+        let mut db = Database::create(dir.path().join("data.vlite"), 1).unwrap();
+        db.put(1, &[1.0], b"history").unwrap();
+        let initial = progress.poll(&db).unwrap().unwrap();
+        assert!(initial.changes.is_empty());
+        assert_eq!(db.unsynced_commits(), 0);
+
+        let blocked = dir.path().join("webhooks.cursor.tmp");
+        std::fs::create_dir(&blocked).unwrap();
+        progress.advance(initial.next);
+        assert!(!path.exists());
+        assert!(progress.poll(&db).unwrap().is_none());
+        std::fs::remove_dir(blocked).unwrap();
+        progress.retry_save();
+        assert_eq!(FeedCursor::load(&path).unwrap(), Some(initial.next));
+
+        db.put(2, &[2.0], b"new").unwrap();
+        let batch = progress.poll(&db).unwrap().unwrap();
+        assert_eq!(batch.changes.len(), 1);
+        assert_eq!(batch.next, db.feed_cursor().unwrap());
+        assert_eq!(FeedCursor::load(&path).unwrap(), Some(initial.next));
+    }
+
+    #[test]
+    fn only_an_exact_cursor_match_is_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("webhooks.cursor");
+        let db = Database::create(dir.path().join("data.vlite"), 1).unwrap();
+        let head = db.feed_cursor().unwrap();
+        let foreign = FeedCursor {
+            lineage: if head.lineage == 1 { 2 } else { 1 },
+            ..head
+        };
+        foreign.save(&path).unwrap();
+        assert!(matches!(
+            Progress::load(path.clone()).unwrap().poll(&db),
+            Err(Error::CursorCompacted { .. })
+        ));
+        let ahead = FeedCursor {
+            sequence: 1,
+            ..head
+        };
+        ahead.save(&path).unwrap();
+        assert!(matches!(
+            Progress::load(path.clone()).unwrap().poll(&db),
+            Err(Error::CursorAhead { .. })
+        ));
+        assert_eq!(FeedCursor::load(path).unwrap(), Some(ahead));
+    }
 }

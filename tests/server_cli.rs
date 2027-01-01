@@ -30,7 +30,7 @@ impl Server {
         path: &Path,
         file: bool,
         options: &[&str],
-        providers_env: Option<&Path>,
+        file_env: Option<(&str, &Path)>,
     ) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_vlite-server"));
         command
@@ -40,8 +40,8 @@ impl Server {
             .env_remove("VLITE_AUTH_TOKEN")
             .env_remove("VLITE_AUTH_TOKEN_FILE");
         command.env_remove("VLITE_PROVIDERS_FILE");
-        if let Some(providers_file) = providers_env {
-            command.env("VLITE_PROVIDERS_FILE", providers_file);
+        if let Some((variable, value)) = file_env {
+            command.env(variable, value);
         }
         if file {
             let token = path.with_extension("token");
@@ -81,7 +81,8 @@ fn providers_environment_file_is_honored_and_flag_takes_precedence() {
     let config = directory.path().join("providers.json");
     let broken = directory.path().join("missing.json");
     std::fs::write(&config, r#"{"aliases":[],"bindings":[]}"#).unwrap();
-    let server = Server::start_with_options_env(&path, false, &[], Some(&config));
+    let server =
+        Server::start_with_options_env(&path, false, &[], Some(("VLITE_PROVIDERS_FILE", &config)));
     assert_eq!(server.request("GET", "/ready", Value::Null).0, 200);
     drop(server);
 
@@ -89,7 +90,7 @@ fn providers_environment_file_is_honored_and_flag_takes_precedence() {
         &path,
         false,
         &["--providers-file", config.to_str().unwrap()],
-        Some(&broken),
+        Some(("VLITE_PROVIDERS_FILE", &broken)),
     );
     assert_eq!(server.request("GET", "/ready", Value::Null).0, 200);
 }
@@ -668,6 +669,55 @@ fn real_http_acknowledged_data_survives_process_termination_and_restart() {
     );
     drop(server);
     assert_eq!(std::fs::read(path).unwrap(), bytes);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn local_backup_reuses_the_verified_snapshot_for_inspection_and_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("live.vlite");
+    // V3 has no change feed, so the webhook poller cannot add a live-log scan.
+    let mut db = vlite::Database::create_with_format(&path, 2, vlite::FormatVersion::V3).unwrap();
+    db.put(1, &[1.0, 2.0], &vec![7; 1 << 20]).unwrap();
+    db.close().unwrap();
+    let bytes = path.metadata().unwrap().len();
+    let admin = dir.path().join("admin");
+    let server =
+        Server::start_with_options_env(&path, false, &[], Some(("VLITE_ADMIN_DIR", &admin)));
+    // Count logical reads in the isolated child, independent of page cache and
+    // elapsed time. Allow incidental I/O, but not another full traversal.
+    let reads = || {
+        std::fs::read_to_string(format!("/proc/{}/io", server.child.id()))
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("rchar: "))
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+    };
+    let before = reads();
+    let (status, backup) = server.request("POST", "/v1/admin/backups", Value::Null);
+    let created = reads();
+    assert_eq!(status, 201, "{backup}");
+    assert_eq!(backup["inspection"]["file_bytes"], bytes);
+    assert_eq!(backup["inspection"]["live_records"], 1);
+    assert_eq!(backup["manifest"]["bytes"], bytes);
+    let name = backup["name"].as_str().unwrap();
+    let uri = format!("/v1/admin/backups/{name}/verify");
+    let (status, verified) = server.request("POST", &uri, Value::Null);
+    let checked = reads();
+    assert_eq!(status, 200, "{verified}");
+    assert_eq!(verified["manifest"]["crc32"], backup["manifest"]["crc32"]);
+    assert!(
+        created - before < 4 * bytes,
+        "only copy, replay and CRC: {} bytes read for {bytes}",
+        created - before
+    );
+    assert!(
+        checked - created < 3 * bytes,
+        "only replay and CRC: {} bytes read for {bytes}",
+        checked - created
+    );
 }
 
 #[test]

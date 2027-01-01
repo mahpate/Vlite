@@ -688,12 +688,9 @@ fn startup_roles_fail_closed_before_creation_and_selected_restore_is_opened() {
     let mut db = Database::open(&original).unwrap();
     db.put(2, &[2., 3.], b"").unwrap();
     db.close().unwrap();
-    std::fs::write(admin.join("next-startup"), "restore-startup.vlite").unwrap();
-    let child = command()
-        .env("VLITE_READ_ONLY_TOKEN", READ)
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let original_bytes = std::fs::read(&original).unwrap();
+    let marker = admin.join("next-startup");
+    std::fs::write(&marker, "restore-startup.vlite").unwrap();
     struct Child(std::process::Child);
     impl Drop for Child {
         fn drop(&mut self) {
@@ -701,15 +698,24 @@ fn startup_roles_fail_closed_before_creation_and_selected_restore_is_opened() {
             let _ = self.0.wait();
         }
     }
-    let mut child = Child(child);
-    let stdout = child.0.stdout.take().unwrap();
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut line = String::new();
-        BufReader::new(stdout).read_line(&mut line).unwrap();
-        let _ = tx.send(line);
-    });
-    let line = rx.recv_timeout(Duration::from_secs(120)).unwrap();
+    let start = || {
+        let mut child = Child(
+            command()
+                .env("VLITE_READ_ONLY_TOKEN", READ)
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let stdout = child.0.stdout.take().unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            BufReader::new(stdout).read_line(&mut line).unwrap();
+            let _ = tx.send(line);
+        });
+        (child, rx.recv_timeout(Duration::from_secs(120)).unwrap())
+    };
+    let (child, line) = start();
     let address = line.trim().strip_prefix("LISTENING http://").unwrap();
     let mut stream = TcpStream::connect(address).unwrap();
     stream
@@ -723,11 +729,30 @@ fn startup_roles_fail_closed_before_creation_and_selected_restore_is_opened() {
     assert_eq!(serde_json::from_str::<Value>(json).unwrap()["records"], 1);
     drop(child);
     assert_eq!(Database::open(&original).unwrap().len(), 2);
-    std::fs::write(admin.join("next-startup"), "../db").unwrap();
-    let failed = command()
-        .env("VLITE_READ_ONLY_TOKEN", READ)
-        .output()
-        .unwrap();
-    assert!(!failed.status.success());
-    assert!(!String::from_utf8_lossy(&failed.stdout).contains("LISTENING"));
+
+    let refused = || {
+        assert!(selected_database(&admin).is_err());
+        let (mut child, line) = start();
+        assert!(!line.contains("LISTENING"));
+        assert!(!child.0.wait().unwrap().success());
+    };
+    let intact = std::fs::read(&restored).unwrap();
+    for tail in [b"VREC", b"xxxx"] {
+        let damaged = [intact.as_slice(), tail].concat();
+        std::fs::write(&restored, &damaged).unwrap();
+        refused();
+        assert_eq!(std::fs::read(&restored).unwrap(), damaged);
+    }
+    std::fs::remove_file(&restored).unwrap();
+    refused();
+    assert!(!restored.exists(), "--create-if-missing is positional only");
+    std::fs::write(&marker, "../db").unwrap();
+    refused();
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(&marker).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("missing"), &marker).unwrap();
+        refused();
+    }
+    assert_eq!(std::fs::read(&original).unwrap(), original_bytes);
 }

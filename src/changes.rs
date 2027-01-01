@@ -445,17 +445,19 @@ pub(crate) fn read_changes_with<R: Read + Seek>(
     if cursor.lineage == 0 && cursor.sequence != 0 {
         return Err(Error::InvalidCursor("sequence requires a lineage"));
     }
-    scan(
-        file,
-        &header,
-        lineage,
-        cursor.sequence,
-        max_events.clamp(1, MAX_FEED_BATCH),
-        temporal,
-    )
+    format::with_frame_scan(file, header, cursor.sequence, |file, header| {
+        scan(
+            file,
+            &header,
+            lineage,
+            cursor.sequence,
+            max_events.clamp(1, MAX_FEED_BATCH),
+            temporal,
+        )
+    })
 }
 
-fn scan<R: Read + Seek>(
+fn scan<R: Read>(
     file: &mut R,
     header: &LogHeader,
     lineage: u64,
@@ -478,7 +480,7 @@ fn scan<R: Read + Seek>(
         header.dimensions,
         header.collection_floor,
     );
-    while let Some(frame) = format::next_checked_frame(file, header, offset, check.as_mut())? {
+    while let Some(frame) = format::read_sequential_frame(file, header, offset, check.as_mut())? {
         let at = offset;
         offset += frame.disk.len() as u64;
         // A compact image's blocks, and in a precision image the frames
@@ -490,7 +492,7 @@ fn scan<R: Read + Seek>(
         };
         if frame.operation == OP_TIME_ANCHOR {
             anchor_ms = frame
-                .plain
+                .plain()
                 .get(format::PREFIX_SIZE..format::PREFIX_SIZE + 8)
                 .map(|bytes| u64::from_le_bytes(bytes.try_into().expect("8 bytes")));
             continue;
@@ -509,7 +511,8 @@ fn scan<R: Read + Seek>(
         }
         head = head.max(frame.sequence);
         let committed_at = anchor_ms.take();
-        let events = match record_events(&frame, header, &mut collections, offset)? {
+        let emit = frame.sequence > after;
+        let events = match record_events(&frame, header, &mut collections, offset, emit)? {
             Some(events) => events,
             None => match frame.operation {
                 crate::property_graph::engine::codec::OP_GRAPH | format::OP_GRAPH_SNAPSHOT => {
@@ -534,7 +537,7 @@ fn scan<R: Read + Seek>(
                 _ => return Err(undecodable(offset)),
             },
         };
-        if frame.sequence <= after {
+        if !emit {
             continue;
         }
         if !changes.is_empty() && changes.len() + events.len() > max_events {
@@ -581,12 +584,14 @@ fn scan<R: Read + Seek>(
 /// The events of a vector or collection frame (operations 1-10 and the
 /// collection creates), `None` for any other operation. `offset` is where
 /// decoding errors are reported (the end of the frame, as the feed always
-/// reported them).
+/// reported them). Before the cursor we still check records and track
+/// collection changes, but do not need owned puts or batch mutations.
 fn record_events(
     frame: &format::RawFrame,
     header: &LogHeader,
     collections: &mut BTreeMap<u16, (String, usize)>,
     offset: u64,
+    emit: bool,
 ) -> Result<Option<Vec<(String, ChangeKind)>>> {
     let body = frame.body();
     let name_of = |collections: &BTreeMap<u16, (String, usize)>| {
@@ -601,24 +606,36 @@ fn record_events(
         .unwrap_or(0);
     let mut events = Vec::new();
     let corrupt = || undecodable(offset);
-    match frame.operation {
-        1 => {
-            let vector = format::decode_vector(&body[..frame.count as usize * 4], offset)?;
+    let mut put = |record: format::CheckedRecord<'_>, expires_at_ms| {
+        if emit {
             events.push((
                 name_of(collections),
                 ChangeKind::Put {
                     id: frame.id,
-                    record: Record {
-                        vector,
-                        payload: body[frame.count as usize * 4..].to_vec(),
-                        metadata: Metadata::new(),
-                    },
-                    expires_at_ms: None,
+                    record: record.into_record(),
+                    expires_at_ms,
                 },
             ));
         }
+    };
+    match frame.operation {
+        1 => put(
+            format::checked_put(body, frame.count as usize, offset)?,
+            None,
+        ),
+        2 | 10 if !emit => {}
         2 => events.push((name_of(collections), ChangeKind::Delete { id: frame.id })),
         3 => {
+            if !emit {
+                format::check_batch(
+                    body,
+                    frame.count as usize,
+                    dimensions,
+                    offset,
+                    header.version,
+                )?;
+                return Ok(Some(events));
+            }
             let (operations, _marker) = format::decode_batch(
                 body,
                 frame.count as usize,
@@ -661,32 +678,20 @@ fn record_events(
                 events.push((name.clone(), kind));
             }
         }
-        4 => {
-            let record = format::decode_extended(body, dimensions, offset, header.version >= 5)?;
-            events.push((
-                name_of(collections),
-                ChangeKind::Put {
-                    id: frame.id,
-                    record,
-                    expires_at_ms: None,
-                },
-            ));
-        }
+        4 => put(
+            format::checked_extended(body, dimensions, offset, header.version >= 5)?,
+            None,
+        ),
         9 => {
             if body.len() < 9 {
                 return Err(corrupt());
             }
             let expires =
                 (body[0] == 1).then(|| u64::from_le_bytes(body[1..9].try_into().expect("8 bytes")));
-            let record = format::decode_extended(&body[9..], dimensions, offset, true)?;
-            events.push((
-                name_of(collections),
-                ChangeKind::Put {
-                    id: frame.id,
-                    record,
-                    expires_at_ms: expires,
-                },
-            ));
+            put(
+                format::checked_extended(&body[9..], dimensions, offset, true)?,
+                expires,
+            );
         }
         8 => {
             let metadata = crate::metadata::decode(body).map_err(|_| corrupt())?;
@@ -769,8 +774,8 @@ fn snapshot_frames(
                 sequence,
                 id: 0,
                 count,
-                disk: plain.clone(),
-                plain,
+                disk: plain,
+                decrypted: None,
             });
         }
     }
@@ -828,13 +833,15 @@ pub(crate) fn read_graph_changes<R: Read + Seek>(
             if position.lineage == 0 && position.sequence != 0 {
                 return Err(Error::InvalidCursor("sequence requires a lineage").into());
             }
-            ttl_scan(
-                file,
-                &header,
-                lineage,
-                (position.sequence, cursor.ordinal),
-                max_events.clamp(1, MAX_FEED_BATCH),
-            )
+            format::with_frame_scan(file, header, position.sequence, |file, header| {
+                ttl_scan(
+                    file,
+                    &header,
+                    lineage,
+                    (position.sequence, cursor.ordinal),
+                    max_events.clamp(1, MAX_FEED_BATCH),
+                )
+            })
         }
     }
 }
@@ -845,7 +852,7 @@ pub(crate) fn read_graph_changes<R: Read + Seek>(
 /// ([`ttl_chunk::expand`]) and delivered by whole units, the first even
 /// above `max_events`. Once a unit does not fit, the rest of the log is
 /// only read for its head.
-fn ttl_scan<R: Read + Seek>(
+fn ttl_scan<R: Read>(
     file: &mut R,
     header: &LogHeader,
     lineage: u64,
@@ -870,7 +877,7 @@ fn ttl_scan<R: Read + Seek>(
         header.dimensions,
         header.collection_floor,
     );
-    while let Some(frame) = format::next_checked_frame(file, header, offset, check.as_mut())? {
+    while let Some(frame) = format::read_sequential_frame(file, header, offset, check.as_mut())? {
         let at = offset;
         offset += frame.disk.len() as u64;
         let supplement = if let Some(check) = &mut check {
@@ -880,7 +887,7 @@ fn ttl_scan<R: Read + Seek>(
         };
         if frame.operation == OP_TIME_ANCHOR {
             anchor_ms = frame
-                .plain
+                .plain()
                 .get(format::PREFIX_SIZE..format::PREFIX_SIZE + 8)
                 .map(|bytes| u64::from_le_bytes(bytes.try_into().expect("8 bytes")));
             continue;
@@ -916,7 +923,9 @@ fn ttl_scan<R: Read + Seek>(
         if has_more {
             continue;
         }
-        let events = match record_events(&frame, header, &mut collections, offset)? {
+        // A split cursor still needs its current commit to resume at the ordinal.
+        let emit = frame.sequence > after || (frame.sequence == after && ordinal.is_some());
+        let events = match record_events(&frame, header, &mut collections, offset, emit)? {
             Some(events) => events
                 .into_iter()
                 .map(|(collection, kind)| TtlEvent {
@@ -941,7 +950,7 @@ fn ttl_scan<R: Read + Seek>(
                 _ => return Err(undecodable(offset).into()),
             },
         };
-        if frame.sequence < after || (frame.sequence == after && ordinal.is_none()) {
+        if !emit {
             continue;
         }
         // A commit with temporal entries is never split.

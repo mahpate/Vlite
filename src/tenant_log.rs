@@ -228,7 +228,11 @@ pub(crate) fn project(
             budget.write(stage.as_file_mut(), &frame.disk)?;
             continue;
         }
-        if !format::frame_allowed(header.version, header.flags, &frame.plain[..36]) {
+        if !format::frame_allowed(
+            header.version,
+            header.flags,
+            &frame.plain()[..format::PREFIX_SIZE],
+        ) {
             return Err(ProjectionError::Profile(Profile::UnknownOperation(
                 frame.operation,
             )));

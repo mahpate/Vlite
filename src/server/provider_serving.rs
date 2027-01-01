@@ -194,22 +194,8 @@ fn recheck(
 pub(super) struct EmbedResponse {
     pub(super) dimensions: usize,
     pub(super) provider: String,
-    #[serde(serialize_with = "serialize_embedding")]
+    #[serde(serialize_with = "serialize_vector")]
     pub(super) vector: Vec<f32>,
-}
-
-fn serialize_embedding<S: serde::Serializer>(
-    vector: &[f32],
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    use serde::ser::SerializeSeq;
-
-    let mut sequence = serializer.serialize_seq(Some(vector.len()))?;
-    for &component in vector {
-        // Preserve the f64 number text produced by the original json! response.
-        sequence.serialize_element(&f64::from(component))?;
-    }
-    sequence.end()
 }
 
 pub(super) async fn embed(

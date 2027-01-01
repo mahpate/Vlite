@@ -164,8 +164,8 @@ administration and sign-in. The core routes are:
   text.
 - `GET /v1/database`: dimensions, format version and live record count.
 - `PUT /v1/vectors/{id}`: insert or replace; 204 only after the durable commit.
-- `GET /v1/vectors/{id}`: ID, vector, base64 payload, typed metadata and an
-  `ETag` header; 404 when missing.
+- `GET /v1/vectors/{id}`: ID, vector, base64 payload, typed metadata, decimal
+  revision and an `ETag` header; 404 when missing.
 - `DELETE /v1/vectors/{id}`: `{"deleted":true|false}`; a missing ID is a no-op.
 - `GET /v1/vectors`: paged browsing, described below.
 - `POST /v1/batches`: `{"operations":[...]}` as one atomic commit; 204 on
@@ -179,6 +179,10 @@ Path IDs follow the same rule, with no plus signs or leading zeros. Payloads use
 canonical padded standard base64; an omitted payload means empty bytes,
 including on replacement. Unknown fields are rejected. Vectors must be finite
 f32 values with the database's exact dimensions.
+
+Single-record GETs on both the default and collection routes encode vector
+components and base64 directly into the JSON response buffer, without building
+an intermediate JSON tree or a separate base64 string.
 
 Search keeps the embedded metric ordering and tie rules, with k from 0 to
 10,000. `mode` defaults to `exact`. `"mode":"approximate"` uses the rebuildable
@@ -194,9 +198,11 @@ order with typed metadata only. `limit` is 1..100. `after` is an exclusive
 canonical u64 bound; omit it for the first page, which includes ID 0.
 Responses hold `items` and `next_after` (a string cursor or null). Follow
 `next_after`, not the page length, because a 1 MiB serialized cap can shorten
-a page. Fetch a record to see its vector and payload. Pages are not a
-snapshot: inserts at or below the cursor are missed. There is no offset, total
-count or listing filter.
+a page. The server writes metadata directly into the response buffer and
+counts the escaped JSON bytes. An item that does not fit starts the next
+page if the data is unchanged. Fetch a record to see its vector and payload.
+Pages are not a snapshot: inserts at or below the cursor are missed. There
+is no offset, total count or listing filter.
 
 PowerShell examples, for a native server or the Docker service:
 
@@ -333,9 +339,10 @@ given tag at most one competing write succeeds.
 Tags are opaque; do not parse them. Servers that report
 `features.per_record_etags` bind each tag to the file identity, collection ID,
 record ID, the record's last-put revision and a full SHA-256 content digest, so
-unrelated commits do not invalidate it. Records in one batch can share a
-revision number but never a tag, and deleting and recreating an ID advances
-its revision.
+unrelated commits do not invalidate it. The server hashes the canonical vector,
+payload and metadata incrementally, without buffering a second copy of the
+record for the tag. Records in one batch can share a revision number but never
+a tag, and deleting and recreating an ID advances its revision.
 
 V4 tags survive a restart. Legacy-file tags include a random nonce chosen at
 each service start, so they fail after a restart. Compaction, upgrade and

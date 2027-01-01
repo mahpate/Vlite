@@ -224,7 +224,7 @@ fn skip_policy_commits_valid_rows_and_counts_skipped_rows_durably() {
     let mut db = v4(&path);
     let mut bad_metadata = Metadata::new();
     bad_metadata.insert("score".into(), MetadataValue::Float(f64::INFINITY));
-    let operations = vec![
+    let mut operations = vec![
         put(0, &[0.0, 0.0], b"a"),
         put(1, &[1.0, 1.0], &vec![0; MAX_PAYLOAD_BYTES + 1]),
         Mutation::PutWithMetadata {
@@ -246,6 +246,14 @@ fn skip_policy_commits_valid_rows_and_counts_skipped_rows_durably() {
     assert_eq!(replay.outcome, ImportChunkOutcome::AlreadyCommitted);
     assert_eq!((replay.rows_committed, replay.rows_skipped), (2, 2));
     assert_eq!(replay.invalid, report.invalid);
+    // Changing only the last byte of a skipped payload is not an identical retry.
+    if let Mutation::Put { payload, .. } = &mut operations[1] {
+        payload[MAX_PAYLOAD_BYTES] = 1;
+    }
+    assert!(matches!(
+        db.import_chunk(1, 1, &operations, SKIP),
+        Err(Error::ImportConflict(_))
+    ));
     assert_eq!(file_len(&path), len);
     db.close().unwrap();
     let db = Database::open(&path).unwrap();
@@ -253,6 +261,16 @@ fn skip_policy_commits_valid_rows_and_counts_skipped_rows_durably() {
     assert!(db.get(0).unwrap().is_some());
     let status = db.import_status(1).unwrap();
     assert_eq!((status.rows_committed, status.rows_skipped), (2, 2));
+    // Pin the checkpoint identity across writers, including both skipped
+    // entries (oversized payload and invalid typed metadata) and the policy.
+    assert_eq!(
+        status.last_digest,
+        [
+            0x5e, 0x52, 0x59, 0x59, 0xa8, 0xf8, 0xa5, 0xba, 0xbb, 0x28, 0xf6, 0x16, 0x5b, 0x0f,
+            0x91, 0xac, 0xf1, 0xfa, 0x9e, 0xfc, 0xcc, 0x33, 0x27, 0xa4, 0x13, 0xd5, 0xc0, 0xc2,
+            0x9e, 0xbb, 0x37, 0x2e,
+        ]
+    );
 }
 
 #[test]
@@ -304,7 +322,7 @@ fn chunk_size_limits_and_argument_validation_write_nothing() {
         Err(Error::BatchTooLarge)
     ));
     let rows_needed = MAX_BATCH_BYTES / MAX_PAYLOAD_BYTES + 1;
-    let too_many_bytes: Vec<_> = (0..rows_needed as u64)
+    let mut too_many_bytes: Vec<_> = (0..rows_needed as u64)
         .map(|id| put(id, &[0.0, 0.0], &vec![1; MAX_PAYLOAD_BYTES]))
         .collect();
     assert!(matches!(
@@ -330,6 +348,19 @@ fn chunk_size_limits_and_argument_validation_write_nothing() {
         .import_chunk(1, 1, &rows(0..MAX_BATCH_OPERATIONS as u64), REJECT)
         .unwrap();
     assert_eq!(report.rows_committed as usize, MAX_BATCH_OPERATIONS);
+
+    // The 16 MiB budget covers accepted entries, not skipped rows or the marker.
+    too_many_bytes[0] = put(0, &[1.0], b"invalid width");
+    let Mutation::Put { payload, .. } = &mut too_many_bytes[1] else {
+        unreachable!()
+    };
+    payload.truncate(MAX_PAYLOAD_BYTES - (rows_needed - 1) * (16 + 8));
+    let report = db.import_chunk(1, 2, &too_many_bytes, SKIP).unwrap();
+    assert_eq!(report.rows_committed as usize, rows_needed - 1);
+    assert_eq!(report.rows_skipped, 1);
+    db.close().unwrap();
+    let db = Database::open(&path).unwrap();
+    assert_eq!(db.import_status(1).unwrap().last_chunk, 2);
 }
 
 #[test]
