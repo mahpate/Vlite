@@ -125,15 +125,13 @@ pub fn restore_to(
             if loaded.flags & FLAG_TIMESTAMPS == 0 {
                 return Err(Error::TimestampsUnavailable);
             }
-            let first_later = loaded
+            // Revisions are ordered, but a wall clock can move backwards.
+            loaded
                 .commit_times
                 .iter()
-                .position(|&(_, time)| time > timestamp);
-            match first_later {
-                Some(0) => 0,
-                Some(index) => loaded.commit_times[index - 1].0,
-                None => loaded.sequence,
-            }
+                .rev()
+                .find(|&&(_, time)| time <= timestamp)
+                .map_or(0, |&(sequence, _)| sequence)
         }
     };
     if let Some(base_path) = base_backup {

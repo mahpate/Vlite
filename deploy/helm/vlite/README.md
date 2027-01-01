@@ -9,11 +9,11 @@ backup system. The complete live dataset must fit in the container memory limit.
 Build and push the API image from the repository before installation:
 
 ```sh
-docker build --target api -t registry.example/vlite:0.7.2 .
-docker push registry.example/vlite:0.7.2
+docker build --target api -t registry.example/vlite:0.7.15 .
+docker push registry.example/vlite:0.7.15
 kubectl create secret generic vlite-auth --from-literal=token="$VLITE_AUTH_TOKEN"
 helm upgrade --install vectors deploy/helm/vlite \
-  --set image.repository=registry.example/vlite --set image.tag=0.7.2 \
+  --set image.repository=registry.example/vlite --set image.tag=0.7.15 \
   --set auth.existingSecret=vlite-auth --set database.dimensions=3
 kubectl port-forward service/vectors-vlite 8080:8080
 ```
@@ -33,6 +33,9 @@ Key values:
 - `persistence.size`, `persistence.storageClass`, `persistence.accessModes`: PVC
   creation settings; null storage class selects the cluster default, `""` disables
   dynamic provisioning. Existing claims require cluster-specific expansion.
+  `TMPDIR=/data` keeps private temporary files on the writable PVC. For
+  format 5 backup previews allow four times the backup size plus the larger
+  of 64 MiB or 10% in free space.
 - `resources`: defaults 100m/256Mi requested and 1 CPU/1Gi limited. Size for your
   entire in-memory dataset, ANN index and restart/rebuild peaks.
 - `service.type` / `service.port`: ClusterIP/8080 by default. There is no ingress

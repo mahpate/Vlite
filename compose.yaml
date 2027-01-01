@@ -38,6 +38,8 @@ services:
     environment:
       - VLITE_AUTH_TOKEN_FILE=/run/secrets/api_token
       - VLITE_ADMIN_DIR=/admin
+      # Backup preview needs disk-backed scratch even with a read-only root.
+      - TMPDIR=/admin
       # Requests reach the API through the dashboard proxy (or loopback on the host).
       - VLITE_TRUSTED_PROXY=1
       - VLITE_READ_ONLY_TOKEN

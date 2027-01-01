@@ -78,6 +78,23 @@ def published_port():
     return int(address.rsplit(":", 1)[1])
 
 
+def preview_backup(port):
+    backup = request(port, "POST", "/v1/admin/backups", {}, expected=201)
+    path = f"/v1/admin/backups/{backup['name']}/compaction-preview"
+    job = request(port, "POST", path, {}, expected=202)
+    deadline = time.monotonic() + 60
+    while True:
+        result = request(port, "GET", path)
+        assert result["id"] == job["id"], result
+        if result["status"] != "running":
+            break
+        assert time.monotonic() < deadline, "backup preview timed out"
+        time.sleep(0.1)
+    assert result["status"] == "succeeded", result
+    assert result["report"]["source_bytes"] == backup["manifest"]["bytes"]
+    assert result["report"]["records"] == 2
+
+
 def run():
     compose("up", "--no-build" if os.environ.get("VLITE_E2E_NO_BUILD") else "--build", "--detach", "api")
     port = published_port()
@@ -128,6 +145,7 @@ def run():
     assert metrics["unauthorized_total"] == 3, metrics
     assert metrics["hnsw_rebuilds_total"] == 1, metrics
     assert metrics["database_bytes"] > 32, metrics
+    preview_backup(port)
     stopped_cleanly()
     mismatch = compose(
         "run", "--rm", "--no-deps", "api", "/data/vectors.vlite",

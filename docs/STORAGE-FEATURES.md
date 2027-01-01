@@ -79,6 +79,11 @@ maintenance::restore_to(Some(base_backup), log_copy, dest,
 - The output is a new, validated file with a **new lineage**. A target before
   the base or past the log gives `InvalidRestoreTarget`, and a timestamp
   target on a file without timestamps gives `TimestampsUnavailable`.
+- A timestamp selects the highest revision recorded at or before that
+  time, or revision zero if none qualifies. Recovery includes the entire
+  prefix through that revision. If the clock moved backwards, an earlier
+  revision in that prefix may have a later timestamp. Use a sequence for
+  an unambiguous cut.
 - `compact` drops timestamps and assigns a new lineage, so keep
   pre-compaction backups to restore earlier history by time. Sequence restore
   needs no timestamps.
@@ -96,9 +101,12 @@ cursor.save(path)?;                                 // durable (tmp + fsync + re
   created or dropped, settings updated and vectors updated. Batch commits are
   never split, so a feed batch may exceed `max_events`. Expiry is not an
   event; consumers read `expires_at_ms` on the put.
+- On a partial ordinary page, `head` is the highest commit the scan saw,
+  not necessarily the end of the log. Resume from `next`, not `head`.
 - When resuming, both the ordinary and TTL-aware feeds validate earlier
-  puts and vector batches without copying their vectors and payloads into
-  events. A cursor inside a commit still returns its remaining events.
+  standalone puts and vector batch frames without copying their vectors
+  and payloads into events. This does not include mutations inside graph
+  frames. A cursor inside a commit still returns its remaining events.
 - Cursors hold lineage, sequence and a CRC-checked token. Errors:
   `CursorCompacted` (file compacted or restored; resync), `CursorAhead` (past
   the head) and `InvalidCursor` (damaged token).

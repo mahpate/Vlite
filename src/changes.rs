@@ -36,6 +36,19 @@ pub struct FeedCursor {
 }
 
 impl FeedCursor {
+    pub(crate) fn check_lineage(&self, lineage: u64) -> Result<()> {
+        if self.lineage != 0 && self.lineage != lineage {
+            return Err(Error::CursorCompacted {
+                cursor_lineage: self.lineage,
+                current_lineage: lineage,
+            });
+        }
+        if self.lineage == 0 && self.sequence != 0 {
+            return Err(Error::InvalidCursor("sequence requires a lineage"));
+        }
+        Ok(())
+    }
+
     /// Reads every committed change in the current history.
     pub const fn beginning() -> Self {
         Self {
@@ -183,7 +196,8 @@ pub struct ChangeBatch {
     pub next: FeedCursor,
     /// More committed changes are available right now.
     pub has_more: bool,
-    /// Last committed sequence at read time.
+    /// Highest commit observed by the scan. When `has_more` is true this
+    /// is a lower bound on the log head, not a cursor to resume from.
     pub head: u64,
 }
 
@@ -353,7 +367,8 @@ pub struct GraphFeedBatch {
     pub next: GraphFeedCursor,
     /// Another event exists after `next` in the scanned log.
     pub has_more: bool,
-    /// Last committed sequence at read time.
+    /// Highest commit observed. The legacy projection can stop early,
+    /// as for [`ChangeBatch::head`]; the TTL projection scans to the end.
     pub head: u64,
 }
 
@@ -436,15 +451,7 @@ pub(crate) fn read_changes_with<R: Read + Seek>(
 ) -> Result<(ChangeBatch, crate::compact::Skips)> {
     let header = format::read_log_header_with(file, key, known)?;
     let lineage = header.lineage.ok_or(Error::ChangeFeedRequiresUpgrade)?;
-    if cursor.lineage != 0 && cursor.lineage != lineage {
-        return Err(Error::CursorCompacted {
-            cursor_lineage: cursor.lineage,
-            current_lineage: lineage,
-        });
-    }
-    if cursor.lineage == 0 && cursor.sequence != 0 {
-        return Err(Error::InvalidCursor("sequence requires a lineage"));
-    }
+    cursor.check_lineage(lineage)?;
     format::with_frame_scan(file, header, cursor.sequence, |file, header| {
         scan(
             file,
@@ -823,16 +830,7 @@ pub(crate) fn read_graph_changes<R: Read + Seek>(
             let header = format::read_log_header_with(file, key, known)?;
             let lineage = header.lineage.ok_or(Error::ChangeFeedRequiresUpgrade)?;
             let position = cursor.position;
-            if position.lineage != 0 && position.lineage != lineage {
-                return Err(Error::CursorCompacted {
-                    cursor_lineage: position.lineage,
-                    current_lineage: lineage,
-                }
-                .into());
-            }
-            if position.lineage == 0 && position.sequence != 0 {
-                return Err(Error::InvalidCursor("sequence requires a lineage").into());
-            }
+            position.check_lineage(lineage)?;
             format::with_frame_scan(file, header, position.sequence, |file, header| {
                 ttl_scan(
                     file,

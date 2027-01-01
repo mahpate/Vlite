@@ -140,6 +140,13 @@ async fn call(
         .unwrap()
 }
 
+async fn json_body(response: axum::http::Response<Body>) -> Value {
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
 #[tokio::test]
 async fn caught_up_dispatcher_leaves_the_checkpoint_alone_until_a_commit() {
     let dir = tempfile::tempdir().unwrap();
@@ -196,6 +203,103 @@ async fn caught_up_dispatcher_leaves_the_checkpoint_alone_until_a_commit() {
 }
 
 #[tokio::test]
+async fn a_failed_initial_checkpoint_refuses_startup_and_can_be_retried() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db.vlite");
+    let admin = dir.path().join("admin");
+    let blocked = admin.join("webhooks.cursor.tmp");
+    std::fs::create_dir_all(&blocked).unwrap();
+    let mut db = Database::create(&path, 1).unwrap();
+    db.put(1, &[1.0], b"before startup").unwrap();
+    let head = db.feed_cursor().unwrap();
+    let options = || ServerOptions {
+        admin_directory: Some(admin.clone()),
+        ..Default::default()
+    };
+    let service = Service::new(db);
+    let result = configured_admin_router(service.clone(), options());
+    service.close().await.unwrap();
+    assert!(result.unwrap_err().to_string().contains("webhook cursor"));
+    assert!(!admin.join("webhooks.cursor").exists());
+
+    std::fs::remove_dir(blocked).unwrap();
+    let service = Service::new(Database::open(path).unwrap());
+    let _app = configured_admin_router(service.clone(), options()).unwrap();
+    assert_eq!(
+        FeedCursor::load(admin.join("webhooks.cursor")).unwrap(),
+        Some(head)
+    );
+    service.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn restored_lineage_blocks_delivery_until_the_cursor_is_reconciled_offline() {
+    let dir = tempfile::tempdir().unwrap();
+    let admin = dir.path().join("admin");
+    let cursor = admin.join("webhooks.cursor");
+    let source = dir.path().join("source.vlite");
+    let restored = dir.path().join("restored.vlite");
+    let db = Database::create(&source, 1).unwrap();
+    let old_head = db.feed_cursor().unwrap();
+    let token = "webhook_test_token_0123456789012345";
+    let configure = |db| {
+        let service = Service::new(db);
+        let app = configured_admin_router(
+            service.clone(),
+            ServerOptions {
+                admin_directory: Some(admin.clone()),
+                admin_token: Some(BearerToken::new(token).unwrap()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        (service, app)
+    };
+    let hooks = "/v1/admin/webhooks";
+    let input = json!({"url":"http://127.0.0.1:9/hook","secret":"correct-horse-battery-staple"});
+    let (service, app) = configure(db);
+    let created = call(&app, "POST", hooks, token, Some(input.clone())).await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = json_body(created).await;
+    let status = format!("{hooks}/{}", created["id"].as_str().unwrap());
+    service.close().await.unwrap();
+    assert_eq!(FeedCursor::load(&cursor).unwrap(), Some(old_head));
+    vlite::maintenance::restore(&source, &restored).unwrap();
+
+    let (service, app) = configure(Database::open(&restored).unwrap());
+    for path in [hooks, &status] {
+        let response = call(&app, "GET", path, token, None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        let item = if path == hooks {
+            &body["items"][0]
+        } else {
+            &body
+        };
+        assert!(item["last_error"].as_str().unwrap().contains("cursor"));
+    }
+    assert_eq!(
+        call(&app, "POST", hooks, token, Some(input.clone()))
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    service.close().await.unwrap();
+    assert_eq!(FeedCursor::load(&cursor).unwrap(), Some(old_head));
+
+    std::fs::rename(&cursor, admin.join("previous.cursor")).unwrap();
+    let db = Database::open(&restored).unwrap();
+    let new_head = db.feed_cursor().unwrap();
+    let (service, app) = configure(db);
+    assert_eq!(FeedCursor::load(&cursor).unwrap(), Some(new_head));
+    assert_eq!(
+        call(&app, "POST", hooks, token, Some(input)).await.status(),
+        StatusCode::CREATED
+    );
+    service.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn webhook_signs_payload_retries_failure_and_reports_delivery_state() {
     let work = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join(format!(".webhook-test-{}", std::process::id()));
@@ -217,6 +321,12 @@ async fn webhook_signs_payload_retries_failure_and_reports_delivery_state() {
         },
     )
     .unwrap();
+    // An immediate registration and write must not depend on the first worker poll.
+    assert!(
+        FeedCursor::load(admin_dir.join("webhooks.cursor"))
+            .unwrap()
+            .is_some()
+    );
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}/receive", listener.local_addr().unwrap());
     let (sender, receiver) = mpsc::channel();
@@ -228,12 +338,6 @@ async fn webhook_signs_payload_retries_failure_and_reports_delivery_state() {
             receiver.recv_timeout(Duration::from_secs(20)).unwrap(),
         ]
     });
-    let cursor_path = admin_dir.join("webhooks.cursor");
-    let started = Instant::now();
-    while !cursor_path.exists() && started.elapsed() < Duration::from_secs(10) {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(cursor_path.exists());
     let secret = "correct-horse-battery-staple";
     let created = call(
         &app,
@@ -246,12 +350,7 @@ async fn webhook_signs_payload_retries_failure_and_reports_delivery_state() {
     )
     .await;
     assert_eq!(created.status(), StatusCode::CREATED);
-    let created: Value = serde_json::from_slice(
-        &axum::body::to_bytes(created.into_body(), usize::MAX)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let created = json_body(created).await;
     let id = created["id"].as_str().unwrap();
     assert!(created.get("secret").is_none());
     let put = call(
@@ -282,12 +381,7 @@ async fn webhook_signs_payload_retries_failure_and_reports_delivery_state() {
             None,
         )
         .await;
-        let value: Value = serde_json::from_slice(
-            &axum::body::to_bytes(response.into_body(), usize::MAX)
-                .await
-                .unwrap(),
-        )
-        .unwrap();
+        let value = json_body(response).await;
         if value["last_success_ms"].is_number() || started.elapsed() >= Duration::from_secs(10) {
             break value;
         }

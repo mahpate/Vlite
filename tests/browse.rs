@@ -71,6 +71,34 @@ async fn cursor_pages_follow_numeric_ids_without_vector_payload_or_cursor_overfl
 }
 
 #[tokio::test]
+async fn metadata_pages_skip_expired_rows_before_and_after_the_last_visible_id() {
+    let mut db = Database::create_in_memory(1, Default::default()).unwrap();
+    for id in 0..=4 {
+        let expiry = (id % 2 == 0).then_some(1);
+        db.put_with_expiry(id, &[1.0], b"", &Metadata::new(), expiry)
+            .unwrap();
+    }
+    let service = Service::new(db);
+    let app = router(service.clone());
+    for path in ["/v1/vectors", "/v1/collections/default/vectors"] {
+        assert_eq!(get(&app, &format!("{path}/2")).await.0, 404);
+        for (query, id, next) in [("limit=1", "1", Some("1")), ("after=1&limit=1", "3", None)] {
+            let (status, page, _) = get(&app, &format!("{path}?{query}")).await;
+            assert_eq!(status, 200);
+            assert_eq!(
+                page,
+                json!({"items":[{"id":id, "metadata":{}}], "next_after":next})
+            );
+        }
+        assert_eq!(
+            get(&app, &format!("{path}?after=3")).await.1,
+            json!({"items":[], "next_after":null})
+        );
+    }
+    service.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn browsing_is_bounded_validated_and_protected() {
     let directory = tempfile::tempdir().unwrap();
     let service = Service::new(Database::create(directory.path().join("empty.vlite"), 1).unwrap());

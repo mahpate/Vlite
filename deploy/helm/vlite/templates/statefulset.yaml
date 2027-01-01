@@ -47,6 +47,8 @@ spec:
               value: /run/secrets/vlite/token
             - name: VLITE_ADMIN_DIR
               value: /data/admin
+            - name: TMPDIR
+              value: /data
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
           resources:

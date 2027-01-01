@@ -761,7 +761,7 @@ async fn capabilities(
         ("geo_search", s.format_version >= 5),
         ("named_vectors", s.format_version >= 5),
         ("sparse_vectors", s.format_version >= 5),
-        ("webhooks", s.admin.directory.is_some()),
+        ("webhooks", v4 && s.admin.directory.is_some()),
         ("disk_ann", s.admin.directory.is_some()),
         ("tenant_lifecycle", s.admin.tenants.is_some()),
         ("accounts", s.admin.users.is_some()),

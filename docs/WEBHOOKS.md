@@ -1,7 +1,7 @@
 # Change-feed webhooks
 
 Webhooks are configured by bootstrap admin credentials and require a private
-`VLITE_ADMIN_DIR`. `POST /v1/admin/webhooks` accepts:
+`VLITE_ADMIN_DIR` and format v4 or newer. `POST /v1/admin/webhooks` accepts:
 
 ```json
 {
@@ -43,15 +43,32 @@ Status `GET /v1/admin/webhooks` and `GET /v1/admin/webhooks/{id}` reports
 attempts, last success and last error. Remove subscriptions with
 `DELETE /v1/admin/webhooks/{id}`.
 
-The cursor is shared by all subscriptions. New subscriptions receive changes
-from the current dispatcher position onward, not a replay of all historical
-records. When both the lineage and sequence match the database head, the
+The cursor is shared by all subscriptions. On first startup without a
+`webhooks.cursor`, the server syncs the database and saves the current head
+before accepting subscriptions. If that save fails, fix the admin directory
+and retry startup. New subscriptions receive changes from the current
+dispatcher position onward, not a replay of all historical records.
+When both the lineage and sequence match the database head, the
 dispatcher skips the log scan and leaves the cursor file untouched. It retries
-a failed cursor save even if no new commits arrive. Initializing a missing
-cursor or catching up still scans the log from the beginning and returns
+a failed cursor advance even if no new commits arrive. Catching up still
+scans the log from the beginning and returns
 commit-boundary batches. This implementation is intended for moderate volumes,
 not a high-throughput event-broker replacement. Events do not
 include expiry actions (expiry is represented on the original put), and
 `settings_updated`/`vectors_updated` are change notifications rather than full
 snapshot payloads. There is no event-level dead-letter queue or per-subscription
 cursor; monitor delivery status and provision consumer-side idempotency.
+
+## After restoring or replacing the database
+
+A cursor from another lineage or past the selected database's head blocks
+delivery. Existing subscriptions report the reason in `last_error`; new
+registrations return 409 `cursor_compacted` or `cursor_ahead`. The server
+does not discard the checkpoint or guess which events were delivered.
+
+Stop writes and the server. Preserve the old database and admin state,
+including the cursor. Reconcile each receiver with a fresh snapshot of the
+selected database. Only then move `webhooks.cursor` out of the admin
+directory while offline. Restart with the same subscriptions and verify a
+new delivery before resuming writes. This establishes a new baseline, not
+a replay of missed events.

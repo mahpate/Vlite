@@ -25,15 +25,18 @@ struct Delivery {
 }
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Persisted {
+struct WebhookState {
     subscriptions: BTreeMap<String, Subscription>,
     deliveries: BTreeMap<String, Delivery>,
+    // Re-evaluate against the selected database on every startup.
+    #[serde(skip)]
+    blocked: Option<ApiError>,
 }
 
 #[derive(Default)]
 pub(super) struct Dispatcher {
     directory: Mutex<Option<PathBuf>>,
-    state: Mutex<Persisted>,
+    state: Mutex<WebhookState>,
     worker: Mutex<Option<Worker>>,
 }
 
@@ -75,17 +78,49 @@ impl Dispatcher {
             .lock()
             .map_err(|_| std::io::Error::other("webhook lock poisoned"))? = Some(directory.clone());
         let path = directory.join("webhooks.json");
-        let loaded = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice::<Persisted>(&bytes)
+        let mut loaded = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice::<WebhookState>(&bytes)
                 .map_err(|e| std::io::Error::other(format!("invalid webhook store: {e}")))?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Persisted::default(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => WebhookState::default(),
             Err(error) => return Err(error),
+        };
+        let progress = {
+            let owner = service
+                .database
+                .read()
+                .map_err(|_| std::io::Error::other("database lock poisoned"))?;
+            let db = owner
+                .as_ref()
+                .ok_or_else(|| std::io::Error::other("database closed"))?;
+            Progress::open(directory.join("webhooks.cursor"), db)
+        };
+        let progress = match progress {
+            Ok(progress) => Some(progress),
+            Err(
+                error @ (Error::CursorCompacted { .. }
+                | Error::CursorAhead { .. }
+                | Error::ChangeFeedRequiresUpgrade),
+            ) => {
+                let error = ApiError::from(error);
+                if !loaded.subscriptions.is_empty() {
+                    super::logs::stderr("error", "webhooks", error.message.clone());
+                }
+                loaded.blocked = Some(error);
+                None
+            }
+            Err(error) => {
+                return Err(std::io::Error::other(format!(
+                    "cannot open webhook cursor: {error}"
+                )));
+            }
         };
         *self
             .state
             .lock()
             .map_err(|_| std::io::Error::other("webhook lock poisoned"))? = loaded;
-        let progress = Progress::load(directory.join("webhooks.cursor"))?;
+        let Some(progress) = progress else {
+            return Ok(());
+        };
         let this = self.clone();
         let (stop, stopped) = mpsc::channel();
         let thread = thread::Builder::new()
@@ -234,8 +269,17 @@ const EVENT_KINDS: [&str; 10] = [
     "graph_dropped",
     "graph_batch",
 ];
-fn public_subscription(s: &Subscription, d: &Delivery) -> Value {
-    json!({"id":s.id,"url":s.url,"collections":s.collections,"events":s.events,"graphs":s.graphs,"attempts":d.attempts,"last_success_ms":d.last_success_ms,"last_error":d.last_error})
+impl WebhookState {
+    fn public_subscription(&self, s: &Subscription) -> Value {
+        let default = Delivery::default();
+        let d = self.deliveries.get(&s.id).unwrap_or(&default);
+        let last_error = self
+            .blocked
+            .as_ref()
+            .map(|e| &e.message)
+            .or(d.last_error.as_ref());
+        json!({"id":s.id,"url":s.url,"collections":s.collections,"events":s.events,"graphs":s.graphs,"attempts":d.attempts,"last_success_ms":d.last_success_ms,"last_error":last_error})
+    }
 }
 async fn create(
     State(service): State<Service>,
@@ -264,14 +308,21 @@ async fn create(
         secret: input.secret,
     };
     let d = service.webhooks.clone();
-    let output = public_subscription(&s, &Delivery::default());
-    tokio::task::spawn_blocking(move || {
+    let output = tokio::task::spawn_blocking(move || {
+        let worker = d.worker.lock().map_err(internal)?;
         let mut state = d.state.lock().map_err(internal)?;
+        if let Some(error) = &state.blocked {
+            return Err(error.clone());
+        }
+        if worker.is_none() {
+            return Err(unavailable());
+        }
+        let output = state.public_subscription(&s);
         state.subscriptions.insert(id.clone(), s);
         state.deliveries.insert(id, Delivery::default());
         drop(state);
         d.persist()?;
-        Ok::<(), ApiError>(())
+        Ok(output)
     })
     .await
     .map_err(internal)??;
@@ -286,13 +337,8 @@ async fn list(State(service): State<Service>) -> Result<Json<Value>, ApiError> {
         let s = d.state.lock().map_err(internal)?;
         Ok::<_, ApiError>(
             s.subscriptions
-                .iter()
-                .map(|(id, subscription)| {
-                    public_subscription(
-                        subscription,
-                        s.deliveries.get(id).unwrap_or(&Delivery::default()),
-                    )
-                })
+                .values()
+                .map(|subscription| s.public_subscription(subscription))
                 .collect::<Vec<_>>(),
         )
     })
@@ -317,10 +363,7 @@ async fn status(
                 "webhook subscription not found",
             )
         })?;
-        Ok::<_, ApiError>(public_subscription(
-            sub,
-            s.deliveries.get(&id).unwrap_or(&Delivery::default()),
-        ))
+        Ok::<_, ApiError>(s.public_subscription(sub))
     })
     .await
     .map_err(internal)??;
@@ -411,14 +454,30 @@ fn event_json(change: &Change) -> Value {
 /// must still be retried when the database is idle.
 struct Progress {
     path: PathBuf,
-    cursor: Option<FeedCursor>,
+    cursor: FeedCursor,
     unsaved: bool,
 }
 
 impl Progress {
-    fn load(path: PathBuf) -> std::io::Result<Self> {
-        let cursor = FeedCursor::load(&path)
-            .map_err(|e| std::io::Error::other(format!("invalid webhook cursor: {e}")))?;
+    fn open(path: PathBuf, database: &Database) -> crate::Result<Self> {
+        let saved = FeedCursor::load(&path)?;
+        let head = database.feed_cursor()?;
+        let cursor = if let Some(cursor) = saved {
+            cursor.check_lineage(head.lineage)?;
+            if cursor.sequence > head.sequence {
+                return Err(Error::CursorAhead {
+                    cursor: cursor.sequence,
+                    head: head.sequence,
+                });
+            }
+            cursor
+        } else {
+            // Pin a durable baseline before registration, not at the first
+            // poll, which may already follow an acknowledged write.
+            database.sync()?;
+            head.save(&path)?;
+            head
+        };
         Ok(Self {
             path,
             cursor,
@@ -428,18 +487,16 @@ impl Progress {
 
     fn poll(&self, database: &Database) -> crate::Result<Option<ChangeBatch>> {
         let head = database.feed_cursor()?;
-        if self.cursor == Some(head) {
+        if self.cursor == head {
             return Ok(None);
         }
-        // A first checkpoint still needs the feed's durability sync. Never
-        // reset a lagging or foreign cursor to the in-memory head.
         database
-            .changes_after(&self.cursor.unwrap_or(head), DEFAULT_FEED_BATCH)
+            .changes_after(&self.cursor, DEFAULT_FEED_BATCH)
             .map(Some)
     }
 
     fn advance(&mut self, next: FeedCursor) {
-        self.cursor = Some(next);
+        self.cursor = next;
         let result = next.save(&self.path);
         if !self.unsaved
             && let Err(error) = &result
@@ -455,10 +512,8 @@ impl Progress {
     }
 
     fn retry_save(&mut self) {
-        if self.unsaved
-            && let Some(cursor) = self.cursor
-        {
-            self.advance(cursor);
+        if self.unsaved {
+            self.advance(self.cursor);
         }
     }
 }
@@ -504,7 +559,6 @@ fn run_dispatcher(
                 let Some(batch) = batch else { continue };
                 batch
             }
-            Err(Error::ChangeFeedRequiresUpgrade) => continue,
             Err(error) => {
                 if !read_failed {
                     super::logs::stderr(
@@ -638,27 +692,30 @@ mod tests {
     fn failed_checkpoint_retries_at_head_without_replaying_or_skipping_changes() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("webhooks.cursor");
-        let mut progress = Progress::load(path.clone()).unwrap();
         let mut db = Database::create(dir.path().join("data.vlite"), 1).unwrap();
         db.put(1, &[1.0], b"history").unwrap();
-        let initial = progress.poll(&db).unwrap().unwrap();
-        assert!(initial.changes.is_empty());
+        let mut progress = Progress::open(path.clone(), &db).unwrap();
+        let initial = db.feed_cursor().unwrap();
+        assert_eq!(FeedCursor::load(&path).unwrap(), Some(initial));
+        assert!(progress.poll(&db).unwrap().is_none());
         assert_eq!(db.unsynced_commits(), 0);
 
+        db.put(2, &[2.0], b"next").unwrap();
+        let next = progress.poll(&db).unwrap().unwrap().next;
         let blocked = dir.path().join("webhooks.cursor.tmp");
         std::fs::create_dir(&blocked).unwrap();
-        progress.advance(initial.next);
-        assert!(!path.exists());
+        progress.advance(next);
+        assert_eq!(FeedCursor::load(&path).unwrap(), Some(initial));
         assert!(progress.poll(&db).unwrap().is_none());
         std::fs::remove_dir(blocked).unwrap();
         progress.retry_save();
-        assert_eq!(FeedCursor::load(&path).unwrap(), Some(initial.next));
+        assert_eq!(FeedCursor::load(&path).unwrap(), Some(next));
 
-        db.put(2, &[2.0], b"new").unwrap();
+        db.put(3, &[3.0], b"new").unwrap();
         let batch = progress.poll(&db).unwrap().unwrap();
         assert_eq!(batch.changes.len(), 1);
         assert_eq!(batch.next, db.feed_cursor().unwrap());
-        assert_eq!(FeedCursor::load(&path).unwrap(), Some(initial.next));
+        assert_eq!(FeedCursor::load(&path).unwrap(), Some(next));
     }
 
     #[test]
@@ -673,7 +730,7 @@ mod tests {
         };
         foreign.save(&path).unwrap();
         assert!(matches!(
-            Progress::load(path.clone()).unwrap().poll(&db),
+            Progress::open(path.clone(), &db),
             Err(Error::CursorCompacted { .. })
         ));
         let ahead = FeedCursor {
@@ -682,7 +739,7 @@ mod tests {
         };
         ahead.save(&path).unwrap();
         assert!(matches!(
-            Progress::load(path.clone()).unwrap().poll(&db),
+            Progress::open(path.clone(), &db),
             Err(Error::CursorAhead { .. })
         ));
         assert_eq!(FeedCursor::load(path).unwrap(), Some(ahead));

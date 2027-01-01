@@ -633,7 +633,9 @@ contents are replaced as one atomic record-vector operation.
 ## Change feed, replicas, and admin
 
 `GET /v1/changes?cursor=<token>&limit=1000` returns committed events, a durable
-`next_cursor`, the observed head and `has_more`. The initial request without a
+`next_cursor`, the observed head and `has_more`. With `has_more: true` the
+scan stops early, so `head` is a lower bound. Resume with `next_cursor`,
+not `head`. The initial request without a
 cursor starts at the beginning of retained history. Commits are never split;
 `limit` is an approximate maximum. Cursor problems are client errors, never
 HTTP 500: a damaged token answers 422 `invalid_cursor`; a token taken before a

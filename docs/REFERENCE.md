@@ -198,11 +198,13 @@ order with typed metadata only. `limit` is 1..100. `after` is an exclusive
 canonical u64 bound; omit it for the first page, which includes ID 0.
 Responses hold `items` and `next_after` (a string cursor or null). Follow
 `next_after`, not the page length, because a 1 MiB serialized cap can shorten
-a page. The server writes metadata directly into the response buffer and
-counts the escaped JSON bytes. An item that does not fit starts the next
-page if the data is unchanged. Fetch a record to see its vector and payload.
-Pages are not a snapshot: inserts at or below the cursor are missed. There
-is no offset, total count or listing filter.
+a page. Expired records are omitted from both the page and its lookahead,
+using one clock reading per request. The server writes metadata directly
+into the response buffer and counts the escaped JSON bytes. An item that
+does not fit starts the next page if it is still visible and the data is
+unchanged. Fetch a record to see its vector and payload. Pages are not a
+snapshot: inserts at or below the cursor are missed. There is no offset,
+total count or listing filter.
 
 PowerShell examples, for a native server or the Docker service:
 

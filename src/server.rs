@@ -2791,11 +2791,13 @@ async fn list_in(
         .run_read(move |db| {
             let collection = scope.collection(db, &target)?;
             use std::ops::Bound::{Excluded, Unbounded};
-            let mut records = db
-                .state(collection.id())
+            let state = db.state(collection.id());
+            let now_ms = crate::current_time_ms();
+            let mut records = state
                 .records
                 .resident()?
                 .range((after.map_or(Unbounded, Excluded), Unbounded))
+                .filter(|&(id, _)| state.expiries.get(id).is_none_or(|expiry| *expiry > now_ms))
                 .peekable();
             let mut body = Vec::with_capacity(128);
             body.extend_from_slice(VECTOR_PAGE_PREFIX);

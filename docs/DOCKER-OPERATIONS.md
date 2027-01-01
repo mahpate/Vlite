@@ -180,14 +180,17 @@ volume and its administrative snapshots/state in the separate
 `api-admin-data` volume mounted at `/admin`. `VLITE_ADMIN_DIR=/admin` is
 configured in Compose. The image prepares `/admin` as UID/GID `10001`, which
 also initializes the named volume with the service user's writable
-permissions. The API token is mounted from `.secrets/api-token` as a Docker
+permissions. The API uses `TMPDIR=/admin` for private scratch while its
+root filesystem stays read-only. For a [backup compaction preview](API.md#preview-compaction-on-a-backup),
+allow four times the backup size plus the larger of 64 MiB or 10% free
+on that volume. The API token is mounted from `.secrets/api-token` as a Docker
 secret. No read-only token is required by default. An optional
 `VLITE_READ_ONLY_TOKEN` can be passed from the host environment.
 
 ### Advanced capabilities and format upgrades
 
-New collection, hybrid and resumable-import features require opt-in format v4.
-The default server creation format remains v3. Deploying a newer image does not
+Collections, hybrid search and resumable imports need format v4 or newer.
+The default Compose API creates format v5. Deploying a newer image does not
 upgrade an existing volume. Use the offline copy-out upgrade procedure in
 [CAPABILITIES.md](CAPABILITIES.md), verify the new copy, and explicitly select it
 only during an operator-controlled maintenance window. Never overwrite the

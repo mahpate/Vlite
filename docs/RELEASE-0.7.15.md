@@ -15,6 +15,14 @@ in effect.
 - Local backup creation reuses the verified inspection for the response
   and manifest. Verification and compaction preview also avoid a separate
   inspection replay. The whole-file checksum still runs.
+- Timestamp restore selects the last qualifying revision even when the
+  wall clock moved backwards. The entire prefix is restored, including
+  earlier revisions that may have later timestamps. Use a sequence for
+  an exact cut.
+- Before accepting the first webhook subscription, the server saves a
+  durable starting position. If that fails, startup stops. A cursor from
+  a different lineage or beyond the restored head blocks webhook delivery
+  and new registrations until [receivers are resynchronized](https://github.com/mahpate/Vlite/blob/v0.7.15/docs/WEBHOOKS.md#after-restoring-or-replacing-the-database).
 - A caught-up webhook dispatcher skips log scans and cursor rewrites. It
   retries a failed cursor save even while idle. Shutdown interrupts retry
   waits without advancing past undelivered work. Receivers must still
@@ -29,8 +37,9 @@ in effect.
 - Change feeds and replica exports reuse verified plaintext frame bytes
   and read sequentially with at most 64 KiB of read-ahead. Compact images
   retain their prefix checks without reading ahead.
-- Resumed feeds still validate earlier records and batches but no longer
-  copy their vectors and payloads into events that would be discarded.
+- Resumed feeds still validate earlier standalone puts and vector batch
+  frames but no longer copy their vectors and payloads into discarded
+  events. This optimization does not cover mutations inside graph frames.
 - Record and batch writes encode directly into a pre-sized frame. The
   commit path avoids a redundant output copy, including for timestamped
   plaintext writes. Encrypted writes still seal each frame separately.
@@ -48,7 +57,8 @@ in effect.
 - REST record reads compute the same ETags incrementally and write vectors
   and base64 payloads directly into the JSON response. Metadata pages
   serialize each item once, counting escaped bytes against the existing
-  response limit. Continue following `next_after` even for short pages.
+  response limit. Expired records no longer appear in REST metadata pages
+  or cause spurious cursors. Follow `next_after` even for short pages.
 
 ## Preview compaction on a backup
 
@@ -62,7 +72,9 @@ history. Elapsed time is not a downtime estimate.
 This requires an unencrypted standalone server with `VLITE_ADMIN_DIR` and
 a supported format 5 backup of at most 1 GiB. Retained import state and
 expiry deadlines are not supported. Allow temporary space as described
-in the API guide. Live compaction and HA remain experimental and opt-in.
+in the API guide. The supplied Compose and Helm configurations use writable
+volume space for scratch without making the root filesystem writable.
+Live compaction and HA remain experimental and opt-in.
 
 ## Upgrade
 

@@ -20,10 +20,12 @@ jobs:
       - name: Validate candidate identity before building
         shell: python
         run: |
-          import json, os, pathlib, tomllib
+          import json, os, pathlib, tomllib, xml.etree.ElementTree as ET
           version = tomllib.loads(pathlib.Path("Cargo.toml").read_text())["package"]["version"]
           assert tomllib.loads(pathlib.Path("bindings/c/Cargo.toml").read_text())["package"]["version"] == version
+          assert tomllib.loads(pathlib.Path("bindings/wasm/Cargo.toml").read_text())["package"]["version"] == version
           assert tomllib.loads(pathlib.Path("crates/vlite-graph/Cargo.toml").read_text())["package"]["version"] == version
+          assert ET.parse("clients/dotnet/VLite.Client/VLite.Client.csproj").findtext("PropertyGroup/Version") == version
           assert json.loads(pathlib.Path("src/openapi.json").read_text())["info"]["version"] == version
           for name in ["clients/python/pyproject.toml", "bindings/python/pyproject.toml"]:
               assert tomllib.loads(pathlib.Path(name).read_text())["project"]["version"] == version

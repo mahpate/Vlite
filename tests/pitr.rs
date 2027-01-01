@@ -113,6 +113,23 @@ fn restores_to_a_timestamp_between_commits() {
 }
 
 #[test]
+fn timestamp_restore_uses_the_last_matching_revision_after_a_clock_rollback() {
+    let directory = tempdir().unwrap();
+    let source = directory.path().join("source.vlite");
+    let mut db = timestamped(&source, None);
+    let mut clock = [100, 300, 200].into_iter();
+    db.set_commit_clock(Box::new(move || clock.next().unwrap()));
+    fill(&mut db, 3);
+    db.close().unwrap();
+
+    let out = directory.path().join("rollback.vlite");
+    let report = restore_to(None, &source, &out, RestoreTarget::TimestampMs(250), None).unwrap();
+    assert_eq!(report.restored_sequence, 3);
+    assert_eq!(report.restored_at_ms, Some(200));
+    assert_eq!(ids(&out, None), [1, 2, 3]);
+}
+
+#[test]
 fn restored_timestamped_file_keeps_accepting_writes_and_restores() {
     let directory = tempdir().unwrap();
     let source = directory.path().join("source.vlite");
