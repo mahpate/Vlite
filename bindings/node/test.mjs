@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { NativeLibrary, EmbeddedError } from "./index.js";
 
 const code = (expected) => (error) => error instanceof EmbeddedError && error.code === expected;
@@ -117,6 +117,11 @@ test("native builds leave the JavaScript event loop responsive", { timeout: 6000
   } finally {
     await native.close();
     await rm(directory, { recursive: true });
+  }
+  if (process.platform === "win32") {
+    const modules = process.report.getReport().sharedObjects;
+    assert.ok(modules.some((file) => basename(file).toLowerCase() === "vlite_ffi.dll"),
+      "Native index threads can outlive the JavaScript worker; their DLL must stay loaded");
   }
 });
 

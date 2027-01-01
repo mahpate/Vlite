@@ -47,6 +47,9 @@ in effect.
 - Resumable imports compute retry identity incrementally, including skipped
   rows and the policy. Oversized chunks are refused before copying the
   accepted subset. The existing retry and conflict rules still apply.
+- On Windows, closing the embedded Node.js worker no longer unloads the DLL
+  while native indexing threads can still use it. Close still releases
+  database locks. Stop the Node.js process before replacing the DLL.
 
 ## Record reads
 

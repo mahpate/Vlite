@@ -83,6 +83,15 @@ static napi_value load(napi_env env, napi_callback_info info) {
 #undef SYMBOL
   if (!library->version || !library->execute || !library->free_response || library->version() != 1)
     return fail(env, "Unsupported native VLite ABI");
+#ifdef _WIN32
+  // Rayon's process-wide index threads can outlive the last Node worker.
+  // Pin the validated module by address, not a potentially ambiguous DLL name.
+  HMODULE pinned;
+  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                          reinterpret_cast<LPCWSTR>(library->module), &pinned))
+    return fail(env, "Cannot pin native VLite library");
+  FreeLibrary(pinned);  // Balance the extra reference; the process pin remains.
+#endif
   napi_value result;
   napi_get_undefined(env, &result);
   return result;

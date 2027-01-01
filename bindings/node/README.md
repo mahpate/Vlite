@@ -185,9 +185,10 @@ remaining database handles and stops the worker. Do not forcibly terminate a
 worker during a write; a disconnect/crash may leave the mutation outcome unknown.
 Database close rejects new database calls and drains previously admitted ones.
 Explicit close is required; there is no finalizer that hides failures.
-On Linux, the native library remains mapped until process exit so Rust's
-thread-local destructors stay valid after worker cleanup. Database handles and
-file locks are still released by close; this does not keep workers alive.
+On Windows and Linux, the native library remains mapped until process exit.
+This keeps Rust's shared indexing threads and thread-local destructors valid
+after worker cleanup. Close still releases database handles and file locks and
+stops the JavaScript worker. Stop the process before replacing a Windows DLL.
 
 The queue admits at most 64 pending operations by default (`maxPending`: 1..1024);
 `busy` means rejection before admission. Library shutdown bypasses that cap so
