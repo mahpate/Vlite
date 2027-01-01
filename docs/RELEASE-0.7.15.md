@@ -73,8 +73,9 @@ history. Elapsed time is not a downtime estimate.
 This requires an unencrypted standalone server with `VLITE_ADMIN_DIR` and
 a supported format 5 backup of at most 1 GiB. Retained import state and
 expiry deadlines are not supported. Allow temporary space as described
-in the API guide. The supplied Compose and Helm configurations use writable
-volume space for scratch without making the root filesystem writable.
+in the API guide. Compose uses a private, memory-backed `tmpfs` and Helm
+uses a disk-backed `emptyDir`. Both keep scratch off the persistent volumes
+and leave the root filesystem read-only.
 Live compaction and HA remain experimental and opt-in.
 
 ## Upgrade

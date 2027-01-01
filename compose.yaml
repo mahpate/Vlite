@@ -38,8 +38,7 @@ services:
     environment:
       - VLITE_AUTH_TOKEN_FILE=/run/secrets/api_token
       - VLITE_ADMIN_DIR=/admin
-      # Keep preview scratch out of the admin inventory captured by cloud backup.
-      - TMPDIR=/data
+      - TMPDIR=/preview-tmp
       # Requests reach the API through the dashboard proxy (or loopback on the host).
       - VLITE_TRUSTED_PROXY=1
       - VLITE_READ_ONLY_TOKEN
@@ -51,6 +50,9 @@ services:
     volumes:
       - api-data:/data
       - api-admin-data:/admin
+    # A 1 GiB preview needs just over 4 GiB free, not on either retained volume.
+    tmpfs:
+      - /preview-tmp:rw,noexec,nosuid,nodev,size=5g,mode=0700,uid=10001,gid=10001
     read_only: true
     cap_drop:
       - ALL

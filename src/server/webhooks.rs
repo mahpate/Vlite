@@ -750,7 +750,8 @@ mod tests {
                 })),
             )
         };
-        let _ = register().await.unwrap();
+        let (_, Json(created)) = register().await.unwrap();
+        let id = created["id"].as_str().unwrap();
         {
             // Hold the same guard across both operations so no poll can see the put.
             let mut owner = service.database.write().unwrap();
@@ -764,7 +765,14 @@ mod tests {
             ));
         }
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while service.webhooks.state.lock().unwrap().blocked.is_none() {
+        loop {
+            let Json(subscription) = status(State(service.clone()), Path(id.into()))
+                .await
+                .unwrap();
+            if let Some(error) = subscription["last_error"].as_str() {
+                assert!(error.contains("history floor"), "{error}");
+                break;
+            }
             assert!(
                 std::time::Instant::now() < deadline,
                 "checkpoint gap was not reported"

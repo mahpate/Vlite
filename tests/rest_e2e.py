@@ -79,11 +79,15 @@ def published_port():
 
 
 def preview_backup(port):
-    # Cloud backup inventories the admin root while a preview may hold scratch.
+    # An interrupted preview must not leave backup copies on either retained volume.
     compose("exec", "-T", "api", "sh", "-ec", '''
         scratch=$(mktemp -d "$TMPDIR/vlite-preview-XXXXXXXXXXXX")
         trap 'rmdir "$scratch"' EXIT
-        test ! -e "$VLITE_ADMIN_DIR/${scratch##*/}"
+        test "$(stat -f -c %T "$scratch")" = tmpfs
+        test "$(stat -c %u:%g:%a "$TMPDIR")" = "$(id -u):$(id -g):700"
+        for volume in /data "$VLITE_ADMIN_DIR"; do
+            test "$(stat -c %d "$scratch")" != "$(stat -c %d "$volume")"
+        done
     ''')
     backup = request(port, "POST", "/v1/admin/backups", {}, expected=201)
     path = f"/v1/admin/backups/{backup['name']}/compaction-preview"

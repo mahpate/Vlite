@@ -33,9 +33,10 @@ Key values:
 - `persistence.size`, `persistence.storageClass`, `persistence.accessModes`: PVC
   creation settings; null storage class selects the cluster default, `""` disables
   dynamic provisioning. Existing claims require cluster-specific expansion.
-  `TMPDIR=/data` keeps private temporary files on the writable PVC. For
-  format 5 backup previews allow four times the backup size plus the larger
-  of 64 MiB or 10% in free space.
+- `TMPDIR=/preview-tmp` uses a disk-backed `emptyDir` outside the database
+  PVC and admin inventory. For format 5 backup previews, budget ephemeral
+  storage of four times the backup size plus the larger of 64 MiB or 10%.
+  The volume is discarded when the pod is removed.
 - `resources`: defaults 100m/256Mi requested and 1 CPU/1Gi limited. Size for your
   entire in-memory dataset, ANN index and restart/rebuild peaks.
 - `service.type` / `service.port`: ClusterIP/8080 by default. There is no ingress

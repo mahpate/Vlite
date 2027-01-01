@@ -48,7 +48,7 @@ spec:
             - name: VLITE_ADMIN_DIR
               value: /data/admin
             - name: TMPDIR
-              value: /data
+              value: /preview-tmp
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
           resources:
@@ -68,6 +68,8 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /data
+            - name: preview-tmp
+              mountPath: /preview-tmp
             - name: auth
               mountPath: /run/secrets/vlite
               readOnly: true
@@ -77,6 +79,8 @@ spec:
               readOnly: true
             {{- end }}
       volumes:
+        - name: preview-tmp
+          emptyDir: {}
         - name: auth
           secret:
             secretName: {{ include "vlite.secret" . }}
